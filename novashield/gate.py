@@ -45,7 +45,10 @@ TOKEN_RE = re.compile(r"token=([a-z0-9]{6,40})")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 KEY_RE = re.compile(r"^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp\d+|sk-[a-z0-9@.-]+) [A-Za-z0-9+/=]+( [^'\"\\\n]*)?$")
 MIN_PREFIX = {4: 8, 6: 16}  # the gate refuses to block anything broader
-SOURCES = ("gate", "collect.sh", "watch.sh")
+SOURCES = ("gate", "collect.sh", "watch.sh", "agent.sh")
+URL_RE = re.compile(r"^https?://[A-Za-z0-9.:\[\]-]+(:\d+)?(/[A-Za-z0-9._~/-]*)?$")
+AGENT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+PIN_RE = re.compile(r"^sha256//[A-Za-z0-9+/]{43}=$")
 EOF_MARK = "NOVASHIELD_FILE_EOF"
 
 
@@ -60,7 +63,7 @@ class Restricted(GateError):
 @lru_cache(maxsize=1)
 def _sources() -> dict[str, str]:
     return {"gate": (HERE / "gate.sh").read_text(), "collect.sh": (HERE / "collect.sh").read_text(),
-            "watch.sh": (HERE / "watch.sh").read_text()}
+            "watch.sh": (HERE / "watch.sh").read_text(), "agent.sh": (HERE / "agent.sh").read_text()}
 
 
 def version() -> str:
@@ -78,7 +81,7 @@ def files() -> dict[str, str]:
 
 
 def files_hash() -> str:
-    """What `cat gate collect.sh watch.sh | sha256sum` prints on a server with this version installed."""
+    """What `cat gate collect.sh watch.sh agent.sh | sha256sum` prints on a server with this version installed."""
     return hashlib.sha256("".join(files()[n] for n in SOURCES).encode()).hexdigest()
 
 
@@ -94,7 +97,8 @@ def cmd(verb: str, *args: Any) -> str:
 
 
 def installer(user: str = "", tier: str = "", from_: str = "", key: str = "", protect: str = "",
-              keep_root_key: bool = False, backup: bool = False) -> str:
+              keep_root_key: bool = False, backup: bool = False, agent_url: str = "", agent_token: str = "",
+              agent_pin: str = "") -> str:
     """Root shell script that installs or updates the gate.
 
     Without arguments it only installs/updates the files (access tier and keys are left alone); the
@@ -110,13 +114,20 @@ def installer(user: str = "", tier: str = "", from_: str = "", key: str = "", pr
         raise GateError("invalid public key")
     if protect and not FROM_RE.match(protect):
         raise GateError("invalid protected networks")
+    if agent_url and not URL_RE.match(agent_url):
+        raise GateError("invalid NovaShield URL for the agent")
+    if agent_token and not AGENT_TOKEN_RE.match(agent_token):
+        raise GateError("invalid agent token")
+    if agent_pin and not PIN_RE.match(agent_pin):
+        raise GateError("invalid certificate pin")
     v = version()
     out = [f"#!/bin/sh\n# NovaShield gate installer {v} - https://github.com/Crypto90/NovaShield\n"
            "# Installs the gate (root-owned, /usr/local/lib/novashield) and, with NS_KEY, the account NovaShield uses.\n"
            "set -eu\numask 022\n"
            '[ "$(id -u)" = 0 ] || { echo "NovaShield: run this as root"; exit 1; }\n']
     defaults = {"NS_USER": user, "NS_TIER": tier, "NS_FROM": from_, "NS_KEY": key.strip(), "NS_PROTECT": protect,
-                "NS_KEEP_ROOT_KEY": "1" if keep_root_key else "", "NS_BACKUP": "1" if backup else ""}
+                "NS_KEEP_ROOT_KEY": "1" if keep_root_key else "", "NS_BACKUP": "1" if backup else "",
+                "NS_AGENT_URL": agent_url, "NS_AGENT_TOKEN": agent_token, "NS_AGENT_PIN": agent_pin}
     for k, val in defaults.items():
         out.append(f"{k}=${{{k}:-{shlex.quote(val) if val else ''}}}\n")
     out.append(f"L={LIB}\nE=/etc/novashield\nmkdir -p \"$L\" \"$E\"\nchmod 755 \"$L\" \"$E\"\n")
@@ -129,9 +140,9 @@ def installer(user: str = "", tier: str = "", from_: str = "", key: str = "", pr
     return "".join(out)
 
 
-_INSTALL_TAIL = r"""for f in gate collect.sh watch.sh; do mv -f "$L/.$f.new" "$L/$f"; done
-chown root:root "$L" "$L/gate" "$L/collect.sh" "$L/watch.sh" 2>/dev/null || chown 0:0 "$L" "$L"/*
-chmod 755 "$L/gate"; chmod 644 "$L/collect.sh" "$L/watch.sh"
+_INSTALL_TAIL = r"""for f in gate collect.sh watch.sh agent.sh; do mv -f "$L/.$f.new" "$L/$f"; done
+chown root:root "$L" "$L/gate" "$L/collect.sh" "$L/watch.sh" "$L/agent.sh" 2>/dev/null || chown 0:0 "$L" "$L"/*
+chmod 755 "$L/gate"; chmod 644 "$L/collect.sh" "$L/watch.sh" "$L/agent.sh"
 mkdir -p /usr/local/bin && ln -sf "$L/gate" /usr/local/bin/novashield-gate
 setconf() { touch "$E/gate.conf"; { grep -v "^$1=" "$E/gate.conf" || true; echo "$1=$2"; } > "$E/.conf.new"; mv -f "$E/.conf.new" "$E/gate.conf"; chmod 644 "$E/gate.conf"; }
 case "$NS_TIER" in ''|monitor|protect|manage) ;; *) echo "NovaShield: invalid tier '$NS_TIER'"; exit 1 ;; esac
@@ -190,6 +201,38 @@ if [ -n "$NS_KEY" ]; then
   case "$R" in *root=ok*) echo "gate self-test ok" ;; *) echo "NovaShield: gate self-test FAILED"; exit 1 ;; esac
   for f in /etc/ssh/ssh_host_*_key.pub; do [ -f "$f" ] && ssh-keygen -lf "$f"; done
 fi
+if [ -n "$NS_AGENT_URL" ]; then
+  # push agent: the server reports to NovaShield, NovaShield never logs in here
+  case "$NS_AGENT_URL" in http://*|https://*) ;; *) echo "NovaShield: invalid NS_AGENT_URL"; exit 1 ;; esac
+  case "$NS_AGENT_URL$NS_AGENT_PIN" in *[!A-Za-z0-9_.:/+=~\[\]-]*) echo "NovaShield: invalid NS_AGENT_URL/PIN"; exit 1 ;; esac
+  case "$NS_AGENT_TOKEN" in ''|*[!A-Za-z0-9_-]*) echo "NovaShield: invalid NS_AGENT_TOKEN"; exit 1 ;; esac
+  command -v curl >/dev/null 2>&1 || apt-get install -y curl || dnf install -y curl || yum install -y curl || apk add curl
+  printf 'URL=%s
+PIN=%s
+' "${NS_AGENT_URL%/}" "$NS_AGENT_PIN" > "$E/agent.conf"; chmod 644 "$E/agent.conf"
+  ( umask 077; printf 'Authorization: Bearer %s
+' "$NS_AGENT_TOKEN" > "$E/agent.header" )
+  if [ -d /run/systemd/system ]; then
+    cat > /etc/systemd/system/novashield-agent.service <<UNIT
+[Unit]
+Description=NovaShield agent (reports to NovaShield - no inbound access)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=$L/gate agent
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    systemctl daemon-reload && systemctl enable novashield-agent.service >/dev/null 2>&1 && systemctl restart novashield-agent.service
+    echo "NovaShield agent started (systemctl status novashield-agent)"
+  else
+    echo "NOTE: no systemd - start the agent at boot yourself: $L/gate agent"
+  fi
+fi
 echo "NovaShield gate @@VERSION@@ installed - access tier: $(sed -n 's/^TIER=//p' "$E/gate.conf" | tail -1)"
 """
 
@@ -207,6 +250,29 @@ def setup_command(url: str, user: str, tier: str, from_: str, key: str) -> str:
             f"[ \"$(sha256sum \"$F\" | cut -c1-64)\" = {installer_sha256()} ] || "
             "{ echo \"NovaShield: checksum mismatch - not installing\"; rm -f \"$F\"; exit 1; }\n"
             f"NS_USER={user} NS_TIER={tier} NS_FROM={q(from_)} NS_KEY={q(key.strip())} sh \"$F\"\nrm -f \"$F\"\nNOVASHIELD")
+
+
+def agent_setup_command(url: str, base_url: str, tier: str, token: str, pin: str = "") -> str:
+    """Copy-paste block for a root shell: install the gate files and the push agent (no account, no key)."""
+    installer(tier=tier, agent_url=base_url, agent_token=token, agent_pin=pin)  # validates
+    q = shlex.quote
+    return (f"sh -es <<'NOVASHIELD'\nF=/tmp/novashield-gate.$$\n"
+            f"{{ curl -fsSk {q(url)} 2>/dev/null || wget -qO- --no-check-certificate {q(url)}; }} > \"$F\"\n"
+            f"[ \"$(sha256sum \"$F\" | cut -c1-64)\" = {installer_sha256()} ] || "
+            "{ echo \"NovaShield: checksum mismatch - not installing\"; rm -f \"$F\"; exit 1; }\n"
+            f"NS_TIER={tier} NS_AGENT_URL={q(base_url)} NS_AGENT_TOKEN={token} NS_AGENT_PIN={q(pin)} sh \"$F\"\nrm -f \"$F\"\nNOVASHIELD")
+
+
+def tls_pin(cert_pem: bytes) -> str:
+    """curl --pinnedpubkey value for a certificate (sha256 of its public key)."""
+    import base64
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    spki = cert.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return "sha256//" + base64.b64encode(hashlib.sha256(spki).digest()).decode()
 
 
 def update_command(url: str) -> str:
@@ -326,6 +392,9 @@ def access_record(info: dict[str, Any] | None, checked: str) -> dict[str, Any]:
 
 def allows(access: dict[str, Any] | None, capability: str) -> bool:
     access = access or {}
+    if access.get("mode") == "agent":  # the server reports and pulls data; NovaShield never connects in
+        return capability not in ("run", "cleanup") and \
+            TIER_RANK.get(access.get("tier", "monitor"), 1) >= TIER_RANK[CAPABILITY[capability]]
     if access.get("mode") != "gate":
         return True  # legacy: NovaShield has full sudo
     return TIER_RANK.get(access.get("tier", "monitor"), 1) >= TIER_RANK[CAPABILITY[capability]]
@@ -334,6 +403,9 @@ def allows(access: dict[str, Any] | None, capability: str) -> bool:
 def require(access: dict[str, Any] | None, capability: str, what: str) -> None:
     if not allows(access, capability):
         need = CAPABILITY[capability]
+        if (access or {}).get("mode") == "agent":
+            raise Restricted(f"{what} is not possible: this server uses the push agent, NovaShield has no access to it. "
+                             "Run the script yourself on the server.")
         raise Restricted(f"{what} needs access tier '{need}' - this server grants NovaShield "
                          f"'{(access or {}).get('tier', 'monitor')}'. Change it on the server (as root): "
                          f"novashield-gate set-tier {need}")

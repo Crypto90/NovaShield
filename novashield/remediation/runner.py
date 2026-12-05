@@ -55,11 +55,10 @@ def start_job(host_id: int, playbook: str, params: dict[str, Any], actor: str) -
         if host is None or host.kind != "linux":
             raise pbs.PlaybookError("playbooks need an SSH-managed Linux host")
         access = engine.access_of(host)
-        if not gate.allows(access, "run"):
-            raise pbs.PlaybookError(
-                f"{host.name} grants NovaShield the '{access.get('tier')}' access tier: NovaShield cannot run scripts there. "
-                "Use 'Show script' and run it yourself as root, or allow playbooks on the server (as root): "
-                "novashield-gate set-tier manage")
+        try:
+            gate.require(access, "run", f"Running playbooks on {host.name}")
+        except gate.Restricted as exc:
+            raise pbs.PlaybookError(f"{exc} You can also use 'Show script' and run it yourself as root.") from exc
         info = host_info(db, host)
         pbs.render(pb, info, params, "VALIDATE")  # raises PlaybookError on unsafe parameters
         job = Job(host_id=host_id, playbook=playbook, params=params or {}, status="queued", triggered_by=actor)

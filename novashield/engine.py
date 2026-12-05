@@ -121,8 +121,31 @@ async def open_host(host_id: int, purpose: str = "scan") -> Connection:
 
 
 def access_of(host: Host) -> dict[str, Any]:
-    """How NovaShield may act on a Linux server: {"mode": "gate", "tier": ...} or {"mode": "legacy"} (full sudo)."""
+    """How NovaShield may act on a Linux server: {"mode": "gate"|"agent", "tier": ...} or {"mode": "legacy"} (full sudo)."""
     return dict((host.options or {}).get("access") or {"mode": "legacy"})
+
+
+def access_of_id(host_id: int) -> dict[str, Any]:
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        return access_of(host) if host else {}
+
+
+def agent_shield(host_id: int) -> tuple[str, str]:
+    """(hash, data) of the Active Shield a push agent should load - ("off", "") when it should have none."""
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if host is None or not host.shield_enabled:
+            return "off", ""
+        settings = all_settings(db)
+        sets = shield.desired_sets(db, settings)
+        ssh_ports = sorted(set((host.facts or {}).get("ssh_ports") or []) | {host.port or 22})
+        pg = list(host.port_guard or [])
+        observe = bool((host.options or {}).get("shield_observe"))
+        data = gate.shield_data(sets, ssh_ports, host.shield_ssh_ratelimit, host.shield_drop_invalid, pg, observe)
+    import hashlib
+
+    return hashlib.sha256(data.encode()).hexdigest()[:24], data
 
 
 def _store_access(host_id: int, record: dict[str, Any]) -> dict[str, Any]:
@@ -415,18 +438,19 @@ def _demo() -> bool:
     return get_settings().demo_mode
 
 
-async def scan_host(host_id: int, trigger: str = "manual") -> int | None:
+async def scan_host(host_id: int, trigger: str = "manual", pushed: str | None = None) -> int | None:
+    """Full scan. ``pushed``: collector output a push agent sent (NovaShield does not connect to the server)."""
     if host_id in _running_scans or _demo():
         return None
     _running_scans.add(host_id)
     try:
         async with semaphore():
-            return await _scan(host_id, trigger)
+            return await _scan(host_id, trigger, pushed)
     finally:
         _running_scans.discard(host_id)
 
 
-async def _scan(host_id: int, trigger: str) -> int | None:
+async def _scan(host_id: int, trigger: str, pushed: str | None = None) -> int | None:
     started = time.monotonic()
     with session_scope() as db:
         host = db.get(Host, host_id)
@@ -449,7 +473,17 @@ async def _scan(host_id: int, trigger: str) -> int | None:
 
     facts: dict[str, Any] = {}
     raw: dict[str, Any] = {}
-    if kind == "linux":
+    if kind == "linux" and pushed is not None:
+        facts, raw = parse_all(pushed)
+        if "meta" not in facts or not facts.get("os"):
+            return _scan_failed(host_id, scan_id, "the agent sent no usable collector output")
+        with session_scope() as db:
+            host = db.get(Host, host_id)
+            facts["access"] = access_of(host)
+            host.facts = {**(host.facts or {}), **_summary_facts(facts)}
+    elif kind == "linux":
+        if access_of_id(host_id).get("mode") == "agent":
+            return _scan_failed(host_id, scan_id, "this server uses the push agent - it sends its scans itself")
         try:
             conn = await open_host(host_id)
             async with conn:
@@ -677,18 +711,18 @@ def _scan_notifications(host_id: int, name: str, findings: list[dict], prev_fail
 # --------------------------------------------------------------------------- probe (health + attacks, every few minutes)
 
 
-async def probe_host(host_id: int) -> None:
+async def probe_host(host_id: int, pushed: str | None = None) -> None:
     if host_id in _running_probes or host_id in _running_scans or _demo():
         return
     _running_probes.add(host_id)
     try:
         async with semaphore():
-            await _probe(host_id)
+            await _probe(host_id, pushed)
     finally:
         _running_probes.discard(host_id)
 
 
-async def _probe(host_id: int) -> None:
+async def _probe(host_id: int, pushed: str | None = None) -> None:
     with session_scope() as db:
         host = db.get(Host, host_id)
         if host is None or host.kind != "linux" or host.status == "hostkey_mismatch":
@@ -696,24 +730,33 @@ async def _probe(host_id: int) -> None:
         settings = all_settings(db)
         name = host.name
         prev_health = host.health_status
+        agent = access_of(host).get("mode") == "agent"
     t0 = time.monotonic()
+    latency = None
+    if agent and pushed is None:
+        return  # the agent reports by itself
     try:
-        conn = await open_host(host_id, "probe")
-        async with conn:
-            latency = (time.monotonic() - t0) * 1000
-            with session_scope() as db:
-                h0 = db.get(Host, host_id)
-                cursors, access = dict(h0.log_cursors or {}), access_of(h0)
-            try:
-                out, warning = await run_collect(conn, "probe", cursors, access=access)
-            except SSHError:
-                access = await detect_access(conn, host_id)  # the server's admin may have changed the access
-                out, warning = await run_collect(conn, "probe", cursors, access=access)
-            facts, raw = parse_all(out)
-            if warning:
-                facts["meta"]["_warning"] = warning
-            table = "table=1" in facts.get("shield", {}).get("lines", [])
-            await sync_shield(conn, host_id, table_present=table if facts.get("shield", {}).get("nft") else None)
+        if pushed is not None:
+            facts, raw = parse_all(pushed)
+            if "meta" not in facts:
+                return
+        else:
+            conn = await open_host(host_id, "probe")
+            async with conn:
+                latency = (time.monotonic() - t0) * 1000
+                with session_scope() as db:
+                    h0 = db.get(Host, host_id)
+                    cursors, access = dict(h0.log_cursors or {}), access_of(h0)
+                try:
+                    out, warning = await run_collect(conn, "probe", cursors, access=access)
+                except SSHError:
+                    access = await detect_access(conn, host_id)  # the server's admin may have changed the access
+                    out, warning = await run_collect(conn, "probe", cursors, access=access)
+                facts, raw = parse_all(out)
+                if warning:
+                    facts["meta"]["_warning"] = warning
+                table = "table=1" in facts.get("shield", {}).get("lines", [])
+                await sync_shield(conn, host_id, table_present=table if facts.get("shield", {}).get("nft") else None)
     except (SSHError, OSError, asyncio.TimeoutError) as exc:
         with session_scope() as db:
             db.get(Host, host_id).last_probe_at = utcnow()
@@ -745,7 +788,8 @@ async def _probe(host_id: int) -> None:
         db.add(HealthSample(host_id=host_id, online=True, load1=h.get("load1"), cpu_count=h.get("nproc"),
                             cpu_pct=h.get("cpu_pct"), mem_pct=h.get("mem_pct"), swap_pct=h.get("swap_pct"),
                             disk_pct=max([d["pct"] for d in facts.get("disks", [])] or [0]),
-                            failed_units=len(h.get("failed_units", [])), attacks=ires.attack_events, latency_ms=round(latency, 1)))
+                            failed_units=len(h.get("failed_units", [])), attacks=ires.attack_events,
+                            latency_ms=round(latency, 1) if latency is not None else None))
         db.flush()
         alarms.evaluate(db, host, facts, settings, parts=_alarm_parts(host_id))
     _after_block(newly)
@@ -853,7 +897,7 @@ async def switch_to_dedicated_user(host_id: int, user: str = "novashield", actor
             raise ValueError("the system must use an SSH key credential (e.g. the NovaShield key)")
         if host.username == user:
             raise ValueError(f"already connecting as {user}")
-        if access_of(host).get("mode") == "gate":
+        if access_of(host).get("mode") in ("gate", "agent"):
             raise ValueError("this server already uses the NovaShield gate")
         pub, name, target = cred.public_key, host.name, build_target(host)
     body = setup_body(pub, user, remove_root_key=False)
@@ -915,6 +959,8 @@ async def restrict_access(host_id: int, tier: str, from_: str = "", actor: str =
             raise ValueError("the gate needs SSH key login (e.g. the NovaShield key) - a password cannot be bound to the gate")
         pub, name, target = cred.public_key, host.name, build_target(host)
         old_user = host.username or "root"
+    if access_of_id(host_id).get("mode") == "agent":
+        raise gate.Restricted("this server uses the push agent - change its tier on the server: novashield-gate set-tier <tier>")
     user = old_user if old_user != "root" else "novashield"
     conn = await open_host(host_id, "restrict")
     async with conn:
@@ -975,6 +1021,9 @@ async def restrict_access(host_id: int, tier: str, from_: str = "", actor: str =
 
 async def update_gate(host_id: int, actor: str, url: str = "") -> dict[str, Any]:
     """Install the current gate files (tier and keys stay as they are). Needs manage tier or legacy sudo."""
+    if access_of_id(host_id).get("mode") == "agent":
+        raise gate.Restricted("NovaShield cannot change files on a server with the push agent. Run this on the server as root:\n"
+                              + gate.update_command(url or "https://NOVASHIELD/api/gate/install.sh"))
     conn = await open_host(host_id, "gate-update")
     async with conn:
         access = await detect_access(conn, host_id)
@@ -1002,6 +1051,14 @@ async def test_connection(host_id: int) -> dict[str, Any]:
         host = db.get(Host, host_id)
         kind = host.kind
         api = build_api_target(host) if kind in integrations.API_KINDS else None
+        access = access_of(host) if kind == "linux" else {}
+    if access.get("mode") == "agent":
+        from . import realtime
+
+        alive = realtime.agent_alive(host_id)
+        return {"ok": alive, "uname": "push agent - the server reports to NovaShield (no inbound access)",
+                "root": True, "host_key_fp": "n/a (agent)", "access": access,
+                "error": "" if alive else "the agent has not reported in the last 2 minutes - systemctl status novashield-agent"}
     if api is not None:
         try:
             facts = await integrations.collect(kind, api)

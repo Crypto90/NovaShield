@@ -265,6 +265,8 @@ class HostIn(BaseModel):
     shield_enabled: bool = False
     shield_ssh_ratelimit: bool = True
     shield_drop_invalid: bool = True
+    connection: str = Field(default="ssh", pattern="^(ssh|agent)$")  # agent: the server reports, NovaShield never logs in
+    agent_tier: str = Field(default="protect", pattern="^(monitor|protect|manage)$")
 
 
 class HostPatch(BaseModel):
@@ -410,18 +412,28 @@ def list_hosts(p: Principal = Depends(current_principal), db: Session = Depends(
 
 
 @router.post("/hosts")
-async def create_host(body: HostIn, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+async def create_host(body: HostIn, request: Request, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
     if db.query(Host).filter(Host.name == body.name).first():
         raise HTTPException(409, "a host with this name exists")
     h = Host(name=body.name, kind=body.kind, address=_validate_address(body.address))
     data = body.model_dump()
-    if body.kind in ("linux", "windows") and not body.credential_id and not body.password:
+    agent = body.kind == "linux" and body.connection == "agent"
+    if agent:
+        data.update(credential_id=None, password=None, sudo_password=None, username="", sudo_mode="none")
+    elif body.kind in ("linux", "windows") and not body.credential_id and not body.password:
         managed = db.query(Credential).filter(Credential.managed.is_(True), Credential.name == "NovaShield key").first()
         data["credential_id"] = managed.id if managed else None
     db.add(h)
     _apply(db, h, data, p.username)
+    token = ""
+    if agent:
+        from .agent_routes import new_token
+
+        token, th = new_token()
+        h.options = {**(h.options or {}), "agent_token_hash": th,
+                     "access": {"mode": "agent", "tier": body.agent_tier, "state": "waiting"}}
     db.flush()
-    audit(db, p.username, "host.created", h.name, f"{h.kind} {h.address}", ip=p.ip)
+    audit(db, p.username, "host.created", h.name, f"{h.kind} {h.address}" + (" (push agent)" if agent else ""), ip=p.ip)
     from ..models import DiscoveredDevice
 
     dev = db.query(DiscoveredDevice).filter(DiscoveredDevice.ip == h.address).first()
@@ -429,8 +441,43 @@ async def create_host(body: HostIn, p: Principal = Depends(require("operator")),
         dev.status, dev.host_id = "managed", h.id
     out = host_out(db, h)
     db.commit()
+    if agent:
+        out["agent_setup"] = agent_setup(request, db, body.agent_tier, token)
+        return out
     spawn(engine.scan_host(h.id, trigger="added"))
     return out
+
+
+def agent_setup(request: Request, db: Session, tier: str, token: str) -> str:
+    from ..settings_store import get_setting
+
+    public = (get_setting(db, "public_url") or "").rstrip("/")
+    base = public or str(request.base_url).rstrip("/")
+    pin = ""
+    if not public and request.url.scheme == "https":  # NovaShield's own (often self-signed) certificate: pin its key
+        import os
+
+        cert = os.environ.get("NOVASHIELD_TLS_CERT") or str(get_settings().data_dir / "tls.crt")
+        try:
+            with open(cert, "rb") as f:
+                pin = gate.tls_pin(f.read())
+        except (OSError, ValueError):
+            pin = ""
+    return gate.agent_setup_command(base + "/api/gate/install.sh", base, tier, token, pin)
+
+
+@router.post("/hosts/{hid}/agent-token")
+def agent_token(hid: int, request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    """New agent token and setup command for a push-agent server (the old token stops working)."""
+    from .agent_routes import regenerate
+
+    h = db.get(Host, hid)
+    if not h or engine.access_of(h).get("mode") != "agent":
+        raise HTTPException(400, "this server does not use the push agent")
+    tier = engine.access_of(h).get("tier", "protect")
+    db.commit()
+    tok = regenerate(hid, p.username)
+    return {"agent_setup": agent_setup(request, db, tier if tier in gate.TIERS else "protect", tok)}
 
 
 @router.get("/hosts/{hid}")
@@ -456,6 +503,8 @@ async def _cleanup_host(hid: int) -> str:
     """Remove NovaShield's footprint (shield table, boot service, isolation) from a server before deleting it."""
     if get_settings().demo_mode:
         return "skipped (demo mode)"
+    if engine.access_of_id(hid).get("mode") == "agent":
+        return "skipped (push agent: uninstall it on the server with novashield-gate uninstall)"
     try:
         conn = await asyncio.wait_for(engine.open_host(hid, "cleanup"), 25)
         async with conn:
@@ -543,6 +592,9 @@ async def scan_host(hid: int, p: Principal = Depends(require("operator")), db: S
         raise HTTPException(409, "SSH host key changed - verify and reset the pinned key first")
     if engine.is_scanning(hid):
         return {"status": "already running"}
+    if engine.access_of(h).get("mode") == "agent":
+        realtime.request_scan(hid)
+        return {"status": "requested - the agent starts it within seconds"}
     spawn(engine.scan_host(hid, trigger=f"manual:{p.username}"))
     return {"status": "started"}
 

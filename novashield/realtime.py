@@ -60,6 +60,13 @@ class Watcher:
         self.access: dict = {"mode": "legacy"}
         self.metrics: deque = deque(maxlen=LIVE_SAMPLES)
         self.disks: list[dict] = []
+        self.push = False  # fed by a push agent instead of an SSH session
+        self.last_push = 0.0
+        self.scan_requested = False
+
+    @property
+    def connected(self) -> bool:
+        return self.conn is not None or (self.push and time.time() - self.last_push < 30)
 
     def start(self) -> None:
         self.task = asyncio.get_running_loop().create_task(self._run())
@@ -210,7 +217,8 @@ class Watcher:
     def live(self) -> dict:
         pts = [{"t": s.ts.strftime("%Y-%m-%dT%H:%M:%SZ"), "cpu": s.cpu_pct, "mem": s.mem_pct, "swap": s.swap_pct,
                 "load": s.load1, "disk": s.disk_pct} for s in self.metrics]
-        return {"connected": self.conn is not None, "points": pts, "disks": self.disks, "cpus": self.metrics[-1].cpu_count if self.metrics else None}
+        return {"connected": self.connected, "points": pts, "disks": self.disks, "agent": self.push,
+                "cpus": self.metrics[-1].cpu_count if self.metrics else None}
 
     def _rate(self, info: dict, flood: int) -> list[shield.LogEvent]:
         ip, ts = info["ip"], time.time()
@@ -259,13 +267,15 @@ def reconcile() -> None:
     """Start/stop watchers to match enabled Linux hosts and the global setting."""
     with session_scope() as db:
         enabled = bool(all_settings(db).get("realtime_enabled", True))
-        wanted = {h.id for h in db.query(Host).filter(Host.enabled.is_(True), Host.kind == "linux").all()
-                  if h.status != "hostkey_mismatch" and h.host_key} if enabled else set()
+        hosts = db.query(Host).filter(Host.enabled.is_(True), Host.kind == "linux").all()
+        wanted = {h.id for h in hosts if h.status != "hostkey_mismatch" and h.host_key
+                  and ((h.options or {}).get("access") or {}).get("mode") != "agent"} if enabled else set()
+        agents = {h.id for h in hosts if ((h.options or {}).get("access") or {}).get("mode") == "agent"}
     for hid in list(_watchers):
-        if hid not in wanted:
+        if hid not in wanted and not (_watchers[hid].push and hid in agents):
             _watchers.pop(hid).stop()
     for hid in wanted:
-        if hid not in _watchers:
+        if hid not in _watchers or _watchers[hid].push:
             w = Watcher(hid)
             _watchers[hid] = w
             w.start()
@@ -284,8 +294,8 @@ def stop_all() -> None:
 
 
 def status() -> dict[int, dict]:
-    return {hid: {"connected": w.conn is not None, "since": w.connected_since, "lines": w.lines, "error": w.last_error,
-                  "live_metrics": live_fresh(hid)} for hid, w in _watchers.items()}
+    return {hid: {"connected": w.connected, "since": w.connected_since or (w.last_push if w.push else None), "lines": w.lines,
+                  "error": w.last_error, "live_metrics": live_fresh(hid), "agent": w.push} for hid, w in _watchers.items()}
 
 
 def parse_metrics(line: str):
@@ -320,13 +330,80 @@ def live(host_id: int) -> dict:
 def live_fresh(host_id: int, seconds: float = 60) -> bool:
     """True while the server streams health metrics (the probe then leaves CPU/memory/swap/load alarms to the stream)."""
     w = _watchers.get(host_id)
-    return bool(w and w.conn is not None and w.metrics and (utcnow() - w.metrics[-1].ts).total_seconds() < seconds)
+    return bool(w and w.connected and w.metrics and (utcnow() - w.metrics[-1].ts).total_seconds() < seconds)
+
+
+# --------------------------------------------------------------------------- push agents
+
+_shield_gen = 0  # bumped on every block/unblock so agents fetch the new list within seconds
+_shield_cache: dict[int, tuple[float, int, str]] = {}  # host -> (time, generation, hash)
+
+
+def _agent_watcher(host_id: int) -> Watcher:
+    w = _watchers.get(host_id)
+    if w is None or not w.push:
+        if w is not None:
+            w.stop()
+        w = Watcher(host_id)
+        w.push = True
+        w.access = {"mode": "agent"}
+        _watchers[host_id] = w
+    return w
+
+
+def agent_push(host_id: int, text: str) -> dict:
+    """Lines a push agent sent (log lines, 10-second metrics). Returns what the agent should do next."""
+    from . import engine
+
+    w = _agent_watcher(host_id)
+    first = time.time() - w.last_push > 120
+    w.last_push = time.time()
+    batch = []
+    for line in text.splitlines()[:20000]:
+        if line.startswith("M "):
+            w._metrics(line)
+        elif line and line not in ("H", "READY"):
+            batch.append(line)
+    if batch:
+        w.lines += len(batch)
+        w._process(batch)
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        settings = all_settings(db)
+        if host is not None and host.status in ("offline", "unknown", "error"):
+            if host.status == "offline":
+                notify("host_up", "low", f"{host.name} is reporting again", "The NovaShield agent is back.", host=host.name,
+                       dedup_key=f"up:{host_id}", link_path=f"/#/hosts/{host_id}")
+            host.status, host.status_detail, host.last_seen = "online", "", utcnow()
+        elif host is not None:
+            host.last_seen = utcnow()
+    cached = _shield_cache.get(host_id)
+    if cached and cached[1] == _shield_gen and time.time() - cached[0] < 30:
+        shield_hash = cached[2]
+    else:
+        shield_hash = engine.agent_shield(host_id)[0]
+        _shield_cache[host_id] = (time.time(), _shield_gen, shield_hash)
+    out = {"shield": shield_hash, "probe_s": int(settings.get("probe_interval_minutes", 5)) * 60,
+           "scan_s": max(15, int(settings.get("scan_interval_minutes", 360))) * 60,
+           "scan": 1 if w.scan_requested else 0, "hello": 1 if first else 0}
+    w.scan_requested = False
+    return out
+
+
+def request_scan(host_id: int) -> None:
+    _agent_watcher(host_id).scan_requested = True
+
+
+def agent_alive(host_id: int, seconds: float = 120) -> bool:
+    w = _watchers.get(host_id)
+    return bool(w and w.push and time.time() - w.last_push < seconds)
 
 
 def broadcast_block(ips: list[str], seconds: int = 3600) -> None:
     """Push new blocks to every protected server immediately (full sync follows)."""
-    global _sync_requested
+    global _sync_requested, _shield_gen
     _sync_requested = True
+    _shield_gen += 1
     if not ips:
         return
     with session_scope() as db:

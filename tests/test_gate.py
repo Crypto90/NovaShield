@@ -114,6 +114,9 @@ def test_access_findings():
     assert res["NSA-001"].status == "pass" and res["NSA-002"].status == "warn" and "NSA-003" not in res
     res = run({"mode": "gate", "tier": "manage", "version": gate.version(), "state": "modified", "from": "192.0.2.5"})
     assert res["NSA-003"].severity == "critical" and res["NSA-002"].status == "pass" and "NSA-005" in res
+    res = run({"mode": "agent", "tier": "protect", "version": "000000000000", "state": "outdated"})
+    assert res["NSA-001"].status == "pass" and "push agent" in res["NSA-001"].title and "NSA-002" not in res
+    assert res["NSA-004"].status == "warn"
 
 
 def test_playbooks_refused_below_manage_tier():
@@ -124,6 +127,11 @@ def test_playbooks_refused_below_manage_tier():
         db.flush()
         hid = h.id
     with pytest.raises(pbs.PlaybookError, match="set-tier manage"):
+        runner.start_job(hid, "fail2ban", {}, "tester")
+    with session_scope() as db:
+        h = db.get(Host, hid)
+        h.options = {"access": {"mode": "agent", "tier": "manage"}}
+    with pytest.raises(pbs.PlaybookError, match="push agent"):
         runner.start_job(hid, "fail2ban", {}, "tester")
 
 

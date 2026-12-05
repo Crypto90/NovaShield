@@ -14,7 +14,7 @@ import httpx
 from .db import session_scope
 from .models import (AuditLog, BlockFeed, Finding, HealthSample, Host, Job, Scan, ThreatEvent, ThreatIP, utcnow)
 from .settings_store import all_settings
-from . import discovery, engine, realtime, shield
+from . import discovery, engine, gate, realtime, shield
 
 log = logging.getLogger("novashield.scheduler")
 
@@ -58,14 +58,19 @@ async def tick() -> None:
     now = utcnow()
     with session_scope() as db:
         settings = all_settings(db)
-        hosts = [(h.id, h.kind, h.last_scan_at, h.last_probe_at, h.status, h.shield_enabled)
+        hosts = [(h.id, h.kind, h.last_scan_at, h.last_probe_at, h.status, h.shield_enabled,
+                  ((h.options or {}).get("access") or {}).get("mode") == "agent", h.created_at)
                  for h in db.query(Host).filter(Host.enabled.is_(True)).all()]
         shield.evaluate(db, settings)  # expire bans
     scan_every = timedelta(minutes=max(15, int(settings["scan_interval_minutes"])))
     probe_every = timedelta(minutes=max(1, int(settings["probe_interval_minutes"])))
     sync_now = realtime.take_sync_request()
-    for hid, kind, last_scan, last_probe, status, shield_on in hosts:
+    for hid, kind, last_scan, last_probe, status, shield_on, agent, created in hosts:
         if status == "hostkey_mismatch":
+            continue
+        if agent:  # push agents report by themselves - only notice when one goes quiet
+            if status == "online" and not realtime.agent_alive(hid, 180) and (created is None or now - created > timedelta(minutes=5)):
+                engine._mark_offline(hid, "the NovaShield agent stopped reporting (systemctl status novashield-agent on the server)")
             continue
         if not engine.is_scanning(hid) and (last_scan is None or now - last_scan >= scan_every):
             spawn(engine.scan_host(hid, trigger="schedule"))
@@ -136,6 +141,8 @@ async def automation(settings: dict[str, Any]) -> None:
         for h in db.query(Host).filter(Host.enabled.is_(True), Host.kind == "linux", Host.status == "online").all():
             if not (h.auto_security_updates or h.auto_harden or h.auto_reboot):
                 continue
+            if not gate.allows(engine.access_of(h), "run"):
+                continue  # the server does not let NovaShield run scripts
             if db.query(Job).filter(Job.host_id == h.id, Job.status.in_(["queued", "running"])).count():
                 continue
             scan = db.query(Scan).filter(Scan.host_id == h.id, Scan.status == "done").order_by(Scan.id.desc()).first()

@@ -3,7 +3,7 @@
 import { html, raw, get, post, patch, del, gauge, lineChart, gradeBadge, sevBadge, statusIcon, healthPill, statusDot, scoreBar,
   ago, dt, dur, num, pct, bytesMB, toast, modal, closeModal, confirmDialog, formData, csv, KIND_LABEL, CAT_ICON } from "../lib.js";
 import { state, reload } from "../app.js";
-import { hostFormView, hostFormActions, hostFormChanges, saveHostForm, openEditHost, HOST_KIND_LABEL } from "./hosts.js";
+import { hostFormView, hostFormActions, hostFormChanges, saveHostForm, openEditHost, showAgentSetup, HOST_KIND_LABEL } from "./hosts.js";
 
 const TABS = [["overview", "Overview"], ["inventory", "Inventory"], ["findings", "Findings"], ["vulns", "Updates & CVEs"], ["network", "Network & Port Guard"],
   ["containers", "Containers"], ["attacks", "Attacks"], ["jobs", "Jobs"], ["history", "History"]];
@@ -65,8 +65,8 @@ export default {
             ${(h.tags || []).map((t) => html`<span class="pill violet">${t}</span>`)}</div></div></div>
       <div class="row">
         ${h.scanning ? html`<span class="pill cyan"><span class="spinner"></span> scanning</span>` : html`<button class="btn primary" data-action="scan">⟳ Scan now</button>`}
-        ${h.kind === "linux" ? html`<button class="btn" data-action="runPlaybook">▶ Run playbook</button>` : ""}
-        ${["linux", "windows"].includes(h.kind) && !f.rebooting_since ? html`<button class="btn ${f.reboot_required ? "primary" : ""}" data-action="reboot">⟳ Reboot</button>` : ""}
+        ${h.kind === "linux" && accessOf(h).mode !== "agent" ? html`<button class="btn" data-action="runPlaybook">▶ Run playbook</button>` : ""}
+        ${["linux", "windows"].includes(h.kind) && !f.rebooting_since && accessOf(h).mode !== "agent" ? html`<button class="btn ${f.reboot_required ? "primary" : ""}" data-action="reboot">⟳ Reboot</button>` : ""}
         ${h.kind !== "endpoint" ? html`<button class="btn" data-action="test">Test connection</button>` : ""}
         <button class="btn" data-action="aiAnalyze">✦ AI analysis</button>
         <button class="btn" data-action="edit">Edit</button><button class="btn danger" data-action="remove">Delete</button>
@@ -75,7 +75,7 @@ export default {
     ${h.status === "hostkey_mismatch" ? html`<div class="notice bad"><b>SSH host key changed.</b> ${h.status_detail}
       <div style="margin-top:8px">Only if you reinstalled or re-keyed this server: <button class="btn sm danger" data-action="resetKey">Trust the new key</button></div></div>` : ""}
     ${h.status === "offline" && h.status_detail ? html`<div class="notice warn">Unreachable: ${h.status_detail}</div>` : ""}
-    ${h.kind === "linux" && h.status === "online" && accessOf(h).mode !== "gate" ? html`<div class="notice warn row" style="justify-content:space-between">
+    ${h.kind === "linux" && h.status === "online" && !["gate", "agent"].includes(accessOf(h).mode) ? html`<div class="notice warn row" style="justify-content:space-between">
       <span>NovaShield has <b>unrestricted root access</b> on this server${h.username === "root" ? " (it logs in as root)" : " (sudo for everything)"}.
         Switch to the <b>NovaShield gate</b>: the server then decides what NovaShield may do, and NovaShield cannot raise it.</span>
       <span class="row">${h.username === "root" ? html`<button class="btn sm" data-action="switchUser">Dedicated user only</button>` : ""}
@@ -106,6 +106,12 @@ export default {
       if (r.job_id) location.hash = `#/jobs/${r.job_id}`; else setTimeout(reload, 1500);
     },
     async restrict() { restrictModal(state.data.host); },
+    async agentToken() {
+      const h = state.data.host;
+      if (!(await confirmDialog("New agent token?", "The current token stops working at once. Run the new setup command on the server afterwards.", { ok: "Create new token" }))) return;
+      const r = await post(`/hosts/${h.id}/agent-token`);
+      showAgentSetup(h.name, r.agent_setup);
+    },
     async gateUpdate() {
       const h = state.data.host;
       try {
@@ -275,9 +281,11 @@ function inventoryCards(d, limit) {
 }
 
 function accessOf(h) { return (h.options || {}).access || { mode: "legacy" }; }
+function canRun(h) { const a = accessOf(h); return a.mode === "legacy" || (a.mode === "gate" && a.tier === "manage"); }
 
 function accessPill(h) {
   const a = accessOf(h);
+  if (a.mode === "agent") return html`<span class="pill ok" title="The server reports to NovaShield; NovaShield has no access to it">📡 agent · ${a.tier}</span>`;
   if (a.mode === "gate") {
     const cls = a.state === "modified" || a.state === "broken" ? "bad" : a.tier === "manage" ? "warn" : "ok";
     return html`<span class="pill ${cls}" title="NovaShield's key can only start the gate; the server allows '${a.tier}'">🔒 gate · ${a.tier}</span>`;
@@ -290,6 +298,20 @@ const CAN = [["Security audit & health", "monitor"], ["Realtime log stream & liv
 
 function accessCard(h) {
   const a = accessOf(h);
+  if (a.mode === "agent") {
+    const live = h.realtime && h.realtime.connected;
+    return html`<div class="card" style="margin-bottom:16px"><div class="head"><h3>📡 NovaShield's access to this server</h3>
+      <button class="btn sm" data-action="agentToken">New agent token</button></div>
+      <div class="grid g2"><div class="kv">
+        <div>Mode</div><div><b>Push agent</b> - NovaShield has <b>no access</b>; the server reports and pulls data</div>
+        <div>Accepts</div><div>tier <b>${a.tier}</b> ${a.tier === "monitor" ? "(reports only)" : "(reports + loads the blocklist)"}</div>
+        <div>Agent</div><div>${live ? html`<span class="pill cyan">● reporting</span>` : a.state === "waiting" ? html`<span class="pill warn">waiting for the first report</span>` : html`<span class="pill bad">not reporting</span>`}
+          <span class="mono small">${a.version || ""}</span> ${a.state === "outdated" ? html`<span class="pill warn">update available</span>` : a.state === "modified" ? html`<span class="pill bad">MODIFIED on the server</span>` : ""}</div>
+        <div>Checked</div><div class="small muted">${a.checked ? ago(a.checked) : "-"}</div></div>
+      <div class="small muted">The agent (<span class="mono">novashield-agent.service</span>, runs <span class="mono">novashield-gate agent</span>) sends log lines every 3 s, health every 10 s
+        and the read-only collector output every probe/scan interval. It accepts only data - never commands. Tier on the server:
+        <span class="mono">novashield-gate set-tier monitor|protect</span>. Remove it: <span class="mono">novashield-gate uninstall</span>.</div></div></div>`;
+  }
   const gated = a.mode === "gate";
   const rank = gated ? TIER_ORDER.indexOf(a.tier) : 3;
   const stateTxt = { current: html`<span class="pill ok">current</span>`, outdated: html`<span class="pill warn">update available</span>`,
@@ -567,15 +589,19 @@ export const jobCls = (s) => ({ success: "ok", failed: "bad", rolled_back: "bad"
 export async function openPlaybookDialog(h, pbId) {
   state.playbooks = await get(`/playbooks?host_id=${h.id}`);
   const pb = state.playbooks.find((p) => p.id === pbId) || state.playbooks[0];
-  modal(html`<h2>Run playbook on ${h.name}</h2>
+  const allowed = canRun(h);
+  const a = accessOf(h);
+  modal(html`<h2>${allowed ? "Run playbook on" : "Playbook for"} ${h.name}</h2>
+    ${allowed ? "" : html`<div class="notice">${a.mode === "agent" ? "This server uses the push agent - NovaShield has no access to it." : html`This server grants NovaShield the <b>${a.tier}</b> tier - NovaShield cannot run scripts there.`}
+      Render the script below and run it yourself as root on the server${a.mode === "gate" ? html` - or allow playbooks there with <span class="mono">novashield-gate set-tier manage</span>` : ""}.</div>`}
     <form data-form="playbook" data-host="${h.id}">
       <div class="field"><label>Playbook</label><select name="playbook" data-change="pbSelect">${state.playbooks.map((p) => html`<option value="${p.id}" ${p.id === pb.id ? "selected" : ""}>${p.title} · ${p.risk} risk</option>`)}</select></div>
       <div class="notice ${pb.risk === "high" ? "warn" : ""}">${pb.description}
         ${pb.confirm_reconnect ? html`<div class="small" style="margin-top:6px">🛟 Safety net: rolled back automatically within 2 minutes if NovaShield cannot reconnect afterwards.</div>` : ""}</div>
       ${pb.params.map((p) => paramField(p))}
-      <details style="margin:10px 0"><summary class="small muted" style="cursor:pointer">Show the exact script that will run</summary><pre id="pb-preview" class="small">Click "Preview" to render it with your parameters.</pre>
+      <details style="margin:10px 0" ${allowed ? "" : "open"}><summary class="small muted" style="cursor:pointer">Show the exact script that will run</summary><pre id="pb-preview" class="small">Click "Preview" to render it with your parameters.</pre>
         <button type="button" class="btn sm" data-action="preview" style="margin-top:6px">Preview</button></details>
-      <div class="foot"><button type="button" class="btn" data-action="close">Cancel</button><button class="btn primary">▶ Run</button></div>
+      <div class="foot"><button type="button" class="btn" data-action="close">${allowed ? "Cancel" : "Close"}</button>${allowed ? html`<button class="btn primary">▶ Run</button>` : ""}</div>
     </form>`, { wide: true });
 }
 

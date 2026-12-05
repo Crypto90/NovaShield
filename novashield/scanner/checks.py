@@ -111,7 +111,7 @@ def novashield_access(ctx: Context) -> list[Result]:
         return []
     from .. import gate
 
-    if a.get("mode") != "gate":
+    if a.get("mode") not in ("gate", "agent"):
         root = ctx.connect_user == "root"
         return [Result("NSA-001", "access", "NovaShield has unrestricted root access", "medium", "fail",
                        ("NovaShield logs in as root" if root else f"NovaShield's key ({ctx.connect_user}) may run any command with sudo")
@@ -122,9 +122,16 @@ def novashield_access(ctx: Context) -> list[Result]:
                                    "then only start the gate, sudo only allows the gate, and the server decides the tier "
                                    "(monitor / protect / manage). NovaShield can lower its access but never raise it.")]
     tier, out = a.get("tier", "monitor"), []
-    out.append(_pass("NSA-001", "access", "NovaShield access is restricted by the gate", "medium",
-                     f"Tier '{tier}': {gate.TIER_TEXT.get(tier, '')}", evidence=f"gate {a.get('version', '?')}, account {a.get('user', '?')}"))
-    if not a.get("from"):
+    if a.get("mode") == "agent":
+        out.append(_pass("NSA-001", "access", "NovaShield has no access to this server (push agent)", "medium",
+                         f"The server reports to NovaShield and pulls the blocklist as data; NovaShield never logs in. "
+                         f"Tier '{tier}' applies to what the agent accepts.", evidence=f"gate {a.get('version', '?')}"))
+    else:
+        out.append(_pass("NSA-001", "access", "NovaShield access is restricted by the gate", "medium",
+                         f"Tier '{tier}': {gate.TIER_TEXT.get(tier, '')}", evidence=f"gate {a.get('version', '?')}, account {a.get('user', '?')}"))
+    if a.get("mode") == "agent":
+        pass
+    elif not a.get("from"):
         out.append(Result("NSA-002", "access", "NovaShield's key is accepted from any address", "low", "warn",
                           "A stolen NovaShield key would work from anywhere. Binding it to NovaShield's address (from=) "
                           "makes it useless elsewhere.",
@@ -147,7 +154,7 @@ def novashield_access(ctx: Context) -> list[Result]:
                           f"The server runs gate {a.get('version')}, NovaShield ships {gate.version()}. New checks may need "
                           "the newer collector.",
                           remediation="Host page -> Access shows the update command (or one click in the 'manage' tier)."))
-    if tier == "manage":
+    if tier == "manage" and a.get("mode") == "gate":
         out.append(Result("NSA-005", "access", "NovaShield may run scripts as root here (manage tier)", "info", "info",
                           "Needed for playbooks. Every script is logged with its SHA-256 in the server's syslog "
                           "(tag novashield-gate). Lower the tier when you do not use playbooks on this server."))

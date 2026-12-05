@@ -14,7 +14,7 @@
 #             here, loaded with a dead-man rollback; NovaShield's own address is always allowed
 #   manage    + playbooks: scripts run as root, every one logged with its SHA-256 (syslog tag novashield-gate)
 #
-# As root on this server:  novashield-gate status | set-tier <tier> | shield-off | shield-on | uninstall
+# As root on this server:  novashield-gate status | set-tier <tier> | shield-off | shield-on | uninstall | agent
 # Preview the firewall rules for shield data:  novashield-gate render < data
 set -u
 umask 022
@@ -45,7 +45,7 @@ isint() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ ${#1} -le 10 ]; }
 isip() { case "$1" in ''|*[!0-9a-fA-F:.]*) return 1 ;; esac; [ ${#1} -le 45 ]; }
 rank() { case "$1" in monitor) echo 1 ;; protect) echo 2 ;; manage) echo 3 ;; *) echo 9 ;; esac; }
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -c1-64; else openssl dgst -sha256 | sed 's/.*= *//'; fi; }
-files_hash() { cat "$LIB/gate" "$LIB/collect.sh" "$LIB/watch.sh" 2>/dev/null | sha; }
+files_hash() { cat "$LIB/gate" "$LIB/collect.sh" "$LIB/watch.sh" "$LIB/agent.sh" 2>/dev/null | sha; }
 
 need() {  # command -> lowest tier that allows it
   case "$1" in
@@ -338,6 +338,7 @@ local_cmd() {
     shield-off) mkdir -p "$ETC"; touch "$ETC/shield.disabled"; cmd_shield_remove; log "shield switched off by root"
       say "Active Shield switched off on this server. NovaShield cannot load it again until: novashield-gate shield-on" ;;
     shield-on) rm -f "$ETC/shield.disabled"; say "Active Shield allowed again - NovaShield loads it at its next sync" ;;
+    agent) [ -f "$LIB/agent.sh" ] || die "agent missing - reinstall the gate" 5; exec sh "$LIB/agent.sh" ;;
     uninstall)
       cmd_cleanup
       for f in /etc/sudoers.d/*; do [ -f "$f" ] && grep -qF "$LIB/gate" "$f" && rm -f "$f" && say "removed $f"; done
@@ -345,7 +346,10 @@ local_cmd() {
         a=$h/.ssh/authorized_keys
         [ -f "$a" ] && grep -qF "command=\"$LIB/gate\"" "$a" && { grep -vF "command=\"$LIB/gate\"" "$a" > "$a.tmp"; cat "$a.tmp" > "$a"; rm -f "$a.tmp"; say "removed NovaShield's key from $a"; }
       done
-      rm -f /usr/local/bin/novashield-gate; rm -rf "$LIB" "$CONF"
+      if [ -f /etc/systemd/system/novashield-agent.service ]; then
+        systemctl disable --now novashield-agent.service >/dev/null 2>&1; rm -f /etc/systemd/system/novashield-agent.service; systemctl daemon-reload >/dev/null 2>&1
+      fi
+      rm -f /usr/local/bin/novashield-gate "$ETC/agent.conf" "$ETC/agent.header"; rm -rf "$LIB" "$CONF"
       say "NovaShield gate uninstalled (remove the account with: userdel <user>)" ;;
     *) return 1 ;;
   esac

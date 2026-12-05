@@ -80,7 +80,7 @@ function rerender() { document.getElementById("main").innerHTML = state.page.vie
 // ------------------------------------------------------------------ shared host form
 
 export const KINDS = [
-  ["linux", "Linux / Unix server", "SSH · full audit, hardening, live protection"],
+  ["linux", "Linux / Unix server", "SSH gate or push agent · full audit, live protection"],
   ["windows", "Windows", "OpenSSH · Defender, updates, firewall, RDP"],
   ["endpoint", "Network device / website", "Ports, TLS, headers, leaked files, uptime"],
   ["fritzbox", "FRITZ!Box", "Port forwardings, UPnP, firmware, Wi-Fi, devices"],
@@ -120,7 +120,18 @@ export async function hostFormView(h, prefill = {}) {
       <div class="field"><label>Name</label><input name="name" value="${h.name}" required placeholder="web-01, FRITZ!Box, shop.example.com"></div>
       <div class="field"><label>Address (IP or hostname)</label><input name="address" value="${h.address || (isNew && m.defaults && m.defaults.address) || ""}" required placeholder="203.0.113.10"></div>
     </div>
-    <div data-kinds="linux windows" ${show(SSH_KINDS)}>
+    ${isNew ? html`<div class="field" data-kinds="linux" ${show(["linux"])}><label>How NovaShield reaches this server</label>
+      <select name="connection" data-change="connMode">
+        <option value="ssh">NovaShield connects over SSH - through the NovaShield gate (you choose what it may do)</option>
+        <option value="agent">The server reports to NovaShield - push agent, no inbound access at all</option></select>
+      <div class="help">With the agent NovaShield never logs in: the server sends its audit data, logs and health every few seconds and pulls the blocklist as data. Playbooks are then not available.</div></div>
+      <div data-agent hidden class="notice">
+        <div class="field"><label>What the agent accepts from NovaShield</label><select name="agent_tier">
+          <option value="monitor">Monitor - only reports, accepts nothing</option>
+          <option value="protect" selected>Protect - also loads the blocklist (validated and rendered on the server)</option></select></div>
+        <div class="small muted">After saving you get one command to paste into a root shell on the server. It contains the server's own token - shown once.
+          Needs <span class="mono">curl</span> and outbound HTTPS from the server to NovaShield.</div></div>` : ""}
+    <div data-kinds="linux windows" data-ssh-block ${show(SSH_KINDS)}>
       <div class="grid g3">
         <div class="field"><label>SSH port</label><input name="ssh_port" type="number" value="${SSH_KINDS.includes(kind) ? h.port || 22 : 22}"></div>
         <div class="field"><label>SSH user</label><input name="ssh_user" data-change="sshUser" value="${SSH_KINDS.includes(kind) ? h.username || "root" : "root"}"></div>
@@ -207,6 +218,7 @@ export const hostFormActions = {
     form.querySelectorAll(".kindcard").forEach((b) => b.classList.toggle("on", b === el));
     form.elements.kind.value = kind;
     form.querySelectorAll("[data-kinds]").forEach((d) => { d.hidden = !d.dataset.kinds.split(" ").includes(kind); });
+    if (form.elements.connection) hostFormChanges.connMode(form.elements.connection);
     const u = form.elements.ssh_user;
     if (!form.dataset.id && kind === "windows" && u.value === "novashield") u.value = "Administrator";
     if (!form.dataset.id && kind === "linux" && u.value === "Administrator") u.value = "novashield";
@@ -234,6 +246,13 @@ export const hostFormActions = {
   },
 };
 export const hostFormChanges = {
+  connMode(el) {
+    const form = el.closest("form");
+    const linux = form.elements.kind.value === "linux";
+    const agent = linux && el.value === "agent";
+    form.querySelector("[data-agent]").hidden = !agent;
+    form.querySelector("[data-ssh-block]").hidden = agent || !SSH_KINDS.includes(form.elements.kind.value);
+  },
   async sshUser(el) {
     const form = el.closest("form");
     const box = form.querySelector("[data-cred]");
@@ -277,15 +296,17 @@ export async function saveHostForm(form) {
     expected_ports: csv(d.expected_ports).map(Number).filter((n) => n > 0), enabled: d.enabled,
     web_urls: String(d.web_urls || "").split("\n").map((s) => s.trim()).filter(Boolean),
   };
-  if (SSH_KINDS.includes(kind)) {
+  const agent = kind === "linux" && d.connection === "agent" && !form.dataset.id;
+  if (agent) Object.assign(body, { connection: "agent", agent_tier: d.agent_tier, port: 22 });
+  else if (SSH_KINDS.includes(kind)) {
     Object.assign(body, { port: Number(d.ssh_port) || 22, username: d.ssh_user.trim() || "root", options: { host_key_fps: d.host_key_fps || "" } });
     if (d.credential_id === "password") { if (!d.password) throw new Error("Enter the SSH password"); body.password = d.password; }
     else if (d.credential_id) body.credential_id = Number(d.credential_id);
   }
   if (kind === "linux") {
-    Object.assign(body, { sudo_mode: d.sudo_mode, auto_security_updates: d.auto_security_updates, auto_harden: d.auto_harden,
+    Object.assign(body, { sudo_mode: agent ? "none" : d.sudo_mode, auto_security_updates: d.auto_security_updates, auto_harden: d.auto_harden,
       auto_reboot: d.auto_reboot, shield_enabled: d.shield_enabled, shield_ssh_ratelimit: d.shield_ssh_ratelimit, shield_drop_invalid: d.shield_drop_invalid });
-    if (d.sudo_password) body.sudo_password = d.sudo_password;
+    if (d.sudo_password && !agent) body.sudo_password = d.sudo_password;
   }
   if (kind === "windows") body.sudo_mode = "none";
   if (API_KINDS.includes(kind)) {
@@ -301,9 +322,20 @@ export async function saveHostForm(form) {
     return Number(id);
   }
   const h = await post("/hosts", body);
-  toast(`${h.name} added - first scan running`, "ok");
   location.hash = `#/hosts/${h.id}`;
+  if (h.agent_setup) setTimeout(() => showAgentSetup(h.name, h.agent_setup), 400);
+  else toast(`${h.name} added - first scan running`, "ok");
   return h.id;
+}
+
+export function showAgentSetup(name, cmd) {
+  modal(html`<h2>Install the NovaShield agent on ${name}</h2>
+    <p class="muted">Paste this once into a <b>root</b> shell on the server. It downloads the installer from NovaShield, <b>checks its SHA-256</b>,
+      installs the gate files and starts <span class="mono">novashield-agent</span>. NovaShield gets no account and no key on the server.</p>
+    <pre class="copy" data-action="copy" data-text="${cmd}" title="click to copy">${cmd}</pre>
+    <p class="small muted">The command contains this server's own token - it is shown only now. Lost it? Host page → Access → New agent token.
+      The server appears online within seconds after the agent starts.</p>
+    <div class="foot"><button class="btn primary" data-action="close">Done</button></div>`);
 }
 
 export async function openEditHost(h) {
