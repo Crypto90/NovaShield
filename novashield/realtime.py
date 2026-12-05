@@ -36,6 +36,7 @@ ACCOUNT_RULES = [
     (re.compile(r"sudo:\s+(\S+) : (?:\d+ )?incorrect password attempts?"), "medium", "Failed sudo password for {0}"),
     (re.compile(r"FAILED SU \(to (\S+)\) (\S+)"), "medium", "Failed su to {0} by {1}"),
 ]
+ACCOUNT_TAG = re.compile(r"(?:^|\s)(?:useradd|usermod|groupadd|gpasswd|passwd|chpasswd|sudo|su)(?:\[\d+\])?$")
 KERNEL_RULES = [
     (re.compile(r"Out of memory: Killed process \d+ \(([^)]+)\)"), "health", "high", "OOM killer terminated {0}"),
     (re.compile(r"(I/O error|EXT4-fs error|XFS .*error|Buffer I/O error|blk_update_request: .*error|nvme.*(timeout|reset))", re.I), "health", "critical", "Disk / filesystem errors"),
@@ -245,13 +246,17 @@ class Watcher:
 
     def _alert(self, host_name: str, body: str) -> None:
         link = f"/#/hosts/{self.host_id}"
-        for rx, sev, tmpl in ACCOUNT_RULES:
+        # rules only apply to lines of the program they describe (the tag before ": "), never to text anywhere
+        tag = body.split(": ", 1)[0] if ": " in body else ""
+        account_line = bool(ACCOUNT_TAG.search(tag))
+        kernel_line = tag.endswith(" kernel") or tag == "kernel"
+        for rx, sev, tmpl in ACCOUNT_RULES if account_line else ():
             m = rx.search(body)
             if m:
                 notify("account", sev, f"{tmpl.format(*m.groups())} on {host_name}", body[:300], host=host_name,
                        dedup_key=f"acct:{self.host_id}:{m.group(0)}", link_path=link)
                 return
-        for rx, event, sev, tmpl in KERNEL_RULES:
+        for rx, event, sev, tmpl in KERNEL_RULES if kernel_line else ():
             m = rx.search(body)
             if m:
                 notify(event, sev, f"{tmpl.format(*m.groups())} on {host_name}", body[:300], host=host_name,
@@ -415,12 +420,16 @@ def broadcast_block(ips: list[str], seconds: int = 3600) -> None:
 
 
 async def _push(w: Watcher, ips: list[str], seconds: int) -> None:
+    from .netutil import clean_ip
+
+    ips = [c for c in (clean_ip(i) for i in ips) if c]  # canonical addresses only
     try:
-        if w.access.get("mode") == "gate":
-            for i in range(0, len(ips), 200):
-                await w.conn.run(gate.cmd("block", int(seconds), *ips[i:i + 200]), timeout=20)
-        else:
-            await w.conn.run_script(shield.realtime_block_cmd(ips, seconds), privileged=True, timeout=20)
+        for i in range(0, len(ips), 200):
+            chunk = ips[i:i + 200]
+            if w.access.get("mode") == "gate":
+                await w.conn.run(gate.cmd("block", int(seconds), *chunk), timeout=20)
+            else:  # legacy: the same validated gate command from a temporary copy - data, never a shell line
+                await w.conn.run_script(gate.local_script(["block", str(int(seconds)), *chunk]), privileged=True, timeout=20)
     except Exception as exc:  # noqa: BLE001
         log.debug("realtime push to %s failed: %s", w.host_id, exc)
 

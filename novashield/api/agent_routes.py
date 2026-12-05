@@ -98,7 +98,9 @@ async def report(request: Request, mode: str = "probe", hid: int = Depends(agent
     if mode not in ("scan", "probe"):
         raise HTTPException(400, "mode")
     text = await _body(request, MAX_REPORT)
-    if "@@NS:meta" not in text:
+    from ..scanner.parse import has_meta
+
+    if not has_meta(text):
         raise HTTPException(400, "not collector output")
     if mode == "scan":
         _spawn(engine.scan_host(hid, trigger="agent", pushed=text))

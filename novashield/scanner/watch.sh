@@ -9,12 +9,13 @@ has() { command -v "$1" >/dev/null 2>&1; }
 pfx() { while IFS= read -r l; do printf '%s %s\n' "$1" "$l" || exit 0; done; }
 WEB=$(ls /var/log/nginx/*access*.log /var/log/apache2/*access*.log /var/log/httpd/*access*log /var/log/caddy/*.log /var/log/novashield-waf/audit.log 2>/dev/null | sort -u | head -13)
 [ -n "$WEB" ] && tail -n0 -q -F $WEB 2>/dev/null | pfx W &
-if has journalctl && [ ! -f /var/log/auth.log ] && [ ! -f /var/log/secure ]; then
-  journalctl -f -n0 -q -o short-iso SYSLOG_IDENTIFIER=sshd SYSLOG_IDENTIFIER=sshd-session SYSLOG_IDENTIFIER=sshd-auth \
-    SYSLOG_IDENTIFIER=sudo SYSLOG_IDENTIFIER=su SYSLOG_IDENTIFIER=useradd SYSLOG_IDENTIFIER=usermod \
-    SYSLOG_IDENTIFIER=groupadd SYSLOG_IDENTIFIER=gpasswd SYSLOG_IDENTIFIER=passwd SYSLOG_IDENTIFIER=chpasswd \
+# Journal fields set by journald itself, not by the sender: the program name (_COMM) AND root (_UID=0), or the
+# kernel transport. A local user can name a process "sshd" or call logger -t sshd - but cannot log as uid 0.
+if has journalctl && journalctl -n 1 -q --no-pager >/dev/null 2>&1; then
+  journalctl -f -n0 -q -o short-iso _UID=0 _COMM=sshd _COMM=sshd-session _COMM=sshd-auth _COMM=sudo _COMM=su \
+    _COMM=useradd _COMM=usermod _COMM=groupadd _COMM=gpasswd _COMM=passwd _COMM=chpasswd \
     + _TRANSPORT=kernel 2>/dev/null | pfx S &
-else
+else  # no journal: syslog files (any local user can write to them through logger - weaker)
   F=$(ls /var/log/auth.log /var/log/secure /var/log/kern.log 2>/dev/null | head -3)
   [ -n "$F" ] && tail -n0 -q -F $F 2>/dev/null | pfx S &
 fi

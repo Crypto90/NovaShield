@@ -345,14 +345,11 @@ class ActionContext:
 
 
 def _guard_block(db, ip: str, settings: dict[str, Any]) -> str | None:
-    import ipaddress
-
     from . import shield
+    from .netutil import clean_ip
 
-    try:
-        ipaddress.ip_address(ip)
-    except ValueError:
-        return "not a valid IP address"
+    if clean_ip(ip) is None or clean_ip(ip) != ip:
+        return "not a valid IP address (canonical form, no scope ID)"
     if shield.is_protected(ip, shield.protected_networks(db, settings)):
         return "address is protected (allowlist, private range, managed host, admin or NovaShield address)"
     return None
@@ -411,7 +408,9 @@ async def _tool_action(name: str, a: dict[str, Any], ctx: ActionContext) -> str:
     with session_scope() as db:
         settings = all_settings(db)
         if name == "block_ip":
-            ip = str(a.get("ip") or "").strip()
+            from .netutil import clean_ip
+
+            ip = clean_ip(a.get("ip")) or str(a.get("ip") or "")[:64]
             hours = max(1.0, min(float(a.get("hours") or 24), 720.0))
             err = _guard_block(db, ip, settings)
             params = {"ip": ip, "hours": hours}

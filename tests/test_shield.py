@@ -68,7 +68,9 @@ def test_ingest_scores_blocks_and_protects():
         t = db.query(ThreatIP).filter(ThreatIP.ip == "203.0.113.20").one()
         assert t.status == "blocked" and t.block_count == 1
         sets = shield.desired_sets(db, _settings(), NOW)
-        assert "203.0.113.20/32" in sets["block4"] and "198.51.100.250/32" in sets["allow4"]
+        # NovaShield's own address is never blocked, but what a host reports is not a fleet-wide allow entry:
+        # each server's gate allows the address sshd sees NovaShield connect from
+        assert "203.0.113.20/32" in sets["block4"] and "198.51.100.250/32" not in sets["allow4"]
 
 
 def test_monitor_mode_does_not_block():
@@ -83,8 +85,6 @@ def test_monitor_mode_does_not_block():
 def test_feed_parsing():
     feed = shield.parse_feed("# comment\n10.0.0.0/8\n203.0.113.0/24 ; SBL1\n0.0.0.0/0\nnot-an-ip\n198.51.100.7\n")
     assert feed == ["203.0.113.0/24", "198.51.100.7/32"]  # private, huge and invalid entries dropped
-    cmd = shield.realtime_block_cmd(["203.0.113.5", "2001:db8::1"], 60)
-    assert "rt4 { 203.0.113.5 timeout 60s }" in cmd and "rt6" in cmd
 
 
 def test_web_behaviour_detection():

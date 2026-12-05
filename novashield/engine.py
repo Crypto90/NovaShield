@@ -20,7 +20,7 @@ from .notify import notify
 from .scanner import checks as checks_mod
 from .scanner import internetdb
 from .scanner.external import external_scan
-from .scanner.parse import parse_all
+from .scanner.parse import has_meta, parse_all
 from .scanner.scoring import category_scores, grade, health_status, score
 from .scanner.vulns import ecosystem_for, lookup
 from .scanner import windows as win
@@ -79,6 +79,9 @@ def build_api_target(host: Host) -> integrations.ApiTarget:
     opts = {**mod.DEFAULTS, **(host.options or {})}
     secret = ""
     if host.credential is not None:
+        if host.credential.kind == "ssh_key" or host.credential.managed:
+            # an SSH private key is never sent anywhere as an API secret
+            raise integrations.ApiError("an SSH key cannot be used as the secret of an API integration")
         secret = get_vault().decrypt(host.credential.secret_enc, "credential")
     return integrations.ApiTarget(address=host.address, port=host.port or int(opts.get("port", 443)), username=host.username or "",
                                   secret=secret, scheme=opts.get("scheme", "https"), verify_tls=bool(opts.get("verify_tls", True)),
@@ -210,7 +213,7 @@ async def run_collect(conn: Connection, mode: str, cursors: dict[str, Any], refr
     if (access or {}).get("mode") == "gate":
         res = await conn.run(gate.cmd("collect", mode, int(float(cursors.get("ssh", 0) or 0)), int(float(cursors.get("web", 0) or 0)),
                                       int(bool(refresh)), int(bool(trivy))), timeout=timeout)
-        if "@@NS:meta" not in res.stdout:
+        if not has_meta(res.stdout):
             raise SSHError(f"gate collector failed (exit {res.exit_status}): {(res.stderr or res.stdout).strip()[:400]}")
         return res.stdout, ""
     env = {"NS_MODE": mode, "NS_REFRESH": "1" if refresh else "0",
@@ -218,10 +221,10 @@ async def run_collect(conn: Connection, mode: str, cursors: dict[str, Any], refr
            "NS_TRIVY": "1" if trivy else "0"}
     warning = ""
     res = await conn.run_script(COLLECT_SCRIPT, privileged=True, timeout=timeout, env=env)
-    if "@@NS:meta" not in res.stdout and not conn.is_root and conn.target.sudo_mode != "none":
+    if not has_meta(res.stdout) and not conn.is_root and conn.target.sudo_mode != "none":
         warning = f"sudo failed ({res.stderr.strip()[:200]}) - ran without root, results are limited"
         res = await conn.run_script(COLLECT_SCRIPT, privileged=False, timeout=timeout, env=env)
-    if "@@NS:meta" not in res.stdout:
+    if not has_meta(res.stdout):
         raise SSHError(f"collector failed (exit {res.exit_status}): {res.stderr.strip()[:400]}")
     return res.stdout, warning
 
@@ -271,7 +274,11 @@ def _mark_online(db, host: Host, facts: dict[str, Any]) -> None:
     meta = facts.get("meta", {})
     client = (meta.get("ssh_client") or "").split()
     if client:
-        host.observed_source_ip = client[0]
+        from .netutil import clean_ip
+
+        ip = clean_ip(client[0])  # one plain address or nothing - never a network, never a scope ID
+        if ip:
+            host.observed_source_ip = ip
     os_ = facts.get("os") or {}
     if os_.get("id"):
         host.os_id, host.os_name, host.os_version = os_["id"], os_.get("pretty", ""), os_.get("version_id", "")

@@ -6,19 +6,34 @@ from __future__ import annotations
 import re
 from typing import Any
 
-SECTION_RE = re.compile(r"^@@NS:(\w+)\s*$")
+SECTION_RE = re.compile(r"^@@NS(?:-([0-9a-f]{8,32}))?:(\w+)\s*$")
+META_RE = re.compile(r"^@@NS(?:-[0-9a-f]{8,32})?:meta\s*$", re.M)
 WILDCARD_ADDRS = {"0.0.0.0", "::", "*", "[::]", ""}
 
 
+def has_meta(output: str) -> bool:
+    return bool(META_RE.search(output or ""))
+
+
 def split_sections(output: str) -> dict[str, list[str]]:
+    """Split collector output into sections.
+
+    The first header fixes the run's tag; afterwards only headers with exactly that tag count, and every
+    section only once. Anything else that looks like a header (e.g. a process named "@@NS:meta") is data.
+    Output of older collectors (no tag) is still read, without that protection.
+    """
     sections: dict[str, list[str]] = {}
     current = "_preamble"
+    tag: str | None = None
     for line in output.splitlines():
         m = SECTION_RE.match(line)
         if m:
-            current = m.group(1)
-            sections.setdefault(current, [])
-            continue
+            if tag is None:
+                tag = m.group(1) or ""
+            if (m.group(1) or "") == tag and m.group(2) not in sections:
+                current = m.group(2)
+                sections[current] = []
+                continue
         sections.setdefault(current, []).append(line)
     return sections
 

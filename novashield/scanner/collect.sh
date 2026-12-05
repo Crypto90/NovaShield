@@ -9,7 +9,11 @@ NS_MODE=${NS_MODE:-scan}
 NS_SINCE_SSH=${NS_SINCE_SSH:-0}
 NS_SINCE_WEB=${NS_SINCE_WEB:-0}
 has() { command -v "$1" >/dev/null 2>&1; }
-sec() { echo "@@NS:$1"; }
+# Section headers carry a random tag chosen per run: data a local user can put into the output (process
+# names, log lines, file names) cannot fake a section, because nobody else knows the tag.
+NS_TAG=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+[ -n "$NS_TAG" ] || NS_TAG=$(date +%s%N | cksum | tr -d ' ')
+sec() { echo "@@NS-$NS_TAG:$1"; }
 TO=""; has timeout && TO="timeout 60"
 SYSTEMD=0; [ -d /run/systemd/system ] && SYSTEMD=1
 IS_ROOT=0; [ "$(id -u)" = 0 ] && IS_ROOT=1
@@ -87,10 +91,12 @@ fi
 # ------------------------------------------------------------------ attack logs (scan + probe)
 sec ssh_log
 SSH_PAT='Failed password|Failed publickey|Invalid user|authentication failure|Connection closed by (authenticating|invalid) user|Disconnected from (authenticating|invalid) user|maximum authentication attempts|Did not receive identification|banner exchange|Unable to negotiate|Bad protocol version|Accepted (password|publickey|keyboard)'
-if has journalctl && $TO journalctl -n 1 -q --no-pager >/dev/null 2>&1 && [ ! -f /var/log/auth.log ] && [ ! -f /var/log/secure ]; then
+if has journalctl && $TO journalctl -n 1 -q --no-pager >/dev/null 2>&1; then
   echo "#source=journal"
   if [ "$NS_SINCE_SSH" -gt 0 ] 2>/dev/null; then SINCE="@$NS_SINCE_SSH"; else SINCE="-24h"; fi
-  $TO journalctl -t sshd -t sshd-session -t sshd-auth --since "$SINCE" -o short-iso -q --no-pager 2>/dev/null | grep -E "$SSH_PAT" | tail -n 5000
+  # trusted journal fields (program AND uid 0) - lines a local user forges with logger -t sshd do not match
+  $TO journalctl _UID=0 _COMM=sshd _COMM=sshd-session _COMM=sshd-auth --since "$SINCE" -o short-iso -q --no-pager 2>/dev/null \
+    | grep -E "$SSH_PAT" | tail -n 5000
 else
   for f in /var/log/auth.log /var/log/secure /var/log/messages; do
     if [ -r "$f" ]; then echo "#source=$f"; tail -n 20000 "$f" | grep -E 'sshd' | grep -E "$SSH_PAT" | tail -n 5000; break; fi
@@ -130,15 +136,14 @@ fi
 
 # ------------------------------------------------------------------ ssh daemon
 sec sshd
-if has sshd && sshd -T >/tmp/.ns_sshd.$$ 2>/dev/null; then
-  echo "#mode=effective"; cat /tmp/.ns_sshd.$$
+if has sshd && SSHD_T=$(sshd -T 2>/dev/null) && [ -n "$SSHD_T" ]; then
+  echo "#mode=effective"; printf '%s\n' "$SSHD_T"
 else
   echo "#mode=file"
   # drop-ins first: on modern distros they are included at the top and the first value wins
   cat /etc/ssh/sshd_config.d/*.conf 2>/dev/null
   cat /etc/ssh/sshd_config 2>/dev/null
 fi
-rm -f /tmp/.ns_sshd.$$
 sec ssh_version
 (ssh -V 2>&1 || sshd -V 2>&1) | head -1
 

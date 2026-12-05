@@ -336,26 +336,84 @@ def _validate_address(addr: str) -> str:
     return addr
 
 
-def _apply(db: Session, h: Host, data: dict[str, Any], actor: str) -> None:
+SSH_KINDS = ("linux", "windows")
+# fields that decide WHERE NovaShield sends a host's secrets (or which secret): only admins change them
+SECRET_ROUTING = ("address", "port", "username", "sudo_mode", "credential_id", "password", "sudo_password")
+SECRET_OPTIONS = ("scheme", "verify_tls", "host_key_fps")
+
+
+def _check_secret_routing(db: Session, h: Host, data: dict[str, Any], role: str, new: bool) -> None:
+    """Operators must not be able to point stored secrets at a server of their choice (or pick secrets)."""
+    if role == "admin":
+        return
+    cid = data.get("credential_id")
+    if cid is not None and not data.get("password"):
+        c = db.get(Credential, cid)
+        managed_ok = c is not None and c.managed and c.kind == "ssh_key" and (data.get("kind") or h.kind) in SSH_KINDS
+        if not managed_ok and (new or cid != h.credential_id):
+            raise HTTPException(403, "only admins can attach a stored credential (operators: the NovaShield key, or enter a new password)")
+    if new:
+        return
+    has_secret = h.credential_id is not None or h.sudo_password_enc
+    if not has_secret:
+        return
+    changed = [f for f in SECRET_ROUTING if data.get(f) not in (None, "") and data.get(f) != getattr(h, f, None)
+               and f not in ("password", "sudo_password")]
+    if data.get("password") or data.get("sudo_password"):
+        changed.append("password")
+    opts, cur = data.get("options") or {}, dict(h.options or {})
+    defaults: dict[str, Any] = {}
+    if h.kind not in SSH_KINDS:
+        from .. import integrations
+
+        defaults = dict(getattr(integrations.MODULES.get(h.kind), "DEFAULTS", {}) or {})
+    for k in SECRET_OPTIONS:
+        if k not in opts:
+            continue
+        if k == "host_key_fps":
+            raw = opts[k] if isinstance(opts[k], str) else " ".join(map(str, opts[k] or []))
+            if ssh_mod.parse_fingerprints(raw) != list(cur.get(k) or []):
+                changed.append("options.host_key_fps")
+        elif k == "verify_tls":
+            if bool(opts[k]) != bool(cur.get(k, defaults.get(k, True))):
+                changed.append("options.verify_tls")
+        elif str(opts[k]) != str(cur.get(k) or defaults.get(k) or "https"):
+            changed.append(f"options.{k}")
+    if changed:
+        raise HTTPException(403, f"only admins can change {', '.join(changed)} of a system with stored credentials")
+
+
+def _apply(db: Session, h: Host, data: dict[str, Any], actor: str, role: str = "admin", new_host: bool = False) -> None:
     vault = get_vault()
+    _check_secret_routing(db, h, data, role, new_host)
+    kind = data.get("kind") or h.kind
     if "address" in data and data["address"] is not None:
         new = _validate_address(data["address"])
-        if new != h.address:
-            h.host_key, h.host_key_fp = None, None  # new machine, new key
+        if new != h.address and h.address:
+            h.host_key, h.host_key_fp = None, None  # new machine, new key (admins only, audited)
+            audit(db, actor, "host.address_changed", h.name, f"{h.address} -> {new}; pinned host key reset")
         h.address = new
     if data.get("password"):
-        cname = f"{data.get('name') or h.name} password"
-        c = db.query(Credential).filter(Credential.name == cname).first()
-        if c is None:
-            c = Credential(name=cname, kind="password", secret_enc="")
-            db.add(c)
-        c.secret_enc = vault.encrypt(data["password"], "credential")
+        # a typed password belongs to this host only - never look up (and overwrite) a credential by name
+        cur = db.get(Credential, h.credential_id) if h.credential_id else None
+        shared = cur is not None and db.query(Host).filter(Host.credential_id == cur.id, Host.id != h.id).count() > 0
+        if cur is None or cur.kind != "password" or cur.managed or shared:
+            base = f"{data.get('name') or h.name} password"
+            cname, n = base, 2
+            while db.query(Credential).filter(Credential.name == cname).first():
+                cname, n = f"{base} {n}", n + 1
+            cur = Credential(name=cname[:128], kind="password", secret_enc="")
+            db.add(cur)
+        cur.secret_enc = vault.encrypt(data["password"], "credential")
         db.flush()
-        h.credential_id = c.id
+        h.credential_id = cur.id
     elif "credential_id" in data and data["credential_id"] is not None:
-        if not db.get(Credential, data["credential_id"]):
+        c = db.get(Credential, data["credential_id"])
+        if not c:
             raise HTTPException(400, "credential not found")
-        h.credential_id = data["credential_id"]
+        if c.kind == "ssh_key" and kind not in SSH_KINDS:
+            raise HTTPException(400, "an SSH key can only be used for SSH systems (Linux, Windows)")
+        h.credential_id = c.id
     if data.get("sudo_password"):
         h.sudo_password_enc = vault.encrypt(data["sudo_password"], "sudo")
     for f in ("name", "kind", "port", "username", "sudo_mode", "notes", "enabled", "auto_security_updates",
@@ -424,7 +482,7 @@ async def create_host(body: HostIn, request: Request, p: Principal = Depends(req
         managed = db.query(Credential).filter(Credential.managed.is_(True), Credential.name == "NovaShield key").first()
         data["credential_id"] = managed.id if managed else None
     db.add(h)
-    _apply(db, h, data, p.username)
+    _apply(db, h, data, p.username, p.role, new_host=True)
     token = ""
     if agent:
         from .agent_routes import new_token
@@ -494,7 +552,7 @@ def update_host(hid: int, body: HostPatch, p: Principal = Depends(require("opera
     if not h:
         raise HTTPException(404, "not found")
     data = body.model_dump(exclude_unset=True)
-    _apply(db, h, data, p.username)
+    _apply(db, h, data, p.username, p.role)
     audit(db, p.username, "host.updated", h.name, ", ".join(k for k in data if "password" not in k), ip=p.ip)
     return host_out(db, h)
 

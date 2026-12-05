@@ -180,10 +180,26 @@ class BlockIn(BaseModel):
 
 
 def _valid_ip(v: str) -> str:
-    try:
-        return str(ipaddress.ip_address(v.strip()))
-    except ValueError as exc:
-        raise HTTPException(400, "invalid IP address") from exc
+    from ..netutil import clean_ip
+
+    ip = clean_ip(v)
+    if ip is None:
+        raise HTTPException(400, "invalid IP address")
+    return ip
+
+
+def _clean_nets(values, what: str, min4: int = 0, min6: int = 0) -> list[str]:
+    from ..netutil import clean_net
+
+    out = []
+    for x in values or []:
+        if not str(x).strip():
+            continue
+        n = clean_net(x, min4, min6)
+        if n is None:
+            raise HTTPException(400, f"invalid {what}: {str(x)[:60]!r}")
+        out.append(n)
+    return out
 
 
 @router.post("/shield/block")
@@ -226,10 +242,10 @@ class AllowIn(BaseModel):
 
 @router.post("/shield/allow")
 def allow(body: AllowIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
-    try:
-        net = str(ipaddress.ip_network(body.cidr.strip(), strict=False))
-    except ValueError as exc:
-        raise HTTPException(400, "invalid IP/CIDR") from exc
+    net = _clean_nets([body.cidr], "IP/CIDR")
+    if not net:
+        raise HTTPException(400, "invalid IP/CIDR")
+    net = net[0]
     cur = list(all_settings(db).get("shield_allowlist") or [])
     if net not in cur:
         cur.append(net)
@@ -458,11 +474,12 @@ class DiscoverIn(BaseModel):
 @router.post("/discovery/scan")
 async def discovery_scan(body: DiscoverIn, p: Principal = Depends(require("operator"))):
     nets = []
+    from ..netutil import net_obj
+
     for n in body.networks:
-        try:
-            net = ipaddress.ip_network(n.strip(), strict=False)
-        except ValueError as exc:
-            raise HTTPException(400, f"invalid network {n!r}") from exc
+        net = net_obj(n)
+        if net is None:
+            raise HTTPException(400, f"invalid network {n[:60]!r}")
         if net.num_addresses > 4096:
             raise HTTPException(400, f"{n} is too large (max /20)")
         nets.append(str(net))
@@ -631,10 +648,9 @@ async def put_settings(values: dict[str, Any], p: Principal = Depends(require("a
     if "admin_networks" in values:
         from ..main import admin_nets, ip_allowed
 
-        try:
-            nets = [ipaddress.ip_network(str(x).strip(), strict=False) for x in values["admin_networks"] or [] if str(x).strip()]
-        except ValueError as exc:
-            raise HTTPException(400, f"invalid admin network: {exc}") from exc
+        from ..netutil import net_obj
+
+        nets = [net_obj(n) for n in _clean_nets(values["admin_networks"], "admin network", 8, 16)]
         if nets and not ip_allowed(p.ip or "", nets):
             raise HTTPException(400, f"your current address {p.ip} is not in these networks - saving would lock you out")
         values["admin_networks"] = [str(n) for n in nets]
@@ -647,15 +663,9 @@ async def put_settings(values: dict[str, Any], p: Principal = Depends(require("a
         except pbs.PlaybookError as exc:
             raise HTTPException(400, f"WAF policy: {exc}") from exc
     if "shield_allowlist" in values:
-        try:
-            values["shield_allowlist"] = [str(ipaddress.ip_network(str(x).strip(), strict=False)) for x in values["shield_allowlist"] if str(x).strip()]
-        except ValueError as exc:
-            raise HTTPException(400, f"invalid allowlist entry: {exc}") from exc
+        values["shield_allowlist"] = _clean_nets(values["shield_allowlist"], "allowlist entry", 8, 16)
     if "discovery_networks" in values:
-        try:
-            values["discovery_networks"] = [str(ipaddress.ip_network(str(x).strip(), strict=False)) for x in values["discovery_networks"] if str(x).strip()]
-        except ValueError as exc:
-            raise HTTPException(400, f"invalid network: {exc}") from exc
+        values["discovery_networks"] = _clean_nets(values["discovery_networks"], "network")
     if "honeypot_ssh_port" in values:
         try:
             values["honeypot_ssh_port"] = int(values["honeypot_ssh_port"] or 0)

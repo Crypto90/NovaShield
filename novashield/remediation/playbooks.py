@@ -119,17 +119,18 @@ def _ports(value: Any) -> list[int]:
     return sorted(set(out))
 
 
-def _cidrs(value: Any) -> list[str]:
-    import ipaddress
+def _cidrs(value: Any, min_prefix4: int = 8, min_prefix6: int = 16) -> list[str]:
+    """Networks for scripts: canonical form only (no scope IDs), nothing broader than /8 or /16."""
+    from ..netutil import clean_net
 
     out = []
     for it in re.split(r"[\s,;]+", str(value or "")):
         if not it:
             continue
-        try:
-            out.append(str(ipaddress.ip_network(it, strict=False)))
-        except ValueError as exc:
-            raise PlaybookError(f"invalid network: {it!r}") from exc
+        net = clean_net(it, min_prefix4, min_prefix6)
+        if net is None:
+            raise PlaybookError(f"invalid or too broad network: {it[:60]!r}")
+        out.append(net)
     return out
 
 
@@ -307,8 +308,14 @@ esac
 
 def build_fail2ban(info, p) -> str:
     ports = ",".join(str(x) for x in (info.get("ssh_ports") or [22]))
-    ignore = " ".join(_cidrs(" ".join(filter(None, [info.get("ns_ip", ""), p.get("ignore_ips", "")]))))
-    maxretry = int(p.get("maxretry") or 5)
+    # canonical networks only, nothing broader than /16 (IPv4) or /48 (IPv6) - an allow-everything list is refused
+    ignore = " ".join(_cidrs(" ".join(filter(None, [info.get("ns_ip", ""), p.get("ignore_ips", "")])), 16, 48))
+    try:
+        maxretry = int(p.get("maxretry") or 5)
+    except (TypeError, ValueError) as exc:
+        raise PlaybookError("maxretry must be a number") from exc
+    if not 1 <= maxretry <= 20:
+        raise PlaybookError("maxretry must be between 1 and 20")
     return PRELUDE + rf"""
 if ! has fail2ban-client; then
   case $PM in
@@ -322,7 +329,7 @@ if [ ! -f /var/log/auth.log ] && [ ! -f /var/log/secure ] && has journalctl; the
   [ "$PM" = apt ] && pkg_install python3-systemd >/dev/null 2>&1
 fi
 mkdir -p /etc/fail2ban/jail.d
-cat > /etc/fail2ban/jail.d/novashield.local <<EOF
+cat > /etc/fail2ban/jail.d/novashield.local <<'EOF'
 # Managed by NovaShield
 [DEFAULT]
 bantime = 1h
@@ -335,8 +342,9 @@ ignoreip = 127.0.0.1/8 ::1 {ignore}
 [sshd]
 enabled = true
 port = {ports}
-backend = $BACKEND
+backend = NS_BACKEND
 EOF
+sed -i "s/^backend = NS_BACKEND$/backend = $BACKEND/" /etc/fail2ban/jail.d/novashield.local
 svc_enable fail2ban >/dev/null 2>&1
 svc_restart fail2ban
 sleep 3
@@ -1067,7 +1075,7 @@ def build_isolate(info, p) -> str:
     if not ns_ip:
         raise PlaybookError("NovaShield's own address on this host is unknown - run a scan first")
     fam = "ip6" if ":" in ns_ip else "ip"
-    extra = _cidrs(p.get("also_allow"))
+    extra = _cidrs(p.get("also_allow"), 16, 48)  # a broad network here would quietly defeat the isolation
     allow = "\n".join(f"    {'ip6' if ':' in c else 'ip'} saddr {c} accept" for c in extra)
     allow_out = "\n".join(f"    {'ip6' if ':' in c else 'ip'} daddr {c} accept" for c in extra)
     return PRELUDE + rf"""

@@ -16,6 +16,7 @@ from urllib.parse import unquote_plus
 
 from sqlalchemy.orm import Session
 
+from .netutil import clean_ip, ip_obj, net_obj, single_host_net
 from .models import BlockFeed, Host, ThreatEvent, ThreatIP, User, utcnow
 from .notify import notify
 
@@ -66,16 +67,11 @@ class LogEvent:
 
 
 def valid_ip(tok: str) -> str | None:
+    """Canonical address from untrusted text (scope IDs refused - see netutil)."""
     tok = tok.strip("[](),;")
     if not tok or not (tok[0].isdigit() or ":" in tok):
         return None
-    try:
-        ip = ipaddress.ip_address(tok)
-    except ValueError:
-        return None
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        return str(ip.ipv4_mapped)
-    return str(ip)
+    return clean_ip(tok)
 
 
 ISO_TS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?")
@@ -118,30 +114,36 @@ SSH_RULES: list[tuple[re.Pattern, str]] = [
     (re.compile(r"maximum authentication attempts exceeded|Connection closed by (authenticating|invalid) user|Disconnected from (authenticating|invalid) user"), "ssh_preauth"),
     (re.compile(r"Did not receive identification|banner exchange|Unable to negotiate|Bad protocol version|invalid format"), "ssh_probe"),
 ]
-SSH_ACCEPT = re.compile(r"Accepted (password|publickey|keyboard-interactive/pam|keyboard-interactive) for (\S+) from (\S+)")
+SSH_ACCEPT = re.compile(r"Accepted (password|publickey|keyboard-interactive/pam|keyboard-interactive) for (\S+) from (\S+) port \d+")
+# sshd writes the client address as "<ip> port <n>" AFTER anything the client chose (the user name can contain
+# spaces and look like an address) - so the address is the LAST "<ip> port <n>" of the message, never a guess.
+SSH_SOURCE = re.compile(r"(?:^|\s)(?:from\s+)?(\S+) port (\d{1,5})(?=$|[\s:])")
+
+
+def ssh_source(body: str) -> str | None:
+    found = SSH_SOURCE.findall(body)
+    return valid_ip(found[-1][0]) if found else None
 
 
 def parse_ssh_line(line: str, host_tz: str, now: datetime) -> LogEvent | None:
     ts = parse_syslog_ts(line, host_tz, now) or now
-    m = SSH_ACCEPT.search(line)
+    body = line.split("]: ", 1)[-1] if "]: " in line else line
+    m = SSH_ACCEPT.search(body)
     if m:
-        ip = valid_ip(m.group(3))
+        ip = ssh_source(body)
         if ip:
             return LogEvent(ts, ip, "ssh_login", line[:300], user=m.group(2), extra={"method": m.group(1)})
         return None
     for rx, kind in SSH_RULES:
         if rx.search(line):
-            # The client address is the first IP-looking token after the process tag.
-            body = line.split("]: ", 1)[-1] if "]: " in line else line
-            for tok in body.split():
-                ip = valid_ip(tok)
-                if ip:
-                    user = ""
-                    um = re.search(r"(?:invalid user|for|user) (\S+) from", body)
-                    if um:
-                        user = um.group(1)
-                    return LogEvent(ts, ip, kind, line[:300], user=user)
-            return None
+            ip = ssh_source(body)
+            if not ip:
+                return None
+            user = ""
+            um = re.search(r"(?:invalid user|for|user) (\S+) from", body)
+            if um:
+                user = um.group(1)
+            return LogEvent(ts, ip, kind, line[:300], user=user)
     return None
 
 
@@ -401,13 +403,9 @@ PRIVATE = [ipaddress.ip_network(n) for n in (
 def _nets(items: Iterable[str]) -> list[IPNet]:
     out = []
     for it in items:
-        it = (it or "").strip()
-        if not it:
-            continue
-        try:
-            out.append(ipaddress.ip_network(it, strict=False))
-        except ValueError:
-            continue
+        net = net_obj(it)
+        if net is not None:
+            out.append(net)
     return out
 
 
@@ -416,19 +414,25 @@ def protected_networks(db: Session, settings: dict[str, Any]) -> list[IPNet]:
     if settings.get("shield_protect_private", True):
         nets += PRIVATE
     nets += _nets(CDN_RANGES)
+    # single addresses only - values reported by hosts or set by logins never widen to networks
     for h in db.query(Host).all():
-        nets += _nets([h.observed_source_ip, h.address])
+        for v in (h.observed_source_ip, h.address if h.kind in ("linux", "windows") and h.host_key else None):
+            n = single_host_net(v)
+            if n is not None:
+                nets.append(n)
     if settings.get("shield_allowlist_admin_ips", True):
         cutoff = utcnow() - timedelta(days=30)
-        nets += _nets(u.last_login_ip for u in db.query(User).filter(User.last_login >= cutoff).all() if u.last_login_ip)
+        for u in db.query(User).filter(User.last_login >= cutoff, User.role == "admin").all():
+            n = single_host_net(u.last_login_ip)
+            if n is not None:
+                nets.append(n)
     return nets
 
 
 def is_protected(ip: str, nets: list[IPNet]) -> bool:
-    try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:
-        return True
+    addr = ip_obj(ip)
+    if addr is None:
+        return True  # not a clean address: never act on it
     return any(addr.version == n.version and addr in n for n in nets)
 
 
@@ -621,8 +625,9 @@ def desired_sets(db: Session, settings: dict[str, Any], now: datetime | None = N
         block += _nets(f.entries or [])
     # never enforce a block that overlaps a protected network
     block = [b for b in block if not any(b.version == p.version and b.overlaps(p) for p in protected)]
-    allow = [n for n in _nets((settings.get("shield_allowlist") or [])) + _nets(
-        h.observed_source_ip for h in db.query(Host).all() if h.observed_source_ip)]
+    # NovaShield's own address is allowed per server by the gate (from sshd's SSH_CLIENT on that server);
+    # what one host reports about itself never goes into the fleet-wide allow sets
+    allow = _nets(settings.get("shield_allowlist") or [])
     b4, b6 = _collapse(block)
     a4, a6 = _collapse(allow)
     return {"block4": b4, "block6": b6, "allow4": a4, "allow6": a6}
@@ -630,17 +635,6 @@ def desired_sets(db: Session, settings: dict[str, Any], now: datetime | None = N
 
 def sets_hash(sets: dict[str, list[str]], opts: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps([sets, opts], sort_keys=True).encode()).hexdigest()
-
-
-def realtime_block_cmd(ips: list[str], seconds: int) -> str:
-    v4 = [i for i in ips if ":" not in i]
-    v6 = [i for i in ips if ":" in i]
-    cmds = []
-    if v4:
-        cmds.append(f"nft add element inet novashield rt4 {{ {', '.join(f'{i} timeout {seconds}s' for i in v4)} }}")
-    if v6:
-        cmds.append(f"nft add element inet novashield rt6 {{ {', '.join(f'{i} timeout {seconds}s' for i in v6)} }}")
-    return "\n".join(cmds) + "\n"
 
 
 # =========================================================================== feeds
@@ -658,9 +652,8 @@ def parse_feed(text: str, limit: int = 50000) -> list[str]:
             except ValueError:
                 continue
         tok = re.split(r"[\s;,#]", line)[0]
-        try:
-            net = ipaddress.ip_network(tok, strict=False)
-        except ValueError:
+        net = net_obj(tok)
+        if net is None:
             continue
         if any(net.version == p.version and net.overlaps(p) for p in PRIVATE):
             continue  # never import private/reserved ranges (some feeds include bogons)
