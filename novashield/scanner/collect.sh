@@ -42,6 +42,10 @@ a=$(cpu_sample); sleep 1; b=$(cpu_sample)
 echo "cpu=$a $b"
 awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal|SwapFree):/{gsub(":","",$1); print "mem_"$1"="$2}' /proc/meminfo
 echo "rootfs_opts=$(awk '$2=="/"{print $4}' /proc/mounts | tail -1)"
+rr=0; [ -f /var/run/reboot-required ] && rr=1
+if has needs-restarting; then needs-restarting -r >/dev/null 2>&1 || rr=1; fi
+km=$(ls -1 /lib/modules 2>/dev/null | sort -V | tail -1); [ -n "$km" ] && [ "$(uname -r)" != "$km" ] && rr=1
+echo "reboot_required=$rr"
 if [ "$SYSTEMD" = 1 ]; then
   echo "failed_units=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
   echo "system_state=$(systemctl is-system-running 2>/dev/null)"
@@ -198,6 +202,12 @@ elif has zypper; then
 elif has pacman; then
   echo "#pm=pacman"
   (checkupdates 2>/dev/null || pacman -Qu 2>/dev/null) | head -3000
+fi
+
+sec release
+if has do-release-upgrade; then
+  echo "prompt=$(sed -n 's/^Prompt=//p' /etc/update-manager/release-upgrades 2>/dev/null | head -1)"
+  $TO do-release-upgrade -c 2>/dev/null | sed -n "s/^New release '\([^']*\)' available.*/new=\1/p" | head -1
 fi
 
 sec packages

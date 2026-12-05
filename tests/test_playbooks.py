@@ -10,12 +10,13 @@ from novashield.remediation import playbooks as pbs
 INFO = {"ssh_ports": [22, 2222], "user": "root", "cred_kind": "ssh_key", "ns_ip": "198.51.100.250",
         "facts": {"listening": [{"proto": "tcp", "port": 443, "exposed": True}, {"proto": "tcp", "port": 6379, "exposed": True}],
                   "containers": {"daemon": {"log-driver": "json-file"}}}}
-PARAMS = {"kill_process": {"pid": 4242}, "custom_command": {"script": "echo hi"}}
+PARAMS = {"kill_process": {"pid": 4242}, "custom_command": {"script": "echo hi"}, "release_upgrade": {"confirm": "UPGRADE"}}
 
 
 @pytest.mark.parametrize("pid", sorted(pbs.PLAYBOOKS))
 def test_every_playbook_renders_valid_shell(pid):
-    script = pbs.render(pbs.PLAYBOOKS[pid], INFO, PARAMS.get(pid, {}), "abc123")
+    info = {**INFO, "os": {"id": "ubuntu", "version_id": "24.04"}} if pid == "release_upgrade" else INFO
+    script = pbs.render(pbs.PLAYBOOKS[pid], info, PARAMS.get(pid, {}), "abc123")
     assert script.startswith("NS_TOKEN=abc123\n")
     if shutil.which("sh"):
         subprocess.run(["sh", "-n"], input=script, text=True, check=True)

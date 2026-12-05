@@ -28,6 +28,7 @@ from .settings_store import all_settings
 from . import alarms, integrations, shield
 
 ALARM_CHECKS = {"HLT-001", "HLT-002", "HLT-003", "HLT-004", "HLT-005"}  # notified per metric by alarms.py
+_bg: set = set()  # background tasks (keep references)
 
 log = logging.getLogger("novashield.engine")
 
@@ -169,6 +170,16 @@ def _mark_online(db, host: Host, facts: dict[str, Any]) -> None:
         host.kernel = meta["kernel"]
 
 
+def _release_upgrade(facts: dict[str, Any]) -> str:
+    """Newer OS release this system can move to ('' if none or unknown)."""
+    from . import releases
+
+    os_ = facts.get("os") or {}
+    if not os_.get("id"):
+        return ""
+    return releases.newer_release(os_["id"], os_.get("version_id", ""), (facts.get("release") or {}).get("new", "")) or ""
+
+
 def _summary_facts(facts: dict[str, Any]) -> dict[str, Any]:
     h = facts.get("health", {})
     ctr = facts.get("containers", {})
@@ -181,6 +192,8 @@ def _summary_facts(facts: dict[str, Any]) -> dict[str, Any]:
         "nproc": h.get("nproc"), "mem_total_mb": h.get("mem_total_mb"),
         "ssh_version": facts.get("ssh_version", ""),
         "pm": up.get("pm", ""), "pending_updates": up.get("total", 0), "security_updates": up.get("security_count", 0),
+        "reboot_required": bool(h.get("reboot_required") or (facts.get("windows") or {}).get("rebootPending")),
+        "release_upgrade": _release_upgrade(facts),
         "container_runtimes": list((ctr.get("runtimes") or {}).keys()),
         "containers_running": sum(1 for c in ctr.get("containers", []) if c.get("state") == "running"),
         "containers_total": len(ctr.get("containers", [])),
@@ -598,6 +611,8 @@ async def _probe(host_id: int) -> None:
             host.health_score, host.health_status = hs, hstat
         f = dict(host.facts or {})
         f["health_now"] = {k: facts["health"].get(k) for k in ("load1", "load5", "load15", "nproc", "cpu_pct", "mem_pct", "swap_pct")}
+        if "reboot_required" in facts["health"]:
+            f["reboot_required"] = bool(facts["health"]["reboot_required"])
         f["disks_now"] = facts.get("disks", [])
         f["failing_health"] = [{"title": r["title"], "detail": r["detail"], "evidence": r["evidence"], "severity": r["severity"]}
                                for r in hd if r["status"] in ("fail", "warn")]
@@ -619,6 +634,80 @@ async def _probe(host_id: int) -> None:
         notify("health", "critical" if hstat == "critical" else "medium", f"{name} health is {hstat}",
                "\n".join(f"- {r['title']}: {r['detail'][:120]} {r['evidence'][:100]}" for r in bad[:8]), host=name,
                dedup_key=f"hstate:{host_id}:{hstat}", link_path=f"/#/hosts/{host_id}")
+
+
+_reboot_watch: set[int] = set()
+
+
+async def watch_reboot(host_id: int, started: float | None = None, timeout_s: int = 900) -> None:
+    """After a reboot: wait until the system answers again with a fresh uptime, notify, rescan."""
+    if host_id in _reboot_watch:
+        return
+    _reboot_watch.add(host_id)
+    started = started or time.time()
+    try:
+        with session_scope() as db:
+            h = db.get(Host, host_id)
+            name, kind = h.name, h.kind
+            cur = dict(h.log_cursors or {})
+            cur["reboot_until"] = started + timeout_s
+            h.log_cursors = cur
+            f = dict(h.facts or {})
+            f["rebooting_since"] = started
+            h.facts = f
+        await asyncio.sleep(20)
+        while time.time() - started < timeout_s:
+            try:
+                conn = await open_host(host_id, "reboot-watch")
+                async with conn:
+                    cmd = "powershell -NoProfile -Command \"[int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds\"" \
+                        if kind == "windows" else "cut -d. -f1 /proc/uptime"
+                    r = await conn.run(cmd, timeout=30)
+                up = int((r.stdout or "0").strip().splitlines()[-1] or 0)
+                if 0 < up < time.time() - started + 60:
+                    took = int(time.time() - started)
+                    with session_scope() as db:
+                        h = db.get(Host, host_id)
+                        f = dict(h.facts or {})
+                        f.pop("rebooting_since", None)
+                        f["reboot_required"] = False
+                        h.facts = f
+                        h.status, h.last_seen = "online", utcnow()
+                        audit(db, "system", "host.rebooted", name, f"back after {took}s")
+                    notify("job", "low", f"{name} is back online after the reboot", f"Took {took} seconds.", host=name,
+                           dedup_key=f"rebooted:{host_id}:{int(started)}", link_path=f"/#/hosts/{host_id}")
+                    spawn_scan = asyncio.get_running_loop().create_task(scan_host(host_id, trigger="after:reboot"))
+                    _bg.add(spawn_scan)
+                    spawn_scan.add_done_callback(_bg.discard)
+                    return
+            except (SSHError, OSError, asyncio.TimeoutError, ValueError, IndexError):
+                pass
+            await asyncio.sleep(15)
+        with session_scope() as db:
+            h = db.get(Host, host_id)
+            f = dict(h.facts or {})
+            f.pop("rebooting_since", None)
+            h.facts = f
+        notify("host_down", "critical", f"{name} did not come back after the reboot",
+               f"No SSH answer {timeout_s // 60} minutes after the reboot was started. Check the console of the machine.",
+               host=name, dedup_key=f"reboot-failed:{host_id}:{int(started)}", link_path=f"/#/hosts/{host_id}")
+    finally:
+        _reboot_watch.discard(host_id)
+
+
+async def reboot_windows(host_id: int, actor: str) -> str:
+    conn = await open_host(host_id, "reboot")
+    async with conn:
+        r = await conn.run('shutdown /r /t 10 /c "Restart requested in NovaShield"', timeout=30)
+    if r.exit_status != 0:
+        raise SSHError((r.stderr or r.stdout or "shutdown failed").strip()[:300])
+    with session_scope() as db:
+        audit(db, actor, "host.reboot", db.get(Host, host_id).name, "Windows restart in 10 s")
+    started = time.time()
+    t = asyncio.get_running_loop().create_task(watch_reboot(host_id, started))
+    _bg.add(t)
+    t.add_done_callback(_bg.discard)
+    return "Windows restarts in 10 seconds"
 
 
 async def switch_to_dedicated_user(host_id: int, user: str = "novashield", actor: str = "system",

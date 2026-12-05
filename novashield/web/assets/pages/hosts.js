@@ -28,7 +28,7 @@ export default {
       ${list.map((h) => html`<tr class="click" data-action="go" data-href="/hosts/${h.id}">
         <td><input type="checkbox" data-change="sel" data-id="${h.id}" ${sel.has(h.id) ? "checked" : ""}></td>
         <td>${statusDot(h.status)}</td>
-        <td><b>${h.name}</b>${h.enabled === false ? html` <span class="pill warn">paused</span>` : ""}<div class="small muted">${h.os_name || HOST_KIND_LABEL[h.kind] || h.kind}${(h.tags || []).map((t) => html` <span class="pill violet">${t}</span>`)}</div></td>
+        <td><b>${h.name}</b>${h.enabled === false ? html` <span class="pill warn">paused</span>` : ""}${(h.facts || {}).rebooting_since ? html` <span class="pill cyan">rebooting</span>` : (h.facts || {}).reboot_required ? html` <span class="pill warn">reboot required</span>` : ""}${(h.facts || {}).release_upgrade ? html` <span class="pill violet">⬆ ${(h.facts || {}).release_upgrade}</span>` : ""}<div class="small muted">${h.os_name || HOST_KIND_LABEL[h.kind] || h.kind}${(h.tags || []).map((t) => html` <span class="pill violet">${t}</span>`)}</div></td>
         <td class="mono small">${h.address}${h.kind !== "endpoint" ? `:${h.port}` : ""}</td>
         <td>${h.scanning ? html`<span class="spinner"></span>` : gradeBadge(h.grade, "sm")}</td>
         <td><div class="row" style="gap:8px"><div class="grow">${scoreBar(h.score)}</div><span class="small">${h.score ?? "–"}</span></div></td>

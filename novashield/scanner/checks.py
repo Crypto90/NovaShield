@@ -446,8 +446,10 @@ def reboot_required(ctx: Context) -> list[Result]:
 
 @check()
 def os_eol(ctx: Context) -> list[Result]:
+    from .. import releases
+
     os_ = ctx.facts.get("os", {})
-    eol = eol_date(os_.get("id", ""), os_.get("version_id", ""), os_.get("name", ""))
+    eol = releases.eol(os_.get("id", ""), os_.get("version_id", "")) or eol_date(os_.get("id", ""), os_.get("version_id", ""), os_.get("name", ""))
     title = "Operating system support status"
     if eol is None:
         return [Result("UPD-005", "updates", title, "high", "info", f"{os_.get('pretty', 'Unknown OS')}: support end date unknown.")]
@@ -461,6 +463,40 @@ def os_eol(ctx: Context) -> list[Result]:
         return [Result("UPD-005", "updates", title, "medium", "warn",
                        f"{os_.get('pretty')} reaches end of life on {eol.isoformat()} ({days} days). Plan the upgrade.")]
     return [_pass("UPD-005", "updates", title, "high", f"{os_.get('pretty')} supported until {eol.isoformat()}.")]
+
+
+UPGRADE_HOWTO = {
+    "ubuntu": "Run the 'OS release upgrade' playbook (do-release-upgrade, non-interactive) - or 'sudo do-release-upgrade' in a screen session.",
+    "debian": "Run the 'OS release upgrade' playbook (switches the Debian sources to the next release and runs a full upgrade).",
+    "rhel": "Major RHEL upgrades use Leapp: https://docs.redhat.com/ (in-place upgrade guide) - or reinstall and migrate.",
+    "rocky": "Rocky Linux has no supported in-place major upgrade - reinstall (or use ELevate) and migrate.",
+    "almalinux": "AlmaLinux supports in-place major upgrades with ELevate (Leapp) - test on a copy first.",
+    "alpine": "Point /etc/apk/repositories to the new branch, then 'apk upgrade --available' and reboot.",
+}
+
+
+@check()
+def os_release_upgrade(ctx: Context) -> list[Result]:
+    """A newer distribution release exists (the current one may still be supported)."""
+    from datetime import date as _date
+
+    from .. import releases
+
+    os_ = ctx.facts.get("os", {})
+    os_id, ver = os_.get("id", ""), os_.get("version_id", "")
+    if not os_id or not ver:
+        return []
+    live = (ctx.facts.get("release") or {}).get("new", "")
+    target = releases.newer_release(os_id, ver, live, ctx.today if isinstance(ctx.today, _date) else None)
+    if not target:
+        return [_pass("UPD-006", "updates", "Newer OS release", "low", f"{os_.get('pretty')} is the newest release.")] if os_id in releases.PRODUCTS else []
+    eol = releases.eol(os_id, ver) or eol_date(os_id, ver, os_.get("name", ""))
+    soon = eol is not None and (eol - ctx.today).days < 365
+    return [Result("UPD-006", "updates", "Newer OS release available", "medium" if soon else "low", "warn",
+                   f"{os_.get('pretty')} can be upgraded to {os_.get('name', os_id).split(' ')[0]} {target}."
+                   + (f" The current release loses security support on {eol.isoformat()}." if eol else ""),
+                   remediation=UPGRADE_HOWTO.get(os_id, "Follow the distribution's upgrade guide."),
+                   playbook="release_upgrade" if os_id in ("ubuntu", "debian") else None)]
 
 
 # =========================================================================== vulnerabilities

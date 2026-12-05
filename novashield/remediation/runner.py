@@ -20,7 +20,7 @@ log = logging.getLogger("novashield.runner")
 
 _tasks: set[asyncio.Task] = set()
 _host_locks: dict[int, asyncio.Lock] = {}
-NO_RESCAN = {"reboot", "isolate_host", "kill_process", "custom_command"}
+NO_RESCAN = {"reboot", "isolate_host", "kill_process", "custom_command"}  # reboot: watch_reboot rescans once it is back
 
 
 def host_info(db, host: Host) -> dict[str, Any]:
@@ -130,18 +130,18 @@ async def run_job(job_id: int) -> None:
             except SSHError as exc:
                 status = "rolled_back"
                 output.append(f"[novashield] could NOT reconnect ({exc}). The change is rolled back automatically within 2 minutes.\n")
-        if pb.id == "reboot" and status == "success" and "nothing to do" not in "".join(output):
-            with session_scope() as db:
-                h = db.get(Host, host_id)
-                cur = dict(h.log_cursors or {})
-                cur["reboot_until"] = time.time() + 900
-                h.log_cursors = cur
+        rebooting = (pb.id == "reboot" and status == "success" and "nothing to do" not in "".join(output)) or \
+            (pb.id == "release_upgrade" and status == "success" and "rebooting" in "".join(output))
+        if rebooting:
+            t = asyncio.get_running_loop().create_task(engine.watch_reboot(host_id, time.time()))
+            _tasks.add(t)
+            t.add_done_callback(_tasks.discard)
         flush(status, code)
         with session_scope() as db:
             audit(db, actor, "job.finish", name, f"{pb.id} #{job_id} -> {status} (exit {code})")
         sev = "low" if status in ("success", "not_applicable") else "high"
         notify("job", sev, f"{pb.title} on {name}: {status}", "".join(output)[-600:], host=name,
                dedup_key=f"job:{job_id}", link_path=f"/#/jobs/{job_id}")
-    if status == "success" and pb.id not in NO_RESCAN:
+    if status == "success" and pb.id not in NO_RESCAN and not rebooting:
         await asyncio.sleep(2)
         await engine.scan_host(host_id, trigger=f"after:{pb.id}")

@@ -180,6 +180,86 @@ exit $rc
 """
 
 
+DEBIAN_NEXT = {"10": ("buster", "bullseye"), "11": ("bullseye", "bookworm"), "12": ("bookworm", "trixie"), "13": ("trixie", "forky")}
+
+
+def build_release_upgrade(info, p) -> str:
+    """In-place upgrade to the next distribution release (Ubuntu, Debian). Runs detached from the SSH session."""
+    if str(p.get("confirm") or "").strip() != "UPGRADE":
+        raise PlaybookError("type UPGRADE in the confirmation field - a release upgrade cannot be rolled back, take a snapshot or backup first")
+    os_ = info.get("os") or {}
+    os_id, ver = os_.get("id", ""), os_.get("version_id", "")
+    if (info.get("facts") or {}).get("proxmox"):
+        raise PlaybookError("Proxmox VE has its own upgrade procedure (pveXtoY checklist) - follow the Proxmox upgrade guide")
+    reboot = "1" if _b(p.get("reboot")) else "0"
+    if os_id == "ubuntu":
+        upgrade = r"""
+grep -qE '^Prompt=never' /etc/update-manager/release-upgrades 2>/dev/null && { log "release upgrades are disabled (Prompt=never in /etc/update-manager/release-upgrades)"; exit 10; }
+do-release-upgrade -c >/dev/null 2>&1 || { log "the release upgrader offers no new release for this system"; exit 10; }
+UPG='do-release-upgrade -f DistUpgradeViewNonInteractive'
+"""
+    elif os_id == "debian":
+        major = ver.split(".")[0]
+        if major not in DEBIAN_NEXT:
+            raise PlaybookError(f"no upgrade path known for Debian {ver}")
+        cur, nxt = DEBIAN_NEXT[major]
+        upgrade = rf"""
+CUR={cur}; NEXT={nxt}
+B=/var/backups/novashield/release-$NS_TOKEN; mkdir -p $B; cp -a /etc/apt/sources.list /etc/apt/sources.list.d $B/ 2>/dev/null
+# only Debian's own sources move to the next release; third-party repositories keep theirs
+for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+  [ -f "$f" ] && sed -i -E "/(deb\.debian\.org|security\.debian\.org|ftp\.[a-z.]*debian\.org|debian-security)/ s/\b$CUR(-updates|-security|-backports|-proposed-updates)?\b/$NEXT\1/g" "$f"
+done
+for f in /etc/apt/sources.list.d/*.sources; do
+  [ -f "$f" ] && grep -qE 'debian\.org' "$f" && sed -i -E "/^Suites:/ s/\b$CUR(-updates|-security|-backports)?\b/$NEXT\1/g" "$f"
+done
+if ! apt-get update -q; then
+  log "apt-get update failed for $NEXT - restoring the previous sources"; cp -a $B/sources.list /etc/apt/ 2>/dev/null; cp -a $B/sources.list.d/. /etc/apt/sources.list.d/ 2>/dev/null; apt-get update -q; exit 1
+fi
+UPG="apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade --without-new-pkgs && apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade && apt-get -y autoremove"
+"""
+    else:
+        raise PlaybookError(f"automatic release upgrades support Ubuntu and Debian; for {os_.get('pretty') or os_id} follow the vendor's upgrade guide")
+    return PRELUDE + r"""
+[ "$PM" = apt ] || { log "not an apt-based system"; exit 10; }
+log "pre-flight checks ..."
+apt-get update -q >/dev/null 2>&1
+if [ -n "$(apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | grep '^Inst ')" ]; then
+  log "the current release still has pending updates - install them first (playbook 'All updates'), reboot, then upgrade"; exit 1
+fi
+dpkg --audit 2>/dev/null | grep -q . && { log "dpkg reports broken packages (dpkg --audit) - fix them first"; exit 1; }
+FREE=$(df -Pm / | awk 'NR==2{print $4}'); [ "${FREE:-0}" -ge 5000 ] || { log "at least 5 GB free space on / is needed (free: ${FREE} MB)"; exit 1; }
+if mountpoint -q /boot 2>/dev/null; then BF=$(df -Pm /boot | awk 'NR==2{print $4}'); [ "${BF:-0}" -ge 200 ] || { log "/boot needs 200 MB free (free: ${BF} MB)"; exit 1; }; fi
+HELD=$(apt-mark showhold 2>/dev/null | tr '\n' ' '); [ -n "$HELD" ] && log "note: held packages stay on their version: $HELD"
+""" + upgrade + rf"""
+LOG=/var/log/novashield-release-upgrade.log
+cat > /run/novashield-upgrade-$NS_TOKEN.sh <<NSUPG
+#!/bin/sh
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+echo "[novashield] release upgrade started \$(date)"
+if sh -c "$UPG"; then echo "[novashield] RELEASE-UPGRADE-OK"; [ {reboot} = 1 ] && {{ echo "[novashield] rebooting"; sleep 5; systemctl reboot 2>/dev/null || reboot; }}
+else echo "[novashield] RELEASE-UPGRADE-FAILED"; fi
+NSUPG
+chmod 700 /run/novashield-upgrade-$NS_TOKEN.sh
+: > $LOG
+# detached: a dropped SSH connection must never interrupt a release upgrade halfway
+if has systemd-run && [ -d /run/systemd/system ]; then
+  systemd-run --quiet --unit novashield-release-upgrade-$NS_TOKEN /bin/sh -c "/run/novashield-upgrade-$NS_TOKEN.sh >>$LOG 2>&1"
+else
+  setsid nohup /run/novashield-upgrade-$NS_TOKEN.sh >>$LOG 2>&1 </dev/null &
+fi
+log "upgrade running detached (log: $LOG) - this takes 15-60 minutes"
+n=0
+while [ $n -lt 1300 ]; do
+  sleep 5; n=$((n+1))
+  [ $((n % 12)) = 0 ] && tail -n 3 $LOG
+  grep -q "RELEASE-UPGRADE-OK" $LOG && {{ tail -n 20 $LOG; log "release upgrade finished"; [ -f /var/run/reboot-required ] && log "a reboot is required to finish the update"; exit 0; }}
+  grep -q "RELEASE-UPGRADE-FAILED" $LOG && {{ tail -n 40 $LOG; log "the release upgrade FAILED - see $LOG on the server"; exit 1; }}
+done
+log "still running after 108 minutes - check $LOG on the server"; exit 1
+"""
+
+
 def build_auto_updates(info, p) -> str:
     ar = "true" if _b(p.get("auto_reboot")) else "false"
     rt = str(p.get("reboot_time") or "03:30")
@@ -1106,6 +1186,15 @@ PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
                      Param("security_headers", "Add security headers", "bool", True),
                      Param("hide_version", "Hide Apache version", "bool", True)],
              fixes=["EXP-004", "EXP-006", "EXP-008"]),
+    Playbook("release_upgrade", "OS release upgrade (Ubuntu / Debian)",
+             "Upgrades the system in place to the next distribution release (Ubuntu: do-release-upgrade non-interactive; "
+             "Debian: next release in Debian's own sources, then a full upgrade keeping your configuration files). Pre-flight "
+             "checks: no pending updates, no broken packages, 5 GB free. Runs detached, so a dropped connection cannot break it. "
+             "Cannot be rolled back - take a snapshot or backup first.",
+             "high", "updates", build_release_upgrade,
+             params=[Param("confirm", "Type UPGRADE to confirm (no rollback possible)", "str", ""),
+                     Param("reboot", "Reboot automatically when finished", "bool", True)],
+             fixes=["UPD-006"], timeout=7200),
     Playbook("reboot", "Reboot", "Reboots the host (by default only if a reboot is pending).", "high", "updates",
              build_reboot, params=[Param("only_if_required", "Only if a reboot is required", "bool", True)],
              fixes=["UPD-004"], timeout=60),

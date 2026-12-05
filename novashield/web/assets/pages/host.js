@@ -56,12 +56,15 @@ export default {
           <div class="sub">${h.address}${h.kind !== "endpoint" ? `:${h.port}` : ""} · ${h.os_name || HOST_KIND_LABEL[h.kind] || h.kind}
           ${h.kernel ? ` · kernel ${h.kernel}` : ""}${f.uptime_s ? ` · up ${dur(f.uptime_s)}` : ""} · scanned ${ago(h.last_scan_at)}</div>
           <div class="row" style="gap:6px;margin-top:6px">${h.enabled === false ? html`<span class="pill warn">monitoring paused</span>` : ""}${healthPill(h.health_status)}
+            ${f.rebooting_since ? html`<span class="pill cyan"><span class="spinner"></span> rebooting</span>` : f.reboot_required ? html`<span class="pill warn" title="Installed updates (e.g. a new kernel) only take effect after a restart">⟳ reboot required</span>` : ""}
+            ${f.release_upgrade ? html`<a class="pill violet" href="#/hosts/${h.id}/findings" title="A newer OS release is available">⬆ ${f.release_upgrade} available</a>` : ""}
             ${h.kind !== "linux" ? "" : h.shield_enabled ? html`<span class="pill ok">⛨ shield ${h.shield_status || ""}</span>` : html`<span class="pill">shield off</span>`}
             ${h.realtime && h.realtime.connected ? html`<span class="pill cyan">● realtime protection</span>` : ""}
             ${(h.tags || []).map((t) => html`<span class="pill violet">${t}</span>`)}</div></div></div>
       <div class="row">
         ${h.scanning ? html`<span class="pill cyan"><span class="spinner"></span> scanning</span>` : html`<button class="btn primary" data-action="scan">⟳ Scan now</button>`}
         ${h.kind === "linux" ? html`<button class="btn" data-action="runPlaybook">▶ Run playbook</button>` : ""}
+        ${["linux", "windows"].includes(h.kind) && !f.rebooting_since ? html`<button class="btn ${f.reboot_required ? "primary" : ""}" data-action="reboot">⟳ Reboot</button>` : ""}
         ${h.kind !== "endpoint" ? html`<button class="btn" data-action="test">Test connection</button>` : ""}
         <button class="btn" data-action="aiAnalyze">✦ AI analysis</button>
         <button class="btn" data-action="edit">Edit</button><button class="btn danger" data-action="remove">Delete</button>
@@ -88,6 +91,16 @@ export default {
       else toast(`Connection failed: ${r.error}`, "err");
     },
     async edit() { await openEditHost(state.data.host); },
+    async reboot() {
+      const h = state.data.host;
+      const f = h.facts || {};
+      const ok = await confirmDialog(`Reboot ${h.name}?`, (f.reboot_required ? "Installed updates need a restart to take effect. " : "No reboot is pending right now. ") +
+        "Services on this system are unavailable for a minute or two. NovaShield watches the restart and tells you when it is back.", { danger: true, ok: "Reboot now" });
+      if (!ok) return;
+      const r = await post(`/hosts/${h.id}/reboot`, { only_if_required: false });
+      toast(r.message, "ok");
+      if (r.job_id) location.hash = `#/jobs/${r.job_id}`; else setTimeout(reload, 1500);
+    },
     async switchUser() {
       const h = state.data.host;
       const m = modal(html`<h2>Switch ${h.name} to a dedicated user</h2>

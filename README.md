@@ -8,7 +8,7 @@
   <img alt="Docker" src="https://img.shields.io/badge/docker-ready-22d3ee?style=for-the-badge&logo=docker&logoColor=white">
   <img alt="Agentless" src="https://img.shields.io/badge/agentless-SSH-a78bfa?style=for-the-badge">
   <img alt="Self-hosted" src="https://img.shields.io/badge/self--hosted-100%25-a78bfa?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-120%20passing-2ee59d?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-126%20passing-2ee59d?style=for-the-badge">
   <a href="https://ko-fi.com/crypto90"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/support-Ko--fi-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white"></a>
 </p>
 
@@ -50,7 +50,7 @@ New vulnerabilities appear every day - found faster than ever with AI - and bots
 <td width="50%" valign="top">
 
 **🛠 Fix with one click**<br>
-18 vetted playbooks - from patching to a full ModSecurity WAF - with safety nets: you see the exact script first, configs are validated, and firewall/SSH changes roll back automatically if NovaShield loses access.
+19 vetted playbooks - from patching and OS release upgrades to a full ModSecurity WAF - with safety nets: you see the exact script first, configs are validated, and firewall/SSH changes roll back automatically if NovaShield loses access.
 
 </td>
 </tr>
@@ -108,7 +108,7 @@ Uptime monitors, file integrity, change detection and phone alerts with one-tap 
 ## 🧩 Features
 
 <table>
-<tr><td width="190" valign="top"><b>🔍 Security audit</b></td><td>SSH configuration & crypto · firewall state · exposed databases and admin services · brute-force protection · pending security updates · automatic updates · reboot required · OS end-of-life · UID-0 backdoors, empty passwords, sudo rules · kernel/sysctl hardening (SYN-flood, spoofing) · AppArmor/SELinux · time sync · auditd · file permissions · malware & cryptominer processes</td></tr>
+<tr><td width="190" valign="top"><b>🔍 Security audit</b></td><td>SSH configuration & crypto · firewall state · exposed databases and admin services · brute-force protection · pending security updates · automatic updates · reboot required (badge + one-click reboot, watched until the system is back) · OS end-of-life (live data from endoflife.date) · <b>new OS releases</b> · UID-0 backdoors, empty passwords, sudo rules · kernel/sysctl hardening (SYN-flood, spoofing) · AppArmor/SELinux · time sync · auditd · file permissions · malware & cryptominer processes</td></tr>
 <tr><td valign="top"><b>🧾 File integrity</b></td><td>Core programs and libraries verified against their packages (<code>dpkg --verify</code>, <code>rpm -V</code>, <code>apk audit</code>) · <code>/etc/ld.so.preload</code> rootkits · hashes of critical files (passwd, shadow, sudoers, PAM, sshd, shell profiles) and binaries compared scan to scan</td></tr>
 <tr><td valign="top"><b>🔁 Change detection</b></td><td>New SSH keys, login accounts, listening ports, cron jobs / autostart services, SUID binaries, containers, changed critical files and replaced binaries - the classic signs of a backdoor</td></tr>
 <tr><td valign="top"><b>🐞 Vulnerabilities</b></td><td>Installed packages matched against <a href="https://osv.dev">OSV.dev</a> (Debian, Ubuntu, Alpine, Rocky, Alma) with CVSS / distro severity and fixed versions</td></tr>
@@ -125,7 +125,7 @@ Uptime monitors, file integrity, change detection and phone alerts with one-tap 
 <tr><td valign="top"><b>🔌 More system types</b></td><td><b>Windows</b> (OpenSSH + PowerShell: Defender, firewall, updates, RDP/NLA, SMBv1, BitLocker, failed logons) · <b>FRITZ!Box</b> (port forwardings, UPnP, remote access, firmware, Wi-Fi, devices) · <b>Portainer</b> (all environments, stacks - one-click "pull & redeploy") · <b>OPNsense</b> · <b>MikroTik</b> · <b>Proxmox VE</b> · <b>AWS</b> (EC2 security groups, IMDSv2, public snapshots/AMIs, encryption; Elastic Beanstalk health, retired platforms, managed updates)</td></tr>
 <tr><td valign="top"><b>❤ Health & alarms</b></td><td>Disk space and inodes per mount, CPU, load, memory and swap every 5 minutes with <b>warning and critical alarms</b> per metric (CPU, load, memory and swap only when sustained, e.g. 10 min) and recovery messages · "disk full in N days" forecast · failed services & restart loops · OOM kills · zombie and stuck processes · runaway CPU hogs · read-only root filesystem · kernel errors - with charts, history and an active-alarms overview</td></tr>
 <tr><td valign="top"><b>⏱ Uptime & status page</b></td><td>HTTP(S) and TCP monitors every minute (status codes, keywords, response time, certificate expiry) · alerts after two failed checks · 90-day history · optional public <code>/status</code> page</td></tr>
-<tr><td valign="top"><b>🛠 Playbooks</b></td><td>Security / all updates · automatic updates · fail2ban · firewall policy · SSH hardening (keys only, modern + post-quantum crypto) · kernel hardening · auditd · time sync · Docker hardening · <b>ModSecurity WAF</b> · nginx / Apache protection · reboot · <b>isolate host</b> · kill process · optional custom scripts</td></tr>
+<tr><td valign="top"><b>🛠 Playbooks</b></td><td>Security / all updates · <b>OS release upgrade</b> (Ubuntu, Debian - pre-flight checks, runs detached) · automatic updates · fail2ban · firewall policy · SSH hardening (keys only, modern + post-quantum crypto) · kernel hardening · auditd · time sync · Docker hardening · <b>ModSecurity WAF</b> · nginx / Apache protection · reboot · <b>isolate host</b> · kill process · optional custom scripts</td></tr>
 <tr><td valign="top"><b>🤖 Automation</b></td><td>Scheduled scans and health probes · auto security updates, auto low-risk hardening and auto reboots inside your maintenance window · daily backups</td></tr>
 <tr><td valign="top"><b>📡 Discovery</b></td><td>Sweeps your LAN · MAC vendor, hostname, open ports, banners · device type (router, NAS, camera, printer, Proxmox, Home Assistant …) · devices from your FRITZ!Box and EC2 instances from AWS · one-click "protect" · new-device alerts</td></tr>
 <tr><td valign="top"><b>📱 Notifications</b></td><td>ntfy · Gotify · Pushover · Telegram · Discord · Slack · e-mail · signed webhooks · <b>action buttons</b> (block an attacker, approve an AI proposal, isolate a server - single-use, expiring) · weekly security report</td></tr>
@@ -270,7 +270,7 @@ Environment variables are documented in [`.env.example`](.env.example); everythi
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt pytest
-python -m pytest                                                     # 120 tests
+python -m pytest                                                     # 126 tests
 NOVASHIELD_TLS=off NOVASHIELD_DATA_DIR=./data python -m novashield   # http://localhost:8443
 ```
 

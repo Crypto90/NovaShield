@@ -20,7 +20,7 @@ log = logging.getLogger("novashield.scheduler")
 
 _tasks: set[asyncio.Task] = set()
 _state: dict[str, float] = {"feeds": 0.0, "retention": 0.0, "discovery": 0.0, "realtime": 0.0, "updates": 0.0, "backup": 0.0,
-                           "geo": 0.0, "intel": 0.0}
+                           "geo": 0.0, "intel": 0.0, "releases": 0.0}
 _briefing_day = ""
 TICK = 20
 
@@ -90,6 +90,11 @@ async def tick() -> None:
                 log.info("automatic backup written: %s", path.name)
             except Exception as exc:  # noqa: BLE001
                 log.warning("automatic backup failed: %s", exc)
+    if time.time() - _state["releases"] > 12 * 3600:
+        _state["releases"] = time.time()
+        from . import releases
+
+        spawn(releases.refresh())
     if time.time() - _state["updates"] > 12 * 3600:
         _state["updates"] = time.time()
         from . import updates

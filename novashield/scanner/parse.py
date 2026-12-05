@@ -77,6 +77,8 @@ def parse_os(lines: list[str]) -> dict[str, str]:
 def parse_health(lines: list[str]) -> dict[str, Any]:
     d = kv(lines)
     h: dict[str, Any] = {}
+    if "reboot_required" in d:
+        h["reboot_required"] = d["reboot_required"] == "1"
     la = (d.get("loadavg") or "").split()
     if len(la) >= 3:
         h["load1"], h["load5"], h["load15"] = (_float(x) for x in la[:3])
@@ -666,6 +668,7 @@ def parse_all(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
             "persistence": parse_persistence(s.get("persistence", [])),
             "websites": parse_websites(s.get("websites", [])),
             "proxmox": parse_proxmox(s.get("proxmox", [])),
+            "release": kv(s.get("release", [])),
         })
         if "integrity" in s:
             facts["integrity"] = parse_integrity(s["integrity"])

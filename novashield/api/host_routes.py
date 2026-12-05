@@ -499,6 +499,38 @@ async def scan_all(p: Principal = Depends(require("operator")), db: Session = De
     return {"started": len(ids)}
 
 
+class RebootIn(BaseModel):
+    only_if_required: bool = False
+
+
+@router.post("/hosts/{hid}/reboot")
+async def reboot_host(hid: int, body: RebootIn, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    """Reboot a Linux (reboot playbook, watched until it is back) or Windows system."""
+    from ..config import get_settings
+    from ..remediation import playbooks as pbs
+    from ..remediation import runner
+
+    if get_settings().demo_mode:
+        raise HTTPException(400, "demo mode - reboots are disabled")
+    h = db.get(Host, hid)
+    if not h:
+        raise HTTPException(404, "not found")
+    db.commit()
+    if h.kind == "linux":
+        try:
+            jid = runner.start_job(hid, "reboot", {"only_if_required": body.only_if_required}, p.username)
+        except pbs.PlaybookError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"ok": True, "job_id": jid, "message": "Reboot started - NovaShield reports when the system is back"}
+    if h.kind == "windows":
+        try:
+            msg = await engine.reboot_windows(hid, p.username)
+        except ssh_mod.SSHError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        return {"ok": True, "message": msg + " - NovaShield reports when it is back"}
+    raise HTTPException(400, "NovaShield can reboot Linux and Windows systems")
+
+
 class SwitchUserIn(BaseModel):
     user: str = Field(default="novashield", pattern=r"^[a-z_][a-z0-9_-]{0,31}$")
     remove_root_key: bool = True
