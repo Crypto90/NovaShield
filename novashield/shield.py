@@ -36,7 +36,7 @@ WEIGHTS = {
     "ssh_failed": 1.0, "ssh_invalid_user": 1.5, "ssh_preauth": 0.5, "ssh_probe": 1.0,
     "web_exploit": 5.0, "web_injection": 10.0, "web_scanner": 10.0, "web_ai_crawler": 5.0,
     "web_404": 0.25, "web_flood": 25.0, "web_bruteforce": 1.0, "honeypot": 25.0, "win_logon_failed": 1.0,
-    "ssh_honeypot": 25.0,
+    "ssh_honeypot": 25.0, "web_probe": 3.0, "web_auth_fail": 1.0, "web_errors": 0.25,
 }
 KIND_LABEL = {
     "ssh_failed": "SSH password guessing", "ssh_invalid_user": "SSH invalid users", "ssh_preauth": "SSH pre-auth drops",
@@ -44,7 +44,8 @@ KIND_LABEL = {
     "web_scanner": "vulnerability scanner", "web_ai_crawler": "AI crawler", "web_404": "404 flood",
     "web_flood": "request flood (L7 DDoS)", "web_bruteforce": "web login brute force", "honeypot": "honeypot",
     "win_logon_failed": "Windows logon failures", "ssh_honeypot": "SSH honeypot login",
-    "bad_reputation": "known malicious (reputation)",
+    "bad_reputation": "known malicious (reputation)", "web_probe": "protocol / proxy / method probing",
+    "web_auth_fail": "web login failures (credential stuffing)", "web_errors": "error burst (400/403/405)",
 }
 
 
@@ -162,7 +163,10 @@ INJECTION = re.compile(
     r"\$\{jndi:|\$\{(\$\{|env:|lower:|upper:|::-)|;\s*(wget|curl)\s|\|\s*(sh|bash)\b|`(wget|curl|id|uname)|"
     r"\$\((wget|curl|id|uname|cat)|cmd\.exe|/bin/(ba)?sh|base64_decode\(|\beval\(|\bsystem\(|shell_exec|"
     r"passthru\(|eval-stdin\.php|\bnc\s+-e\b|allow_url_include|auto_prepend_file|169\.254\.169\.254|"
-    r"metadata\.google\.internal|class\.module\.classloader|\{\{\s*\d+\s*\*\s*\d+\s*\}\}|\$\{\d+\*\d+\})",
+    r"metadata\.google\.internal|class\.module\.classloader|\{\{\s*\d+\s*\*\s*\d+\s*\}\}|\$\{\d+\*\d+\}|"
+    r"<!entity|<!doctype[^>]*\bsystem\b|\[\$(ne|gt|lt|regex|where|nin)\]|\{\s*\"\$(ne|gt|where|regex)\"|"
+    r"__proto__|constructor\[prototype\]|\r\n(set-cookie|location|content-length)\s*:|"
+    r"\.\.[/\\](etc|windows|boot\.ini|proc|var/log)|%c0%ae|%252e%252e|\.\.;/|/\.\.\\)",
     re.I,
 )
 SCANNER_UA = re.compile(
@@ -183,6 +187,9 @@ AI_CRAWLER_UA = re.compile(
     re.I,
 )
 WEB_LOGIN_PATHS = re.compile(r"(/wp-login\.php|/xmlrpc\.php|/user/login|/administrator/index\.php|/admin/login)", re.I)
+# any application's login/auth endpoint: repeated 401/403 answers there are password guessing / credential stuffing
+AUTH_PATHS = re.compile(r"(login|log-in|signin|sign-in|sign_in|auth|session|token|oauth|account|password|/admin)", re.I)
+BAD_METHODS = {"TRACE", "TRACK", "CONNECT", "DEBUG", "PROPPATCH", "SEARCH"}
 COMBINED = re.compile(r'(\S+) \S+ \S+ \[([^\]]+)\] "([^"]*)" (\d{3}) (\S+)(?: "([^"]*)" "([^"]*)")?')
 
 
@@ -220,10 +227,17 @@ def parse_web_line(line: str, now: datetime) -> tuple[LogEvent | None, dict[str,
         ua = m.group(7) or ""
     if not ip:
         return None, None
-    info = {"ip": ip, "ts": ts, "status": status}
     decoded = unquote_plus(unquote_plus(path))
+    # rejected login *submissions* only: apps polling a session endpoint while logged out also get 401 on GET
+    info = {"ip": ip, "ts": ts, "status": status,
+            "auth": method in ("POST", "PUT", "PATCH") and status in (401, 403) and bool(AUTH_PATHS.search(decoded.split("?")[0]))}
     sample = f'{method} {path[:200]} -> {status} "{ua[:80]}"'
-    if INJECTION.search(decoded) or INJECTION.search(ua) or (method and not re.match(r"^[A-Z]{3,10}$", method)):
+    # binary / foreign protocol on the HTTP port (TLS ClientHello, SSH banner, RDP cookie ...), odd methods, open-proxy tests
+    first = method or path or ""
+    if first.startswith("\\x") or first.startswith("SSH-") or "mstshash" in (path or "") or method in BAD_METHODS \
+            or re.match(r"^https?://", path or "", re.I):
+        return LogEvent(ts, ip, "web_probe", sample, status=status), info
+    if INJECTION.search(decoded) or INJECTION.search(path or "") or INJECTION.search(ua) or (method and not re.match(r"^[A-Z]{3,10}$", method)):
         return LogEvent(ts, ip, "web_injection", sample, status=status), info
     if SCANNER_UA.search(ua):
         return LogEvent(ts, ip, "web_scanner", sample, status=status), info
@@ -253,6 +267,8 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
             events.append(ev)
             max_ssh = max(max_ssh, ev.ts)
     per_ip_404: dict[str, int] = defaultdict(int)
+    per_ip_err: dict[str, int] = defaultdict(int)
+    per_ip_auth: dict[str, int] = defaultdict(int)
     per_ip_req: dict[str, list[datetime]] = defaultdict(list)
     for line in web_lines:
         if line.startswith("#"):
@@ -265,19 +281,29 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
             events.append(ev)
         if info["status"] == 404:
             per_ip_404[info["ip"]] += 1
+        elif info["status"] in (400, 403, 405) and not info.get("auth"):
+            per_ip_err[info["ip"]] += 1
+        if info.get("auth"):
+            per_ip_auth[info["ip"]] += 1
         per_ip_req[info["ip"]].append(info["ts"])
-    events += aggregate_web(per_ip_404, per_ip_req, flood_threshold, window_s)
+    events += aggregate_web(per_ip_404, per_ip_req, flood_threshold, window_s, per_ip_err, per_ip_auth)
     to_epoch = lambda d: d.replace(tzinfo=timezone.utc).timestamp()  # noqa: E731
     return events, to_epoch(max_ssh), to_epoch(max_web)
 
 
 def aggregate_web(per_ip_404: dict[str, int], per_ip_req: dict[str, list[datetime]], flood_threshold: int,
-                  window_s: float) -> list[LogEvent]:
+                  window_s: float, per_ip_err: dict[str, int] | None = None, per_ip_auth: dict[str, int] | None = None) -> list[LogEvent]:
     events = []
+    last = lambda ip: max(per_ip_req[ip]) if per_ip_req.get(ip) else utcnow()  # noqa: E731
     for ip, n in per_ip_404.items():
         if n >= 20:
-            last = max(per_ip_req[ip]) if per_ip_req.get(ip) else utcnow()
-            events.append(LogEvent(last, ip, "web_404", f"{n} x 404", extra={"count": n}))
+            events.append(LogEvent(last(ip), ip, "web_404", f"{n} x 404", extra={"count": n}))
+    for ip, n in (per_ip_err or {}).items():
+        if n >= 30:
+            events.append(LogEvent(last(ip), ip, "web_errors", f"{n} x 400/403/405", extra={"count": n}))
+    for ip, n in (per_ip_auth or {}).items():
+        if n >= 5:  # a few typos are normal, a stream of rejected logins is not
+            events.append(LogEvent(last(ip), ip, "web_auth_fail", f"{n} rejected logins (401/403)", extra={"count": n}))
     for ip, stamps in per_ip_req.items():
         stamps.sort()
         # sliding window: max requests within window_s

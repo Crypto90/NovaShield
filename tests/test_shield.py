@@ -87,3 +87,39 @@ def test_render_and_feed_parsing():
     assert feed == ["203.0.113.0/24", "198.51.100.7/32"]  # private, huge and invalid entries dropped
     cmd = shield.realtime_block_cmd(["203.0.113.5", "2001:db8::1"], 60)
     assert "rt4 { 203.0.113.5 timeout 60s }" in cmd and "rt6" in cmd
+
+
+def test_web_behaviour_detection():
+    from datetime import datetime
+
+    now = datetime(2026, 12, 5, 12, 0)
+
+    def line(req, st=200, ua="Mozilla/5.0", ip="203.0.113.5"):
+        return f'{ip} - - [05/Dec/2026:11:59:00 +0000] "{req}" {st} 0 "-" "{ua}"'
+
+    def kind(req, st=200, ua="Mozilla/5.0"):
+        ev, _ = shield.parse_web_line(line(req, st, ua), now)
+        return ev.kind if ev else None
+    assert kind(r"\x16\x03\x01\x00\xCA\x01\x00", 400) == "web_probe"  # TLS handshake sent to the HTTP port
+    assert kind("SSH-2.0-Go", 400) == "web_probe"
+    assert kind("CONNECT www.google.com:443 HTTP/1.1", 400) == "web_probe"  # open proxy test
+    assert kind("GET http://example.org/ HTTP/1.1") == "web_probe"
+    assert kind("TRACE / HTTP/1.1", 405) == "web_probe"
+    assert kind("GET /api?q=%3C!ENTITY%20xxe%20SYSTEM%20%22file:///etc/passwd%22%3E HTTP/1.1", 400) == "web_injection"
+    assert kind("GET /login?user[$ne]=x HTTP/1.1") == "web_injection"
+    assert kind("GET /?__proto__[admin]=1 HTTP/1.1") == "web_injection"
+    assert kind("GET /static/..%252f..%252fetc/passwd HTTP/1.1", 400) == "web_injection"
+    assert kind("GET /img/..%c0%ae/x HTTP/1.1", 400) == "web_injection"
+    assert kind("GET /search?q=%0d%0aSet-Cookie:%20a=b HTTP/1.1") == "web_injection"
+    for ok in ("GET /blog/post-1 HTTP/1.1", "GET /docs/sessions-guide HTTP/1.1", "GET /account/settings HTTP/1.1",
+               "GET /search?q=how+to+select+a+laptop HTTP/1.1", "POST /api/orders HTTP/1.1"):
+        assert kind(ok) is None, ok
+    # credential stuffing: rejected login submissions are aggregated per address; polling with GET is not counted
+    lines = [line("POST /api/auth/login HTTP/1.1", 401, ip="198.51.100.9") for _ in range(8)]
+    lines += [line("GET /api/session HTTP/1.1", 401, ip="198.51.100.10") for _ in range(50)]
+    lines += [line(f"GET /p{i} HTTP/1.1", 403, ip="198.51.100.11") for i in range(40)]
+    evs, _, _ = shield.parse_log_batch([], lines, "+0000", now, 0, 0)
+    by = {(e.ip, e.kind): e for e in evs}
+    assert by[("198.51.100.9", "web_auth_fail")].extra["count"] == 8
+    assert not any(ip == "198.51.100.10" for ip, _ in by)
+    assert by[("198.51.100.11", "web_errors")].extra["count"] == 40
