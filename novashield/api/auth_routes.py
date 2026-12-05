@@ -49,9 +49,12 @@ def _user_out(u: User) -> dict:
 
 @router.get("/status")
 def status(db: Session = Depends(get_db)):
+    from .. import updates
+
     st = get_settings()
     return {"setup_required": db.query(User).count() == 0, "version": __version__, "name": "NovaShield",
-            "license": "AGPL-3.0-or-later", "source_url": st.source_url, "demo": st.demo_mode}
+            "license": "AGPL-3.0-or-later", "source_url": st.source_url, "demo": st.demo_mode,
+            "update": {k: updates.state.get(k) for k in ("latest", "available", "url")}}
 
 
 @router.post("/setup")

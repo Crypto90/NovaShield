@@ -19,7 +19,7 @@ from . import discovery, engine, realtime, shield
 log = logging.getLogger("novashield.scheduler")
 
 _tasks: set[asyncio.Task] = set()
-_state: dict[str, float] = {"feeds": 0.0, "retention": 0.0, "discovery": 0.0, "realtime": 0.0}
+_state: dict[str, float] = {"feeds": 0.0, "retention": 0.0, "discovery": 0.0, "realtime": 0.0, "updates": 0.0, "backup": 0.0}
 _briefing_day = ""
 TICK = 20
 
@@ -79,6 +79,20 @@ async def tick() -> None:
         spawn(refresh_feeds())
     if in_window(settings.get("maintenance_window", "")):
         await automation(settings)
+        if settings.get("backup_auto", True) and time.time() - _state["backup"] > 20 * 3600:
+            _state["backup"] = time.time()
+            try:
+                from . import backup
+
+                path = await asyncio.to_thread(backup.auto_backup, int(settings.get("backup_keep", 7) or 7))
+                log.info("automatic backup written: %s", path.name)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("automatic backup failed: %s", exc)
+    if time.time() - _state["updates"] > 12 * 3600:
+        _state["updates"] = time.time()
+        from . import updates
+
+        spawn(updates.check())
     interval = int(settings.get("discovery_interval_minutes") or 0)
     if interval > 0 and time.time() - _state["discovery"] > interval * 60 and not discovery.is_running():
         _state["discovery"] = time.time()

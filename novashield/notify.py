@@ -49,6 +49,9 @@ EVENTS: dict[str, str] = {
     "honeypot": "Honeypot port touched",
     "ai": "AI Autopilot incident reports",
     "ai_briefing": "AI daily security briefing",
+    "update": "New NovaShield version available",
+    "monitor": "Uptime monitors (site down / recovered)",
+    "integration": "Integration findings (router, Portainer, firewall ...)",
     "test": "Test notification",
 }
 

@@ -45,8 +45,10 @@ DEFAULTS: dict[str, Any] = {
     # Notifications
     "notify_cooldown_minutes": 60,
     "public_url": "",
-    # Retention
+    # Retention & backups
     "retention_days": 90,
+    "backup_auto": True,  # daily local snapshot in data/backups during the maintenance window
+    "backup_keep": 7,
 }
 
 

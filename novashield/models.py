@@ -117,6 +117,8 @@ class Host(Base):
     shield_drop_invalid: Mapped[bool] = mapped_column(Boolean, default=True)
     # Port Guard: per-IP flood limits, e.g. [{"proto": "udp", "ports": "27015-27016", "profile": "game", "pps": 300}]
     port_guard: Mapped[list] = mapped_column(JSON, default=list)
+    # kind-specific options, e.g. {"scheme": "https", "verify_tls": false} for API integrations
+    options: Mapped[dict] = mapped_column(JSON, default=dict)
     shield_status: Mapped[str] = mapped_column(String(32), default="")
     shield_last_sync: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     shield_hash: Mapped[str] = mapped_column(String(64), default="")

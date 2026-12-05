@@ -86,3 +86,27 @@ def test_bulk_actions_and_delete(client):
     assert client.delete(f"/api/hosts/{ids[0]}", headers=H).json()["ok"] is True
     assert client.get(f"/api/hosts/{ids[0]}").status_code == 404
     assert client.post("/api/hosts/bulk", headers=H, json={"ids": [ids[1]], "action": "delete"}).json()["count"] == 1
+
+
+def test_backup_roundtrip_and_rekey(tmp_path):
+    from novashield import backup
+    from novashield.crypto import Vault
+    from novashield.db import session_scope
+    from novashield.models import Credential
+
+    blob = backup.create_backup("a-long-backup-passphrase", include_key=True)
+    assert blob.startswith(backup.MAGIC)
+    manifest, db_bytes, key = backup.open_backup(blob, "a-long-backup-passphrase")
+    assert manifest["includes_key"] and key and db_bytes.startswith(b"SQLite format 3")
+    import pytest as _p
+
+    with _p.raises(backup.BackupError):
+        backup.open_backup(blob, "wrong passphrase!!")
+    # rekey re-encrypts secrets to a different vault key
+    old, new = Vault(key), Vault("another-key-0123456789-0123456789-0123")
+    with session_scope() as db:
+        before = [old.decrypt(c.secret_enc, "credential") for c in db.query(Credential).all()]
+        assert backup.rekey(db, old, new) >= len(before)
+        after = [new.decrypt(c.secret_enc, "credential") for c in db.query(Credential).all()]
+        assert before == after
+        backup.rekey(db, new, old)  # restore original encryption for the other tests

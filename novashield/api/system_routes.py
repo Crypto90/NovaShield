@@ -10,7 +10,8 @@ from collections import Counter, defaultdict
 from datetime import timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -489,3 +490,76 @@ async def put_settings(values: dict[str, Any], p: Principal = Depends(require("a
 def audit_log(limit: int = 300, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
     rows = db.query(AuditLog).order_by(AuditLog.id.desc()).limit(max(1, min(limit, 5000))).all()
     return [model_dict(a, ["id", "ts", "actor", "action", "target", "detail", "ip"]) for a in rows]
+
+
+# =========================================================================== backups & updates
+
+
+class BackupIn(BaseModel):
+    passphrase: str = Field(min_length=12, max_length=512)
+    include_key: bool = True
+
+
+@router.get("/backup")
+def backup_info(p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    from .. import backup as bk
+
+    s = all_settings(db)
+    return {"auto": s.get("backup_auto"), "keep": s.get("backup_keep"), "snapshots": bk.list_backups()}
+
+
+@router.post("/backup/create")
+def backup_create(body: BackupIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    from .. import backup as bk
+    import time as _t
+
+    try:
+        blob = bk.create_backup(body.passphrase, body.include_key)
+    except bk.BackupError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit(db, p.username, "backup.created", f"{len(blob)} bytes", f"include_key={body.include_key}", ip=p.ip)
+    name = f"novashield-{_t.strftime('%Y%m%d-%H%M%S')}.nsbackup"
+    return Response(blob, media_type="application/octet-stream", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@router.get("/backup/snapshots/{name}")
+def backup_snapshot(name: str, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    import re as _re
+
+    from ..config import get_settings as _gs
+
+    if not _re.match(r"^[A-Za-z0-9._-]+\.db$", name):
+        raise HTTPException(400, "invalid name")
+    path = _gs().data_dir / "backups" / name
+    if not path.is_file():
+        raise HTTPException(404, "not found")
+    audit(db, p.username, "backup.downloaded", name, ip=p.ip)
+    return FileResponse(path, media_type="application/octet-stream", filename=name)
+
+
+@router.post("/backup/restore")
+async def backup_restore(request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    from .. import backup as bk
+
+    passphrase = request.headers.get("x-backup-passphrase", "")
+    blob = await request.body()
+    if len(blob) > 512 * 1024 * 1024:
+        raise HTTPException(413, "backup too large")
+    try:
+        manifest = bk.stage_restore(blob, passphrase)
+    except bk.BackupError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit(db, p.username, "backup.restore_staged", manifest.get("created", ""), str(manifest), ip=p.ip)
+    db.commit()
+    import asyncio as _a
+    import os as _os
+
+    _a.get_running_loop().call_later(1.5, _os._exit, 3)  # the container restart policy brings NovaShield back
+    return {"ok": True, "manifest": manifest, "note": "Restore staged - NovaShield restarts now and comes back with the restored data."}
+
+
+@router.post("/updates/check")
+async def updates_check(p: Principal = Depends(require("admin"))):
+    from .. import updates
+
+    return await updates.check()

@@ -24,6 +24,12 @@ def init_engine(url: str) -> Engine:
     kwargs: dict = {"pool_pre_ping": True}
     if url.startswith("sqlite"):
         kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
+    if url.startswith("sqlite:///"):
+        from pathlib import Path
+
+        from .backup import activate_pending_restore
+
+        activate_pending_restore(Path(url[len("sqlite:///"):]).parent)
     _engine = create_engine(url, **kwargs)
 
     if url.startswith("sqlite"):
@@ -40,6 +46,10 @@ def init_engine(url: str) -> Engine:
 
     Base.metadata.create_all(_engine)
     _add_missing_columns(_engine)
+    from . import migrations
+
+    with session_scope() as db:
+        migrations.run(db)
     return _engine
 
 
