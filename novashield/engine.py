@@ -1,0 +1,533 @@
+"""Scan and probe orchestration."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from .audit import audit
+from .connectors.ssh import Connection, HostKeyMismatch, SSHError, Target, connect, fingerprint
+from .crypto import get_vault
+from .db import session_scope
+from .models import Finding, HealthSample, Host, RiskAcceptance, Scan, Vulnerability, utcnow
+from .notify import notify
+from .scanner import checks as checks_mod
+from .scanner.external import external_scan
+from .scanner.parse import parse_all
+from .scanner.scoring import category_scores, grade, health_status, score
+from .scanner.vulns import ecosystem_for, lookup
+from .settings_store import all_settings
+from . import shield
+
+log = logging.getLogger("novashield.engine")
+
+COLLECT_SCRIPT = (Path(__file__).parent / "scanner" / "collect.sh").read_text()
+
+_running_scans: set[int] = set()
+_running_probes: set[int] = set()
+_sem: asyncio.Semaphore | None = None
+
+
+def semaphore() -> asyncio.Semaphore:
+    global _sem
+    if _sem is None:
+        from .config import get_settings
+
+        _sem = asyncio.Semaphore(get_settings().max_parallel_scans)
+    return _sem
+
+
+def is_scanning(host_id: int) -> bool:
+    return host_id in _running_scans
+
+
+# --------------------------------------------------------------------------- connection helpers
+
+
+def build_target(host: Host) -> Target:
+    vault = get_vault()
+    t = Target(address=host.address, port=host.port or 22, username=host.username or "root",
+               pinned_host_key=host.host_key, sudo_mode=host.sudo_mode or "nopasswd")
+    cred = host.credential
+    if cred is not None:
+        secret = vault.decrypt(cred.secret_enc, "credential")
+        if cred.kind == "ssh_key":
+            t.private_key = secret
+            if cred.passphrase_enc:
+                t.passphrase = vault.decrypt(cred.passphrase_enc, "credential")
+        else:
+            t.password = secret
+    if host.sudo_password_enc:
+        t.sudo_password = vault.decrypt(host.sudo_password_enc, "sudo")
+    return t
+
+
+async def open_host(host_id: int, purpose: str = "scan") -> Connection:
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if host is None:
+            raise SSHError("host not found")
+        target = build_target(host)
+        name = host.name
+    try:
+        conn = await connect(target)
+    except HostKeyMismatch as exc:
+        with session_scope() as db:
+            host = db.get(Host, host_id)
+            if host.status != "hostkey_mismatch":
+                notify("hostkey_mismatch", "critical", f"SSH host key of {name} changed",
+                       f"{exc}. NovaShield stopped connecting. If the server was reinstalled, reset the pinned key in the host settings.",
+                       host=name, link_path=f"/#/hosts/{host_id}")
+                audit(db, "system", "hostkey.mismatch", name, str(exc))
+            host.status = "hostkey_mismatch"
+            host.status_detail = str(exc)
+        raise
+    if not target.pinned_host_key:
+        with session_scope() as db:
+            host = db.get(Host, host_id)
+            if not host.host_key:
+                host.host_key = conn.host_key
+                host.host_key_fp = fingerprint(conn.host_key)
+                audit(db, "system", "hostkey.pinned", name, host.host_key_fp)
+    return conn
+
+
+async def run_collect(conn: Connection, mode: str, cursors: dict[str, Any], refresh: bool = False,
+                      trivy: bool = False) -> tuple[str, str]:
+    env = {"NS_MODE": mode, "NS_REFRESH": "1" if refresh else "0",
+           "NS_SINCE_SSH": int(float(cursors.get("ssh", 0) or 0)), "NS_SINCE_WEB": int(float(cursors.get("web", 0) or 0)),
+           "NS_TRIVY": "1" if trivy else "0"}
+    timeout = 900 if mode == "scan" else 120
+    warning = ""
+    res = await conn.run_script(COLLECT_SCRIPT, privileged=True, timeout=timeout, env=env)
+    if "@@NS:meta" not in res.stdout and not conn.is_root and conn.target.sudo_mode != "none":
+        warning = f"sudo failed ({res.stderr.strip()[:200]}) - ran without root, results are limited"
+        res = await conn.run_script(COLLECT_SCRIPT, privileged=False, timeout=timeout, env=env)
+    if "@@NS:meta" not in res.stdout:
+        raise SSHError(f"collector failed (exit {res.exit_status}): {res.stderr.strip()[:400]}")
+    return res.stdout, warning
+
+
+# --------------------------------------------------------------------------- host bookkeeping
+
+
+def _mark_offline(host_id: int, error: str) -> None:
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if host is None:
+            return
+        was = host.status
+        if host.status != "hostkey_mismatch":
+            host.status = "offline"
+        host.status_detail = error[:1000]
+        db.add(HealthSample(host_id=host_id, online=False))
+        rebooting = (host.log_cursors or {}).get("reboot_until", 0) > time.time()
+        if was == "online" and not rebooting:
+            notify("host_down", "high", f"{host.name} is unreachable", error[:300], host=host.name,
+                   dedup_key=f"down:{host_id}", link_path=f"/#/hosts/{host_id}")
+
+
+def _mark_online(db, host: Host, facts: dict[str, Any]) -> None:
+    if host.status in ("offline", "error") and host.last_seen:
+        notify("host_up", "low", f"{host.name} is reachable again", host=host.name,
+               dedup_key=f"up:{host.id}", link_path=f"/#/hosts/{host.id}")
+    host.status = "online"
+    host.status_detail = facts.get("meta", {}).get("_warning", "")
+    host.last_seen = utcnow()
+    meta = facts.get("meta", {})
+    client = (meta.get("ssh_client") or "").split()
+    if client:
+        host.observed_source_ip = client[0]
+    os_ = facts.get("os") or {}
+    if os_.get("id"):
+        host.os_id, host.os_name, host.os_version = os_["id"], os_.get("pretty", ""), os_.get("version_id", "")
+    if meta.get("kernel"):
+        host.kernel = meta["kernel"]
+
+
+def _summary_facts(facts: dict[str, Any]) -> dict[str, Any]:
+    h = facts.get("health", {})
+    ctr = facts.get("containers", {})
+    up = facts.get("updates", {})
+    return {
+        "hostname": facts.get("meta", {}).get("hostname", ""),
+        "virt": facts.get("meta", {}).get("virt", "") or facts.get("meta", {}).get("container", ""),
+        "uptime_s": float(facts.get("meta", {}).get("uptime") or 0),
+        "arch": facts.get("meta", {}).get("arch", ""),
+        "nproc": h.get("nproc"), "mem_total_mb": h.get("mem_total_mb"),
+        "ssh_version": facts.get("ssh_version", ""),
+        "pm": up.get("pm", ""), "pending_updates": up.get("total", 0), "security_updates": up.get("security_count", 0),
+        "container_runtimes": list((ctr.get("runtimes") or {}).keys()),
+        "containers_running": sum(1 for c in ctr.get("containers", []) if c.get("state") == "running"),
+        "containers_total": len(ctr.get("containers", [])),
+        "websites": facts.get("websites", {}).get("domains", []),
+        "web_servers": facts.get("websites", {}).get("servers", []),
+        "firewall": facts.get("firewall", {}).get("backends", []),
+        "firewall_active": facts.get("firewall", {}).get("active", False),
+        "package_count": facts.get("package_count", 0),
+        "nft": facts.get("shield", {}).get("nft", False),
+        "ssh_ports": [int(p) for p in facts.get("sshd", {}).get("config", {}).get("port", []) if str(p).isdigit()],
+        "tz": facts.get("meta", {}).get("tz", "+0000"),
+        "os_pretty": facts.get("os", {}).get("pretty", ""),
+        "kernel": facts.get("kernel", {}).get("running", ""),
+        "cpu_model": facts.get("kernel", {}).get("cpu_model", ""),
+    }
+
+
+def _ingest_logs(db, host: Host, facts: dict[str, Any], raw: dict[str, Any], settings: dict[str, Any]) -> shield.IngestResult:
+    now = utcnow()
+    cursors = dict(host.log_cursors or {})
+    events, c_ssh, c_web = shield.parse_log_batch(
+        raw.get("ssh_log", []), raw.get("web_log", []), facts.get("meta", {}).get("tz", "+0000"), now,
+        float(cursors.get("ssh", 0) or 0), float(cursors.get("web", 0) or 0),
+        int(settings.get("shield_web_flood_requests", 1500) or 1500))
+    res = shield.ingest(db, host, events, settings, now)
+    cursors = dict(host.log_cursors or {})  # ingest may have updated login_ips
+    cursors["ssh"], cursors["web"] = max(c_ssh, float(cursors.get("ssh", 0) or 0)), max(c_web, float(cursors.get("web", 0) or 0))
+    host.log_cursors = cursors
+    return res
+
+
+def _after_block(newly: list) -> None:
+    if newly:
+        from . import realtime
+
+        realtime.broadcast_block([t.ip for t in newly])
+
+
+# --------------------------------------------------------------------------- shield sync
+
+
+async def sync_shield(conn: Connection, host_id: int, force: bool = False, table_present: bool | None = None) -> str:
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        settings = all_settings(db)
+        if not host.shield_enabled:
+            if host.shield_status in ("active",) or force:
+                res = await conn.run_script(shield.REMOVE_SCRIPT, privileged=True, timeout=60)
+                host = db.get(Host, host_id)
+                host.shield_status = "" if res.exit_status == 0 else f"error: {res.stdout[-200:]}{res.stderr[-200:]}"
+                host.shield_hash = ""
+            return "disabled"
+        sets = shield.desired_sets(db, settings)
+        ssh_ports = sorted(set((host.facts or {}).get("ssh_ports") or []) | {host.port or 22})
+        opts = {"ssh_ports": ssh_ports, "rl": host.shield_ssh_ratelimit, "inv": host.shield_drop_invalid}
+        h = shield.sets_hash(sets, opts)
+        if not force and h == host.shield_hash and table_present is not False:
+            return "unchanged"
+        rules = shield.render_nft(sets, ssh_ports, host.shield_ssh_ratelimit, host.shield_drop_invalid)
+    res = await conn.run_script(shield.sync_script(rules), privileged=True, timeout=120)
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        host.shield_last_sync = utcnow()
+        if res.exit_status == 0:
+            host.shield_status = "active"
+            host.shield_hash = h
+            return "synced"
+        msg = (res.stdout + res.stderr).strip()[-400:]
+        host.shield_status = f"error: {msg}"
+        log.warning("shield sync failed on %s: %s", host.name, msg)
+        return "error"
+
+
+# --------------------------------------------------------------------------- full scan
+
+
+async def scan_host(host_id: int, trigger: str = "manual") -> int | None:
+    if host_id in _running_scans:
+        return None
+    _running_scans.add(host_id)
+    try:
+        async with semaphore():
+            return await _scan(host_id, trigger)
+    finally:
+        _running_scans.discard(host_id)
+
+
+async def _scan(host_id: int, trigger: str) -> int | None:
+    started = time.monotonic()
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if host is None:
+            return None
+        settings = all_settings(db)
+        scan = Scan(host_id=host_id, trigger=trigger, status="running")
+        db.add(scan)
+        db.flush()
+        scan_id = scan.id
+        prev = (db.query(Scan).filter(Scan.host_id == host_id, Scan.status == "done", Scan.id != scan_id)
+                .order_by(Scan.id.desc()).first())
+        prev_facts = prev.facts if prev else None
+        prev_score = prev.score if prev else None
+        prev_fail = {(f.check_id, f.title) for f in db.query(Finding).filter(Finding.scan_id == prev.id).all()
+                     if f.status == "fail" and f.severity in ("critical", "high")} if prev else set()
+        kind, address, name = host.kind, host.address, host.name
+        expected, web_urls = list(host.expected_ports or []), list(host.web_urls or [])
+        shield_enabled, username = host.shield_enabled, host.username
+
+    facts: dict[str, Any] = {}
+    raw: dict[str, Any] = {}
+    if kind == "linux":
+        try:
+            conn = await open_host(host_id)
+            async with conn:
+                with session_scope() as db:
+                    cursors = dict(db.get(Host, host_id).log_cursors or {})
+                out, warning = await run_collect(conn, "scan", cursors, refresh=settings.get("refresh_package_index", True),
+                                                 trivy=settings.get("container_image_scan", False))
+                facts, raw = parse_all(out)
+                if warning:
+                    facts["meta"]["_warning"] = warning
+                with session_scope() as db:
+                    host = db.get(Host, host_id)
+                    host.facts = {**(host.facts or {}), **_summary_facts(facts)}
+                # keeps the blocklist in sync (and removes it when the shield was disabled)
+                table = "table=1" in facts.get("shield", {}).get("lines", [])
+                await sync_shield(conn, host_id, table_present=table if facts.get("shield", {}).get("nft") else None)
+        except (SSHError, OSError, asyncio.TimeoutError) as exc:
+            _mark_offline(host_id, str(exc))
+            with session_scope() as db:
+                s = db.get(Scan, scan_id)
+                s.status, s.error, s.finished_at = "failed", str(exc)[:2000], utcnow()
+            return scan_id
+
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if facts:
+            _mark_online(db, host, facts)
+        ires = _ingest_logs(db, host, facts, raw, settings) if kind == "linux" else shield.IngestResult()
+        newly = shield.evaluate(db, settings, ires.touched)
+        stats = shield.host_threat_stats(db, host_id) if kind == "linux" else {}
+        if ires.suspicious:
+            stats["suspicious_logins"] = ires.suspicious
+    _after_block(newly)
+
+    vulns: list[dict[str, Any]] = []
+    osv_status = "disabled"
+    pkgs = raw.get("packages", {}).get("packages", {})
+    if kind == "linux" and settings.get("osv_enabled", True) and pkgs:
+        eco = ecosystem_for(facts.get("os", {}))
+        if not eco:
+            osv_status = "unsupported"
+        else:
+            try:
+                vulns = await lookup(pkgs, eco)
+                osv_status = "ok"
+            except Exception as exc:  # noqa: BLE001
+                osv_status = f"error ({type(exc).__name__}: {str(exc)[:120]})"
+                log.warning("OSV lookup failed for %s: %s", name, exc)
+
+    external = None
+    if settings.get("external_scan_enabled", True):
+        extra = [l["port"] for l in facts.get("listening", []) if l.get("exposed") and l["proto"] == "tcp"]
+        targets = web_urls or facts.get("websites", {}).get("domains", [])[:10]
+        try:
+            external = await external_scan(address, extra, expected, targets)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("external scan failed for %s: %s", name, exc)
+            external = None
+        if kind == "endpoint":
+            with session_scope() as db:
+                host = db.get(Host, host_id)
+                was = host.status
+                if external and external.get("open_ports"):
+                    if was == "offline":
+                        notify("host_up", "low", f"{name} is reachable again", host=name, dedup_key=f"up:{host_id}")
+                    host.status, host.last_seen = "online", utcnow()
+                else:
+                    host.status = "offline"
+                    if was == "online":
+                        notify("host_down", "high", f"{name} is unreachable", "No TCP port answered.", host=name,
+                               dedup_key=f"down:{host_id}")
+
+    ctx = checks_mod.Context(kind=kind, facts=facts, settings=settings, threat_stats=stats, vulns=vulns,
+                             osv_status=osv_status, external=external, shield_enabled=shield_enabled,
+                             connect_user=username, previous=prev_facts)
+    results = checks_mod.run_checks(ctx)
+    now = utcnow()
+    with session_scope() as db:
+        accepted = {(a.check_id) for a in db.query(RiskAcceptance).all()
+                    if (a.host_id in (None, host_id)) and (a.expires_at is None or a.expires_at > now)}
+    findings = []
+    for r in results:
+        d = r.dict()
+        d["accepted"] = r.check_id in accepted and r.status in ("fail", "warn")
+        findings.append(d)
+    sec = [f for f in findings if f["category"] != "health"]
+    hlt = [f for f in findings if f["category"] == "health"]
+    s = score(sec) if sec else None
+    g = grade(s)
+    hs = score(hlt) if hlt else None
+    hstat = health_status(hs, hlt)
+    counts = {sev: sum(1 for f in sec if f["severity"] == sev and f["status"] == "fail" and not f["accepted"])
+              for sev in ("critical", "high", "medium", "low")}
+    up = facts.get("updates", {})
+    summary = {
+        "counts": counts,
+        "warnings": sum(1 for f in sec if f["status"] == "warn" and not f["accepted"]),
+        "categories": category_scores(findings),
+        "osv_status": osv_status,
+        "vuln_counts": {sev: sum(1 for v in vulns if v["severity"] == sev and v["fixed_version"]) for sev in ("critical", "high", "medium", "low")},
+        "vulns_unfixed": sum(1 for v in vulns if not v["fixed_version"]),
+        "pending_updates": up.get("total", 0), "security_updates": up.get("security_count", 0),
+        "threats": {k: v for k, v in stats.items() if not k.startswith("top_")},
+        "open_ports": (external or {}).get("open_ports", []),
+        "duration_s": round(time.monotonic() - started, 1),
+        "warning": facts.get("meta", {}).get("_warning", ""),
+    }
+    stored_facts = {k: v for k, v in facts.items()}
+    if external:
+        stored_facts["external"] = external
+    with session_scope() as db:
+        sc = db.get(Scan, scan_id)
+        sc.status, sc.finished_at = "done", utcnow()
+        sc.score, sc.grade, sc.health_score, sc.summary, sc.facts = s, g, hs, summary, stored_facts
+        for f in findings:
+            db.add(Finding(scan_id=scan_id, host_id=host_id, **f))
+        for v in vulns:
+            db.add(Vulnerability(scan_id=scan_id, host_id=host_id, source="osv", **v))
+        for p in up.get("pending", [])[:2000]:
+            db.add(Vulnerability(scan_id=scan_id, host_id=host_id, source="pkgmgr", package=p["name"][:255],
+                                 installed_version=(p.get("current") or "")[:128], fixed_version=(p.get("new") or "")[:128],
+                                 vuln_id=p.get("advisory", "")[:128], severity=(p.get("severity") or ("high" if p.get("security") else "low")).lower()[:16],
+                                 security_update=bool(p.get("security"))))
+        host = db.get(Host, host_id)
+        host.score, host.grade, host.last_scan_at = s, g, utcnow()
+        if hs is not None:
+            host.health_score, host.health_status = hs, hstat
+        h = facts.get("health", {})
+        if h:
+            db.add(HealthSample(host_id=host_id, online=True, load1=h.get("load1"), cpu_count=h.get("nproc"),
+                                cpu_pct=h.get("cpu_pct"), mem_pct=h.get("mem_pct"), swap_pct=h.get("swap_pct"),
+                                disk_pct=max([d["pct"] for d in facts.get("disks", [])] or [0]),
+                                failed_units=len(h.get("failed_units", [])), attacks=stats.get("ssh_failures_24h", 0)))
+    _scan_notifications(host_id, name, findings, prev_fail, s, prev_score, vulns, prev_facts is not None)
+    log.info("scan %s of %s finished: score=%s grade=%s health=%s (%.1fs)", scan_id, name, s, g, hs, time.monotonic() - started)
+    return scan_id
+
+
+def _scan_notifications(host_id: int, name: str, findings: list[dict], prev_fail: set, s: int | None,
+                        prev_score: int | None, vulns: list[dict], had_previous: bool) -> None:
+    link = f"/#/hosts/{host_id}"
+    new_bad = [f for f in findings if f["status"] == "fail" and f["severity"] in ("critical", "high")
+               and not f["accepted"] and (f["check_id"], f["title"]) not in prev_fail and f["category"] != "health"]
+    if new_bad and had_previous:
+        worst = "critical" if any(f["severity"] == "critical" for f in new_bad) else "high"
+        notify("finding", worst, f"{len(new_bad)} new security issue(s) on {name}",
+               "\n".join(f"- [{f['severity']}] {f['title']}: {f['detail'][:140]}" for f in new_bad[:6]),
+               host=name, dedup_key=f"finding:{host_id}:{','.join(sorted(f['check_id'] for f in new_bad))}", link_path=link)
+    if s is not None and prev_score is not None and prev_score - s >= 10:
+        notify("score_drop", "medium", f"Security score of {name} dropped {prev_score} -> {s}", host=name,
+               dedup_key=f"drop:{host_id}:{s}", link_path=link)
+    changes = [f for f in findings if f["check_id"].startswith("CHG-") and f["status"] == "warn"]
+    if changes:
+        sev = "high" if any(f["severity"] == "high" for f in changes) else "medium"
+        notify("change", sev, f"Changes detected on {name}",
+               "\n".join(f"- {f['title']}: {f['evidence'][:200]}" for f in changes), host=name,
+               dedup_key=f"chg:{host_id}:{hash(tuple(f['evidence'] for f in changes))}", link_path=link)
+    hb = [f for f in findings if f["category"] == "health" and f["status"] == "fail" and f["severity"] in ("high", "critical")]
+    if hb:
+        notify("health", "high" if all(f["severity"] != "critical" for f in hb) else "critical",
+               f"Health problems on {name}", "\n".join(f"- {f['title']}: {f['detail'][:140]} {f['evidence'][:120]}" for f in hb),
+               host=name, dedup_key=f"health:{host_id}:{','.join(sorted(f['check_id'] for f in hb))}", link_path=link)
+    crit_v = [v for v in vulns if v["severity"] == "critical" and v["fixed_version"]]
+    if crit_v:
+        notify("vulnerability", "critical", f"{len(crit_v)} critical CVEs with fixes on {name}",
+               ", ".join(sorted({v["vuln_id"] for v in crit_v})[:12]), host=name,
+               dedup_key=f"vuln:{host_id}:{len(crit_v)}", link_path=link)
+
+
+# --------------------------------------------------------------------------- probe (health + attacks, every few minutes)
+
+
+async def probe_host(host_id: int) -> None:
+    if host_id in _running_probes or host_id in _running_scans:
+        return
+    _running_probes.add(host_id)
+    try:
+        async with semaphore():
+            await _probe(host_id)
+    finally:
+        _running_probes.discard(host_id)
+
+
+async def _probe(host_id: int) -> None:
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if host is None or host.kind != "linux" or host.status == "hostkey_mismatch":
+            return
+        settings = all_settings(db)
+        name = host.name
+        prev_health = host.health_status
+    t0 = time.monotonic()
+    try:
+        conn = await open_host(host_id, "probe")
+        async with conn:
+            latency = (time.monotonic() - t0) * 1000
+            with session_scope() as db:
+                cursors = dict(db.get(Host, host_id).log_cursors or {})
+            out, warning = await run_collect(conn, "probe", cursors)
+            facts, raw = parse_all(out)
+            if warning:
+                facts["meta"]["_warning"] = warning
+            table = "table=1" in facts.get("shield", {}).get("lines", [])
+            await sync_shield(conn, host_id, table_present=table if facts.get("shield", {}).get("nft") else None)
+    except (SSHError, OSError, asyncio.TimeoutError) as exc:
+        with session_scope() as db:
+            db.get(Host, host_id).last_probe_at = utcnow()
+        _mark_offline(host_id, str(exc))
+        return
+    hres = checks_mod.health_results(facts, settings)
+    hd = [r.dict() for r in hres]
+    hs = score(hd) if hd else None
+    hstat = health_status(hs, hd)
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        _mark_online(db, host, facts)
+        host.last_probe_at = utcnow()
+        if hs is not None:
+            host.health_score, host.health_status = hs, hstat
+        f = dict(host.facts or {})
+        f["health_now"] = {k: facts["health"].get(k) for k in ("load1", "load5", "load15", "nproc", "cpu_pct", "mem_pct", "swap_pct")}
+        f["disks_now"] = facts.get("disks", [])
+        f["failing_health"] = [{"title": r["title"], "detail": r["detail"], "evidence": r["evidence"], "severity": r["severity"]}
+                               for r in hd if r["status"] in ("fail", "warn")]
+        f["uptime_s"] = float(facts.get("meta", {}).get("uptime") or 0)
+        host.facts = f
+        ires = _ingest_logs(db, host, facts, raw, settings)
+        newly = shield.evaluate(db, settings, ires.touched)
+        h = facts.get("health", {})
+        db.add(HealthSample(host_id=host_id, online=True, load1=h.get("load1"), cpu_count=h.get("nproc"),
+                            cpu_pct=h.get("cpu_pct"), mem_pct=h.get("mem_pct"), swap_pct=h.get("swap_pct"),
+                            disk_pct=max([d["pct"] for d in facts.get("disks", [])] or [0]),
+                            failed_units=len(h.get("failed_units", [])), attacks=ires.attack_events, latency_ms=round(latency, 1)))
+    _after_block(newly)
+    if hstat and hstat != prev_health and hstat in ("degraded", "critical"):
+        bad = [r for r in hd if r["status"] == "fail"]
+        notify("health", "critical" if hstat == "critical" else "medium", f"{name} health is {hstat}",
+               "\n".join(f"- {r['title']}: {r['detail'][:120]} {r['evidence'][:100]}" for r in bad[:8]), host=name,
+               dedup_key=f"hstate:{host_id}:{hstat}", link_path=f"/#/hosts/{host_id}")
+
+
+async def test_connection(host_id: int) -> dict[str, Any]:
+    try:
+        conn = await open_host(host_id, "test")
+    except HostKeyMismatch as exc:
+        return {"ok": False, "error": str(exc), "hostkey_mismatch": True}
+    except SSHError as exc:
+        return {"ok": False, "error": str(exc)}
+    async with conn:
+        res = await conn.run("uname -a; id -un", timeout=20)
+        priv = await conn.run_script("id -u", privileged=True, timeout=30)
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        fp = host.host_key_fp
+        if host.status in ("unknown", "offline", "error"):
+            host.status = "online"
+            host.last_seen = utcnow()
+    root_ok = priv.stdout.strip() == "0"
+    return {"ok": True, "uname": res.stdout.strip(), "host_key_fp": fp, "root": root_ok,
+            "privilege_error": "" if root_ok else (priv.stderr.strip()[:300] or "sudo did not give root")}

@@ -1,0 +1,141 @@
+"""Executes playbooks as jobs with live output, reconnect verification and audit trail."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+import time
+from typing import Any
+
+from ..audit import audit
+from ..connectors.ssh import SSHError
+from ..db import session_scope
+from ..models import Host, Job, Scan, utcnow
+from ..notify import notify
+from . import playbooks as pbs
+
+log = logging.getLogger("novashield.runner")
+
+_tasks: set[asyncio.Task] = set()
+_host_locks: dict[int, asyncio.Lock] = {}
+NO_RESCAN = {"reboot", "isolate_host", "kill_process", "custom_command"}
+
+
+def host_info(db, host: Host) -> dict[str, Any]:
+    scan = (db.query(Scan).filter(Scan.host_id == host.id, Scan.status == "done").order_by(Scan.id.desc()).first())
+    facts = scan.facts if scan else {}
+    ports = [int(p) for p in (facts.get("sshd", {}).get("config", {}).get("port", []) or []) if str(p).isdigit()]
+    if host.port and host.port not in ports:
+        ports.append(host.port)
+    return {"ssh_ports": sorted(set(ports or [22])), "user": host.username,
+            "cred_kind": host.credential.kind if host.credential else None,
+            "ns_ip": host.observed_source_ip or "", "facts": facts, "os": facts.get("os", {})}
+
+
+def preview(host_id: int, playbook: str, params: dict[str, Any]) -> str:
+    pb = pbs.get(playbook)
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        info = host_info(db, host)
+    return pbs.render(pb, info, params, "PREVIEW")
+
+
+def start_job(host_id: int, playbook: str, params: dict[str, Any], actor: str) -> int:
+    pb = pbs.get(playbook)
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if host is None or host.kind != "linux":
+            raise pbs.PlaybookError("playbooks need an SSH-managed Linux host")
+        info = host_info(db, host)
+        pbs.render(pb, info, params, "VALIDATE")  # raises PlaybookError on unsafe parameters
+        job = Job(host_id=host_id, playbook=playbook, params=params or {}, status="queued", triggered_by=actor)
+        db.add(job)
+        db.flush()
+        job_id = job.id
+        audit(db, actor, "job.start", host.name, f"{playbook} #{job_id} params={params}")
+    task = asyncio.get_running_loop().create_task(run_job(job_id))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return job_id
+
+
+async def run_job(job_id: int) -> None:
+    from .. import engine
+
+    with session_scope() as db:
+        job = db.get(Job, job_id)
+        host = db.get(Host, job.host_id)
+        pb = pbs.get(job.playbook)
+        info = host_info(db, host)
+        params, host_id, name, actor = dict(job.params or {}), host.id, host.name, job.triggered_by
+    lock = _host_locks.setdefault(host_id, asyncio.Lock())
+    async with lock:
+        token = secrets.token_hex(8)
+        output: list[str] = []
+        last_flush = [time.monotonic()]
+
+        def flush(status: str | None = None, exit_code: int | None = None) -> None:
+            with session_scope() as db:
+                j = db.get(Job, job_id)
+                j.output = "".join(output)[-200000:]
+                if status:
+                    j.status = status
+                if exit_code is not None:
+                    j.exit_code = exit_code
+                if status in ("success", "failed", "rolled_back", "not_applicable", "refused"):
+                    j.finished_at = utcnow()
+
+        async def on_output(chunk: str) -> None:
+            output.append(chunk)
+            if time.monotonic() - last_flush[0] > 1.5:
+                last_flush[0] = time.monotonic()
+                flush()
+
+        try:
+            script = pbs.render(pb, info, params, token)
+        except pbs.PlaybookError as exc:
+            output.append(f"REFUSED: {exc}\n")
+            flush("refused")
+            return
+        flush("running")
+        status, code = "failed", None
+        try:
+            conn = await engine.open_host(host_id, "job")
+            async with conn:
+                res = await conn.stream_script(script, on_output, privileged=True, timeout=pb.timeout)
+                code = res.exit_status
+            status = "success" if code == 0 else ("not_applicable" if code == 10 else "failed")
+        except SSHError as exc:
+            output.append(f"\n[novashield] connection error: {exc}\n")
+            if pb.id == "reboot":
+                status = "success"  # the connection dropping is expected
+        if status == "success" and pb.confirm_reconnect:
+            output.append("\n[novashield] verifying that NovaShield can still connect ...\n")
+            flush()
+            await asyncio.sleep(3)
+            try:
+                conn2 = await engine.open_host(host_id, "verify")
+                async with conn2:
+                    r = await conn2.run_script(f"touch /run/novashield-confirm-{token} && echo confirmed", privileged=True, timeout=30)
+                if "confirmed" in r.stdout:
+                    output.append("[novashield] reconnect OK - change confirmed, automatic rollback cancelled.\n")
+                else:
+                    raise SSHError(r.stderr or "confirmation failed")
+            except SSHError as exc:
+                status = "rolled_back"
+                output.append(f"[novashield] could NOT reconnect ({exc}). The change is rolled back automatically within 2 minutes.\n")
+        if pb.id == "reboot" and status == "success" and "nothing to do" not in "".join(output):
+            with session_scope() as db:
+                h = db.get(Host, host_id)
+                cur = dict(h.log_cursors or {})
+                cur["reboot_until"] = time.time() + 900
+                h.log_cursors = cur
+        flush(status, code)
+        with session_scope() as db:
+            audit(db, actor, "job.finish", name, f"{pb.id} #{job_id} -> {status} (exit {code})")
+        sev = "low" if status in ("success", "not_applicable") else "high"
+        notify("job", sev, f"{pb.title} on {name}: {status}", "".join(output)[-600:], host=name,
+               dedup_key=f"job:{job_id}", link_path=f"/#/jobs/{job_id}")
+    if status == "success" and pb.id not in NO_RESCAN:
+        await asyncio.sleep(2)
+        await engine.scan_host(host_id, trigger=f"after:{pb.id}")

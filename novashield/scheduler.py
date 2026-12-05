@@ -1,0 +1,180 @@
+"""Background loop: scans, health probes, shield sync, automation, discovery, retention."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from datetime import datetime, timedelta
+from typing import Any
+
+import httpx
+
+from .db import session_scope
+from .models import (AuditLog, BlockFeed, Finding, HealthSample, Host, Job, Scan, ThreatEvent, ThreatIP, utcnow)
+from .settings_store import all_settings
+from . import discovery, engine, realtime, shield
+
+log = logging.getLogger("novashield.scheduler")
+
+_tasks: set[asyncio.Task] = set()
+_state: dict[str, float] = {"feeds": 0.0, "retention": 0.0, "discovery": 0.0, "realtime": 0.0}
+_briefing_day = ""
+TICK = 20
+
+
+def spawn(coro) -> None:
+    t = asyncio.get_running_loop().create_task(coro)
+    _tasks.add(t)
+    t.add_done_callback(_tasks.discard)
+
+
+def in_window(window: str, now: datetime | None = None) -> bool:
+    try:
+        start, end = window.split("-")
+        sh, sm = map(int, start.split(":"))
+        eh, em = map(int, end.split(":"))
+    except (ValueError, AttributeError):
+        return False
+    now = now or datetime.now()
+    cur = now.hour * 60 + now.minute
+    a, b = sh * 60 + sm, eh * 60 + em
+    return a <= cur < b if a <= b else (cur >= a or cur < b)
+
+
+async def loop() -> None:
+    await asyncio.sleep(3)
+    while True:
+        try:
+            await tick()
+        except Exception:  # noqa: BLE001
+            log.exception("scheduler tick failed")
+        await asyncio.sleep(TICK)
+
+
+async def tick() -> None:
+    now = utcnow()
+    with session_scope() as db:
+        settings = all_settings(db)
+        hosts = [(h.id, h.kind, h.last_scan_at, h.last_probe_at, h.status, h.shield_enabled)
+                 for h in db.query(Host).filter(Host.enabled.is_(True)).all()]
+        shield.evaluate(db, settings)  # expire bans
+    scan_every = timedelta(minutes=max(15, int(settings["scan_interval_minutes"])))
+    probe_every = timedelta(minutes=max(1, int(settings["probe_interval_minutes"])))
+    sync_now = realtime.take_sync_request()
+    for hid, kind, last_scan, last_probe, status, shield_on in hosts:
+        if status == "hostkey_mismatch":
+            continue
+        if not engine.is_scanning(hid) and (last_scan is None or now - last_scan >= scan_every):
+            spawn(engine.scan_host(hid, trigger="schedule"))
+            continue
+        if kind == "linux" and (last_probe is None or now - last_probe >= probe_every or (sync_now and shield_on)):
+            spawn(engine.probe_host(hid))
+    if time.time() - _state["realtime"] > 60:
+        _state["realtime"] = time.time()
+        realtime.reconcile()
+    if time.time() - _state["feeds"] > 12 * 3600:
+        _state["feeds"] = time.time()
+        spawn(refresh_feeds())
+    if in_window(settings.get("maintenance_window", "")):
+        await automation(settings)
+    interval = int(settings.get("discovery_interval_minutes") or 0)
+    if interval > 0 and time.time() - _state["discovery"] > interval * 60 and not discovery.is_running():
+        _state["discovery"] = time.time()
+        spawn(discovery.run_discovery(settings.get("discovery_networks") or None, settings.get("discovery_notify_new", True)))
+    global _briefing_day
+    local = datetime.now()
+    if local.hour >= 7 and _briefing_day != local.strftime("%Y-%m-%d"):
+        _briefing_day = local.strftime("%Y-%m-%d")
+        from . import ai
+
+        spawn(ai.daily_briefing())
+    if time.time() - _state["retention"] > 6 * 3600:
+        _state["retention"] = time.time()
+        retention(settings)
+
+
+async def automation(settings: dict[str, Any]) -> None:
+    """Unattended patching / hardening / reboots, at most once per day per action and host."""
+    from .remediation import playbooks as pbs
+    from .remediation.runner import start_job
+
+    day = 20 * 3600
+    jobs: list[tuple[int, str]] = []
+    with session_scope() as db:
+        for h in db.query(Host).filter(Host.enabled.is_(True), Host.kind == "linux", Host.status == "online").all():
+            if not (h.auto_security_updates or h.auto_harden or h.auto_reboot):
+                continue
+            if db.query(Job).filter(Job.host_id == h.id, Job.status.in_(["queued", "running"])).count():
+                continue
+            scan = db.query(Scan).filter(Scan.host_id == h.id, Scan.status == "done").order_by(Scan.id.desc()).first()
+            if scan is None:
+                continue
+            failing = {f.check_id: f for f in db.query(Finding).filter(Finding.scan_id == scan.id).all()
+                       if f.status == "fail" and not f.accepted}
+            cur = dict(h.log_cursors or {})
+            done = dict(cur.get("auto", {}))
+
+            def due(action: str) -> bool:
+                return time.time() - float(done.get(action, 0)) > day
+
+            if h.auto_security_updates and ({"UPD-001", "VUL-001"} & failing.keys()) and due("security_updates"):
+                jobs.append((h.id, "security_updates"))
+                done["security_updates"] = time.time()
+            elif h.auto_harden:
+                for cid, f in failing.items():
+                    pb = pbs.PLAYBOOKS.get(f.playbook or "")
+                    if pb and pb.auto_safe and due(pb.id) and (h.id, pb.id) not in jobs:
+                        jobs.append((h.id, pb.id))
+                        done[pb.id] = time.time()
+                        break  # one change per tick and host
+            elif h.auto_reboot and "UPD-004" in failing and due("reboot"):
+                jobs.append((h.id, "reboot"))
+                done["reboot"] = time.time()
+            cur["auto"] = done
+            h.log_cursors = cur
+    for hid, pb in jobs:
+        try:
+            start_job(hid, pb, {}, "automation")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("automation job %s on host %s refused: %s", pb, hid, exc)
+
+
+async def refresh_feeds() -> None:
+    with session_scope() as db:
+        feeds = [(f.id, f.url) for f in db.query(BlockFeed).filter(BlockFeed.enabled.is_(True)).all()]
+    if not feeds:
+        return
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True, headers={"User-Agent": "NovaShield"}) as c:
+        for fid, url in feeds:
+            try:
+                r = await c.get(url)
+                r.raise_for_status()
+                entries, err = shield.parse_feed(r.text), ""
+            except Exception as exc:  # noqa: BLE001
+                entries, err = None, str(exc)[:500]
+            with session_scope() as db:
+                f = db.get(BlockFeed, fid)
+                if f is None:
+                    continue
+                f.last_fetch, f.last_error = utcnow(), err
+                if entries is not None:
+                    f.entries = entries
+    realtime.broadcast_block([])  # request a sync of all shielded hosts
+
+
+def retention(settings: dict[str, Any]) -> None:
+    days = max(7, int(settings.get("retention_days", 90)))
+    cutoff = utcnow() - timedelta(days=days)
+    with session_scope() as db:
+        for hid, in db.query(Host.id).all():
+            keep = [s.id for s in db.query(Scan.id).filter(Scan.host_id == hid).order_by(Scan.id.desc()).limit(5).all()]
+            q = db.query(Scan).filter(Scan.host_id == hid, Scan.started_at < cutoff)
+            if keep:
+                q = q.filter(~Scan.id.in_(keep))
+            for s in q.all():
+                db.delete(s)
+        db.query(HealthSample).filter(HealthSample.ts < utcnow() - timedelta(days=min(days, 30))).delete()
+        db.query(ThreatEvent).filter(ThreatEvent.ts < utcnow() - timedelta(days=min(days, 30))).delete()
+        db.query(ThreatIP).filter(ThreatIP.status == "observed", ThreatIP.last_seen < utcnow() - timedelta(days=30)).delete()
+        db.query(AuditLog).filter(AuditLog.ts < utcnow() - timedelta(days=max(days, 365))).delete()
+    log.info("retention cleanup done (keep %s days)", days)

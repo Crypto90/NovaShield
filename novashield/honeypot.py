@@ -1,0 +1,90 @@
+"""Decoy TCP ports on the NovaShield machine. Nothing legitimate connects to them,
+so every touch is a scanner or a compromised device probing your network."""
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import logging
+
+from .db import session_scope
+from .models import ThreatEvent, ThreatIP, utcnow
+from .notify import notify
+from .settings_store import all_settings
+from . import shield
+
+log = logging.getLogger("novashield.honeypot")
+
+BANNERS = {21: b"220 FTP server ready\r\n", 22: b"SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.5\r\n", 23: b"\r\nlogin: ",
+           2323: b"\r\nlogin: ", 25: b"220 mail ESMTP\r\n", 3306: b"\x4a\x00\x00\x00\x0a5.7.33\x00"}
+_servers: dict[int, asyncio.base_events.Server] = {}
+
+
+async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, port: int) -> None:
+    peer = writer.get_extra_info("peername") or ("?", 0)
+    ip = shield.valid_ip(str(peer[0])) or str(peer[0])
+    sample = b""
+    try:
+        if port in BANNERS:
+            writer.write(BANNERS[port])
+            await writer.drain()
+        sample = await asyncio.wait_for(reader.read(256), 4)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        writer.close()
+    record(ip, port, sample.decode(errors="replace").strip()[:200])
+
+
+def record(ip: str, port: int, sample: str) -> None:
+    try:
+        internal = ipaddress.ip_address(ip).is_private
+    except ValueError:
+        internal = False
+    with session_scope() as db:
+        settings = all_settings(db)
+        db.add(ThreatEvent(ip=ip, host_id=None, kind="honeypot", count=1, ts=utcnow(), sample=f"port {port}: {sample}"))
+        t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
+        if t is None:
+            t = ThreatIP(ip=ip, score=0.0, kinds={}, host_ids=[], first_seen=utcnow(), last_seen=utcnow())
+            db.add(t)
+        now = utcnow()
+        t.score = round(shield.decayed(t.score or 0, t.last_seen, now, float(settings.get("shield_score_decay_hours", 24))) + shield.WEIGHTS["honeypot"], 2)
+        kinds = dict(t.kinds or {})
+        kinds["honeypot"] = kinds.get("honeypot", 0) + 1
+        t.kinds, t.last_seen, t.events_total = kinds, now, (t.events_total or 0) + 1
+        db.flush()
+        newly = shield.evaluate(db, settings, [ip])
+    if internal:
+        notify("honeypot", "high", f"Device {ip} is probing your network",
+               f"It connected to decoy port {port}. Nothing legitimate does this - the device may be compromised. Payload: {sample[:120]}",
+               dedup_key=f"hp:{ip}", link_path="/#/shield")
+    else:
+        notify("honeypot", "medium", f"Internet scanner {ip} hit decoy port {port}", sample[:150],
+               dedup_key=f"hp:{ip}", link_path="/#/shield")
+    if newly:
+        from . import realtime
+
+        realtime.broadcast_block([x.ip for x in newly])
+
+
+async def reconfigure(ports: list[int]) -> dict[int, str]:
+    wanted = {int(p) for p in ports if 0 < int(p) < 65536}
+    status = {}
+    for p in list(_servers):
+        if p not in wanted:
+            _servers.pop(p).close()
+    for p in wanted:
+        if p in _servers:
+            status[p] = "listening"
+            continue
+        try:
+            _servers[p] = await asyncio.start_server(lambda r, w, port=p: _handle(r, w, port), host=None, port=p)
+            status[p] = "listening"
+        except OSError as exc:
+            status[p] = f"error: {exc.strerror or exc}"
+            log.warning("honeypot port %s: %s", p, exc)
+    return status
+
+
+def status() -> list[int]:
+    return sorted(_servers)

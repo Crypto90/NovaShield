@@ -1,0 +1,87 @@
+"""Runtime-editable settings persisted in the database (with defaults)."""
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from .models import Setting
+
+DEFAULTS: dict[str, Any] = {
+    # Scanning
+    "scan_interval_minutes": 360,
+    "probe_interval_minutes": 5,
+    "osv_enabled": True,
+    "refresh_package_index": True,
+    "external_scan_enabled": True,
+    # Automation (auto-patching / auto-hardening run only inside this window, server local time)
+    "maintenance_window": "02:00-05:00",
+    # Active Shield
+    "shield_mode": "monitor",  # off | monitor | protect
+    "shield_threshold": 20.0,
+    "shield_ban_hours": [24, 168, 720],  # escalating bans for repeat offenders
+    "shield_allowlist": [],  # CIDRs/IPs that are never blocked
+    "shield_protect_private": True,  # never block private/reserved ranges
+    "shield_allowlist_admin_ips": True,  # never block IPs admins logged in from
+    "shield_score_decay_hours": 24,
+    "shield_block_ai_crawlers": True,
+    "shield_web_flood_requests": 1500,  # requests per IP within 5 minutes
+    "realtime_enabled": True,  # stream logs from servers for instant detection/blocking
+    "honeypot_ports": [],  # decoy TCP ports opened on the NovaShield machine, e.g. [23, 2323, 3389, 5900]
+    "container_image_scan": False,  # run Trivy on hosts where it is installed
+    # Network discovery
+    "discovery_networks": [],  # CIDRs; empty = auto-detect local subnets
+    "discovery_interval_minutes": 0,  # 0 = manual only
+    "discovery_notify_new": True,
+    # Health thresholds
+    "health_disk_warn": 85,
+    "health_disk_crit": 95,
+    "health_mem_warn": 90,
+    "health_load_warn": 2.0,  # load per CPU core
+    "health_swap_warn": 50,
+    # Notifications
+    "notify_cooldown_minutes": 60,
+    "public_url": "",
+    # Retention
+    "retention_days": 90,
+}
+
+
+def get_setting(db: Session, key: str) -> Any:
+    row = db.get(Setting, key)
+    if row is None:
+        return copy.deepcopy(DEFAULTS.get(key))
+    return row.value
+
+
+def all_settings(db: Session) -> dict[str, Any]:
+    out = copy.deepcopy(DEFAULTS)
+    for row in db.query(Setting).all():
+        if row.key in DEFAULTS:
+            out[row.key] = row.value
+    return out
+
+
+def set_settings(db: Session, values: dict[str, Any]) -> dict[str, Any]:
+    for key, value in values.items():
+        if key not in DEFAULTS:
+            raise KeyError(key)
+        default = DEFAULTS[key]
+        if isinstance(default, bool):
+            value = bool(value)
+        elif isinstance(default, int) and not isinstance(default, bool):
+            value = int(value)
+        elif isinstance(default, float):
+            value = float(value)
+        elif isinstance(default, list) and not isinstance(value, list):
+            raise ValueError(f"{key} must be a list")
+        elif isinstance(default, str):
+            value = str(value)
+        row = db.get(Setting, key)
+        if row is None:
+            db.add(Setting(key=key, value=value))
+        else:
+            row.value = value
+    db.flush()
+    return all_settings(db)

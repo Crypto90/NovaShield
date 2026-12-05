@@ -1,0 +1,894 @@
+"""Remediation playbooks: vetted, idempotent shell scripts with safety nets.
+
+Every script runs as root on the target. Risky changes (firewall, SSH) arm a
+dead-man's switch: unless NovaShield can open a *new* SSH connection afterwards
+and confirm, the change is rolled back automatically after 120 seconds.
+"""
+from __future__ import annotations
+
+import json
+import re
+import shlex
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+
+class PlaybookError(ValueError):
+    """Raised when a playbook must not run with the given parameters (safety refusal)."""
+
+
+@dataclass
+class Param:
+    name: str
+    label: str
+    type: str  # bool | int | str | choice
+    default: Any = None
+    choices: list[str] = field(default_factory=list)
+    help: str = ""
+
+
+@dataclass
+class Playbook:
+    id: str
+    title: str
+    description: str
+    risk: str  # low | medium | high
+    category: str
+    build: Callable[[dict[str, Any], dict[str, Any]], str]
+    params: list[Param] = field(default_factory=list)
+    defaults: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    confirm_reconnect: bool = False
+    auto_safe: bool = False  # may run unattended via "auto-harden"
+    fixes: list[str] = field(default_factory=list)
+    admin_only: bool = False
+    timeout: int = 1800
+
+    def meta(self, info: dict[str, Any] | None = None) -> dict[str, Any]:
+        params = [p.__dict__.copy() for p in self.params]
+        if info is not None and self.defaults:
+            d = self.defaults(info)
+            for p in params:
+                if p["name"] in d:
+                    p["default"] = d[p["name"]]
+        return {"id": self.id, "title": self.title, "description": self.description, "risk": self.risk,
+                "category": self.category, "params": params, "confirm_reconnect": self.confirm_reconnect,
+                "auto_safe": self.auto_safe, "fixes": self.fixes, "admin_only": self.admin_only}
+
+
+PRELUDE = r"""set -u
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a LC_ALL=C
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+has() { command -v "$1" >/dev/null 2>&1; }
+log() { echo "[novashield] $*"; }
+if has apt-get; then PM=apt; elif has dnf; then PM=dnf; elif has yum; then PM=yum; elif has zypper; then PM=zypper; elif has apk; then PM=apk; elif has pacman; then PM=pacman; else PM=none; fi
+APT_UPDATED=0
+pkg_install() {
+  case $PM in
+    apt) [ $APT_UPDATED = 1 ] || { apt-get update -q >/dev/null 2>&1; APT_UPDATED=1; }; apt-get install -y -q "$@" ;;
+    dnf) dnf install -y -q "$@" ;;
+    yum) yum install -y -q "$@" ;;
+    zypper) zypper -n -q install "$@" ;;
+    apk) apk add -q "$@" ;;
+    pacman) pacman -S --noconfirm --needed "$@" ;;
+    *) log "no supported package manager"; return 1 ;;
+  esac
+}
+svc_enable() { if [ -d /run/systemd/system ]; then systemctl enable --now "$1"; elif has rc-update; then rc-update add "$1" default; rc-service "$1" restart; else service "$1" restart; fi; }
+svc_restart() { if [ -d /run/systemd/system ]; then systemctl restart "$1"; elif has rc-service; then rc-service "$1" restart; else service "$1" restart; fi; }
+mkdir -p /var/backups/novashield && chmod 700 /var/backups/novashield
+arm_rollback() {
+  RB=/run/novashield-rollback-$NS_TOKEN.sh
+  { echo 'sleep 120'
+    echo "if [ -f /run/novashield-confirm-$NS_TOKEN ]; then rm -f /run/novashield-confirm-$NS_TOKEN \"\$0\"; exit 0; fi"
+    cat
+    echo 'echo "[novashield] automatic rollback executed"; rm -f "$0"'
+  } > "$RB"
+  chmod 700 "$RB"
+  if has systemd-run && [ -d /run/systemd/system ] && systemd-run --quiet --unit "novashield-rollback-$NS_TOKEN" /bin/sh "$RB" >/dev/null 2>&1; then
+    log "dead-man's switch armed (systemd, 120s)"
+  elif has setsid; then
+    setsid nohup /bin/sh "$RB" >>/var/log/novashield-rollback.log 2>&1 </dev/null &
+    log "dead-man's switch armed (120s)"
+  else
+    nohup /bin/sh "$RB" >>/var/log/novashield-rollback.log 2>&1 </dev/null &
+    log "dead-man's switch armed (120s)"
+  fi
+}
+"""
+
+
+def q(v: Any) -> str:
+    return shlex.quote(str(v))
+
+
+def _ports(value: Any) -> list[int]:
+    if isinstance(value, list):
+        items = value
+    else:
+        items = re.split(r"[\s,;]+", str(value or ""))
+    out = []
+    for it in items:
+        it = str(it).strip()
+        if not it:
+            continue
+        if not it.isdigit() or not 0 < int(it) < 65536:
+            raise PlaybookError(f"invalid port: {it!r}")
+        out.append(int(it))
+    return sorted(set(out))
+
+
+def _cidrs(value: Any) -> list[str]:
+    import ipaddress
+
+    out = []
+    for it in re.split(r"[\s,;]+", str(value or "")):
+        if not it:
+            continue
+        try:
+            out.append(str(ipaddress.ip_network(it, strict=False)))
+        except ValueError as exc:
+            raise PlaybookError(f"invalid network: {it!r}") from exc
+    return out
+
+
+def _b(v: Any) -> bool:
+    return v in (True, 1, "1", "true", "yes", "on")
+
+
+# =========================================================================== updates
+
+
+def build_security_updates(info, p) -> str:
+    return PRELUDE + r"""
+case $PM in
+  apt)
+    apt-get update -q
+    has unattended-upgrade || pkg_install unattended-upgrades
+    log "installing security updates (unattended-upgrade, security origins only)"
+    unattended-upgrade -v 2>&1 | tail -n 150
+    log "remaining security updates: $(apt-get -s dist-upgrade 2>/dev/null | grep '^Inst' | grep -ci -- '-security')"
+    ;;
+  dnf) dnf -y upgrade --security ;;
+  yum) yum -y update --security ;;
+  zypper) zypper -n patch --category security ;;
+  apk) apk upgrade -U ;;
+  pacman) pacman -Syu --noconfirm ;;
+  *) log "unsupported system"; exit 10 ;;
+esac
+[ -f /var/run/reboot-required ] && log "a reboot is required to finish the update"
+exit 0
+"""
+
+
+def build_all_updates(info, p) -> str:
+    autoremove = "apt-get -y autoremove --purge" if _b(p.get("autoremove")) else "true"
+    return PRELUDE + rf"""
+case $PM in
+  apt) apt-get update -q && apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade --with-new-pkgs && {autoremove} ;;
+  dnf) dnf -y upgrade ;;
+  yum) yum -y update ;;
+  zypper) zypper -n update ;;
+  apk) apk upgrade -U ;;
+  pacman) pacman -Syu --noconfirm ;;
+  *) log "unsupported system"; exit 10 ;;
+esac
+rc=$?
+[ -f /var/run/reboot-required ] && log "a reboot is required to finish the update"
+exit $rc
+"""
+
+
+def build_auto_updates(info, p) -> str:
+    ar = "true" if _b(p.get("auto_reboot")) else "false"
+    rt = str(p.get("reboot_time") or "03:30")
+    if not re.match(r"^\d{2}:\d{2}$", rt):
+        raise PlaybookError("reboot_time must be HH:MM")
+    return PRELUDE + rf"""
+case $PM in
+  apt)
+    pkg_install unattended-upgrades || exit 1
+    cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+EOF
+    cat > /etc/apt/apt.conf.d/52novashield-unattended <<'EOF'
+// Managed by NovaShield
+Unattended-Upgrade::Automatic-Reboot "{ar}";
+Unattended-Upgrade::Automatic-Reboot-Time "{rt}";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+EOF
+    [ -d /run/systemd/system ] && systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1
+    unattended-upgrade --dry-run >/dev/null 2>&1 && log "unattended-upgrades configured and working"
+    ;;
+  dnf)
+    pkg_install dnf-automatic 2>/dev/null || pkg_install dnf5-plugin-automatic || exit 1
+    F=/etc/dnf/automatic.conf
+    [ -f $F ] || printf '[commands]\nupgrade_type = security\napply_updates = yes\n' > $F
+    sed -i 's/^\s*apply_updates\s*=.*/apply_updates = yes/; s/^\s*upgrade_type\s*=.*/upgrade_type = security/' $F
+    grep -q '^\s*reboot\s*=' $F && sed -i 's/^\s*reboot\s*=.*/reboot = {'when-needed' if ar == 'true' else 'never'}/' $F
+    systemctl enable --now dnf-automatic.timer 2>/dev/null || systemctl enable --now dnf5-automatic.timer || exit 1
+    log "dnf-automatic enabled (security updates)"
+    ;;
+  yum)
+    pkg_install yum-cron || exit 1
+    sed -i 's/^update_cmd.*/update_cmd = security/; s/^apply_updates.*/apply_updates = yes/' /etc/yum/yum-cron.conf
+    svc_enable yum-cron
+    ;;
+  *) log "automatic updates for $PM are not supported - enable NovaShield auto-patching for this host instead"; exit 10 ;;
+esac
+"""
+
+
+# =========================================================================== protection
+
+
+def build_fail2ban(info, p) -> str:
+    ports = ",".join(str(x) for x in (info.get("ssh_ports") or [22]))
+    ignore = " ".join(_cidrs(" ".join(filter(None, [info.get("ns_ip", ""), p.get("ignore_ips", "")]))))
+    maxretry = int(p.get("maxretry") or 5)
+    return PRELUDE + rf"""
+if ! has fail2ban-client; then
+  case $PM in
+    dnf|yum) pkg_install epel-release >/dev/null 2>&1; pkg_install fail2ban || exit 1 ;;
+    *) pkg_install fail2ban || exit 1 ;;
+  esac
+fi
+BACKEND=auto
+if [ ! -f /var/log/auth.log ] && [ ! -f /var/log/secure ] && has journalctl; then
+  BACKEND=systemd
+  [ "$PM" = apt ] && pkg_install python3-systemd >/dev/null 2>&1
+fi
+mkdir -p /etc/fail2ban/jail.d
+cat > /etc/fail2ban/jail.d/novashield.local <<EOF
+# Managed by NovaShield
+[DEFAULT]
+bantime = 1h
+bantime.increment = true
+bantime.maxtime = 1w
+findtime = 10m
+maxretry = {maxretry}
+ignoreip = 127.0.0.1/8 ::1 {ignore}
+
+[sshd]
+enabled = true
+port = {ports}
+backend = $BACKEND
+EOF
+svc_enable fail2ban >/dev/null 2>&1
+svc_restart fail2ban
+sleep 3
+fail2ban-client status sshd || {{ log "fail2ban did not start"; journalctl -u fail2ban -n 20 --no-pager 2>/dev/null; exit 1; }}
+"""
+
+
+def _defaults_firewall(info: dict[str, Any]) -> dict[str, Any]:
+    from ..scanner.checks import RISKY_SERVICES
+
+    facts = info.get("facts") or {}
+    ssh = set(info.get("ssh_ports") or [22])
+    tcp = sorted({l["port"] for l in facts.get("listening", []) if l.get("exposed") and l["proto"] == "tcp"
+                  and l["port"] not in RISKY_SERVICES and l["port"] not in ssh})
+    udp = sorted({l["port"] for l in facts.get("listening", []) if l.get("exposed") and l["proto"] == "udp"
+                  and l["port"] in (51820, 1194, 443, 41641)})  # common VPN/QUIC ports only
+    return {"allow_tcp": ",".join(map(str, tcp)), "allow_udp": ",".join(map(str, udp))}
+
+
+def build_firewall(info, p) -> str:
+    ssh_ports = info.get("ssh_ports") or [22]
+    allow_tcp = [x for x in _ports(p.get("allow_tcp")) if x not in ssh_ports]
+    allow_udp = _ports(p.get("allow_udp"))
+    sources = _cidrs(p.get("ssh_sources"))
+    ns_ip = info.get("ns_ip") or ""
+    if sources and not ns_ip:
+        raise PlaybookError("NovaShield's own address is unknown yet - run a scan first before restricting SSH sources")
+    v = lambda xs: " ".join(map(str, xs))  # noqa: E731
+    return PRELUDE + rf"""
+SSH_PORTS={q(v(ssh_ports))}; ALLOW_TCP={q(v(allow_tcp))}; ALLOW_UDP={q(v(allow_udp))}
+SSH_SOURCES={q(" ".join(sources))}; NS_IP={q(ns_ip)}; RESET={1 if _b(p.get("reset_existing")) else 0}
+BACKEND=""
+if has ufw; then BACKEND=ufw
+elif has firewall-cmd; then BACKEND=firewalld
+elif [ "$PM" = apt ]; then pkg_install ufw && BACKEND=ufw
+elif [ "$PM" = dnf ] || [ "$PM" = yum ]; then pkg_install firewalld && BACKEND=firewalld
+fi
+[ -n "$BACKEND" ] || {{ log "no supported firewall (ufw/firewalld) available"; exit 10; }}
+log "backend: $BACKEND"
+if [ "$BACKEND" = ufw ]; then
+  WAS=inactive; ufw status 2>/dev/null | grep -q '^Status: active' && WAS=active
+  tar czf /var/backups/novashield/ufw-$NS_TOKEN.tgz -C /etc ufw
+  if [ "$WAS" = active ]; then
+    arm_rollback <<RB
+tar xzf /var/backups/novashield/ufw-$NS_TOKEN.tgz -C /etc && ufw reload
+RB
+  else
+    arm_rollback <<RB
+ufw --force disable; tar xzf /var/backups/novashield/ufw-$NS_TOKEN.tgz -C /etc
+RB
+  fi
+  [ "$RESET" = 1 ] && ufw --force reset >/dev/null
+  ufw default deny incoming >/dev/null
+  ufw default allow outgoing >/dev/null
+  for p in $SSH_PORTS; do
+    ufw delete limit $p/tcp >/dev/null 2>&1; ufw delete allow $p/tcp >/dev/null 2>&1
+    [ -n "$NS_IP" ] && ufw allow proto tcp from "$NS_IP" to any port $p comment 'NovaShield management' >/dev/null
+    if [ -n "$SSH_SOURCES" ]; then
+      for s in $SSH_SOURCES; do ufw allow proto tcp from "$s" to any port $p comment 'SSH allowed source' >/dev/null; done
+    else
+      ufw limit $p/tcp comment 'SSH (rate limited)' >/dev/null
+    fi
+  done
+  for p in $ALLOW_TCP; do ufw allow $p/tcp >/dev/null; done
+  for p in $ALLOW_UDP; do ufw allow $p/udp >/dev/null; done
+  ufw --force enable
+  ufw status verbose
+else
+  WAS=$(systemctl is-active firewalld 2>/dev/null)
+  tar czf /var/backups/novashield/firewalld-$NS_TOKEN.tgz -C /etc firewalld
+  if [ "$WAS" = active ]; then
+    arm_rollback <<RB
+tar xzf /var/backups/novashield/firewalld-$NS_TOKEN.tgz -C /etc && firewall-cmd --reload
+RB
+  else
+    arm_rollback <<RB
+systemctl disable --now firewalld; tar xzf /var/backups/novashield/firewalld-$NS_TOKEN.tgz -C /etc
+RB
+  fi
+  systemctl enable --now firewalld || exit 1
+  Z=$(firewall-cmd --get-default-zone)
+  for p in $SSH_PORTS; do
+    if [ -n "$NS_IP" ]; then
+      fam=ipv4; case "$NS_IP" in *:*) fam=ipv6;; esac
+      firewall-cmd --permanent --zone="$Z" --add-rich-rule="rule family=$fam source address=$NS_IP port port=$p protocol=tcp accept" >/dev/null
+    fi
+    if [ -n "$SSH_SOURCES" ]; then
+      firewall-cmd --permanent --zone="$Z" --remove-service=ssh >/dev/null 2>&1
+      for s in $SSH_SOURCES; do
+        fam=ipv4; case "$s" in *:*) fam=ipv6;; esac
+        firewall-cmd --permanent --zone="$Z" --add-rich-rule="rule family=$fam source address=$s port port=$p protocol=tcp accept" >/dev/null
+      done
+    else
+      firewall-cmd --permanent --zone="$Z" --add-port=$p/tcp >/dev/null
+    fi
+  done
+  for p in $ALLOW_TCP; do firewall-cmd --permanent --zone="$Z" --add-port=$p/tcp >/dev/null; done
+  for p in $ALLOW_UDP; do firewall-cmd --permanent --zone="$Z" --add-port=$p/udp >/dev/null; done
+  firewall-cmd --reload
+  firewall-cmd --list-all
+fi
+"""
+
+
+def _defaults_ssh(info: dict[str, Any]) -> dict[str, Any]:
+    key_auth = info.get("cred_kind") == "ssh_key"
+    return {"disable_password_auth": key_auth,
+            "root_login": "prohibit-password" if info.get("user") == "root" else "no"}
+
+
+def build_ssh_hardening(info, p) -> str:
+    disable_pw = _b(p.get("disable_password_auth"))
+    root = str(p.get("root_login") or "prohibit-password")
+    if root not in ("prohibit-password", "no", "keep"):
+        raise PlaybookError("root_login must be prohibit-password, no or keep")
+    if disable_pw and info.get("cred_kind") != "ssh_key":
+        raise PlaybookError("NovaShield logs in with a password - disabling password authentication would lock it out. "
+                            "Switch this host to an SSH key first.")
+    if root == "no" and info.get("user") == "root":
+        raise PlaybookError("NovaShield logs in as root - 'PermitRootLogin no' would lock it out. Use a sudo user first.")
+    mat = int(p.get("max_auth_tries") or 3)
+    lines = ["# >>> NovaShield (managed) - remove this block/file to revert"]
+    if root != "keep":
+        lines.append(f"PermitRootLogin {root}")
+    if disable_pw:
+        lines += ["PasswordAuthentication no", "KbdInteractiveAuthentication no"]
+    lines += ["PermitEmptyPasswords no", f"MaxAuthTries {mat}", "LoginGraceTime 30",
+              "ClientAliveInterval 300", "ClientAliveCountMax 2"]
+    if _b(p.get("disable_x11", True)):
+        lines.append("X11Forwarding no")
+    static = "\n".join(lines)
+    strong = 1 if _b(p.get("strong_crypto", True)) else 0
+    return PRELUDE + rf"""
+MAIN=/etc/ssh/sshd_config
+DROPIN_DIR=/etc/ssh/sshd_config.d
+DROPIN=$DROPIN_DIR/00-novashield.conf
+SSHD=$(command -v sshd || echo /usr/sbin/sshd)
+cp -a $MAIN /var/backups/novashield/sshd_config.$NS_TOKEN
+TMPC=$(mktemp)
+cat > "$TMPC" <<'EOF'
+{static}
+EOF
+if [ {strong} = 1 ] && has ssh; then
+  pick() {{ out=""; for a in $2; do ssh -Q "$1" 2>/dev/null | grep -qx "$a" && out="$out,$a"; done; echo "${{out#,}}"; }}
+  K=$(pick kex "mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com curve25519-sha256 curve25519-sha256@libssh.org diffie-hellman-group16-sha512 diffie-hellman-group18-sha512 diffie-hellman-group-exchange-sha256")
+  C=$(pick cipher "chacha20-poly1305@openssh.com aes256-gcm@openssh.com aes128-gcm@openssh.com aes256-ctr aes192-ctr aes128-ctr")
+  M=$(pick mac "hmac-sha2-512-etm@openssh.com hmac-sha2-256-etm@openssh.com umac-128-etm@openssh.com")
+  [ -n "$K" ] && echo "KexAlgorithms $K" >> "$TMPC"
+  [ -n "$C" ] && echo "Ciphers $C" >> "$TMPC"
+  [ -n "$M" ] && echo "MACs $M" >> "$TMPC"
+fi
+echo "# <<< NovaShield" >> "$TMPC"
+if grep -qiE '^\s*Include\s+/etc/ssh/sshd_config\.d/\*\.conf' $MAIN && [ -d $DROPIN_DIR ]; then
+  MODE=dropin
+  [ -f $DROPIN ] && cp -a $DROPIN /var/backups/novashield/00-novashield.conf.$NS_TOKEN
+  install -m 600 "$TMPC" $DROPIN
+else
+  MODE=main
+  sed '/^# >>> NovaShield/,/^# <<< NovaShield/d' $MAIN > $MAIN.ns-tmp
+  cat "$TMPC" $MAIN.ns-tmp > $MAIN.ns-new && rm -f $MAIN.ns-tmp
+  chmod 600 $MAIN.ns-new && mv -f $MAIN.ns-new $MAIN
+fi
+rm -f "$TMPC"
+log "mode: $MODE"
+restore() {{
+  if [ $MODE = dropin ]; then
+    if [ -f /var/backups/novashield/00-novashield.conf.$NS_TOKEN ]; then cp -a /var/backups/novashield/00-novashield.conf.$NS_TOKEN $DROPIN; else rm -f $DROPIN; fi
+  else cp -a /var/backups/novashield/sshd_config.$NS_TOKEN $MAIN; fi
+}}
+mkdir -p /run/sshd 2>/dev/null
+if ! $SSHD -t; then log "sshd -t rejected the new configuration - restored"; restore; exit 1; fi
+RELOAD='systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || rc-service sshd reload 2>/dev/null || service ssh reload 2>/dev/null || kill -HUP $(cat /run/sshd.pid /var/run/sshd.pid 2>/dev/null | head -1)'
+if [ $MODE = dropin ]; then
+  arm_rollback <<RB
+if [ -f /var/backups/novashield/00-novashield.conf.$NS_TOKEN ]; then cp -a /var/backups/novashield/00-novashield.conf.$NS_TOKEN $DROPIN; else rm -f $DROPIN; fi
+$RELOAD
+RB
+else
+  arm_rollback <<RB
+cp -a /var/backups/novashield/sshd_config.$NS_TOKEN $MAIN
+$RELOAD
+RB
+fi
+eval "$RELOAD"
+log "sshd reloaded with hardened configuration:"
+$SSHD -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|kbdinteractiveauthentication|maxauthtries|x11forwarding|kexalgorithms|ciphers|macs) '
+"""
+
+
+SYSCTL_PROFILE = [
+    "net.ipv4.tcp_syncookies=1", "net.ipv4.tcp_max_syn_backlog=4096", "net.ipv4.tcp_synack_retries=2",
+    "net.ipv4.tcp_rfc1337=1", "net.ipv4.conf.all.rp_filter=1", "net.ipv4.conf.default.rp_filter=1",
+    "net.ipv4.conf.all.accept_redirects=0", "net.ipv4.conf.default.accept_redirects=0",
+    "net.ipv6.conf.all.accept_redirects=0", "net.ipv6.conf.default.accept_redirects=0",
+    "net.ipv4.conf.all.secure_redirects=0", "net.ipv4.conf.default.secure_redirects=0",
+    "net.ipv4.conf.all.send_redirects=0", "net.ipv4.conf.default.send_redirects=0",
+    "net.ipv4.conf.all.accept_source_route=0", "net.ipv4.conf.default.accept_source_route=0",
+    "net.ipv6.conf.all.accept_source_route=0", "net.ipv6.conf.default.accept_source_route=0",
+    "net.ipv4.icmp_echo_ignore_broadcasts=1", "net.ipv4.icmp_ignore_bogus_error_responses=1",
+    "net.ipv4.conf.all.log_martians=1", "net.ipv4.conf.default.log_martians=1",
+    "kernel.randomize_va_space=2", "kernel.kptr_restrict=1", "kernel.dmesg_restrict=1",
+    "kernel.yama.ptrace_scope=1", "kernel.unprivileged_bpf_disabled=2", "fs.protected_hardlinks=1",
+    "fs.protected_symlinks=1", "fs.suid_dumpable=0",
+]
+
+
+def build_sysctl(info, p) -> str:
+    return PRELUDE + rf"""
+F=/etc/sysctl.d/90-novashield.conf
+mkdir -p /etc/sysctl.d
+{{ echo "# Managed by NovaShield: network (SYN flood, spoofing, redirects) and kernel hardening"
+for kv in {" ".join(SYSCTL_PROFILE)}; do
+  k=${{kv%%=*}}; v=${{kv#*=}}
+  [ -e "/proc/sys/$(echo "$k" | tr . /)" ] && echo "$k = $v"
+done; }} > $F.tmp && mv -f $F.tmp $F
+chmod 644 $F
+ok=0; fail=0
+while IFS= read -r line; do
+  case "$line" in \#*|"") continue;; esac
+  k=$(echo "$line" | cut -d= -f1 | tr -d ' '); v=$(echo "$line" | cut -d= -f2 | tr -d ' ')
+  if sysctl -w "$k=$v" >/dev/null 2>&1 || echo "$v" > "/proc/sys/$(echo "$k" | tr . /)" 2>/dev/null; then ok=$((ok+1)); else fail=$((fail+1)); log "could not set $k (read-only in containers?)"; fi
+done < $F
+log "applied $ok settings, $fail failed; persisted in $F"
+[ $ok -gt 0 ] || exit 1
+"""
+
+
+def build_auditd(info, p) -> str:
+    return PRELUDE + r"""
+case $PM in
+  apt) pkg_install auditd || exit 1 ;;
+  *) pkg_install audit || exit 1 ;;
+esac
+mkdir -p /etc/audit/rules.d
+cat > /etc/audit/rules.d/50-novashield.rules <<'EOF'
+## NovaShield baseline: watch identity, privilege, SSH and persistence changes
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/group -p wa -k identity
+-w /etc/gshadow -p wa -k identity
+-w /etc/sudoers -p wa -k privilege
+-w /etc/sudoers.d/ -p wa -k privilege
+-w /etc/ssh/sshd_config -p wa -k sshd
+-w /root/.ssh/ -p wa -k root_ssh
+-w /etc/crontab -p wa -k cron
+-w /etc/cron.d/ -p wa -k cron
+-w /etc/systemd/system/ -p wa -k systemd
+EOF
+svc_enable auditd >/dev/null 2>&1
+augenrules --load >/dev/null 2>&1 || service auditd restart >/dev/null 2>&1
+auditctl -s 2>/dev/null | head -3
+auditctl -l 2>/dev/null | grep -c novashield >/dev/null; log "auditd active with $(auditctl -l 2>/dev/null | wc -l) rules"
+"""
+
+
+def build_time_sync(info, p) -> str:
+    return PRELUDE + r"""
+active() { for s in systemd-timesyncd chronyd chrony ntpd ntp; do [ "$(systemctl is-active $s 2>/dev/null)" = active ] && return 0; done; return 1; }
+has timedatectl && timedatectl set-ntp true 2>/dev/null
+sleep 1
+if ! active; then
+  case $PM in
+    apt) pkg_install systemd-timesyncd 2>/dev/null && systemctl enable --now systemd-timesyncd || { pkg_install chrony && systemctl enable --now chrony; } ;;
+    *) pkg_install chrony && { systemctl enable --now chronyd 2>/dev/null || svc_enable chronyd; } ;;
+  esac
+  has timedatectl && timedatectl set-ntp true 2>/dev/null
+fi
+active && log "time synchronization active" || { log "could not enable time synchronization"; exit 1; }
+timedatectl 2>/dev/null | grep -iE 'synchronized|NTP service'
+"""
+
+
+def build_reboot(info, p) -> str:
+    only = 1 if _b(p.get("only_if_required", True)) else 0
+    return PRELUDE + rf"""
+need=0
+[ -f /var/run/reboot-required ] && need=1
+if has needs-restarting; then needs-restarting -r >/dev/null 2>&1 || need=1; fi
+[ "$(uname -r)" != "$(ls -1 /lib/modules 2>/dev/null | sort -V | tail -1)" ] && [ -n "$(ls /lib/modules 2>/dev/null)" ] && need=1
+if [ {only} = 1 ] && [ $need = 0 ]; then log "no reboot required - nothing to do"; exit 0; fi
+log "rebooting in 5 seconds"
+if has systemd-run && [ -d /run/systemd/system ]; then systemd-run --quiet --on-active=5 systemctl reboot
+else (sleep 5; reboot) >/dev/null 2>&1 </dev/null & fi
+exit 0
+"""
+
+
+def build_docker_hardening(info, p) -> str:
+    facts = info.get("facts") or {}
+    daemon = dict((facts.get("containers") or {}).get("daemon") or {})
+    if daemon.get("_unparsable"):
+        raise PlaybookError("/etc/docker/daemon.json is not valid JSON - fix it manually first")
+    log_opts = dict(daemon.get("log-opts") or {})
+    if daemon.get("log-driver") in (None, "json-file", "local"):
+        log_opts["max-size"] = str(p.get("log_max_size") or "20m")
+        log_opts["max-file"] = str(int(p.get("log_max_file") or 5))
+        daemon["log-opts"] = log_opts
+    if _b(p.get("live_restore", True)):
+        daemon["live-restore"] = True
+    if _b(p.get("no_new_privileges", False)):
+        daemon["no-new-privileges"] = True
+    content = json.dumps(daemon, indent=2)
+    restart = 1 if _b(p.get("restart_daemon", False)) else 0
+    return PRELUDE + rf"""
+has dockerd || {{ log "docker is not installed"; exit 10; }}
+mkdir -p /etc/docker
+[ -f /etc/docker/daemon.json ] && cp -a /etc/docker/daemon.json /var/backups/novashield/daemon.json.$NS_TOKEN
+cat > /etc/docker/daemon.json.ns-new <<'EOF'
+{content}
+EOF
+if dockerd --help 2>/dev/null | grep -q -- '--validate'; then
+  dockerd --validate --config-file /etc/docker/daemon.json.ns-new || {{ log "docker rejected the configuration"; rm -f /etc/docker/daemon.json.ns-new; exit 1; }}
+fi
+mv -f /etc/docker/daemon.json.ns-new /etc/docker/daemon.json
+log "new /etc/docker/daemon.json:"; cat /etc/docker/daemon.json
+systemctl reload docker 2>/dev/null || kill -HUP $(pidof dockerd) 2>/dev/null
+if [ {restart} = 1 ]; then
+  log "restarting docker daemon (live-restore keeps containers running)"
+  sleep 2; systemctl restart docker || exit 1
+else
+  log "log rotation / no-new-privileges apply to containers created from now on; restart dockerd + recreate containers to apply everywhere"
+fi
+"""
+
+
+# --------------------------------------------------------------------------- nginx web protection
+
+NGINX_SCANNER_UA = (r"sqlmap|nikto|nuclei|masscan|zgrab|zmap|nmap|wpscan|dirbuster|gobuster|feroxbuster|ffuf|wfuzz|"
+                    r"acunetix|nessus|openvas|netsparker|whatweb|jaeles|arachni|skipfish|w3af|commix|xsstrike|dalfox|"
+                    r"joomscan|droopescan|CensysInspect|internet-measurement|l9explore|l9tcpid|projectdiscovery|hydra")
+NGINX_AI_UA = (r"GPTBot|ChatGPT-User|OAI-SearchBot|ClaudeBot|Claude-Web|Claude-User|Claude-SearchBot|anthropic-ai|CCBot|"
+               r"PerplexityBot|Perplexity-User|Bytespider|Amazonbot|cohere-ai|cohere-training-data-crawler|Diffbot|"
+               r"ImagesiftBot|Omgilibot|FacebookBot|meta-externalagent|meta-externalfetcher|YouBot|Timpibot|AI2Bot|"
+               r"Ai2Bot-Dolma|Scrapy|img2dataset|Kangaroo Bot|PanguBot|Google-CloudVertexBot|MistralAI-User|"
+               r"iaskspider|PetalBot|webzio-extended|TikTokSpider")
+NGINX_BAD_PATHS = [
+    r"(^|/)\.(env|git|svn|hg|aws|ssh|htpasswd|DS_Store|vscode|idea|bash_history|npmrc|docker)(/|$|\.)",
+    r"wp-config\.php(\.(bak|old|save|orig|swp|txt)|~)$",
+    r"/(vendor/phpunit|phpunit/src/Util/PHP/eval-stdin\.php)",
+    r"/(boaform|HNAP1|GponForm|setup\.cgi)",
+    r"/(backup|dump|database|db|site|www)\.(sql|zip|tar\.gz|tgz|7z|rar|bak)$",
+    r"/actuator/(env|heapdump|gateway)",
+    r"/(_ignition/execute-solution|telescope/requests)",
+    r"/(phpinfo|php_info)\.php$",
+]
+NGINX_INJECTION = [
+    r"union(\s|\+|%20|/\*.*\*/)+(all(\s|\+|%20)+)?select(\s|\+|%20)",
+    r"(%27|')(\s|\+|%20)*or(\s|\+|%20)+(%27|')?\d+(%27|')?(\s|\+|%20)*=(\s|\+|%20)*(%27|')?\d",
+    r"(sleep|benchmark)(\s|%20)*(\(|%28)(\s|%20)*\d",
+    r"information_schema",
+    r"(<|%3C)(\s|%20)*script",
+    r"(javascript|vbscript)(:|%3A)",
+    r"(\$|%24)(\{|%7B)(jndi|env|lower|upper|::-)",
+    r"(\.\.|%2e%2e)(/|%2f|%5c)(\.\.|%2e%2e)",
+    r"(/|%2f)etc(/|%2f)(passwd|shadow)",
+    r"(php|expect)(:|%3A)(//|%2f%2f)",
+    r"169\.254\.169\.254|metadata\.google\.internal",
+    r"class\.module\.classloader",
+    r"(base64_decode|shell_exec|passthru)(\(|%28)",
+    r"(;|%3B|\||%7C|`|%60)(\s|%20|\+)*(wget|curl|bash|nc)(\s|%20|\+)",
+]
+
+
+def _nginx_q(rx: str) -> str:
+    return '"~*' + rx.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def build_nginx(info, p) -> str:
+    if str(p.get("action") or "install") == "remove":
+        return PRELUDE + r"""
+has nginx || { log "nginx not installed"; exit 10; }
+for f in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
+  [ -f "$f" ] || continue
+  grep -q novashield-protect "$f" || continue
+  t=$(readlink -f "$f"); sed '/novashield-protect\.conf;/d' "$t" > "$t.ns" && cat "$t.ns" > "$t" && rm -f "$t.ns"
+done
+rm -f /etc/nginx/conf.d/novashield-protect.conf /etc/nginx/snippets/novashield-protect.conf
+nginx -t && (systemctl reload nginx 2>/dev/null || nginx -s reload) && log "NovaShield web protection removed"
+"""
+    rate = int(p.get("rate_limit_rps") or 30)
+    burst = int(p.get("rate_limit_burst") or 80)
+    conns = int(p.get("conn_limit") or 64)
+    ua = [NGINX_SCANNER_UA] if _b(p.get("block_scanners", True)) else []
+    if _b(p.get("block_ai_crawlers", True)):
+        ua.append(NGINX_AI_UA)
+    http_conf = ["# Managed by NovaShield - re-run the playbook to change, or run it with action=remove",
+                 "map $http_user_agent $ns_bad_ua {", "    default 0;"]
+    for rx in ua:
+        http_conf.append(f"    {_nginx_q('(' + rx + ')')} 1;")
+    if _b(p.get("block_empty_ua", False)):
+        http_conf.append('    "" 1;')
+    http_conf += ["}", "map $uri $ns_bad_path {", "    default 0;"]
+    if _b(p.get("block_exploit_paths", True)):
+        http_conf += [f"    {_nginx_q(rx)} 1;" for rx in NGINX_BAD_PATHS]
+    http_conf += ["}", "map $request_uri $ns_inject {", "    default 0;"]
+    if _b(p.get("block_injections", True)):
+        http_conf += [f"    {_nginx_q(rx)} 1;" for rx in NGINX_INJECTION]
+    http_conf += ["}",
+                  f"limit_req_zone $binary_remote_addr zone=ns_req:20m rate={rate}r/s;",
+                  "limit_conn_zone $binary_remote_addr zone=ns_conn:20m;"]
+    snippet = ["# Managed by NovaShield (server context)",
+               "if ($ns_bad_ua) { return 444; }",
+               "if ($ns_bad_path) { return 444; }",
+               "if ($ns_inject) { return 403; }",
+               f"limit_req zone=ns_req burst={burst} nodelay;",
+               "limit_req_status 429;",
+               f"limit_conn ns_conn {conns};",
+               "limit_conn_status 429;"]
+    if _b(p.get("security_headers", True)):
+        snippet += ['add_header X-Content-Type-Options "nosniff" always;',
+                    'add_header X-Frame-Options "SAMEORIGIN" always;',
+                    'add_header Referrer-Policy "strict-origin-when-cross-origin" always;']
+    hide = 1 if _b(p.get("hide_version", True)) else 0
+    auto = 1 if _b(p.get("auto_include", True)) else 0
+    return PRELUDE + rf"""
+has nginx || {{ log "nginx is not installed on this host"; exit 10; }}
+B=/var/backups/novashield/nginx-$NS_TOKEN; mkdir -p $B
+CONF=/etc/nginx/conf.d/novashield-protect.conf
+SNIP=/etc/nginx/snippets/novashield-protect.conf
+mkdir -p /etc/nginx/conf.d /etc/nginx/snippets
+[ -f $CONF ] && cp -a $CONF $B/conf; [ -f $SNIP ] && cp -a $SNIP $B/snip
+: > $B/edited
+cat > $CONF <<'NSEOF'
+{chr(10).join(http_conf)}
+NSEOF
+if [ {hide} = 1 ] && ! nginx -T 2>/dev/null | grep -qE '^\s*server_tokens\s'; then echo "server_tokens off;" >> $CONF; fi
+cat > $SNIP <<'NSEOF'
+{chr(10).join(snippet)}
+NSEOF
+n=0
+if [ {auto} = 1 ]; then
+  for f in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
+    [ -f "$f" ] || continue
+    t=$(readlink -f "$f")
+    [ "$t" = "$CONF" ] && continue
+    grep -q 'novashield-protect' "$t" && continue
+    grep -qE '^[[:space:]]*server_name[[:space:]].*;' "$t" || continue
+    cp -a "$t" "$B/$(echo "$t" | tr / _)"; echo "$t" >> $B/edited
+    awk '{{print}} /^[ \t]*server_name[ \t].*;[ \t]*(#.*)?$/ {{match($0,/^[ \t]*/); print substr($0,1,RLENGTH) "include /etc/nginx/snippets/novashield-protect.conf;"}}' "$t" > "$t.ns" && cat "$t.ns" > "$t" && rm -f "$t.ns"
+    n=$((n+1))
+  done
+fi
+restore() {{
+  while IFS= read -r t; do [ -n "$t" ] && cp -a "$B/$(echo "$t" | tr / _)" "$t"; done < $B/edited
+  if [ -f $B/conf ]; then cp -a $B/conf $CONF; else rm -f $CONF; fi
+  if [ -f $B/snip ]; then cp -a $B/snip $SNIP; else rm -f $SNIP; fi
+}}
+if ! nginx -t; then log "nginx -t failed - all changes restored"; restore; nginx -t; exit 1; fi
+systemctl reload nginx 2>/dev/null || nginx -s reload || {{ restore; exit 1; }}
+log "web protection active; snippet added to $n config file(s)"
+log "server blocks without the include can opt in with: include /etc/nginx/snippets/novashield-protect.conf;"
+"""
+
+
+# --------------------------------------------------------------------------- incident response
+
+
+def build_isolate(info, p) -> str:
+    ns_ip = info.get("ns_ip") or ""
+    if not ns_ip:
+        raise PlaybookError("NovaShield's own address on this host is unknown - run a scan first")
+    fam = "ip6" if ":" in ns_ip else "ip"
+    extra = _cidrs(p.get("also_allow"))
+    allow = "\n".join(f"    {'ip6' if ':' in c else 'ip'} saddr {c} accept" for c in extra)
+    allow_out = "\n".join(f"    {'ip6' if ':' in c else 'ip'} daddr {c} accept" for c in extra)
+    return PRELUDE + rf"""
+has nft || {{ log "nftables (nft) is required for isolation"; exit 10; }}
+cat > /run/novashield-isolate.nft <<'NSEOF'
+table inet novashield_isolate
+delete table inet novashield_isolate
+table inet novashield_isolate {{
+  chain input {{
+    type filter hook input priority -250; policy drop;
+    iif "lo" accept
+    {fam} saddr {ns_ip} accept
+{allow}
+  }}
+  chain output {{
+    type filter hook output priority -250; policy drop;
+    oif "lo" accept
+    {fam} daddr {ns_ip} accept
+{allow_out}
+  }}
+  chain forward {{
+    type filter hook forward priority -250; policy drop;
+  }}
+}}
+NSEOF
+nft -c -f /run/novashield-isolate.nft || exit 1
+arm_rollback <<'RB'
+nft delete table inet novashield_isolate
+RB
+nft -f /run/novashield-isolate.nft && log "HOST ISOLATED: only NovaShield ({ns_ip}) can talk to it. Containers are cut off too. Run 'Release isolation' to undo (a reboot also releases it)."
+"""
+
+
+def build_release(info, p) -> str:
+    return PRELUDE + r"""
+nft delete table inet novashield_isolate 2>/dev/null && log "isolation released" || log "host was not isolated"
+exit 0
+"""
+
+
+def build_kill(info, p) -> str:
+    pid = str(p.get("pid") or "")
+    if not pid.isdigit() or int(pid) <= 1:
+        raise PlaybookError("pid must be a process id > 1")
+    return PRELUDE + rf"""
+P={pid}
+[ -d /proc/$P ] || {{ log "process $P does not exist"; exit 1; }}
+log "process: $(tr '\0' ' ' < /proc/$P/cmdline 2>/dev/null | head -c 300)"
+log "executable: $(readlink /proc/$P/exe 2>/dev/null)"
+log "user: $(stat -c %U /proc/$P 2>/dev/null)  parent: $(awk '/^PPid/{{print $2}}' /proc/$P/status)"
+has ss && log "connections:" && ss -tunp 2>/dev/null | grep "pid=$P," | head -20
+kill -STOP $P 2>/dev/null; sleep 1; kill -KILL $P && log "process $P killed"
+"""
+
+
+def build_custom(info, p) -> str:
+    script = str(p.get("script") or "").strip()
+    if not script:
+        raise PlaybookError("script is empty")
+    return "set -u\n" + script + "\n"
+
+
+# =========================================================================== registry
+
+PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
+    Playbook("security_updates", "Install security updates",
+             "Installs pending security updates only (unattended-upgrade / dnf --security / zypper patch).",
+             "medium", "updates", build_security_updates, fixes=["UPD-001", "VUL-001"]),
+    Playbook("all_updates", "Install all updates", "Upgrades all packages (keeps existing config files).",
+             "medium", "updates", build_all_updates,
+             params=[Param("autoremove", "Remove unused packages afterwards", "bool", False)], fixes=["UPD-002"]),
+    Playbook("auto_updates", "Enable automatic security updates",
+             "Configures unattended-upgrades (Debian/Ubuntu) or dnf-automatic (RHEL family) to install security fixes daily.",
+             "low", "updates", build_auto_updates, auto_safe=True,
+             params=[Param("auto_reboot", "Reboot automatically when required", "bool", False),
+                     Param("reboot_time", "Automatic reboot time (HH:MM)", "str", "03:30")], fixes=["UPD-003"]),
+    Playbook("fail2ban", "Install fail2ban for SSH",
+             "Bans IPs after repeated failed SSH logins (escalating ban time). NovaShield's own address is never banned.",
+             "low", "protection", build_fail2ban, auto_safe=True,
+             params=[Param("maxretry", "Failed attempts before ban", "int", 5),
+                     Param("ignore_ips", "Never ban these IPs/CIDRs", "str", "")], fixes=["IPS-001"]),
+    Playbook("firewall_policy", "Apply firewall policy",
+             "Default-deny inbound firewall (ufw or firewalld). SSH stays open (rate-limited or restricted to given sources) and "
+             "NovaShield is always allowed. Automatically rolled back if NovaShield cannot reconnect within 2 minutes. "
+             "Existing allow rules are kept unless 'reset' is chosen. Note: Docker-published ports bypass ufw.",
+             "high", "network", build_firewall, defaults=_defaults_firewall, confirm_reconnect=True,
+             params=[Param("allow_tcp", "Allowed TCP ports (comma separated)", "str", "80,443",
+                           help="Pre-filled with the non-sensitive ports this host currently serves."),
+                     Param("allow_udp", "Allowed UDP ports", "str", ""),
+                     Param("ssh_sources", "Restrict SSH to these IPs/CIDRs (empty = anywhere, rate limited)", "str", ""),
+                     Param("reset_existing", "Reset existing ufw rules first", "bool", False)],
+             fixes=["NET-001", "NET-002", "NET-003", "EXP-001"]),
+    Playbook("ssh_hardening", "Harden SSH server",
+             "Keys-only login, root login policy, MaxAuthTries 3, short LoginGraceTime, no X11, modern/post-quantum crypto "
+             "(only algorithms this OpenSSH supports). Validated with 'sshd -t' and auto-rolled back if NovaShield cannot reconnect.",
+             "high", "ssh", build_ssh_hardening, defaults=_defaults_ssh, confirm_reconnect=True,
+             params=[Param("disable_password_auth", "Disable password authentication", "bool", True,
+                           help="Make sure every admin has an SSH key installed first."),
+                     Param("root_login", "Root login", "choice", "prohibit-password", ["prohibit-password", "no", "keep"]),
+                     Param("strong_crypto", "Modern algorithms only", "bool", True),
+                     Param("max_auth_tries", "MaxAuthTries", "int", 3),
+                     Param("disable_x11", "Disable X11 forwarding", "bool", True)],
+             fixes=["SSH-001", "SSH-002", "SSH-003", "SSH-004", "SSH-005", "SSH-006", "SSH-007"]),
+    Playbook("sysctl_hardening", "Kernel & network hardening (sysctl)",
+             "SYN-flood (DDoS) protection, anti-spoofing, no ICMP redirects/source routing, ASLR, kernel pointer/dmesg "
+             "restrictions, link protections. Persisted in /etc/sysctl.d/90-novashield.conf. Does not touch IP forwarding.",
+             "low", "hardening", build_sysctl, auto_safe=True, fixes=["KRN-001", "KRN-002", "KRN-003"]),
+    Playbook("auditd", "Enable audit logging", "Installs auditd with a baseline watching identity, sudo, SSH and persistence files.",
+             "low", "logging", build_auditd, auto_safe=True, fixes=["LOG-002"]),
+    Playbook("time_sync", "Enable time synchronization", "Enables systemd-timesyncd or chrony.",
+             "low", "logging", build_time_sync, auto_safe=True, fixes=["LOG-001"]),
+    Playbook("docker_hardening", "Harden Docker daemon",
+             "Container log rotation (prevents full disks), live-restore (containers survive daemon restarts), optional "
+             "no-new-privileges. Validated with 'dockerd --validate'.",
+             "medium", "containers", build_docker_hardening,
+             params=[Param("log_max_size", "Max log size per file", "str", "20m"),
+                     Param("log_max_file", "Log files to keep", "int", 5),
+                     Param("live_restore", "Enable live-restore", "bool", True),
+                     Param("no_new_privileges", "Default no-new-privileges (may break images using setuid)", "bool", False),
+                     Param("restart_daemon", "Restart dockerd now", "bool", False)],
+             fixes=["CTR-011", "CTR-012"]),
+    Playbook("nginx_protection", "Web protection for nginx (WAF-lite)",
+             "Blocks vulnerability scanners, AI crawlers, exploit paths (/.env, /.git, backups ...) and SQLi/XSS/traversal/"
+             "Log4Shell/command-injection patterns; per-IP rate and connection limits (L7 DDoS); security headers; hides "
+             "version. Validated with 'nginx -t' and restored automatically on error.",
+             "medium", "exposure", build_nginx,
+             params=[Param("action", "Action", "choice", "install", ["install", "remove"]),
+                     Param("block_scanners", "Block vulnerability scanners", "bool", True),
+                     Param("block_ai_crawlers", "Block AI crawlers / scrapers", "bool", True),
+                     Param("block_exploit_paths", "Block exploit paths", "bool", True),
+                     Param("block_injections", "Block injection patterns", "bool", True),
+                     Param("block_empty_ua", "Block requests without User-Agent", "bool", False),
+                     Param("rate_limit_rps", "Requests/second per IP", "int", 30),
+                     Param("rate_limit_burst", "Burst", "int", 80),
+                     Param("conn_limit", "Concurrent connections per IP", "int", 64),
+                     Param("security_headers", "Add security headers", "bool", True),
+                     Param("hide_version", "Hide nginx version", "bool", True),
+                     Param("auto_include", "Add protection to all server blocks", "bool", True)],
+             fixes=["EXP-004", "EXP-006", "EXP-008"]),
+    Playbook("reboot", "Reboot", "Reboots the host (by default only if a reboot is pending).", "high", "updates",
+             build_reboot, params=[Param("only_if_required", "Only if a reboot is required", "bool", True)],
+             fixes=["UPD-004"], timeout=60),
+    Playbook("isolate_host", "Isolate host (incident response)",
+             "Cuts the host off the network except for NovaShield (and optional extra addresses). Kills attacker sessions "
+             "and container traffic. Released by 'Release isolation' or a reboot.",
+             "high", "incident", build_isolate, confirm_reconnect=True,
+             params=[Param("also_allow", "Also allow (IPs/CIDRs, e.g. your admin IP)", "str", "")], timeout=120),
+    Playbook("release_isolation", "Release isolation", "Removes the isolation firewall.", "low", "incident",
+             build_release, timeout=60),
+    Playbook("kill_process", "Kill process (incident response)",
+             "Prints process details and connections, then kills it.", "high", "incident", build_kill,
+             params=[Param("pid", "Process ID", "int", 0)], timeout=60),
+    Playbook("custom_command", "Run custom script",
+             "Runs your own shell script as root (admin only; must be enabled with NOVASHIELD_ALLOW_CUSTOM_COMMANDS=true).",
+             "high", "custom", build_custom, params=[Param("script", "Shell script", "text", "")], admin_only=True),
+]}
+
+
+def get(pid: str) -> Playbook:
+    if pid not in PLAYBOOKS:
+        raise PlaybookError(f"unknown playbook {pid!r}")
+    return PLAYBOOKS[pid]
+
+
+def render(pb: Playbook, info: dict[str, Any], params: dict[str, Any], token: str) -> str:
+    merged = {}
+    for prm in pb.params:
+        merged[prm.name] = prm.default
+    if pb.defaults:
+        merged.update(pb.defaults(info))
+    merged.update({k: v for k, v in (params or {}).items() if k in {p.name for p in pb.params}})
+    if not re.match(r"^[A-Za-z0-9]+$", token):
+        raise PlaybookError("bad token")
+    return f"NS_TOKEN={token}\n" + pb.build(info, merged)

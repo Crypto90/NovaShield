@@ -1,0 +1,346 @@
+# NovaShield collector. Read-only: gathers facts for the security audit, health
+# monitoring and attack detection. POSIX sh (works with dash, bash and busybox ash).
+# Inputs (environment): NS_MODE=scan|probe, NS_REFRESH=0|1, NS_SINCE_SSH, NS_SINCE_WEB (epoch seconds)
+export LC_ALL=C LANG=C
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+NS_MODE=${NS_MODE:-scan}
+NS_SINCE_SSH=${NS_SINCE_SSH:-0}
+NS_SINCE_WEB=${NS_SINCE_WEB:-0}
+has() { command -v "$1" >/dev/null 2>&1; }
+sec() { echo "@@NS:$1"; }
+TO=""; has timeout && TO="timeout 60"
+SYSTEMD=0; [ -d /run/systemd/system ] && SYSTEMD=1
+IS_ROOT=0; [ "$(id -u)" = 0 ] && IS_ROOT=1
+
+# ------------------------------------------------------------------ meta
+sec meta
+echo "uid=$(id -u)"
+echo "user=$(id -un 2>/dev/null)"
+echo "hostname=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null)"
+echo "kernel=$(uname -r)"
+echo "arch=$(uname -m)"
+echo "now=$(date +%s)"
+echo "tz=$(date +%z)"
+echo "uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
+echo "systemd=$SYSTEMD"
+echo "ssh_client=${NS_SSH_CLIENT:-${SSH_CLIENT:-}}"
+if has systemd-detect-virt; then echo "virt=$(systemd-detect-virt 2>/dev/null)"; fi
+[ -f /.dockerenv ] && echo "container=docker"
+grep -qa 'container=' /proc/1/environ 2>/dev/null && echo "container=$(tr '\0' '\n' </proc/1/environ | sed -n 's/^container=//p' | head -1)"
+
+sec os_release
+cat /etc/os-release 2>/dev/null || cat /usr/lib/os-release 2>/dev/null
+
+# ------------------------------------------------------------------ health (scan + probe)
+sec health
+echo "loadavg=$(cat /proc/loadavg 2>/dev/null)"
+echo "nproc=$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo)"
+cpu_sample() { awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8+$9, $5+$6}' /proc/stat; }
+a=$(cpu_sample); sleep 1; b=$(cpu_sample)
+echo "cpu=$a $b"
+awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal|SwapFree):/{gsub(":","",$1); print "mem_"$1"="$2}' /proc/meminfo
+echo "rootfs_opts=$(awk '$2=="/"{print $4}' /proc/mounts | tail -1)"
+if [ "$SYSTEMD" = 1 ]; then
+  echo "failed_units=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
+  echo "system_state=$(systemctl is-system-running 2>/dev/null)"
+fi
+if ps -eo pid= >/dev/null 2>&1; then
+  echo "zombies=$(ps -eo stat= | grep -c '^Z')"
+  echo "dstate=$(ps -eo stat= | grep -c '^D')"
+  echo "procs=$(ps -e --no-headers 2>/dev/null | wc -l)"
+fi
+if has journalctl; then
+  echo "oom_24h=$($TO journalctl -k --since '-24h' -q --no-pager 2>/dev/null | grep -ciE 'out of memory|oom-kill|oom_reaper')"
+  echo "kernel_err_24h=$($TO journalctl -k -p err --since '-24h' -q --no-pager 2>/dev/null | wc -l)"
+elif [ "$IS_ROOT" = 1 ]; then
+  echo "oom_24h=$(dmesg 2>/dev/null | grep -ciE 'out of memory|oom-kill')"
+fi
+
+sec disks
+df -P 2>/dev/null
+sec inodes
+df -Pi 2>/dev/null
+
+sec processes
+if ps -eo pid= >/dev/null 2>&1; then
+  ps -eo pid=,user=,pcpu=,pmem=,etimes=,stat=,comm= --sort=-pcpu 2>/dev/null | head -25
+  echo "--mem--"
+  ps -eo pid=,user=,pcpu=,pmem=,etimes=,stat=,comm= --sort=-pmem 2>/dev/null | head -10
+else
+  ps -o pid,user,stat,comm 2>/dev/null | head -60
+fi
+sec process_names
+if ps -eo comm= >/dev/null 2>&1; then ps -eo comm= | sort -u | head -800; else ps -o comm | sort -u | head -800; fi
+
+if [ "$SYSTEMD" = 1 ]; then
+  sec restarts
+  units=$(systemctl list-units --type=service --state=running,failed,activating --no-legend --plain 2>/dev/null | awk '{print $1}' | head -200)
+  [ -n "$units" ] && systemctl show -p Id -p NRestarts -p ActiveState $units 2>/dev/null
+fi
+
+# ------------------------------------------------------------------ attack logs (scan + probe)
+sec ssh_log
+SSH_PAT='Failed password|Failed publickey|Invalid user|authentication failure|Connection closed by (authenticating|invalid) user|Disconnected from (authenticating|invalid) user|maximum authentication attempts|Did not receive identification|banner exchange|Unable to negotiate|Bad protocol version|Accepted (password|publickey|keyboard)'
+if has journalctl && $TO journalctl -n 1 -q --no-pager >/dev/null 2>&1 && [ ! -f /var/log/auth.log ] && [ ! -f /var/log/secure ]; then
+  echo "#source=journal"
+  if [ "$NS_SINCE_SSH" -gt 0 ] 2>/dev/null; then SINCE="@$NS_SINCE_SSH"; else SINCE="-24h"; fi
+  $TO journalctl -t sshd -t sshd-session -t sshd-auth --since "$SINCE" -o short-iso -q --no-pager 2>/dev/null | grep -E "$SSH_PAT" | tail -n 5000
+else
+  for f in /var/log/auth.log /var/log/secure /var/log/messages; do
+    if [ -r "$f" ]; then echo "#source=$f"; tail -n 20000 "$f" | grep -E 'sshd' | grep -E "$SSH_PAT" | tail -n 5000; break; fi
+  done
+fi
+
+sec web_log
+n=0; seen=" "
+for f in /var/log/nginx/*access*.log /var/log/apache2/*access*.log /var/log/httpd/*access*log /var/log/caddy/*.log; do
+  [ -r "$f" ] || continue
+  case "$seen" in *" $f "*) continue ;; esac
+  seen="$seen$f "
+  n=$((n+1)); [ $n -gt 12 ] && break
+  echo "#file=$f"
+  tail -n 4000 "$f"
+done
+
+sec fail2ban
+if has fail2ban-client; then
+  echo "active=$(systemctl is-active fail2ban 2>/dev/null || (pgrep -f fail2ban-server >/dev/null && echo active))"
+  for j in $(fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p' | tr ',' ' '); do
+    echo "jail=$j"
+    fail2ban-client status "$j" 2>/dev/null | sed -n 's/.*Banned IP list:[[:space:]]*/banned=/p'
+  done
+fi
+
+sec shield
+if has nft; then
+  echo "nft=1"
+  nft list table inet novashield >/dev/null 2>&1 && echo "table=1"
+  nft list table inet novashield 2>/dev/null | grep -E 'counter packets' | head -20
+else
+  echo "nft=0"
+fi
+
+[ "$NS_MODE" = "probe" ] && exit 0
+
+# ------------------------------------------------------------------ ssh daemon
+sec sshd
+if has sshd && sshd -T >/tmp/.ns_sshd.$$ 2>/dev/null; then
+  echo "#mode=effective"; cat /tmp/.ns_sshd.$$
+else
+  echo "#mode=file"
+  # drop-ins first: on modern distros they are included at the top and the first value wins
+  cat /etc/ssh/sshd_config.d/*.conf 2>/dev/null
+  cat /etc/ssh/sshd_config 2>/dev/null
+fi
+rm -f /tmp/.ns_sshd.$$
+sec ssh_version
+(ssh -V 2>&1 || sshd -V 2>&1) | head -1
+
+sec listening
+if has ss; then ss -H -tulpn 2>/dev/null || ss -tulpn 2>/dev/null | tail -n +2
+elif has netstat; then netstat -tulpn 2>/dev/null | tail -n +3
+else
+  echo "#proc"
+  for f in tcp tcp6 udp udp6; do [ -r /proc/net/$f ] && awk -v p=$f 'NR>1{print p, $2, $4}' /proc/net/$f; done
+fi
+
+# ------------------------------------------------------------------ firewall
+sec firewall
+if has ufw; then echo "#ufw"; ufw status verbose 2>/dev/null; fi
+if has firewall-cmd; then echo "#firewalld state=$(firewall-cmd --state 2>/dev/null)"; firewall-cmd --list-all 2>/dev/null; fi
+if has nft; then echo "#nft rules=$(nft list ruleset 2>/dev/null | grep -cE '^\s+(ip|ip6|tcp|udp|iif|oif|ct|meta|counter|jump|drop|accept|reject)')"
+  nft list chains 2>/dev/null | grep -E 'hook input' | head -20
+fi
+if has iptables; then echo "#iptables"; iptables -S INPUT 2>/dev/null | head -60; echo "#iptables_total=$(iptables -S 2>/dev/null | wc -l)"; fi
+if has ip6tables; then echo "#ip6tables"; ip6tables -S INPUT 2>/dev/null | head -10; fi
+sec firewall_raw
+if has ufw && ufw status 2>/dev/null | grep -q active; then ufw status numbered 2>/dev/null
+elif has firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then firewall-cmd --list-all-zones 2>/dev/null | head -150
+elif has nft; then nft list ruleset 2>/dev/null | head -300
+elif has iptables; then iptables -S 2>/dev/null | head -300
+fi
+
+sec intrusion
+for s in fail2ban crowdsec crowdsec-firewall-bouncer sshguard; do
+  if [ "$SYSTEMD" = 1 ]; then echo "$s=$(systemctl is-active $s 2>/dev/null)"; elif pgrep -x "$s" >/dev/null 2>&1; then echo "$s=active"; fi
+done
+
+# ------------------------------------------------------------------ updates / packages
+sec updates
+if has apt-get; then
+  echo "#pm=apt"
+  if [ "${NS_REFRESH:-0}" = 1 ] && [ "$IS_ROOT" = 1 ]; then
+    $TO apt-get update -qq >/dev/null 2>&1 || echo "#refresh=failed"
+  fi
+  apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | grep '^Inst ' | head -3000
+elif has dnf; then
+  echo "#pm=dnf"
+  R="-C"; [ "${NS_REFRESH:-0}" = 1 ] && [ "$IS_ROOT" = 1 ] && R="--refresh"
+  $TO dnf -q $R check-update 2>/dev/null | sed '/^Obsoleting/,$d' | head -3000
+  echo "#security"
+  $TO dnf -q -C updateinfo list --security 2>/dev/null | head -3000
+elif has yum; then
+  echo "#pm=yum"
+  $TO yum -q check-update 2>/dev/null | sed '/^Obsoleting/,$d' | head -3000
+  echo "#security"
+  $TO yum -q updateinfo list security 2>/dev/null | head -3000
+elif has apk; then
+  echo "#pm=apk"
+  [ "${NS_REFRESH:-0}" = 1 ] && [ "$IS_ROOT" = 1 ] && $TO apk update -q >/dev/null 2>&1
+  apk version -l '<' 2>/dev/null | tail -n +2 | head -3000
+elif has zypper; then
+  echo "#pm=zypper"
+  $TO zypper -q -n --no-refresh list-updates 2>/dev/null | head -3000
+  echo "#security"
+  $TO zypper -q -n --no-refresh list-patches --category security 2>/dev/null | head -3000
+elif has pacman; then
+  echo "#pm=pacman"
+  (checkupdates 2>/dev/null || pacman -Qu 2>/dev/null) | head -3000
+fi
+
+sec packages
+if has dpkg-query; then
+  echo "#fmt=dpkg"
+  dpkg-query -W -f='${db:Status-Abbrev} ${source:Package} ${source:Version}\n' 2>/dev/null | awk '$1=="ii"{print $2, $3}' | sort -u
+elif has rpm; then
+  echo "#fmt=rpm"
+  rpm -qa --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' 2>/dev/null | sort -u
+elif has apk; then
+  echo "#fmt=apk"
+  apk list -I 2>/dev/null
+fi
+
+sec reboot
+[ -f /var/run/reboot-required ] && echo "required_file=1" && cat /var/run/reboot-required.pkgs 2>/dev/null | head -20 | sed 's/^/pkg=/'
+if has needs-restarting; then needs-restarting -r >/dev/null 2>&1; echo "needs_restarting=$?"; fi
+echo "running=$(uname -r)"
+echo "newest_module=$(ls -1 /lib/modules 2>/dev/null | sort -V | tail -1)"
+
+sec autoupdates
+if has apt-config; then
+  apt-config dump 2>/dev/null | grep -E '^APT::Periodic::(Unattended-Upgrade|Update-Package-Lists) '
+  dpkg-query -W -f='${Status}' unattended-upgrades 2>/dev/null | grep -q 'install ok installed' && echo "unattended_installed=1"
+fi
+if [ "$SYSTEMD" = 1 ]; then
+  for t in dnf-automatic.timer dnf-automatic-install.timer dnf5-automatic.timer yum-cron apt-daily-upgrade.timer unattended-upgrades; do
+    echo "unit:$t=$(systemctl is-enabled $t 2>/dev/null)"
+  done
+fi
+[ -f /etc/dnf/automatic.conf ] && grep -E '^\s*(apply_updates|upgrade_type)' /etc/dnf/automatic.conf
+[ -f /etc/yum/yum-cron.conf ] && grep -E '^\s*(apply_updates|update_cmd)' /etc/yum/yum-cron.conf
+
+# ------------------------------------------------------------------ accounts
+sec accounts
+awk -F: '$3==0{print "uid0="$1}' /etc/passwd
+awk -F: '$7 !~ /(nologin|false|sync|shutdown|halt)$/ {print "shell="$1":"$3":"$7}' /etc/passwd
+if [ -r /etc/shadow ]; then awk -F: '($2==""){print "emptypw="$1}' /etc/shadow; echo "shadow_readable=1"; fi
+grep -rhsE '^[^#]*NOPASSWD' /etc/sudoers /etc/sudoers.d 2>/dev/null | head -20 | sed 's/^/nopasswd=/'
+[ -f /root/.ssh/authorized_keys ] && echo "root_keys=$(grep -cvE '^\s*(#|$)' /root/.ssh/authorized_keys 2>/dev/null)"
+
+# ------------------------------------------------------------------ kernel hardening
+sec sysctl
+for k in net.ipv4.tcp_syncookies net.ipv4.conf.all.rp_filter net.ipv4.conf.default.rp_filter \
+  net.ipv4.conf.all.accept_redirects net.ipv4.conf.default.accept_redirects \
+  net.ipv6.conf.all.accept_redirects net.ipv6.conf.default.accept_redirects \
+  net.ipv4.conf.all.secure_redirects net.ipv4.conf.all.send_redirects net.ipv4.conf.default.send_redirects \
+  net.ipv4.conf.all.accept_source_route net.ipv4.conf.default.accept_source_route net.ipv6.conf.all.accept_source_route \
+  net.ipv4.icmp_echo_ignore_broadcasts net.ipv4.icmp_ignore_bogus_error_responses net.ipv4.conf.all.log_martians \
+  net.ipv4.tcp_rfc1337 net.ipv4.ip_forward net.ipv4.tcp_max_syn_backlog net.ipv4.tcp_synack_retries \
+  kernel.randomize_va_space kernel.kptr_restrict kernel.dmesg_restrict kernel.yama.ptrace_scope \
+  kernel.unprivileged_bpf_disabled fs.protected_hardlinks fs.protected_symlinks fs.suid_dumpable kernel.sysrq; do
+  p="/proc/sys/$(echo "$k" | tr . /)"
+  [ -r "$p" ] && echo "$k=$(cat "$p" 2>/dev/null | head -1)"
+done
+
+sec mac
+[ -r /sys/module/apparmor/parameters/enabled ] && echo "apparmor=$(cat /sys/module/apparmor/parameters/enabled)"
+has aa-status && echo "apparmor_profiles=$(aa-status --enabled 2>/dev/null && aa-status 2>/dev/null | sed -n 's/^\([0-9]*\) profiles are in enforce mode.*/\1/p')"
+has getenforce && echo "selinux=$(getenforce 2>/dev/null)"
+
+sec services
+if [ "$SYSTEMD" = 1 ]; then
+  for s in auditd systemd-timesyncd chronyd chrony ntpd ntp rsyslog systemd-journald docker containerd; do
+    echo "$s=$(systemctl is-active $s 2>/dev/null)"
+  done
+fi
+has timedatectl && echo "ntp_synced=$(timedatectl show -p NTPSynchronized --value 2>/dev/null)"
+has chronyc && chronyc tracking 2>/dev/null | grep -E '^(Leap status|System time)' | sed 's/^/chrony:/'
+
+# ------------------------------------------------------------------ filesystem
+sec files
+for f in /etc/shadow /etc/gshadow /etc/passwd /etc/ssh/sshd_config /etc/sudoers; do
+  [ -e "$f" ] && echo "perm=$(stat -c '%a %U %G %n' "$f" 2>/dev/null)"
+done
+echo "tmp_opts=$(awk '$2=="/tmp"{print $4}' /proc/mounts | tail -1)"
+$TO find /etc /usr/bin /usr/sbin /bin /sbin /usr/local/bin /usr/local/sbin -xdev -type f -perm -0002 2>/dev/null | head -20 | sed 's/^/ww=/'
+$TO find /tmp /var/tmp /dev/shm -xdev -maxdepth 3 -type f -perm -0100 ! -path '*/systemd-private-*' ! -path '*/snap-private-tmp/*' 2>/dev/null | head -20 | sed 's/^/tmpexec=/'
+
+# ------------------------------------------------------------------ containers (docker + podman)
+sec containers
+for rt in docker podman; do
+  has $rt || continue
+  if [ "$rt" = docker ] && [ ! -S /var/run/docker.sock ] && [ ! -S /run/docker.sock ]; then continue; fi
+  $TO $rt info >/dev/null 2>&1 || { echo "runtime=$rt|unreachable"; continue; }
+  echo "runtime=$rt|$($rt version --format '{{.Server.Version}}' 2>/dev/null)"
+  [ "$rt" = docker ] && echo "sock=$(stat -c '%a %U %G' /var/run/docker.sock 2>/dev/null)"
+  [ "$rt" = docker ] && [ -f /etc/docker/daemon.json ] && echo "daemon_json=$(tr -d '\n\t' </etc/docker/daemon.json | head -c 4000)"
+  ids=$($rt ps -aq 2>/dev/null | head -200)
+  [ -n "$ids" ] && $TO $rt inspect --format '{{.Name}}|{{.Config.Image}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.RestartCount}}|{{.HostConfig.Privileged}}|{{.HostConfig.NetworkMode}}|{{.HostConfig.PidMode}}|{{join .HostConfig.CapAdd ","}}|{{range .Mounts}}{{.Source}}:{{.Destination}}:{{.RW}};{{end}}|{{.Config.User}}|{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.Memory}}|{{.HostConfig.RestartPolicy.Name}}|{{.Created}}|{{.Image}}|{{range $p, $c := .NetworkSettings.Ports}}{{range $c}}{{.HostIp}}:{{.HostPort}}->{{$p}},{{end}}{{end}}|{{.State.ExitCode}}|{{.State.StartedAt}}' $ids 2>/dev/null | sed "s/^/ctr=$rt|/"
+  imgs=$($rt ps -a --format '{{.Image}}' 2>/dev/null | sort -u | head -100)
+  [ -n "$imgs" ] && $TO $rt image inspect --format '{{.Id}}|{{.Created}}|{{join .RepoTags ","}}|{{join .RepoDigests ","}}' $imgs 2>/dev/null | sed "s/^/img=$rt|/"
+  if [ "${NS_TRIVY:-0}" = 1 ] && has trivy; then
+    for i in $($rt ps --format '{{.Image}}' 2>/dev/null | sort -u | head -15); do
+      echo "trivy=$i|$(timeout 180 trivy image -q --scanners vuln --severity CRITICAL,HIGH --format template --template '{{range .}}{{range .Vulnerabilities}}{{.Severity}} {{.VulnerabilityID}} {{.PkgName}} {{.FixedVersion}};{{end}}{{end}}' "$i" 2>/dev/null | head -c 20000)"
+    done
+  fi
+done
+has kubelet && echo "k8s=kubelet"
+has k3s && echo "k8s=k3s"
+
+# ------------------------------------------------------------------ kernel
+sec kernel
+echo "running=$(uname -r)"
+echo "version=$(uname -v)"
+echo "tainted=$(cat /proc/sys/kernel/tainted 2>/dev/null)"
+[ -r /sys/kernel/security/lockdown ] && echo "lockdown=$(cat /sys/kernel/security/lockdown)"
+has canonical-livepatch && echo "livepatch=$(canonical-livepatch status 2>/dev/null | grep -m1 -E 'running|state' | tr -s ' ')"
+has kpatch && echo "kpatch=$(kpatch list 2>/dev/null | grep -c '\[enabled\]')"
+for f in /sys/devices/system/cpu/vulnerabilities/*; do [ -r "$f" ] && echo "cpuvuln=$(basename "$f")|$(cat "$f")"; done
+echo "installed=$(ls -1 /lib/modules 2>/dev/null | sort -V | tr '\n' ' ')"
+echo "cpu_model=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//')"
+
+# ------------------------------------------------------------------ persistence & drift (keys, cron, services, suid)
+sec ssh_keys
+awk -F: '($7 !~ /(nologin|false)$/ || $1=="root") && $6!="" {print $1":"$6}' /etc/passwd | while IFS=: read -r u home; do
+  for f in "$home/.ssh/authorized_keys" "$home/.ssh/authorized_keys2"; do
+    [ -r "$f" ] || continue
+    if has ssh-keygen; then
+      ssh-keygen -lf "$f" 2>/dev/null | sed "s|^|$u\||"
+    else
+      grep -vE '^\s*(#|$)' "$f" | awk -v u="$u" '{print u"|"$1" "substr($2,1,24)"... "$3}'
+    fi
+  done
+done
+sec persistence
+for f in /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/* /var/spool/cron/*; do
+  [ -f "$f" ] && echo "cron=$f|$(cksum <"$f" 2>/dev/null | cut -d' ' -f1)"
+done
+if [ "$SYSTEMD" = 1 ]; then
+  systemctl list-unit-files --state=enabled --no-legend --plain 2>/dev/null | awk '{print "enabled="$1}' | head -300
+fi
+$TO find /usr /bin /sbin /opt -xdev -type f -perm -4000 2>/dev/null | head -100 | sed 's/^/suid=/'
+
+# ------------------------------------------------------------------ websites hosted here
+sec websites
+if has nginx; then
+  echo "server=nginx|$(nginx -v 2>&1 | head -1)"
+  $TO nginx -T 2>/dev/null | grep -E '^\s*server_name\s' | sed 's/^\s*server_name\s*//; s/;.*//' | tr ' ' '\n' | grep -E '^[A-Za-z0-9*.-]+\.[A-Za-z]{2,}$' | sort -u | head -40 | sed 's/^/domain=/'
+  [ -f /etc/nginx/conf.d/novashield-protect.conf ] && echo "ns_protect=1"
+fi
+for a in apache2 httpd; do
+  has $a || continue
+  echo "server=$a|$($a -v 2>/dev/null | head -1)"
+  ( apache2ctl -S 2>/dev/null || httpd -S 2>/dev/null ) | grep -oE '(namevhost|alias) [A-Za-z0-9.-]+\.[A-Za-z]{2,}' | awk '{print "domain="$2}' | sort -u | head -40
+done
+has caddy && echo "server=caddy|$(caddy version 2>/dev/null | head -1)"
+exit 0

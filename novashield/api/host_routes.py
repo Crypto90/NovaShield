@@ -1,0 +1,538 @@
+"""Hosts, credentials, scans, findings, vulnerabilities, health, playbooks, jobs, accepted risks."""
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from ..audit import audit
+from ..auth import Principal, current_principal, require
+from ..config import get_settings
+from ..connectors import ssh as ssh_mod
+from ..crypto import get_vault
+from ..db import get_db
+from ..models import (Credential, Finding, HealthSample, Host, Job, RiskAcceptance, Scan, ThreatEvent, Vulnerability,
+                      utcnow)
+from ..remediation import playbooks as pbs
+from ..remediation import runner
+from ..scanner.checks import CATEGORIES
+from .. import engine, realtime
+from .common import ADDRESS_RE, clean_tags, iso, model_dict
+
+router = APIRouter(prefix="/api")
+_bg: set[asyncio.Task] = set()
+
+
+def spawn(coro) -> None:
+    t = asyncio.get_running_loop().create_task(coro)
+    _bg.add(t)
+    t.add_done_callback(_bg.discard)
+
+
+# =========================================================================== credentials
+
+
+class CredentialIn(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    kind: str = Field(pattern="^(ssh_key|password)$")
+    secret: str = Field(min_length=1, max_length=20000)
+    passphrase: str | None = Field(default=None, max_length=1024)
+
+
+def _cred_out(c: Credential, db: Session) -> dict[str, Any]:
+    return {"id": c.id, "name": c.name, "kind": c.kind, "public_key": c.public_key, "fingerprint": c.fingerprint,
+            "managed": c.managed, "created_at": iso(c.created_at),
+            "used_by": db.query(Host).filter(Host.credential_id == c.id).count()}
+
+
+def install_command(public_key: str) -> str:
+    return ("mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
+            f"grep -qxF '{public_key}' ~/.ssh/authorized_keys 2>/dev/null || echo '{public_key}' >> ~/.ssh/authorized_keys && "
+            "chmod 600 ~/.ssh/authorized_keys")
+
+
+@router.get("/credentials")
+def list_credentials(p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    return [_cred_out(c, db) for c in db.query(Credential).order_by(Credential.managed.desc(), Credential.name).all()]
+
+
+@router.post("/credentials")
+def create_credential(body: CredentialIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    if db.query(Credential).filter(Credential.name == body.name).first():
+        raise HTTPException(409, "name exists")
+    vault = get_vault()
+    pub = fp = None
+    if body.kind == "ssh_key":
+        try:
+            pub = ssh_mod.public_from_private(body.secret.strip() + "\n", body.passphrase)
+            fp = ssh_mod.fingerprint(pub)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(400, f"invalid private key: {exc}") from exc
+    c = Credential(name=body.name, kind=body.kind,
+                   secret_enc=vault.encrypt(body.secret.strip() + ("\n" if body.kind == "ssh_key" else ""), "credential"),
+                   passphrase_enc=vault.encrypt(body.passphrase, "credential") if body.passphrase else None,
+                   public_key=pub, fingerprint=fp)
+    db.add(c)
+    db.flush()
+    audit(db, p.username, "credential.created", c.name, c.kind, ip=p.ip)
+    return _cred_out(c, db)
+
+
+class GenIn(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/credentials/generate")
+def generate_credential(body: GenIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    if db.query(Credential).filter(Credential.name == body.name).first():
+        raise HTTPException(409, "name exists")
+    priv, pub = ssh_mod.generate_keypair(f"novashield:{body.name}")
+    c = Credential(name=body.name, kind="ssh_key", secret_enc=get_vault().encrypt(priv, "credential"),
+                   public_key=pub, fingerprint=ssh_mod.fingerprint(pub), managed=True)
+    db.add(c)
+    db.flush()
+    audit(db, p.username, "credential.generated", c.name, c.fingerprint, ip=p.ip)
+    return _cred_out(c, db)
+
+
+@router.get("/credentials/{cid}/install")
+def credential_install(cid: int, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    c = db.get(Credential, cid)
+    if not c or not c.public_key:
+        raise HTTPException(404, "no public key")
+    return {"public_key": c.public_key, "command": install_command(c.public_key)}
+
+
+@router.delete("/credentials/{cid}")
+def delete_credential(cid: int, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    c = db.get(Credential, cid)
+    if not c:
+        raise HTTPException(404, "not found")
+    if db.query(Host).filter(Host.credential_id == cid).count():
+        raise HTTPException(400, "credential is in use by hosts")
+    db.delete(c)
+    audit(db, p.username, "credential.deleted", c.name, ip=p.ip)
+    return {"ok": True}
+
+
+def ensure_managed_key(db: Session) -> None:
+    if db.query(Credential).filter(Credential.managed.is_(True), Credential.name == "NovaShield key").first():
+        return
+    priv, pub = ssh_mod.generate_keypair("novashield")
+    db.add(Credential(name="NovaShield key", kind="ssh_key", secret_enc=get_vault().encrypt(priv, "credential"),
+                      public_key=pub, fingerprint=ssh_mod.fingerprint(pub), managed=True))
+
+
+# =========================================================================== hosts
+
+
+class HostIn(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    kind: str = Field(default="linux", pattern="^(linux|endpoint)$")
+    address: str = Field(min_length=1, max_length=255)
+    port: int = Field(default=22, ge=1, le=65535)
+    username: str = Field(default="root", min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.\-]+$")
+    credential_id: int | None = None
+    password: str | None = Field(default=None, max_length=1024)  # creates a password credential inline
+    sudo_mode: str = Field(default="nopasswd", pattern="^(none|nopasswd|password)$")
+    sudo_password: str | None = Field(default=None, max_length=1024)
+    tags: list[str] = []
+    notes: str = Field(default="", max_length=5000)
+    expected_ports: list[int] = []
+    web_urls: list[str] = []
+    enabled: bool = True
+    auto_security_updates: bool = False
+    auto_harden: bool = False
+    auto_reboot: bool = False
+    shield_enabled: bool = False
+    shield_ssh_ratelimit: bool = True
+    shield_drop_invalid: bool = True
+
+
+class HostPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    address: str | None = Field(default=None, max_length=255)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    username: str | None = Field(default=None, max_length=64, pattern=r"^[a-zA-Z0-9_.\-]+$")
+    credential_id: int | None = None
+    password: str | None = Field(default=None, max_length=1024)
+    sudo_mode: str | None = Field(default=None, pattern="^(none|nopasswd|password)$")
+    sudo_password: str | None = Field(default=None, max_length=1024)
+    tags: list[str] | None = None
+    notes: str | None = Field(default=None, max_length=5000)
+    expected_ports: list[int] | None = None
+    web_urls: list[str] | None = None
+    enabled: bool | None = None
+    auto_security_updates: bool | None = None
+    auto_harden: bool | None = None
+    auto_reboot: bool | None = None
+    shield_enabled: bool | None = None
+    shield_ssh_ratelimit: bool | None = None
+    shield_drop_invalid: bool | None = None
+
+
+HOST_FIELDS = ["id", "name", "kind", "address", "port", "username", "credential_id", "sudo_mode", "tags", "notes",
+               "enabled", "expected_ports", "web_urls", "host_key_fp", "status", "status_detail", "last_seen",
+               "last_scan_at", "last_probe_at", "score", "grade", "health_score", "health_status", "os_id", "os_name",
+               "os_version", "kernel", "auto_security_updates", "auto_harden", "auto_reboot", "shield_enabled",
+               "shield_ssh_ratelimit", "shield_drop_invalid", "shield_status", "shield_last_sync",
+               "observed_source_ip", "created_at"]
+
+
+def _latest_scan(db: Session, host_id: int, done_only: bool = True) -> Scan | None:
+    q = db.query(Scan).filter(Scan.host_id == host_id)
+    if done_only:
+        q = q.filter(Scan.status == "done")
+    return q.order_by(Scan.id.desc()).first()
+
+
+def host_out(db: Session, h: Host, full: bool = False) -> dict[str, Any]:
+    d = model_dict(h, HOST_FIELDS)
+    d["facts"] = h.facts or {}
+    d["scanning"] = engine.is_scanning(h.id)
+    d["has_sudo_password"] = bool(h.sudo_password_enc)
+    d["credential_name"] = h.credential.name if h.credential else None
+    d["credential_kind"] = h.credential.kind if h.credential else None
+    rt = realtime.status().get(h.id)
+    d["realtime"] = rt
+    s = _latest_scan(db, h.id)
+    d["summary"] = s.summary if s else {}
+    d["attacks_24h"] = sum(e.count for e in db.query(ThreatEvent).filter(
+        ThreatEvent.host_id == h.id, ThreatEvent.ts >= utcnow() - timedelta(hours=24)).all())
+    if full:
+        last_any = _latest_scan(db, h.id, done_only=False)
+        d["last_scan"] = {"id": last_any.id, "status": last_any.status, "error": last_any.error,
+                          "started_at": iso(last_any.started_at), "finished_at": iso(last_any.finished_at)} if last_any else None
+        d["categories"] = CATEGORIES
+    return d
+
+
+def _validate_address(addr: str) -> str:
+    addr = addr.strip()
+    if not ADDRESS_RE.match(addr):
+        raise HTTPException(400, "invalid address")
+    return addr
+
+
+def _apply(db: Session, h: Host, data: dict[str, Any], actor: str) -> None:
+    vault = get_vault()
+    if "address" in data and data["address"] is not None:
+        new = _validate_address(data["address"])
+        if new != h.address:
+            h.host_key, h.host_key_fp = None, None  # new machine, new key
+        h.address = new
+    if data.get("password"):
+        cname = f"{data.get('name') or h.name} password"
+        c = db.query(Credential).filter(Credential.name == cname).first()
+        if c is None:
+            c = Credential(name=cname, kind="password", secret_enc="")
+            db.add(c)
+        c.secret_enc = vault.encrypt(data["password"], "credential")
+        db.flush()
+        h.credential_id = c.id
+    elif "credential_id" in data and data["credential_id"] is not None:
+        if not db.get(Credential, data["credential_id"]):
+            raise HTTPException(400, "credential not found")
+        h.credential_id = data["credential_id"]
+    if data.get("sudo_password"):
+        h.sudo_password_enc = vault.encrypt(data["sudo_password"], "sudo")
+    for f in ("name", "kind", "port", "username", "sudo_mode", "notes", "enabled", "auto_security_updates",
+              "auto_harden", "auto_reboot", "shield_enabled", "shield_ssh_ratelimit", "shield_drop_invalid"):
+        if f in data and data[f] is not None:
+            setattr(h, f, data[f])
+    if data.get("tags") is not None:
+        h.tags = clean_tags(data["tags"])
+    if data.get("expected_ports") is not None:
+        h.expected_ports = sorted({int(x) for x in data["expected_ports"] if 0 < int(x) < 65536})
+    if data.get("web_urls") is not None:
+        urls = [u.strip() for u in data["web_urls"] if u and u.strip()]
+        for u in urls:
+            if not (u.startswith(("http://", "https://")) or ADDRESS_RE.match(u)) or len(u) > 300:
+                raise HTTPException(400, f"invalid URL {u!r}")
+        h.web_urls = urls[:20]
+
+
+@router.get("/hosts")
+def list_hosts(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    return [host_out(db, h) for h in db.query(Host).order_by(Host.name).all()]
+
+
+@router.post("/hosts")
+async def create_host(body: HostIn, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    if db.query(Host).filter(Host.name == body.name).first():
+        raise HTTPException(409, "a host with this name exists")
+    h = Host(name=body.name, kind=body.kind, address=_validate_address(body.address))
+    data = body.model_dump()
+    if body.kind == "linux" and not body.credential_id and not body.password:
+        managed = db.query(Credential).filter(Credential.managed.is_(True), Credential.name == "NovaShield key").first()
+        data["credential_id"] = managed.id if managed else None
+    db.add(h)
+    _apply(db, h, data, p.username)
+    db.flush()
+    audit(db, p.username, "host.created", h.name, f"{h.kind} {h.address}", ip=p.ip)
+    from ..models import DiscoveredDevice
+
+    dev = db.query(DiscoveredDevice).filter(DiscoveredDevice.ip == h.address).first()
+    if dev:
+        dev.status, dev.host_id = "managed", h.id
+    out = host_out(db, h)
+    db.commit()
+    spawn(engine.scan_host(h.id, trigger="added"))
+    return out
+
+
+@router.get("/hosts/{hid}")
+def get_host(hid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    h = db.get(Host, hid)
+    if not h:
+        raise HTTPException(404, "not found")
+    return host_out(db, h, full=True)
+
+
+@router.patch("/hosts/{hid}")
+def update_host(hid: int, body: HostPatch, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    h = db.get(Host, hid)
+    if not h:
+        raise HTTPException(404, "not found")
+    data = body.model_dump(exclude_unset=True)
+    _apply(db, h, data, p.username)
+    audit(db, p.username, "host.updated", h.name, ", ".join(k for k in data if "password" not in k), ip=p.ip)
+    return host_out(db, h)
+
+
+@router.delete("/hosts/{hid}")
+def delete_host(hid: int, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    h = db.get(Host, hid)
+    if not h:
+        raise HTTPException(404, "not found")
+    db.delete(h)
+    audit(db, p.username, "host.deleted", h.name, ip=p.ip)
+    return {"ok": True}
+
+
+@router.post("/hosts/{hid}/test")
+async def test_host(hid: int, p: Principal = Depends(require("operator"))):
+    return await engine.test_connection(hid)
+
+
+@router.post("/hosts/{hid}/scan")
+async def scan_host(hid: int, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    h = db.get(Host, hid)
+    if not h:
+        raise HTTPException(404, "not found")
+    if h.status == "hostkey_mismatch":
+        raise HTTPException(409, "SSH host key changed - verify and reset the pinned key first")
+    if engine.is_scanning(hid):
+        return {"status": "already running"}
+    spawn(engine.scan_host(hid, trigger=f"manual:{p.username}"))
+    return {"status": "started"}
+
+
+@router.post("/scan-all")
+async def scan_all(p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    ids = [h.id for h in db.query(Host).filter(Host.enabled.is_(True), Host.status != "hostkey_mismatch").all()]
+    for hid in ids:
+        if not engine.is_scanning(hid):
+            spawn(engine.scan_host(hid, trigger=f"manual:{p.username}"))
+    return {"started": len(ids)}
+
+
+@router.post("/hosts/{hid}/reset-hostkey")
+def reset_hostkey(hid: int, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    h = db.get(Host, hid)
+    if not h:
+        raise HTTPException(404, "not found")
+    old = h.host_key_fp
+    h.host_key, h.host_key_fp, h.status, h.status_detail = None, None, "unknown", ""
+    audit(db, p.username, "hostkey.reset", h.name, f"old {old}", ip=p.ip)
+    return {"ok": True}
+
+
+@router.get("/hosts/{hid}/findings")
+def host_findings(hid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    s = _latest_scan(db, hid)
+    if not s:
+        return {"scan": None, "findings": []}
+    rows = db.query(Finding).filter(Finding.scan_id == s.id).all()
+    return {"scan": {"id": s.id, "finished_at": iso(s.finished_at), "score": s.score, "grade": s.grade,
+                     "health_score": s.health_score, "summary": s.summary},
+            "findings": [model_dict(f, ["id", "check_id", "category", "title", "severity", "status", "detail",
+                                        "evidence", "remediation", "playbook", "accepted"]) for f in rows]}
+
+
+@router.get("/hosts/{hid}/scans")
+def host_scans(hid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    rows = db.query(Scan).filter(Scan.host_id == hid).order_by(Scan.id.desc()).limit(200).all()
+    return [model_dict(s, ["id", "trigger", "status", "started_at", "finished_at", "score", "grade", "health_score", "error"])
+            for s in rows]
+
+
+@router.get("/scans/{sid}")
+def get_scan(sid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    s = db.get(Scan, sid)
+    if not s:
+        raise HTTPException(404, "not found")
+    d = model_dict(s, ["id", "host_id", "trigger", "status", "started_at", "finished_at", "score", "grade",
+                       "health_score", "summary", "error"])
+    d["facts"] = s.facts
+    return d
+
+
+@router.get("/hosts/{hid}/vulns")
+def host_vulns(hid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    s = _latest_scan(db, hid)
+    if not s:
+        return []
+    rows = db.query(Vulnerability).filter(Vulnerability.scan_id == s.id).all()
+    return [model_dict(v, ["id", "package", "installed_version", "fixed_version", "vuln_id", "aliases", "severity",
+                           "cvss", "summary", "source", "security_update"]) for v in rows]
+
+
+@router.get("/hosts/{hid}/health")
+def host_health(hid: int, hours: int = 24, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    hours = max(1, min(hours, 24 * 30))
+    rows = (db.query(HealthSample).filter(HealthSample.host_id == hid, HealthSample.ts >= utcnow() - timedelta(hours=hours))
+            .order_by(HealthSample.ts).all())
+    return [model_dict(r, ["ts", "online", "load1", "cpu_count", "cpu_pct", "mem_pct", "swap_pct", "disk_pct",
+                           "failed_units", "attacks", "latency_ms"]) for r in rows]
+
+
+@router.get("/hosts/{hid}/threats")
+def host_threats(hid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    rows = (db.query(ThreatEvent).filter(ThreatEvent.host_id == hid, ThreatEvent.ts >= utcnow() - timedelta(days=7))
+            .order_by(ThreatEvent.ts.desc()).limit(500).all())
+    return [model_dict(r, ["id", "ip", "kind", "count", "ts", "sample"]) for r in rows]
+
+
+# =========================================================================== playbooks & jobs
+
+
+class JobIn(BaseModel):
+    host_id: int
+    playbook: str = Field(max_length=64)
+    params: dict[str, Any] = {}
+
+
+def _check_playbook_allowed(pb: pbs.Playbook, p: Principal) -> None:
+    if pb.admin_only and not p.has("admin"):
+        raise HTTPException(403, "admin only")
+    if pb.id == "custom_command" and not get_settings().allow_custom_commands:
+        raise HTTPException(403, "custom commands are disabled (set NOVASHIELD_ALLOW_CUSTOM_COMMANDS=true)")
+
+
+@router.get("/playbooks")
+def list_playbooks(host_id: int | None = None, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    info = None
+    if host_id:
+        h = db.get(Host, host_id)
+        if h:
+            info = runner.host_info(db, h)
+    out = []
+    for pb in pbs.PLAYBOOKS.values():
+        if pb.id == "custom_command" and not get_settings().allow_custom_commands:
+            continue
+        out.append(pb.meta(info))
+    return out
+
+
+@router.post("/playbooks/preview")
+def preview(body: JobIn, p: Principal = Depends(require("operator"))):
+    try:
+        pb = pbs.get(body.playbook)
+        _check_playbook_allowed(pb, p)
+        return {"script": runner.preview(body.host_id, body.playbook, body.params)}
+    except pbs.PlaybookError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/jobs")
+async def create_job(body: JobIn, p: Principal = Depends(require("operator"))):
+    try:
+        pb = pbs.get(body.playbook)
+        _check_playbook_allowed(pb, p)
+        if pb.risk == "high" and pb.id not in ("release_isolation",) and not p.has("operator"):
+            raise HTTPException(403, "operator role required")
+        jid = runner.start_job(body.host_id, body.playbook, body.params, p.username)
+    except pbs.PlaybookError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"id": jid}
+
+
+JOB_FIELDS = ["id", "host_id", "playbook", "params", "status", "triggered_by", "started_at", "finished_at", "exit_code"]
+
+
+@router.get("/jobs")
+def list_jobs(host_id: int | None = None, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    q = db.query(Job)
+    if host_id:
+        q = q.filter(Job.host_id == host_id)
+    names = {h.id: h.name for h in db.query(Host).all()}
+    out = []
+    for j in q.order_by(Job.id.desc()).limit(300).all():
+        d = model_dict(j, JOB_FIELDS)
+        d["host_name"] = names.get(j.host_id, "?")
+        d["title"] = pbs.PLAYBOOKS[j.playbook].title if j.playbook in pbs.PLAYBOOKS else j.playbook
+        out.append(d)
+    return out
+
+
+@router.get("/jobs/{jid}")
+def get_job(jid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    j = db.get(Job, jid)
+    if not j:
+        raise HTTPException(404, "not found")
+    d = model_dict(j, JOB_FIELDS + ["output"])
+    h = db.get(Host, j.host_id)
+    d["host_name"] = h.name if h else "?"
+    d["title"] = pbs.PLAYBOOKS[j.playbook].title if j.playbook in pbs.PLAYBOOKS else j.playbook
+    return d
+
+
+# =========================================================================== accepted risks
+
+
+class AcceptIn(BaseModel):
+    check_id: str = Field(max_length=32)
+    host_id: int | None = None
+    reason: str = Field(min_length=3, max_length=2000)
+    days: int | None = Field(default=None, ge=1, le=3650)
+
+
+@router.get("/acceptances")
+def list_acceptances(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    names = {h.id: h.name for h in db.query(Host).all()}
+    return [{**model_dict(a, ["id", "check_id", "host_id", "reason", "created_by", "created_at", "expires_at"]),
+             "host_name": names.get(a.host_id, "all hosts")} for a in db.query(RiskAcceptance).all()]
+
+
+@router.post("/acceptances")
+def create_acceptance(body: AcceptIn, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    existing = db.query(RiskAcceptance).filter(RiskAcceptance.check_id == body.check_id,
+                                               RiskAcceptance.host_id == body.host_id).first()
+    a = existing or RiskAcceptance(check_id=body.check_id, host_id=body.host_id)
+    a.reason, a.created_by = body.reason, p.username
+    a.expires_at = utcnow() + timedelta(days=body.days) if body.days else None
+    if not existing:
+        db.add(a)
+    # reflect immediately on the latest findings
+    q = db.query(Finding).filter(Finding.check_id == body.check_id)
+    if body.host_id:
+        q = q.filter(Finding.host_id == body.host_id)
+    for f in q.all():
+        f.accepted = f.status in ("fail", "warn")
+    audit(db, p.username, "risk.accepted", body.check_id, f"host={body.host_id} reason={body.reason}", ip=p.ip)
+    return {"ok": True}
+
+
+@router.delete("/acceptances/{aid}")
+def delete_acceptance(aid: int, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    a = db.get(RiskAcceptance, aid)
+    if not a:
+        raise HTTPException(404, "not found")
+    db.delete(a)
+    audit(db, p.username, "risk.revoked", a.check_id, f"host={a.host_id}", ip=p.ip)
+    return {"ok": True}
