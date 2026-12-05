@@ -709,6 +709,82 @@ log "server blocks without the include can opt in with: include /etc/nginx/snipp
 """
 
 
+def _apache_re(rx: str) -> str:
+    return rx.replace('"', '\\"')
+
+
+def build_apache(info, p) -> str:
+    if str(p.get("action") or "install") == "remove":
+        return PRELUDE + r"""
+if has a2disconf; then a2disconf -q zz-novashield-protect >/dev/null 2>&1; rm -f /etc/apache2/conf-available/zz-novashield-protect.conf; fi
+rm -f /etc/httpd/conf.d/zz-novashield-protect.conf
+APCTL=$(command -v apache2ctl || command -v apachectl)
+$APCTL configtest && ($APCTL graceful || systemctl reload apache2 || systemctl reload httpd) && log "NovaShield Apache protection removed"
+"""
+    ua = []
+    if _b(p.get("block_scanners", True)):
+        ua.append(NGINX_SCANNER_UA)
+    if _b(p.get("block_ai_crawlers", True)):
+        ua.append(NGINX_AI_UA)
+    lines = ["# Managed by NovaShield - re-run the playbook to change, or run it with action=remove",
+             "<IfModule mod_setenvif.c>"]
+    for rx in ua:
+        lines.append(f'    SetEnvIfNoCase User-Agent "({_apache_re(rx)})" ns_block')
+    if _b(p.get("block_exploit_paths", True)):
+        for rx in NGINX_BAD_PATHS:
+            lines.append(f'    SetEnvIfNoCase Request_URI "{_apache_re(rx)}" ns_block')
+    lines.append("</IfModule>")
+    if _b(p.get("block_injections", True)):
+        lines.append("<IfModule mod_setenvif.c>")
+        for rx in NGINX_INJECTION:
+            lines.append(f'    SetEnvIfExpr "%{{THE_REQUEST}} =~ m#{_apache_re(rx).replace("#", "")}#i" ns_block')
+        lines.append("</IfModule>")
+    lines += [
+        "# AuthMerging And: only ever ADDS a restriction - existing Require rules of your sites keep applying.",
+        '<Location "/">',
+        "    AuthMerging And",
+        "    <RequireAll>",
+        "        Require all granted",
+        "        Require not env ns_block",
+        "    </RequireAll>",
+        "</Location>",
+    ]
+    if _b(p.get("hide_version", True)):
+        lines += ["ServerTokens Prod", "ServerSignature Off"]
+    lines.append("TraceEnable Off")
+    if _b(p.get("security_headers", True)):
+        lines += ["<IfModule mod_headers.c>",
+                  '    Header always setifempty X-Content-Type-Options "nosniff"',
+                  '    Header always setifempty X-Frame-Options "SAMEORIGIN"',
+                  '    Header always setifempty Referrer-Policy "strict-origin-when-cross-origin"',
+                  "</IfModule>"]
+    lines += ["<IfModule mod_reqtimeout.c>", "    RequestReadTimeout header=20-40,MinRate=500 body=20,MinRate=500", "</IfModule>"]
+    conf = "\n".join(lines)
+    return PRELUDE + rf"""
+APCTL=$(command -v apache2ctl || command -v apachectl)
+[ -n "$APCTL" ] || {{ log "Apache is not installed on this host"; exit 10; }}
+if [ -d /etc/apache2/conf-available ]; then
+  CONF=/etc/apache2/conf-available/zz-novashield-protect.conf; DEB=1  # zz: loads after security.conf
+  a2enmod -q setenvif headers reqtimeout authz_core >/dev/null 2>&1
+else
+  CONF=/etc/httpd/conf.d/zz-novashield-protect.conf; DEB=0
+fi
+B=/var/backups/novashield/apache-$NS_TOKEN; mkdir -p $B
+[ -f "$CONF" ] && cp -a "$CONF" $B/conf
+cat > "$CONF" <<'NSEOF'
+{conf}
+NSEOF
+[ $DEB = 1 ] && a2enconf -q zz-novashield-protect >/dev/null
+if ! $APCTL configtest; then
+  log "apache configtest failed - restoring"
+  if [ -f $B/conf ]; then cp -a $B/conf "$CONF"; else rm -f "$CONF"; [ $DEB = 1 ] && a2disconf -q zz-novashield-protect >/dev/null 2>&1; fi
+  $APCTL configtest; exit 1
+fi
+$APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd
+log "Apache web protection active ($CONF)"
+"""
+
+
 # --------------------------------------------------------------------------- incident response
 
 
@@ -856,6 +932,20 @@ PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
                      Param("security_headers", "Add security headers", "bool", True),
                      Param("hide_version", "Hide nginx version", "bool", True),
                      Param("auto_include", "Add protection to all server blocks", "bool", True)],
+             fixes=["EXP-004", "EXP-006", "EXP-008"]),
+    Playbook("apache_protection", "Web protection for Apache (WAF-lite)",
+             "Blocks vulnerability scanners, AI crawlers, exploit paths and injection patterns for all sites, adds "
+             "security headers, slowloris timeouts, hides the version and disables TRACE. Rules are AND-merged so they only "
+             "add restrictions. Validated with 'apachectl configtest' and restored automatically on error. Combine with "
+             "Port Guard for per-IP rate limits.",
+             "medium", "exposure", build_apache,
+             params=[Param("action", "Action", "choice", "install", ["install", "remove"]),
+                     Param("block_scanners", "Block vulnerability scanners", "bool", True),
+                     Param("block_ai_crawlers", "Block AI crawlers / scrapers", "bool", True),
+                     Param("block_exploit_paths", "Block exploit paths", "bool", True),
+                     Param("block_injections", "Block injection patterns", "bool", True),
+                     Param("security_headers", "Add security headers", "bool", True),
+                     Param("hide_version", "Hide Apache version", "bool", True)],
              fixes=["EXP-004", "EXP-006", "EXP-008"]),
     Playbook("reboot", "Reboot", "Reboots the host (by default only if a reboot is pending).", "high", "updates",
              build_reboot, params=[Param("only_if_required", "Only if a reboot is required", "bool", True)],

@@ -113,6 +113,8 @@ class Host(Base):
     shield_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     shield_ssh_ratelimit: Mapped[bool] = mapped_column(Boolean, default=True)
     shield_drop_invalid: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Port Guard: per-IP flood limits, e.g. [{"proto": "udp", "ports": "27015-27016", "profile": "game", "pps": 300}]
+    port_guard: Mapped[list] = mapped_column(JSON, default=list)
     shield_status: Mapped[str] = mapped_column(String(32), default="")
     shield_last_sync: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     shield_hash: Mapped[str] = mapped_column(String(64), default="")

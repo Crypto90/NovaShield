@@ -289,6 +289,26 @@ def exposed_services(ctx: Context) -> list[Result]:
     return out
 
 
+@check()
+def game_servers(ctx: Context) -> list[Result]:
+    from ..portguard import GAME_PORTS, detect_games, covered
+
+    games = detect_games(ctx.facts)
+    if not games:
+        return []
+    rules = ctx.settings.get("_port_guard") or []
+    exposed = [l for l in ctx.facts.get("listening", []) if l.get("exposed") and l["port"] in GAME_PORTS]
+    unguarded = [f"{l['proto']}/{l['port']}" for l in exposed if not (ctx.shield_enabled and covered(rules, l["proto"], l["port"]))]
+    if unguarded:
+        return [Result("NET-006", "network", "Game / voice servers without flood protection", "medium", "fail",
+                       "Game servers are prime targets for UDP floods, query amplification and connection spam. "
+                       "Enable Active Shield with Port Guard rules for these ports.",
+                       evidence=f"detected: {', '.join(games)}; unprotected ports: {', '.join(unguarded)}",
+                       remediation="Host > Network > Port Guard > 'Add suggested rules' (per-IP packet/connection limits).")]
+    return [_pass("NET-006", "network", "Game / voice servers without flood protection", "medium",
+                  f"Port Guard protects: {', '.join(games)}")]
+
+
 # =========================================================================== protection
 
 

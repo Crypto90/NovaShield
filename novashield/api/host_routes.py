@@ -173,13 +173,14 @@ class HostPatch(BaseModel):
     shield_enabled: bool | None = None
     shield_ssh_ratelimit: bool | None = None
     shield_drop_invalid: bool | None = None
+    port_guard: list[dict[str, Any]] | None = None
 
 
 HOST_FIELDS = ["id", "name", "kind", "address", "port", "username", "credential_id", "sudo_mode", "tags", "notes",
                "enabled", "expected_ports", "web_urls", "host_key_fp", "status", "status_detail", "last_seen",
                "last_scan_at", "last_probe_at", "score", "grade", "health_score", "health_status", "os_id", "os_name",
                "os_version", "kernel", "auto_security_updates", "auto_harden", "auto_reboot", "shield_enabled",
-               "shield_ssh_ratelimit", "shield_drop_invalid", "shield_status", "shield_last_sync",
+               "shield_ssh_ratelimit", "shield_drop_invalid", "shield_status", "shield_last_sync", "port_guard",
                "observed_source_ip", "created_at"]
 
 
@@ -244,6 +245,14 @@ def _apply(db: Session, h: Host, data: dict[str, Any], actor: str) -> None:
               "auto_harden", "auto_reboot", "shield_enabled", "shield_ssh_ratelimit", "shield_drop_invalid"):
         if f in data and data[f] is not None:
             setattr(h, f, data[f])
+    if data.get("port_guard") is not None:
+        from ..portguard import clean_rules
+
+        try:
+            h.port_guard = clean_rules(data["port_guard"])
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, f"Port Guard: {exc}") from exc
+        realtime.broadcast_block([])  # resync the host's ruleset
     if data.get("tags") is not None:
         h.tags = clean_tags(data["tags"])
     if data.get("expected_ports") is not None:
@@ -390,6 +399,20 @@ def host_vulns(hid: int, p: Principal = Depends(current_principal), db: Session 
     rows = db.query(Vulnerability).filter(Vulnerability.scan_id == s.id).all()
     return [model_dict(v, ["id", "package", "installed_version", "fixed_version", "vuln_id", "aliases", "severity",
                            "cvss", "summary", "source", "security_update"]) for v in rows]
+
+
+@router.get("/hosts/{hid}/portguard")
+def portguard_info(hid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    from .. import portguard
+
+    h = db.get(Host, hid)
+    if not h:
+        raise HTTPException(404, "not found")
+    s = _latest_scan(db, hid)
+    facts = s.facts if s else {}
+    return {"rules": h.port_guard or [], "suggested": portguard.suggest(facts), "profiles": portguard.PROFILES,
+            "games": portguard.detect_games(facts), "shield_enabled": h.shield_enabled,
+            "counters": (h.facts or {}).get("shield_counters", [])}
 
 
 @router.get("/hosts/{hid}/health")

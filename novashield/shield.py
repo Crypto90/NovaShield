@@ -526,8 +526,12 @@ def _elements(items: list[str]) -> str:
     return f" elements = {{ {', '.join(items)} }};" if items else ""
 
 
-def render_nft(sets: dict[str, list[str]], ssh_ports: list[int], ssh_ratelimit: bool, drop_invalid: bool) -> str:
+def render_nft(sets: dict[str, list[str]], ssh_ports: list[int], ssh_ratelimit: bool, drop_invalid: bool,
+               port_guard: list[dict[str, Any]] | None = None) -> str:
+    from . import portguard
+
     ports = ", ".join(str(p) for p in sorted(set(ssh_ports or [22])))
+    pg_sets, pg_rules = portguard.render(port_guard or [])
     lines = [
         "table inet novashield",
         "delete table inet novashield",
@@ -542,6 +546,7 @@ def render_nft(sets: dict[str, list[str]], ssh_ports: list[int], ssh_ratelimit: 
     if ssh_ratelimit:
         lines += ["  set sshm4 { type ipv4_addr; flags dynamic,timeout; timeout 2m; }",
                   "  set sshm6 { type ipv6_addr; flags dynamic,timeout; timeout 2m; }"]
+    lines += pg_sets
     lines += [
         "  chain prerouting {",
         "    type filter hook prerouting priority -300; policy accept;",
@@ -566,7 +571,12 @@ def render_nft(sets: dict[str, list[str]], ssh_ports: list[int], ssh_ratelimit: 
             f"    tcp dport {{ {ports} }} ct state new add @sshm4 {{ ip saddr limit rate over 10/minute burst 10 packets }} counter drop",
             f"    tcp dport {{ {ports} }} ct state new add @sshm6 {{ ip6 saddr limit rate over 10/minute burst 10 packets }} counter drop",
         ]
-    lines += ["  }", "}"]
+    lines += ["  }"]
+    if pg_rules:
+        # after conntrack (-200), before Docker's DNAT (-100): protects host and container ports alike
+        lines += ["  chain portguard {", "    type filter hook prerouting priority -150; policy accept;", '    iif "lo" accept',
+                  "    ip saddr @allow4 accept", "    ip6 saddr @allow6 accept"] + pg_rules + ["  }"]
+    lines += ["}"]
     return "\n".join(lines) + "\n"
 
 

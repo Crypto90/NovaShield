@@ -214,11 +214,12 @@ async def sync_shield(conn: Connection, host_id: int, force: bool = False, table
             return "disabled"
         sets = shield.desired_sets(db, settings)
         ssh_ports = sorted(set((host.facts or {}).get("ssh_ports") or []) | {host.port or 22})
-        opts = {"ssh_ports": ssh_ports, "rl": host.shield_ssh_ratelimit, "inv": host.shield_drop_invalid}
+        pg = list(host.port_guard or [])
+        opts = {"ssh_ports": ssh_ports, "rl": host.shield_ssh_ratelimit, "inv": host.shield_drop_invalid, "pg": pg}
         h = shield.sets_hash(sets, opts)
         if not force and h == host.shield_hash and table_present is not False:
             return "unchanged"
-        rules = shield.render_nft(sets, ssh_ports, host.shield_ssh_ratelimit, host.shield_drop_invalid)
+        rules = shield.render_nft(sets, ssh_ports, host.shield_ssh_ratelimit, host.shield_drop_invalid, pg)
     res = await conn.run_script(shield.sync_script(rules), privileged=True, timeout=120)
     with session_scope() as db:
         host = db.get(Host, host_id)
@@ -343,6 +344,8 @@ async def _scan(host_id: int, trigger: str) -> int | None:
                         notify("host_down", "high", f"{name} is unreachable", "No TCP port answered.", host=name,
                                dedup_key=f"down:{host_id}")
 
+    with session_scope() as db:
+        settings = {**settings, "_port_guard": list(db.get(Host, host_id).port_guard or [])}
     ctx = checks_mod.Context(kind=kind, facts=facts, settings=settings, threat_stats=stats, vulns=vulns,
                              osv_status=osv_status, external=external, shield_enabled=shield_enabled,
                              connect_user=username, previous=prev_facts)
@@ -496,6 +499,7 @@ async def _probe(host_id: int) -> None:
         f["failing_health"] = [{"title": r["title"], "detail": r["detail"], "evidence": r["evidence"], "severity": r["severity"]}
                                for r in hd if r["status"] in ("fail", "warn")]
         f["uptime_s"] = float(facts.get("meta", {}).get("uptime") or 0)
+        f["shield_counters"] = [l.strip() for l in facts.get("shield", {}).get("lines", []) if "counter packets" in l][:40]
         host.facts = f
         ires = _ingest_logs(db, host, facts, raw, settings)
         newly = shield.evaluate(db, settings, ires.touched)

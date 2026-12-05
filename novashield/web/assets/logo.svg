@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="NovaShield">
+  <defs>
+    <linearGradient id="ns-g" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#a78bfa"/>
+      <stop offset="0.55" stop-color="#7c5cff"/>
+      <stop offset="1" stop-color="#22d3ee"/>
+    </linearGradient>
+    <radialGradient id="ns-core" cx="32" cy="30" r="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.45" stop-color="#e0e7ff"/>
+      <stop offset="1" stop-color="#e0e7ff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <path d="M32 3 L55 11.5 V29 C55 44 45.5 55 32 61 C18.5 55 9 44 9 29 V11.5 Z" fill="url(#ns-g)"/>
+  <path d="M32 7.5 L51 14.6 V29.2 C51 41.6 43.2 51 32 56.3 C20.8 51 13 41.6 13 29.2 V14.6 Z" fill="#0b1030" opacity="0.88"/>
+  <circle cx="32" cy="30" r="13" fill="url(#ns-core)" opacity="0.55"/>
+  <path d="M32 14 L34.6 27.4 L48 30 L34.6 32.6 L32 46 L29.4 32.6 L16 30 L29.4 27.4 Z" fill="#ffffff"/>
+  <circle cx="44.5" cy="18.5" r="1.4" fill="#22d3ee"/>
+  <circle cx="20" cy="41" r="1.1" fill="#a78bfa"/>
+</svg>
