@@ -54,7 +54,14 @@ def status(db: Session = Depends(get_db)):
     st = get_settings()
     return {"setup_required": db.query(User).count() == 0, "version": __version__, "name": "NovaShield",
             "license": "AGPL-3.0-or-later", "source_url": st.source_url, "demo": st.demo_mode,
-            "update": {k: updates.state.get(k) for k in ("latest", "available", "url")}}
+            "update": {k: updates.state.get(k) for k in ("latest", "available", "url")}, "sso": _sso_status(db)}
+
+
+def _sso_status(db: Session) -> dict:
+    from .. import oidc
+
+    cfg = oidc.get_config(db)
+    return {"enabled": bool(cfg["enabled"]), "label": cfg["label"] or "Single sign-on"}
 
 
 @router.post("/setup")

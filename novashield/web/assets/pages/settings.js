@@ -1,6 +1,6 @@
 // NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { html, raw, get, post, put, patch, del, ago, dt, toast, formData, csv, confirmDialog, modal, closeModal, copyText } from "../lib.js";
+import { html, raw, get, post, put, patch, del, ago, dt, toast, formData, csv, confirmDialog, modal, closeModal, copyText, passkeysSupported, passkeyCreate } from "../lib.js";
 import { state, reload } from "../app.js";
 
 const TABS = [["general", "General"], ["shield", "Shield & honeypot"], ["intel", "Threat intelligence"], ["health", "Health thresholds"], ["notifications", "Notifications"],
@@ -34,6 +34,8 @@ export default {
     if (tab === "tokens") out.tokens = await get("/tokens");
     if (tab === "risks") out.risks = await get("/acceptances");
     if (tab === "intel" && admin) out.intel = await get("/intel");
+    if (tab === "account") out.passkeys = await get("/auth/passkeys");
+    if (tab === "users" && admin) out.sso = await get("/sso");
     return out;
   },
   view(d) {
@@ -60,6 +62,9 @@ export default {
       try { const r = await post("/intel/geo/refresh"); toast(`Loaded ${r.ranges.toLocaleString()} address ranges`, "ok"); reload(); } catch (e) { toast(e.message, "err"); el.disabled = false; }
     },
     async clearKey(el) { await put("/intel", { [el.dataset.k]: "" }); toast("Key removed", "ok"); reload(); },
+    async delPasskey(el) {
+      if (await confirmDialog(`Remove passkey "${el.dataset.name}"?`, "You can no longer sign in with it.", { danger: true, ok: "Remove" })) { await del(`/auth/passkeys/${el.dataset.id}`); reload(); }
+    },
     async delToken(el) { await del(`/tokens/${el.dataset.id}`); reload(); },
     async delRisk(el) { await del(`/acceptances/${el.dataset.id}`); toast("Risk acceptance revoked - applies from the next scan", "ok"); reload(); },
     async totpSetup() {
@@ -73,6 +78,22 @@ export default {
     },
   },
   forms: {
+    async passkeyAdd(form) {
+      const d = formData(form);
+      const begin = await post("/auth/passkeys/register/begin");
+      let credential;
+      try { credential = await passkeyCreate(begin.publicKey); } catch (e) { throw new Error(e.name === "NotAllowedError" ? "Cancelled" : e.message); }
+      await post("/auth/passkeys/register/finish", { challenge_id: begin.challenge_id, credential, name: d.name || "Passkey" });
+      toast("Passkey added - you can now sign in with it", "ok"); reload();
+    },
+    async sso(form) {
+      const d = formData(form);
+      const body = { enabled: d.enabled, issuer: d.issuer.trim(), client_id: d.client_id.trim(), scopes: d.scopes.trim(), label: d.label.trim(),
+        role_claim: d.role_claim.trim(), admin_values: csv(d.admin_values), operator_values: csv(d.operator_values), default_role: d.default_role,
+        auto_create: d.auto_create, allowed_domains: csv(d.allowed_domains) };
+      if (d.client_secret) body.client_secret = d.client_secret;
+      await put("/sso", body); toast("Single sign-on saved", "ok"); reload();
+    },
     async intel(form) {
       const d = formData(form);
       const body = { geoip_enabled: d.geoip_enabled, abuseipdb_enabled: d.abuseipdb_enabled, abuseipdb_report: d.abuseipdb_report, crowdsec_enabled: d.crowdsec_enabled,
@@ -239,13 +260,31 @@ const VIEWS = {
           <button class="btn sm ghost" data-action="delChannel" data-id="${c.id}">Delete</button></td></tr>`)}</tbody></table>` : html`<div class="empty">No channels yet - add ntfy for free phone push in 1 minute.</div>`}</div>`;
   },
   users(d) {
+    const c = (d.sso || {}).config || {};
+    const ssoCard = d.sso ? html`<form data-form="sso" class="card" style="grid-column:1/-1"><h3>Single sign-on (OpenID Connect)</h3>
+      <p class="small muted">Authentik, Keycloak, Authelia, Zitadel, Microsoft Entra ID, Google ... Create a "confidential" OIDC client with this redirect URI:
+        <span class="mono copy" data-action="copy" data-text="${d.sso.redirect_uri}">${d.sso.redirect_uri}</span> (set the Public URL in General settings if this is not how users reach NovaShield).</p>
+      <label class="check"><input type="checkbox" name="enabled" ${c.enabled ? "checked" : ""}> Enable the "${c.label || "Single sign-on"}" button on the sign-in page</label>
+      <div class="grid g3"><div class="field"><label>Issuer URL</label><input name="issuer" value="${c.issuer}" placeholder="https://auth.example.com/application/o/novashield/"></div>
+        <div class="field"><label>Client ID</label><input name="client_id" value="${c.client_id}"></div>
+        <div class="field"><label>Client secret</label><input name="client_secret" type="password" autocomplete="new-password" placeholder="${c.client_secret_set ? "•••••• (saved)" : "leave empty for public clients"}"></div></div>
+      <div class="grid g3"><div class="field"><label>Button label</label><input name="label" value="${c.label}"></div>
+        <div class="field"><label>Scopes</label><input name="scopes" value="${c.scopes}"></div>
+        <div class="field"><label>Role claim</label><input name="role_claim" value="${c.role_claim}"></div></div>
+      <div class="grid g3"><div class="field"><label>Admin if the claim contains</label><input name="admin_values" value="${(c.admin_values || []).join(", ")}"></div>
+        <div class="field"><label>Operator if it contains</label><input name="operator_values" value="${(c.operator_values || []).join(", ")}"></div>
+        <div class="field"><label>Everyone else</label><select name="default_role">${[["viewer", "viewer (read only)"], ["operator", "operator"], ["none", "no access"]].map(([v, l]) => html`<option value="${v}" ${c.default_role === v ? "selected" : ""}>${l}</option>`)}</select></div></div>
+      <div class="grid g2"><div class="field"><label>Only these e-mail domains (optional)</label><input name="allowed_domains" value="${(c.allowed_domains || []).join(", ")}" placeholder="example.com"></div>
+        <div class="field" style="align-self:end"><label class="check"><input type="checkbox" name="auto_create" ${c.auto_create ? "checked" : ""}> Create NovaShield users on first sign-in</label></div></div>
+      <p class="small faint">Roles are synced at every sign-in. SSO users never take over local accounts with the same name. Use your provider's MFA - NovaShield's 2FA prompt is skipped for SSO.</p>
+      <button class="btn primary">Save</button></form>` : "";
     return html`<div class="grid g2"><div class="card"><h3>Users</h3><table><thead><tr><th>User</th><th>Role</th><th>2FA</th><th>Last login</th><th></th></tr></thead><tbody>
       ${d.users.map((u) => html`<tr><td><b>${u.username}</b></td><td>${u.role}</td><td>${u.totp_enabled ? html`<span class="pill ok">on</span>` : html`<span class="pill warn">off</span>`}</td>
         <td class="small muted">${ago(u.last_login)} ${u.last_login_ip || ""}</td><td>${u.id !== state.me.id ? html`<button class="btn sm ghost" data-action="delUser" data-id="${u.id}" data-name="${u.username}">Delete</button>` : ""}</td></tr>`)}</tbody></table></div>
       <form data-form="user" class="card"><h3>Add user</h3><div class="field"><label>Username</label><input name="username" required></div>
         <div class="field"><label>Password</label><input name="password" type="password" required autocomplete="new-password"></div>
         <div class="field"><label>Role</label><select name="role"><option value="viewer">viewer - read only</option><option value="operator">operator - scan, run playbooks, approve AI actions</option><option value="admin">admin - everything</option></select></div>
-        <button class="btn primary">Create user</button></form></div>`;
+        <button class="btn primary">Create user</button></form>${ssoCard}</div>`;
   },
   credentials(d) {
     return html`<div class="card" style="margin-bottom:16px"><h3>Stored credentials</h3><p class="small muted">Encrypted at rest (AES-256-GCM). Private keys and passwords are never shown again.</p>
@@ -265,8 +304,16 @@ const VIEWS = {
         <td class="small">${dt(t.created_at)}</td><td class="small muted">${ago(t.last_used)}</td><td><button class="btn sm ghost" data-action="delToken" data-id="${t.id}">Revoke</button></td></tr>`)}</tbody></table>` : html`<div class="empty">No tokens</div>`}</div>
       <form data-form="token" class="card"><h3>New token</h3><div class="field"><label>Name</label><input name="name" required placeholder="ci-pipeline"></div><button class="btn primary">Create token</button></form></div>`;
   },
-  account() {
-    return html`<div class="grid g2"><form data-form="password" class="card"><h3>Change password</h3>
+  account(d) {
+    return html`<div class="grid g2"><div class="card"><h3>Passkeys</h3>
+        <p class="small muted">Sign in with Face ID, Touch ID, Windows Hello, your phone or a security key - phishing-proof and no password or 2FA code needed.
+          Passkeys need NovaShield on a domain name with HTTPS (or localhost).</p>
+        ${d.passkeys.length ? html`<table><thead><tr><th>Name</th><th>Domain</th><th>Added</th><th>Last used</th><th></th></tr></thead><tbody>${d.passkeys.map((k) => html`<tr>
+          <td>${k.name} ${k.backed_up ? html`<span class="pill cyan" title="synced to your account (e.g. iCloud / Google)">synced</span>` : ""}</td><td class="small mono">${k.rp_id}</td>
+          <td class="small">${dt(k.created_at)}</td><td class="small muted">${ago(k.last_used)}</td><td><button class="btn sm ghost" data-action="delPasskey" data-id="${k.id}" data-name="${k.name}">Remove</button></td></tr>`)}</tbody></table>` : ""}
+        ${passkeysSupported() ? html`<form data-form="passkeyAdd" class="row" style="align-items:end;margin-top:10px"><div class="field grow"><label>Name</label><input name="name" placeholder="MacBook Touch ID" maxlength="64"></div>
+          <div class="field"><button class="btn primary">Add passkey</button></div></form>` : html`<div class="notice warn small">This browser does not support passkeys.</div>`}</div>
+      <form data-form="password" class="card"><h3>Change password</h3>
       <div class="field"><label>Current password</label><input name="current" type="password" required autocomplete="current-password"></div>
       <div class="field"><label>New password</label><input name="new" type="password" required autocomplete="new-password"></div>
       <div class="field"><label>Repeat new password</label><input name="new2" type="password" required autocomplete="new-password"></div><button class="btn primary">Change password</button></form>

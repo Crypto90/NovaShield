@@ -1,7 +1,7 @@
 // NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // NovaShield single-page app: routing, layout, auth and event delegation.
-import { html, raw, api, get, post, applyBars, toast, toastErr, closeModal, formData } from "./lib.js";
+import { html, raw, api, get, post, applyBars, toast, toastErr, closeModal, formData, passkeysSupported, passkeyGet } from "./lib.js";
 import dashboard from "./pages/dashboard.js";
 import hosts from "./pages/hosts.js";
 import host from "./pages/host.js";
@@ -64,9 +64,20 @@ function showLogin(needTotp = false, prefill = {}) {
       <div class="field"><label>Password</label><input name="password" type="password" value="${prefill.password || ""}" required autocomplete="current-password"></div>
       ${needTotp ? html`<div class="field"><label>2FA code</label><input name="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required autofocus></div>` : ""}
       <button class="btn primary" style="width:100%;justify-content:center">Sign in</button>
-    </form>`).s;
+    </form>
+    ${needTotp ? "" : html`<div class="login-alt">
+      ${passkeysSupported() ? html`<button type="button" class="btn" data-action="passkeyLogin">🔑 Sign in with a passkey</button>` : ""}
+      ${state.status && state.status.sso && state.status.sso.enabled ? html`<a class="btn" href="/api/auth/oidc/start">⇥ ${state.status.sso.label}</a>` : ""}</div>`}
+    ${new URLSearchParams(location.search).get("sso_error") ? html`<div class="notice bad small" style="margin-top:12px">Single sign-on failed: ${new URLSearchParams(location.search).get("sso_error")}</div>` : ""}`).s;
   const f = root().querySelector(needTotp ? "input[name=totp]" : "input[name=username]");
   if (f) f.focus();
+}
+
+async function afterLogin() {
+  const next = new URLSearchParams(location.search).get("next") || "";
+  if (/^\/act\/[A-Za-z0-9_-]+$/.test(next)) { location.href = next; return; }  // back to the action link
+  if (location.search) history.replaceState(null, "", "/" + location.hash);
+  await boot();
 }
 
 const authForms = {
@@ -79,9 +90,7 @@ const authForms = {
     const d = formData(form);
     try {
       await api("/auth/login", { method: "POST", body: d, allow401: true });
-      const next = new URLSearchParams(location.search).get("next") || "";
-      if (/^\/act\/[A-Za-z0-9_-]+$/.test(next)) { location.href = next; return; }  // back to the action link
-      await boot();
+      await afterLogin();
     } catch (e) {
       if (e.status === 401 && e.message === "totp_required") return showLogin(true, d);
       throw e;
@@ -206,6 +215,13 @@ document.addEventListener("change", (ev) => {
 
 export const globalActions = {
   async logout() { await post("/auth/logout"); state.me = null; showLogin(); },
+  async passkeyLogin() {
+    const begin = await post("/auth/passkey/login/begin");
+    let credential;
+    try { credential = await passkeyGet(begin.publicKey); } catch (e) { throw new Error(e.name === "NotAllowedError" ? "Passkey sign-in was cancelled" : e.message); }
+    await post("/auth/passkey/login/finish", { challenge_id: begin.challenge_id, credential });
+    await afterLogin();
+  },
   close() { closeModal(); },
   go(el) { location.hash = el.dataset.href; },
 };

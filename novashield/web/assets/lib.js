@@ -221,3 +221,24 @@ export const CAT_ICON = {
   ssh: "🔑", network: "🌐", protection: "🛡", updates: "⬆", vulns: "🐞", accounts: "👤", kernel: "🧬", hardening: "⚙",
   logging: "🕒", filesystem: "📁", containers: "📦", integrity: "🔍", exposure: "📡", health: "❤",
 };
+
+// ---- passkeys (WebAuthn) ----
+const b64uToBuf = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0)).buffer;
+const bufToB64u = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+export const passkeysSupported = () => !!(window.PublicKeyCredential && navigator.credentials);
+
+export async function passkeyCreate(pk) {
+  const opts = { ...pk, challenge: b64uToBuf(pk.challenge), user: { ...pk.user, id: b64uToBuf(pk.user.id) },
+    excludeCredentials: (pk.excludeCredentials || []).map((c) => ({ ...c, id: b64uToBuf(c.id) })) };
+  const cred = await navigator.credentials.create({ publicKey: opts });
+  return { id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type,
+    response: { clientDataJSON: bufToB64u(cred.response.clientDataJSON), attestationObject: bufToB64u(cred.response.attestationObject) } };
+}
+
+export async function passkeyGet(pk) {
+  const cred = await navigator.credentials.get({ publicKey: { ...pk, challenge: b64uToBuf(pk.challenge),
+    allowCredentials: (pk.allowCredentials || []).map((c) => ({ ...c, id: b64uToBuf(c.id) })) } });
+  return { id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type,
+    response: { clientDataJSON: bufToB64u(cred.response.clientDataJSON), authenticatorData: bufToB64u(cred.response.authenticatorData),
+      signature: bufToB64u(cred.response.signature), userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : null } };
+}

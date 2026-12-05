@@ -30,6 +30,22 @@ class User(Base):
     last_login: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     last_login_ip: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    webauthn_handle: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)  # random user handle for passkeys
+    oidc_sub: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)  # "issuer|subject" for SSO users
+
+
+class Passkey(Base):
+    __tablename__ = "passkeys"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    credential_id: Mapped[str] = mapped_column(String(512), unique=True, index=True)
+    public_key: Mapped[str] = mapped_column(Text)  # COSE key, base64url
+    sign_count: Mapped[int] = mapped_column(Integer, default=0)
+    name: Mapped[str] = mapped_column(String(64), default="Passkey")
+    rp_id: Mapped[str] = mapped_column(String(255), default="")
+    backed_up: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    last_used: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
 
 class UserSession(Base):
