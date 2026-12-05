@@ -317,7 +317,8 @@ async def upsert_router_devices(devices: list[dict[str, Any]], source: str = "ro
                 continue
             row = db.query(DiscoveredDevice).filter(DiscoveredDevice.ip == ip).first()
             if row is None:
-                row = DiscoveredDevice(ip=ip, first_seen=now, network=f"via {source}", guess="Device (from router)", suggested_kind="endpoint")
+                row = DiscoveredDevice(ip=ip, first_seen=now, network=f"via {source}", guess=d.get("guess") or "Device (from router)",
+                                       suggested_kind=d.get("kind") or "endpoint")
                 db.add(row)
                 if d.get("active"):
                     new.append(d)

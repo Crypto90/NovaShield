@@ -87,10 +87,11 @@ export const KINDS = [
   ["portainer", "Portainer", "All Docker environments, stacks, containers"],
   ["opnsense", "OPNsense", "Firewall firmware updates and services"],
   ["mikrotik", "MikroTik", "RouterOS hardening and updates"],
+  ["aws", "AWS (EC2 & Beanstalk)", "Security groups, IMDSv2, snapshots, Beanstalk platforms"],
 ];
 export const HOST_KIND_LABEL = Object.fromEntries(KINDS.map(([k, l]) => [k, l]));
 const SSH_KINDS = ["linux", "windows"];
-const API_KINDS = ["fritzbox", "portainer", "opnsense", "mikrotik"];
+const API_KINDS = ["fritzbox", "portainer", "opnsense", "mikrotik", "aws"];
 
 export async function hostFormView(h, prefill = {}) {
   const [creds, meta] = await Promise.all([get("/credentials").catch(() => []), get("/integrations").catch(() => ({}))]);
@@ -150,7 +151,7 @@ export async function hostFormView(h, prefill = {}) {
       ${winCmd ? html`<div class="notice" data-kinds="windows" ${show(["windows"])}><b>Enable OpenSSH and install the NovaShield key</b> - run once in an <b>administrator</b> PowerShell
         (connect with an administrator account):<pre class="copy" data-action="copy" data-text="${winCmd}" title="click to copy">${winCmd}</pre></div>` : ""}
     </div>
-    <div data-kinds="fritzbox portainer opnsense mikrotik" ${show(API_KINDS)}>
+    <div data-kinds="fritzbox portainer opnsense mikrotik aws" ${show(API_KINDS)}>
       <div class="notice small" id="api-help">${(m.fields || {}).help || ""}</div>
       <div class="grid g3">
         <div class="field"><label>API port</label><input name="api_port" type="number" value="${apiPort}"></div>

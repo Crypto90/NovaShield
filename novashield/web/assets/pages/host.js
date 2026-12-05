@@ -7,7 +7,7 @@ import { hostFormView, hostFormActions, hostFormChanges, saveHostForm, openEditH
 
 const TABS = [["overview", "Overview"], ["inventory", "Inventory"], ["findings", "Findings"], ["vulns", "Updates & CVEs"], ["network", "Network & Port Guard"],
   ["containers", "Containers"], ["attacks", "Attacks"], ["jobs", "Jobs"], ["history", "History"]];
-const API_KINDS = ["fritzbox", "portainer", "opnsense", "mikrotik"];
+const API_KINDS = ["fritzbox", "portainer", "opnsense", "mikrotik", "aws"];
 const KIND_TABS = {
   linux: ["overview", "findings", "vulns", "network", "containers", "attacks", "jobs", "history"],
   windows: ["overview", "inventory", "findings", "network", "attacks", "history"],

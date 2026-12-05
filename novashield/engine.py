@@ -368,6 +368,10 @@ async def _scan(host_id: int, trigger: str) -> int | None:
                 from . import discovery
 
                 await discovery.upsert_router_devices(facts.get("fritzbox", {}).get("hosts", []), source=name)
+            if facts.get("cloud_devices"):
+                from . import discovery
+
+                await discovery.upsert_router_devices(facts.pop("cloud_devices"), source=name)
         except Exception as exc:  # noqa: BLE001 - any API/network/parse error marks the system unreachable
             return _scan_failed(host_id, scan_id, f"{type(exc).__name__}: {exc}")
 
@@ -403,7 +407,7 @@ async def _scan(host_id: int, trigger: str) -> int | None:
                 log.warning("OSV lookup failed for %s: %s", name, exc)
 
     external = None
-    if settings.get("external_scan_enabled", True):
+    if settings.get("external_scan_enabled", True) and kind != "aws":  # an AWS "address" is a region, not a machine
         extra = [l["port"] for l in facts.get("listening", []) if l.get("exposed") and l["proto"] == "tcp"]
         targets = web_urls or facts.get("websites", {}).get("domains", [])[:10]
         try:
@@ -426,9 +430,10 @@ async def _scan(host_id: int, trigger: str) -> int | None:
                                dedup_key=f"down:{host_id}")
 
     if settings.get("exposure_check_enabled", True):
-        wan = [(facts.get("fritzbox") or {}).get("wan_ip") or ""]
+        extra_ips = [(facts.get("fritzbox") or {}).get("wan_ip") or ""] + list((facts.get("aws") or {}).get("public_ips") or [])
         try:
-            facts["internet_view"] = await internetdb.exposure([address] + [w for w in wan if w])
+            facts["internet_view"] = await internetdb.exposure(([] if kind == "aws" else [address]) + [w for w in extra_ips if w],
+                                                               limit=20 if kind == "aws" else 6)
         except Exception as exc:  # noqa: BLE001
             log.warning("internet exposure lookup failed for %s: %s", name, exc)
 

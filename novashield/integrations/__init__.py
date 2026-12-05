@@ -1,6 +1,6 @@
 # NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""API-based system types (routers, firewalls, container managers).
+"""API-based system types (routers, firewalls, container managers, cloud accounts).
 
 Each module exposes:
   LABEL, DEFAULTS (port, scheme, verify_tls, username), FIELDS (help texts for the UI)
@@ -10,10 +10,10 @@ Checks for each kind live in novashield/scanner/checks_integrations.py.
 """
 from __future__ import annotations
 
-from . import fritzbox, mikrotik, opnsense, portainer
+from . import aws, fritzbox, mikrotik, opnsense, portainer
 from .base import ApiError, ApiTarget
 
-MODULES = {"fritzbox": fritzbox, "portainer": portainer, "opnsense": opnsense, "mikrotik": mikrotik}
+MODULES = {"fritzbox": fritzbox, "portainer": portainer, "opnsense": opnsense, "mikrotik": mikrotik, "aws": aws}
 API_KINDS = set(MODULES)
 
 

@@ -74,7 +74,7 @@ async def lookup(ip: str, client: httpx.AsyncClient | None = None) -> dict[str, 
     return res
 
 
-async def exposure(addresses: list[str]) -> list[dict[str, Any]]:
+async def exposure(addresses: list[str], limit: int = 6) -> list[dict[str, Any]]:
     """InternetDB results for every public IP behind the given addresses. Errors are reported, not raised."""
     loop = asyncio.get_running_loop()
     ips: list[str] = []
@@ -86,7 +86,7 @@ async def exposure(addresses: list[str]) -> list[dict[str, Any]]:
         return []
     out = []
     async with httpx.AsyncClient(timeout=15, transport=TRANSPORT, headers={"User-Agent": "NovaShield"}) as c:
-        for ip in ips[:6]:
+        for ip in ips[:limit]:
             try:
                 out.append(await lookup(ip, c))
             except Exception as exc:  # noqa: BLE001

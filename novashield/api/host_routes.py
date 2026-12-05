@@ -185,7 +185,7 @@ def ensure_managed_key(db: Session) -> None:
 # =========================================================================== hosts
 
 
-KIND_PATTERN = "^(linux|windows|endpoint|fritzbox|portainer|opnsense|mikrotik)$"
+KIND_PATTERN = "^(linux|windows|endpoint|fritzbox|portainer|opnsense|mikrotik|aws)$"
 SSH_USER_RE = re.compile(r"^[a-zA-Z0-9_.\-]+$")
 
 

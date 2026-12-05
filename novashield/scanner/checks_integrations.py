@@ -1,6 +1,6 @@
 # NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Checks for API-based system types: FRITZ!Box, Portainer, OPNsense, MikroTik."""
+"""Checks for API-based system types: FRITZ!Box, Portainer, OPNsense, MikroTik, AWS."""
 from __future__ import annotations
 
 import re
@@ -290,4 +290,99 @@ def proxmox(ctx: Context) -> list[Result]:
     out.append(Result("PVE-005", "integrity", "Guests on this hypervisor", "info", "info",
                       f"{len(p.get('vms', []))} VMs, {len(p.get('cts', []))} containers",
                       evidence=", ".join(f"{v['id']} {v['name']} ({v['status']})" for v in (p.get("vms", []) + p.get("cts", []))[:30])))
+    return out
+
+
+# =========================================================================== AWS (EC2 + Elastic Beanstalk)
+
+
+@check(kind="aws")
+def aws(ctx: Context) -> list[Result]:
+    a = ctx.facts.get("aws") or {}
+    if not a:
+        return []
+    out: list[Result] = []
+    live = [i for i in a.get("instances", []) if i["state"] in ("running", "stopped", "pending")]
+    # security groups open to the whole internet
+    critical, lines = False, []
+    for g in a.get("security_groups_open", []):
+        if not g.get("in_use"):
+            continue
+        for r in g["open"]:
+            if r.get("all"):
+                critical = True
+                lines.append(f"{g['id']} ({g['name']}): ALL ports from {', '.join(c for c in r['cidrs'] if c in ('0.0.0.0/0', '::/0'))}")
+            elif r["exposes"]:
+                # SSH/RDP open to the world is bad; databases, Docker or admin UIs open to the world are critical
+                critical = critical or not all(e.split()[0] in ("22", "3389") for e in r["exposes"])
+                lines.append(f"{g['id']} ({g['name']}): {', '.join(r['exposes'])}")
+    sev = "critical" if critical else "high"
+    out.append(Result("AWS-001", "network", "Security groups open to the internet", sev, "fail" if lines else "pass",
+                      "Instances accept connections from anywhere (0.0.0.0/0 or ::/0) on sensitive ports. Bots find them within minutes."
+                      if lines else "No security group in use exposes sensitive ports to the whole internet.",
+                      evidence="; ".join(lines[:12]),
+                      remediation="Restrict the rules to your own addresses / a VPN, use SSM Session Manager instead of open SSH/RDP, "
+                                  "and put databases in private subnets."))
+    v1 = [i for i in live if i.get("imds_endpoint") != "disabled" and i.get("imds_tokens") != "required"]
+    v1_public = [i for i in v1 if i.get("public_ip")]
+    out.append(Result("AWS-002", "hardening", "Instance metadata service v1 (IMDSv1) allowed", "high" if v1_public else "medium",
+                      "fail" if v1 else "pass",
+                      "IMDSv1 hands out the instance's IAM credentials to any request - one SSRF bug in a web app is enough "
+                      "to steal them (the Capital One breach)." if v1 else "All instances require IMDSv2 session tokens.",
+                      evidence=", ".join(f"{i['name'] or i['id']}" for i in v1[:15]),
+                      remediation="Use 'Enforce IMDSv2' on the Inventory tab (ModifyInstanceMetadataOptions HttpTokens=required) and set "
+                                  "it as the account default for new instances."))
+    if a.get("public_snapshots"):
+        out.append(Result("AWS-003", "exposure", "EBS snapshots shared publicly", "critical", "fail",
+                          "Anyone with an AWS account can copy these disk snapshots - including databases, keys and secrets on them.",
+                          evidence=", ".join(a["public_snapshots"][:15]),
+                          remediation="Remove the 'all' create-volume permission (EC2 > Snapshots > Modify permissions > Private) and enable "
+                                      "'Block public access for EBS snapshots' for the region."))
+    elif "snapshots" not in a.get("errors", {}):
+        out.append(_pass("AWS-003", "exposure", "EBS snapshots shared publicly", "critical", "No public snapshots."))
+    if a.get("public_images"):
+        out.append(Result("AWS-004", "exposure", "Machine images (AMIs) shared publicly", "high", "fail",
+                          "Your own AMIs are public - they often contain configuration, keys or application code.",
+                          evidence=", ".join(a["public_images"][:15]), remediation="Make the AMIs private and enable 'Block public access for AMIs'."))
+    unenc = a.get("unencrypted_volumes") or []
+    out.append(Result("AWS-005", "hardening", "Unencrypted EBS volumes", "medium", "warn" if unenc else "pass",
+                      "These disks are not encrypted at rest (snapshots of them are not either)." if unenc else "All EBS volumes are encrypted.",
+                      evidence=", ".join(f"{v['id']} ({v['size']} GB{', ' + v['instance'] if v['instance'] else ''})" for v in unenc[:12]),
+                      remediation="Enable 'EBS encryption by default' for the region; migrate existing volumes via an encrypted snapshot copy."))
+    if a.get("idle_eips"):
+        out.append(Result("AWS-006", "network", "Unused Elastic IP addresses", "low", "info",
+                          "Elastic IPs that are not attached cost money and can be re-pointed by mistake.", evidence=", ".join(a["idle_eips"][:10])))
+    if a.get("errors"):
+        out.append(Result("AWS-007", "network", "AWS API permissions", "low", "warn",
+                          "Some information could not be read - grant the read-only policies so every check can run.",
+                          evidence="; ".join(f"{k}: {v}" for k, v in a["errors"].items())[:500]))
+    # Elastic Beanstalk
+    for e in a.get("eb", []):
+        label = f"{e['name']} ({e['app']})"
+        h = e.get("health")
+        if h in ("Red", "Yellow"):
+            out.append(Result(f"EB-001-{e['name']}"[:32], "health", f"Beanstalk environment health: {label}",
+                              "high" if h == "Red" else "medium", "fail" if h == "Red" else "warn",
+                              f"Health {h} ({e.get('health_status') or 'no detail'}), status {e.get('status')}.",
+                              remediation="Check the environment's events and logs (or enable enhanced health reporting)."))
+        state = (e.get("platform_branch_state") or "").lower()
+        if state in ("retired", "deprecated") or (e.get("platform_lifecycle") or "").lower() == "deprecated" and not state:
+            retired = state == "retired"
+            out.append(Result(f"EB-002-{e['name']}"[:32], "updates", f"Beanstalk platform {'retired' if retired else 'deprecated'}: {label}",
+                              "critical" if retired else "high", "fail",
+                              f"{e.get('platform_branch') or e.get('stack')} is {state or 'deprecated'} - it no longer gets security updates"
+                              + (" and AWS can no longer support it." if retired else "."),
+                              remediation="Migrate the environment to a supported platform branch (blue/green: clone to a new platform, swap URLs)."))
+        if e.get("managed_updates") == "false":
+            out.append(Result(f"EB-003-{e['name']}"[:32], "updates", f"Beanstalk managed platform updates off: {label}", "medium", "warn",
+                              "Patch and minor platform updates are not applied automatically.",
+                              remediation="Configuration > Managed updates: enable, level 'minor' (patch at least), weekly window."))
+        if e.get("imdsv1_disabled") == "false":
+            out.append(Result(f"EB-004-{e['name']}"[:32], "hardening", f"Beanstalk instances allow IMDSv1: {label}", "medium", "fail",
+                              "The environment's instances accept IMDSv1 metadata requests.",
+                              remediation="Configuration > Instances: 'Disable IMDSv1' (aws:autoscaling:launchconfiguration DisableIMDSv1=true)."))
+        if e.get("env_type") == "LoadBalanced" and e.get("tier") != "Worker" and e.get("https_listener") is False:
+            out.append(Result(f"EB-005-{e['name']}"[:32], "network", f"Beanstalk load balancer without HTTPS: {label}", "medium", "warn",
+                              "The environment's load balancer has no HTTPS (443) listener - traffic is unencrypted.",
+                              remediation="Add a 443 listener with an ACM certificate and redirect HTTP to HTTPS."))
     return out
