@@ -217,6 +217,21 @@ def seed(data_dir: Path) -> None:
         set_settings(db, {"shield_mode": "protect"})
     specs = hosts_spec()
     ids = {}
+    from . import gate as gate_mod
+
+    # how NovaShield reaches each demo server: the gate with different tiers, a push agent, and one legacy setup
+    access = {"web-01": {"mode": "gate", "tier": "protect", "from": "203.0.113.250", "user": "novashield"},
+              "apps-02": {"mode": "gate", "tier": "manage", "from": "203.0.113.250", "user": "novashield"},
+              "game-01": {"mode": "agent", "tier": "protect"},
+              "homelab-pi": {"mode": "gate", "tier": "monitor", "from": "192.168.1.5", "user": "novashield"},
+              "legacy-crm": {"mode": "legacy"}}
+    for s in specs:
+        if s["name"] in access:
+            a = {**access[s["name"]], "checked": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if a["mode"] != "legacy":
+                a.update(version=gate_mod.version(), state="current")
+            s["access"] = a
+            s.setdefault("facts", {})["access"] = a
     with session_scope() as db:
         for s in specs:
             h = Host(name=s["name"], kind=s.get("kind", "linux"), address=s["address"], tags=s.get("tags", []), status="online",
@@ -225,7 +240,9 @@ def seed(data_dir: Path) -> None:
                      expected_ports=s.get("external", {}).get("expected_ports", []), credential_id=1 if s.get("kind", "linux") == "linux" else None,
                      host_key_fp="SHA256:" + "".join(rnd.choice("abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ0123456789") for _ in range(43)) if s.get("kind", "linux") == "linux" else None,
                      shield_status="active" if s.get("shield") else "", shield_last_sync=now - timedelta(minutes=3) if s.get("shield") else None,
-                     observed_source_ip="203.0.113.250" if s.get("kind", "linux") == "linux" else "")
+                     observed_source_ip="203.0.113.250" if s.get("kind", "linux") == "linux" else "",
+                     username="" if (s.get("access") or {}).get("mode") == "agent" else "root" if s["name"] == "legacy-crm" else "novashield",
+                     options={"access": s["access"]} if s.get("access") else {})
             db.add(h)
             db.flush()
             ids[s["name"]] = h.id

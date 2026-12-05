@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Realtime protection: follow server logs over a persistent SSH session.
 
-No agent is installed: NovaShield keeps one SSH session per server running
-``journalctl -f`` / ``tail -F``. Attacks are scored and blocked within seconds
+NovaShield keeps one SSH session per server running the stream script (through the gate on restricted
+servers), or receives the same lines from a push agent. Attacks are scored and blocked within seconds
 and the block is pushed to every protected server at once.
 """
 from __future__ import annotations

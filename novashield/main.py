@@ -129,7 +129,9 @@ def create_app() -> FastAPI:
         nets = admin_nets()
         path = request.url.path
         if nets and not path.startswith(ALWAYS_PUBLIC) and not (admin_nets.allow_act and path.startswith(ACTION_PATHS)):
-            ip = request.client.host if request.client else ""
+            from .auth import client_ip
+
+            ip = client_ip(request)  # honours X-Forwarded-For only with NOVASHIELD_TRUST_PROXY_HEADERS
             if not ip_allowed(ip, nets):
                 from fastapi.responses import JSONResponse
 

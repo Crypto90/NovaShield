@@ -6,9 +6,9 @@
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-7c5cff?style=for-the-badge"></a>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-22d3ee?style=for-the-badge&logo=python&logoColor=white">
   <img alt="Docker" src="https://img.shields.io/badge/docker-ready-22d3ee?style=for-the-badge&logo=docker&logoColor=white">
-  <img alt="Agentless" src="https://img.shields.io/badge/agentless-SSH-a78bfa?style=for-the-badge">
+  <img alt="Least privilege" src="https://img.shields.io/badge/access-gate%20%7C%20push%20agent-a78bfa?style=for-the-badge">
   <img alt="Self-hosted" src="https://img.shields.io/badge/self--hosted-100%25-a78bfa?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-126%20passing-2ee59d?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-157%20passing-2ee59d?style=for-the-badge">
   <a href="https://ko-fi.com/crypto90"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/support-Ko--fi-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white"></a>
 </p>
 
@@ -44,7 +44,7 @@ New vulnerabilities appear every day - found faster than ever with AI - and bots
 <td width="50%" valign="top">
 
 **🎯 Rate everything**<br>
-140+ checks turn each system into a security score and grade (A+ … F) plus a health score. Weakest systems first, biggest risks across the fleet at a glance.
+150+ checks turn each system into a security score and grade (A+ … F) plus a health score. Weakest systems first, biggest risks across the fleet at a glance.
 
 </td>
 <td width="50%" valign="top">
@@ -70,7 +70,7 @@ Uptime monitors, file integrity, change detection and phone alerts with one-tap 
 </tr>
 </table>
 
-**Agentless** - Linux and Windows over SSH; FRITZ!Box, Portainer, OPNsense, MikroTik and AWS through their APIs; everything else (NAS, cameras, websites) over the network. **One Docker container** - at home or on a server, installable as an app on your phone.
+**Least privilege by design** - on Linux servers NovaShield's key can only start the **NovaShield gate**, a small root-owned program that accepts fixed commands; **the server decides** whether NovaShield may only look (*monitor*), also block attackers (*protect*) or also run playbooks (*manage*) - NovaShield can lower that, never raise it. Or skip inbound access entirely with the **push agent**: the server reports to NovaShield every few seconds. Windows over SSH; FRITZ!Box, Portainer, OPNsense, MikroTik and AWS through read-only API accounts; everything else (NAS, cameras, websites) over the network. **One Docker container** - at home or on a server, installable as an app on your phone. → [Security model](docs/SECURITY.md)
 
 ## 📸 Screenshots
 
@@ -113,23 +113,24 @@ Uptime monitors, file integrity, change detection and phone alerts with one-tap 
 <tr><td valign="top"><b>🔁 Change detection</b></td><td>New SSH keys, login accounts, listening ports, cron jobs / autostart services, SUID binaries, containers, changed critical files and replaced binaries - the classic signs of a backdoor</td></tr>
 <tr><td valign="top"><b>🐞 Vulnerabilities</b></td><td>Installed packages matched against <a href="https://osv.dev">OSV.dev</a> (Debian, Ubuntu, Alpine, Rocky, Alma) with CVSS / distro severity and fixed versions</td></tr>
 <tr><td valign="top"><b>🧬 Kernel</b></td><td>Running vs. installed kernel · CPU vulnerabilities (Spectre/Meltdown family) · taint flags (oops, MCE, lockups) · live patching · lockdown · kernel errors</td></tr>
-<tr><td valign="top"><b>📦 Containers</b></td><td>Docker & Podman auto-detected on every host (and in every Portainer environment): privileged / host-PID containers · mounted <code>docker.sock</code> · admin UIs published to the internet · dangerous capabilities · writable host mounts · outdated & <code>:latest</code> images · unhealthy / crash-looping containers · daemon hardening · Docker bypassing UFW · optional Trivy image scans</td></tr>
+<tr><td valign="top"><b>📦 Containers</b></td><td>Docker & Podman auto-detected on every host (and in every Portainer environment): <b>runtime drift</b> (binaries, libraries, account files or SSH keys changed inside a running container - a compromise indicator) · <b>auto-updaters</b> like Watchtower flagged · containers that suddenly run a different image · privileged / host-PID containers · mounted <code>docker.sock</code> · admin UIs published to the internet · dangerous capabilities · writable host mounts · outdated & <code>:latest</code> images · unhealthy / crash-looping containers · daemon hardening · Docker bypassing UFW · optional Trivy image scans</td></tr>
 <tr><td valign="top"><b>🌐 Websites & TLS</b></td><td>Domains auto-discovered from nginx/Apache · certificates on <b>every</b> TLS port incl. SMTP/IMAP/POP3 STARTTLS, LDAPS and admin UIs: trust, expiry, key size, SHA-1, legacy TLS · certificates on disk (origin certs behind Cloudflare) and Let's Encrypt auto-renewal · security headers · cookie flags · HTTP→HTTPS · version disclosure · <b>leaked files</b> (<code>.env</code>, <code>.git</code>, backups …)</td></tr>
-<tr><td valign="top"><b>🧱 Web application firewall</b></td><td><b>ModSecurity + OWASP Core Rule Set</b> installed and managed per server (nginx, Apache): inspects bodies, cookies and headers and blocks SQLi, XSS, RCE, LFI and scanners before they reach your apps · detection → blocking mode, paranoia level, app exclusions (WordPress, Nextcloud …) · blocked requests feed the fleet-wide shield · plus a lightweight WAF-lite with rate and connection limits</td></tr>
-<tr><td valign="top"><b>🛡 Active Shield</b></td><td>SSH brute force, invalid users, credential stuffing on any web login, exploit probes, injections (SQLi, XSS, XXE, NoSQL, traversal, Log4Shell, SSRF, command injection), scanners, protocol & open-proxy probing, AI crawlers, 404/error bursts and L7 floods from SSH, nginx, Apache, Caddy and WAF logs · fleet-wide threat scores with decay · escalating bans · allowlists · blocklist feeds · enforced via its own nftables table <b>before</b> ufw, firewalld and Docker</td></tr>
+<tr><td valign="top"><b>🧱 Web application firewall</b></td><td><b>ModSecurity + OWASP Core Rule Set</b> on nginx and Apache: inspects bodies, cookies and headers and blocks SQLi, XSS, RCE, LFI and scanners before they reach your apps · <b>one central policy</b> for all servers (mode, paranoia, threshold, app and rule exclusions) with drift detection and one-click roll-out · WAF hits grouped by rule and path - a false positive becomes a fleet-wide exclusion with one click · blocked requests feed the fleet-wide shield · plus a lightweight WAF-lite with rate and connection limits</td></tr>
+<tr><td valign="top"><b>🛡 Active Shield</b></td><td>SSH brute force, invalid users, credential stuffing on any web login, exploit probes, injections (SQLi, XSS, XXE, NoSQL, traversal, Log4Shell, SSRF, command injection), scanners, protocol & open-proxy probing, AI crawlers, 404/error bursts and L7 floods from SSH, nginx, Apache, Caddy and WAF logs · fleet-wide threat scores with decay · escalating bans · allowlists · blocklist feeds · enforced via its own nftables table <b>before</b> ufw, firewalld and Docker - rendered and validated <b>on the server</b> from data, NovaShield's own address always allowed, automatic rollback unless confirmed over a new connection, observe-only mode, local kill switch</td></tr>
 <tr><td valign="top"><b>🗺 Threat intelligence</b></td><td>Country and network (ASN) of every attacker (free iptoasn.com data) · world map · block a whole hosting network or country · reputation from <b>AbuseIPDB</b> and <b>CrowdSec</b> (known attackers are blocked sooner) · optional reporting of blocked attackers to AbuseIPDB</td></tr>
 <tr><td valign="top"><b>🍯 Honeypots</b></td><td>SSH honeypot that looks like Ubuntu and records every password and key tried - optional fake shell records commands and malware URLs (nothing is executed or fetched) · decoy TCP ports · every touch blocks the source fleet-wide</td></tr>
 <tr><td valign="top"><b>📡 Internet view</b></td><td>What scanners know about your public IPs (Shodan InternetDB, free): open ports, banner CVEs, "compromised" / end-of-life tags - per system and on the dashboard</td></tr>
-<tr><td valign="top"><b>⚡ Realtime</b></td><td>Persistent SSH log streams (no agent): attackers blocked within ~2 seconds on every protected system · instant alerts for logins (critical after brute force), new users and sudo grants, OOM kills, disk errors and SYN floods</td></tr>
+<tr><td valign="top"><b>⚡ Realtime</b></td><td>Persistent log streams through the gate (or pushed by the agent): attackers blocked within seconds on every protected system · <b>health metrics every 10 seconds</b> · instant alerts for logins (critical after brute force), new users and sudo grants, OOM kills, disk errors and SYN floods</td></tr>
 <tr><td valign="top"><b>🎮 Port Guard</b></td><td>Per-IP flood/DDoS limits for any TCP or UDP port - web, game servers (Minecraft, CS2/Source, Rust, ARK, Valheim, FiveM, TeamSpeak, Palworld …) and custom services, including Docker-published ports</td></tr>
-<tr><td valign="top"><b>🔌 More system types</b></td><td><b>Windows</b> (OpenSSH + PowerShell: Defender, firewall, updates, RDP/NLA, SMBv1, BitLocker, failed logons) · <b>FRITZ!Box</b> (port forwardings, UPnP, remote access, firmware, Wi-Fi, devices) · <b>Portainer</b> (all environments, stacks - one-click "pull & redeploy") · <b>OPNsense</b> · <b>MikroTik</b> · <b>Proxmox VE</b> · <b>AWS</b> (EC2 security groups, IMDSv2, public snapshots/AMIs, encryption; Elastic Beanstalk health, retired platforms, managed updates)</td></tr>
-<tr><td valign="top"><b>❤ Health & alarms</b></td><td>Disk space and inodes per mount, CPU, load, memory and swap every 5 minutes with <b>warning and critical alarms</b> per metric (CPU, load, memory and swap only when sustained, e.g. 10 min) and recovery messages · "disk full in N days" forecast · failed services & restart loops · OOM kills · zombie and stuck processes · runaway CPU hogs · read-only root filesystem · kernel errors - with charts, history and an active-alarms overview</td></tr>
+<tr><td valign="top"><b>🔌 More system types</b></td><td><b>SMBv1</b> detected on every system over the network (NAS, routers, Windows, Samba) · <b>Windows</b> (OpenSSH + PowerShell: Defender, firewall, updates, RDP/NLA, SMBv1, BitLocker, failed logons) · <b>FRITZ!Box</b> (port forwardings, UPnP, remote access, firmware, Wi-Fi, devices) · <b>Portainer</b> (all environments, stacks - one-click "pull & redeploy") · <b>OPNsense</b> · <b>MikroTik</b> · <b>Proxmox VE</b> · <b>AWS</b> (EC2 security groups, IMDSv2, public snapshots/AMIs, encryption; Elastic Beanstalk health, retired platforms, managed updates)</td></tr>
+<tr><td valign="top"><b>❤ Health & alarms</b></td><td>CPU, load, memory, swap and disks pushed <b>every 10 seconds</b> by the server (realtime stream or agent; others every probe) with <b>warning and critical alarms</b> per metric (critical after 2 min, warnings when sustained e.g. 10 min) and recovery messages · inodes per mount · "disk full in N days" forecast · failed services & restart loops · OOM kills · zombie and stuck processes · runaway CPU hogs · read-only root filesystem · kernel errors - with charts, history and an active-alarms overview</td></tr>
 <tr><td valign="top"><b>⏱ Uptime & status page</b></td><td>HTTP(S) and TCP monitors every minute (status codes, keywords, response time, certificate expiry) · alerts after two failed checks · 90-day history · optional public <code>/status</code> page</td></tr>
 <tr><td valign="top"><b>🛠 Playbooks</b></td><td>Security / all updates · <b>OS release upgrade</b> (Ubuntu, Debian - pre-flight checks, runs detached) · automatic updates · fail2ban · firewall policy · SSH hardening (keys only, modern + post-quantum crypto) · kernel hardening · auditd · time sync · Docker hardening · <b>ModSecurity WAF</b> · nginx / Apache protection · reboot · <b>isolate host</b> · kill process · optional custom scripts</td></tr>
 <tr><td valign="top"><b>🤖 Automation</b></td><td>Scheduled scans and health probes · auto security updates, auto low-risk hardening and auto reboots inside your maintenance window · daily backups</td></tr>
 <tr><td valign="top"><b>📡 Discovery</b></td><td>Sweeps your LAN · MAC vendor, hostname, open ports, banners · device type (router, NAS, camera, printer, Proxmox, Home Assistant …) · devices from your FRITZ!Box and EC2 instances from AWS · one-click "protect" · new-device alerts</td></tr>
 <tr><td valign="top"><b>📱 Notifications</b></td><td>ntfy · Gotify · Pushover · Telegram · Discord · Slack · e-mail · signed webhooks · <b>action buttons</b> (block an attacker, approve an AI proposal, isolate a server - single-use, expiring) · weekly security report</td></tr>
 <tr><td valign="top"><b>✦ AI</b></td><td>Analyst chat with live data · one-click host analysis · <b>Autopilot</b> incident triage and containment · daily briefing · Claude (Anthropic API) or any self-hosted OpenAI-compatible model (Ollama, vLLM, LM Studio …)</td></tr>
+<tr><td valign="top"><b>🔐 Least privilege</b></td><td><b>NovaShield gate</b> (key bound to one root-owned program, sudo only for it, tiers <i>monitor / protect / manage</i> decided on the server, every script logged with its SHA-256) · <b>push agent</b> (no inbound access at all) · one-click migration of existing servers · tamper detection · <b>admin networks</b> for the UI/API · self-audit of NovaShield's own security · read-only integration accounts checked</td></tr>
 <tr><td valign="top"><b>👥 Platform</b></td><td>Full system management in the web UI · users & roles · <b>passkeys</b> · TOTP 2FA · <b>single sign-on</b> (OpenID Connect: Authentik, Keycloak, Entra ID …) · API tokens · audit log · accepted risks · encrypted backups & restore · update check · installable app (PWA) · REST API</td></tr>
 </table>
 
@@ -147,9 +148,9 @@ docker compose logs novashield  # shows the one-time setup token
 Open `https://<server>:8443`, enter the setup token and create your admin account. The certificate is self-signed - add your hostname/IP via `NOVASHIELD_TLS_HOSTNAMES`, or run NovaShield behind your reverse proxy with `NOVASHIELD_TLS=off`.
 
 > [!IMPORTANT]
-> NovaShield holds the keys to your servers. Do not expose port 8443 to the whole internet - restrict it to your IP or VPN, and enable 2FA.
+> NovaShield is the most valuable system in your network. Run it in your LAN or behind a VPN - **no port forwarding, no DMZ** - set *Settings → NovaShield security → admin networks*, enable passkeys/2FA and keep `NOVASHIELD_SECRET_KEY` off the data volume. See the [security model](docs/SECURITY.md).
 
-**With Portainer** - *Stacks → Add stack → Web editor*, paste [`deploy/portainer-stack.yml`](deploy/portainer-stack.yml) (prebuilt multi-arch image `ghcr.io/crypto90/novashield:latest`, amd64 + arm64) and set `NOVASHIELD_SECRET_KEY` and `TZ`.
+**With Portainer** - *Stacks → Add stack → Web editor*, paste [`deploy/portainer-stack.yml`](deploy/portainer-stack.yml) (prebuilt multi-arch image `ghcr.io/crypto90/novashield`, amd64 + arm64, with SBOM and build provenance) and set `NOVASHIELD_SECRET_KEY` and `TZ`. The stack pins a version (`NOVASHIELD_VERSION`, default `0.3.0`).
 
 **At home** (LAN discovery, honeypot ports, local servers)
 
@@ -165,7 +166,7 @@ Uses host networking so NovaShield sees every device on your network (Linux host
 git pull && docker compose up -d --build         # docker-compose.yml / docker-compose.home.yml build from source
 ```
 
-Prebuilt image in Portainer: open the stack → *Editor* → *Update the stack* with **Re-pull image and redeploy** enabled (`ghcr.io/crypto90/novashield:latest` is rebuilt on every push to the main branch).
+Prebuilt image in Portainer: raise `NOVASHIELD_VERSION` in the stack's environment, then *Update the stack* with **Re-pull image and redeploy**. Update deliberately after reading the changes - do not point auto-updaters such as Watchtower at security tooling. Servers on the gate show *Gate update available* when a new collector ships: one click in the *manage* tier, otherwise the host page shows the checksum-verified command for the server's admin.
 
 ## 🎬 Try the demo
 
@@ -180,22 +181,34 @@ Open `https://localhost:8443` and sign in with **`demo` / `NovaShield-Demo-2026!
 
 ## ➕ Adding systems
 
-**Linux / Unix servers** (VPS, root servers, Raspberry Pi, NAS …) get the full audit, hardening and live protection. *Systems → Add system* shows one script to paste into a **root** shell on the server. It:
+**Linux / Unix servers** (VPS, root servers, Raspberry Pi, NAS …) get the full audit and live protection. *Systems → Add system* lets you choose how NovaShield reaches the server:
 
-* creates a dedicated user `novashield` (password locked, key login only) with passwordless sudo,
-* installs NovaShield's own Ed25519 key for it - and removes that key from `root` if it was there,
-* checks that sudo works and prints the server's **host key fingerprints**.
+**NovaShield gate (SSH)** - one command to paste into a **root** shell. It downloads the installer from NovaShield, **checks its SHA-256**, and:
 
-Paste the fingerprint into the form and NovaShield refuses to connect if a different machine ever answers (otherwise the key is pinned on first contact). Servers you already added as `root` get a **Switch to a dedicated user** button: NovaShield sets the user up over its current connection, verifies the new login, and only then removes its key from root. Passwords and sudo-with-password work too (encrypted at rest, never placed on a command line).
+* installs the gate (`/usr/local/lib/novashield`, root-owned) and creates the account `novashield` (no password, no shell),
+* binds NovaShield's Ed25519 key to the gate: `restrict,command="…/gate"` and optionally `from="<NovaShield's address>"` - no shell, no forwarding, no pty,
+* allows `sudo` for the gate only, sets the **access tier** you chose and prints the server's **host key fingerprints**.
+
+| Tier (set on the server) | NovaShield may |
+|---|---|
+| `monitor` | run the installed read-only collector and the log/metrics stream |
+| `protect` | + load the Active Shield: it sends blocklist **data**, the gate renders, validates and loads the nftables rules with an automatic rollback |
+| `manage` | + run playbooks (scripts as root, each one logged with its SHA-256 in the server's syslog) |
+
+Change it any time on the server: `novashield-gate set-tier monitor|protect|manage`. NovaShield can lower its own tier, never raise it. Emergency switch for the firewall part: `novashield-gate shield-off`.
+
+**Push agent** - for servers that should accept no connection from NovaShield at all. The command installs the same gate files plus `novashield-agent.service`, which sends logs every 3 s, health every 10 s and the collector output every probe/scan over HTTPS (per-server token, certificate pinned) and pulls the blocklist as data. Playbooks are not available - NovaShield shows the script for you to run.
+
+Paste the fingerprint into the form and NovaShield refuses to connect if a different machine ever answers. Servers added before 0.3.0 (root login or `sudo` for everything) get a finding and a **Restrict access** button: NovaShield installs the gate over a root shell that stays open, logs in again through the gate, and restores the previous access if anything fails.
 
 **Other system types:**
 
 | Type | How | What you get |
 |---|---|---|
 | Windows | OpenSSH + PowerShell (the form shows the one-time setup command) | Defender, firewall, updates, RDP/NLA, SMBv1, UAC, BitLocker, accounts, failed logons → shield |
-| FRITZ!Box | TR-064 with a FRITZ!Box user | port forwardings, UPnP, remote access, firmware, Wi-Fi, connected devices |
-| Portainer | access token | every environment's containers and stacks, stack updates |
-| OPNsense · MikroTik | API key / REST user | firmware, services, exposed management, users, firewall |
+| FRITZ!Box | TR-064 with a separate FRITZ!Box user (read-only use) | port forwardings, UPnP, remote access, firmware, Wi-Fi, connected devices |
+| Portainer | access token (a standard user's token is enough; admin only for "pull & redeploy") | every environment's containers and stacks, drift, stack updates |
+| OPNsense · MikroTik | API key / REST user with read-only rights (write rights are reported) | firmware, services, exposed management, users, firewall |
 | AWS | read-only access key, one system per region | EC2 + Elastic Beanstalk checks, instances into Discovery |
 | Network device / website | address or URL | ports, TLS, headers, leaked files, uptime |
 
@@ -207,26 +220,27 @@ Everything is managed in the web interface: edit any setting, pause monitoring, 
 flowchart LR
     subgraph NS["NovaShield · one Docker container"]
         UI["Web UI · REST API"]
-        CORE["Scanner · 140+ checks · scoring · CVEs"]
+        CORE["Scanner · 150+ checks · scoring · CVEs"]
         SHIELD["Active Shield · fleet IP intelligence"]
         AUTO["Scheduler · playbooks · jobs"]
         AI["AI analyst · Autopilot"]
         UI --- CORE --- AUTO
         CORE --- SHIELD --- AI
     end
-    NS -- "SSH · pinned host keys" --> L["Linux servers · VPS · Pi · NAS"]
-    L -- "realtime auth & web logs" --> SHIELD
-    SHIELD -- "nftables blocklist · Port Guard" --> L
+    NS -- "SSH → gate only · pinned host keys" --> L["Linux servers · VPS · Pi · NAS"]
+    L -- "logs · metrics every 10 s (stream or push agent)" --> SHIELD
+    SHIELD -- "blocklist data → rendered & validated on the server" --> L
     NS -- "ports · TLS · HTTP · uptime" --> D["Routers · cameras · websites · IoT"]
     NS -- "APIs" --> API["FRITZ!Box · Portainer · OPNsense · MikroTik · AWS"]
     W["WAF · ModSecurity + CRS"] -- "blocked requests" --> SHIELD
     NS -- "alerts" --> P["Phone · chat · e-mail"]
 ```
 
-* **Scan** (every 6 h by default): a read-only POSIX shell collector gathers facts; NovaShield evaluates 140+ checks, matches CVEs, tests exposure from the outside and scores the result. An open critical issue always caps the grade at F.
-* **Probe** (every 5 min): health metrics, attack logs and shield sync.
-* **Realtime**: one SSH session per server follows `journalctl` / auth and web logs. An IP crossing the threshold (≈ 20 failed SSH logins, 4 exploit probes, 2 injection attempts, 1 honeypot hit …) is blocked on every protected system. Your own systems, admin login IPs, private ranges, Cloudflare's edge and your allowlist are never blocked.
-* **Playbooks** show the exact script before running. Firewall and SSH changes arm a *dead-man's switch*: unless NovaShield can open a **new** SSH connection afterwards and confirm, the host rolls the change back after 2 minutes. nginx, Apache, sshd and Docker changes are validated (`nginx -t`, `apachectl configtest`, `sshd -t`, `dockerd --validate`) and restored on failure.
+* **Scan** (every 6 h by default): the read-only POSIX shell collector installed with the gate gathers facts; NovaShield evaluates 150+ checks, matches CVEs, tests exposure from the outside and scores the result. An open critical issue always caps the grade at F.
+* **Probe** (every 5 min): attack logs, slower health facts and shield sync.
+* **Realtime**: one stream per server (through the gate, or pushed by the agent) follows `journalctl` / auth and web logs and reports CPU, memory, swap, load and disks every 10 seconds. An IP crossing the threshold (≈ 20 failed SSH logins, 4 exploit probes, 2 injection attempts, 1 honeypot hit …) is blocked on every protected system. Your own systems, admin login IPs, private ranges, Cloudflare's edge and your allowlist are never blocked.
+* **Active Shield** updates arrive as data; the server renders and validates the rules, keeps NovaShield's own address allowed and restores the last confirmed rules unless NovaShield confirms over a **new** connection within 90 seconds.
+* **Playbooks** (manage tier) show the exact script before running. Firewall and SSH changes arm a *dead-man's switch*: unless NovaShield can open a **new** SSH connection afterwards and confirm, the host rolls the change back after 2 minutes. nginx, Apache, sshd and Docker changes are validated (`nginx -t`, `apachectl configtest`, `sshd -t`, `dockerd --validate`) and restored on failure.
 
 > [!TIP]
 > Start the shield in **monitor** mode, review the attacker list for a day, then switch to **protect**.
@@ -251,13 +265,17 @@ Alerts carry **action buttons**: *Block 24h* for an attacker in monitor mode, *U
 
 ## 🔐 Security
 
-NovaShield is built to be trusted with the keys to your infrastructure:
+NovaShield is built to be trusted with the keys to your infrastructure - and to need as few of them as possible. The full threat model and the answers to our OpSec review are in **[docs/SECURITY.md](docs/SECURITY.md)**.
+
+* **Least privilege on every server**: the gate (fixed commands, data instead of code, tiers decided on the server, NovaShield can only lower them) or the push agent (no inbound access). What a compromised NovaShield could do is limited to what each server allows.
+* **Admin networks** for the UI and API, and *Settings → NovaShield security* audits NovaShield itself: exposure, second factors, master key location, HTTPS, access held on servers, gate tampering, write-capable integration accounts.
 
 * Credentials (SSH keys, passwords, sudo passwords, AI and notification tokens) encrypted with **AES-256-GCM**, bound to their purpose; master key from `NOVASHIELD_SECRET_KEY`.
 * **Passkeys** (WebAuthn, user verification required) · **single sign-on** via OpenID Connect (PKCE, signature-verified ID tokens, role mapping) · **scrypt** password hashing · login throttling · **TOTP 2FA** · server-side sessions (`HttpOnly`, `SameSite=Strict`, `Secure`) · CSRF protection · roles (admin / operator / viewer) · scoped API tokens · full audit log.
 * Strict Content-Security-Policy, **no third-party JavaScript**, no frontend build chain, only 7 pinned Python dependencies.
 * Container runs as non-root with a read-only root filesystem, all capabilities dropped and `no-new-privileges`.
-* SSH host-key pinning or admin-verified fingerprints · dedicated sudo user instead of root · one-time setup token · secrets never shown again after saving · encrypted backups (scrypt + AES-256-GCM).
+* SSH host-key pinning or admin-verified fingerprints · key bound to the gate and to NovaShield's address · checksum-verified installer · one-time setup token · secrets never shown again after saving · encrypted backups (scrypt + AES-256-GCM).
+* Image published with version tags, SBOM and build provenance; no auto-updates - you pin a version and update deliberately.
 
 Found a vulnerability? Please report it privately to the maintainers instead of opening a public issue.
 
@@ -270,13 +288,14 @@ Environment variables are documented in [`.env.example`](.env.example); everythi
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt pytest
-python -m pytest                                                     # 126 tests
+python -m pytest                                                     # 157 tests
 NOVASHIELD_TLS=off NOVASHIELD_DATA_DIR=./data python -m novashield   # http://localhost:8443
 ```
 
 | Path | Contents |
 |---|---|
-| `novashield/scanner/` | collector, parser, checks, scoring, CVE matching, external scan, internet view, Windows |
+| `novashield/scanner/` | collector, gate, log/metrics stream, push agent (POSIX sh), parser, checks, scoring, CVE matching, external scan, internet view, Windows |
+| `novashield/gate.py` · `posture.py` | gate installer, tiers and shield data · NovaShield's own security posture |
 | `novashield/integrations/` | FRITZ!Box, Portainer, OPNsense, MikroTik, AWS |
 | `novashield/shield.py` · `portguard.py` · `realtime.py` · `honeypot.py` · `ssh_honeypot.py` · `geo.py` · `intel.py` | Active Shield and threat intelligence |
 | `novashield/monitors.py` · `report.py` · `actions.py` · `telegram_bot.py` | uptime, reports, notification actions |
@@ -295,7 +314,7 @@ NOVASHIELD_TLS=off NOVASHIELD_DATA_DIR=./data python -m novashield   # http://lo
 
 ## 🗺 Roadmap
 
-macOS audits · pfSense and UniFi integrations · Azure, Google Cloud and Hetzner Cloud · Kubernetes · optional push agent for hosts behind NAT · container image auto-updates · CIS benchmark mappings · Web Push notifications · multi-instance federation
+macOS audits · pfSense and UniFi integrations · Azure, Google Cloud and Hetzner Cloud · Kubernetes · gate for Windows (constrained PowerShell endpoint) · signed gate releases · CIS benchmark mappings · Web Push notifications · multi-instance federation
 
 ## ☕ Support NovaShield
 
