@@ -346,6 +346,37 @@ for a in apache2 httpd; do
 done
 has caddy && echo "server=caddy|$(caddy version 2>/dev/null | head -1)"
 
+# ------------------------------------------------------------------ file integrity (hashes + package verification)
+sec integrity
+if has sha256sum; then
+  for f in /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers /etc/sudoers.d/* /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* \
+           /etc/pam.d/sshd /etc/pam.d/sudo /etc/pam.d/common-auth /etc/pam.d/system-auth /etc/pam.d/password-auth /etc/ld.so.preload \
+           /etc/hosts /etc/rc.local /etc/profile /etc/bash.bashrc /etc/environment /etc/security/access.conf /root/.bashrc /root/.profile; do
+    [ -f "$f" ] && echo "f=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)|$f"
+  done
+  for b in sudo su passwd login ssh sshd ps ls netstat ss top find bash sh curl wget crontab systemctl id who w lsof ip cron; do
+    p=$(command -v $b 2>/dev/null) || continue
+    case "$p" in /*) ;; *) continue ;; esac
+    p=$(readlink -f "$p" 2>/dev/null || echo "$p")
+    echo "b=$(sha256sum "$p" 2>/dev/null | cut -d' ' -f1)|$p"
+  done | sort -u
+fi
+[ -s /etc/ld.so.preload ] && grep -vE '^\s*(#|$)' /etc/ld.so.preload | head -5 | sed 's/^/preload=/'
+if has dpkg; then
+  P=$(dpkg-query -W -f='${Package}\n' openssh-server openssh-client sudo coreutils procps util-linux login passwd bash libpam-modules \
+      libpam-runtime systemd iproute2 net-tools findutils curl wget cron libc6 libc-bin 2>/dev/null)
+  echo "verify_tool=dpkg"
+  [ -n "$P" ] && $TO dpkg --verify $P 2>/dev/null | grep -vE '^missing|/usr/share/(doc|man|info|locale|lintian)/' | head -60 | sed 's/^/v=/'
+elif has rpm; then
+  echo "verify_tool=rpm"
+  $TO rpm -V --nodeps --noscripts openssh-server openssh-clients sudo coreutils procps-ng util-linux shadow-utils bash pam systemd \
+      iproute net-tools findutils curl wget cronie glibc 2>/dev/null | grep -vE ' is not installed|^missing|/usr/share/(doc|man|info|locale)/' | head -60 | sed 's/^/v=/'
+elif has apk; then
+  echo "verify_tool=apk"
+  $TO apk audit --system 2>/dev/null | grep -E '^[AUD] (usr/)?(s?bin|lib)/' | head -60 | sed 's/^/a=/'
+fi
+echo "verify_done=1"
+
 # ------------------------------------------------------------------ Proxmox VE
 sec proxmox
 if has pveversion; then

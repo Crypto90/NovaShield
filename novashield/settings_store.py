@@ -17,6 +17,7 @@ DEFAULTS: dict[str, Any] = {
     "osv_enabled": True,
     "refresh_package_index": True,
     "external_scan_enabled": True,
+    "exposure_check_enabled": True,  # look up public IPs in Shodan InternetDB (what internet scanners see)
     # Automation (auto-patching / auto-hardening run only inside this window, server local time)
     "maintenance_window": "02:00-05:00",
     # Active Shield

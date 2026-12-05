@@ -859,6 +859,30 @@ def drift(ctx: Context) -> list[Result]:
     out.append(Result("CHG-005", "integrity", "New SUID binaries since last scan", "high", "warn" if new_suid else "pass",
                       "New setuid-root programs appeared - a common privilege-escalation backdoor." if new_suid else "",
                       evidence=", ".join(new_suid[:10])))
+    ci, pi = ctx.facts.get("integrity") or {}, prev.get("integrity") or {}
+    if ci.get("files") and pi.get("files"):
+        changed = sorted(p for p, h in ci["files"].items() if p in pi["files"] and pi["files"][p] != h)
+        added = sorted(p for p in ci["files"] if p not in pi["files"])
+        removed = sorted(p for p in pi["files"] if p not in ci["files"])
+        touched = changed + added + removed
+        sensitive = [p for p in touched if p.startswith(("/etc/sudoers", "/etc/pam.d/", "/etc/ld.so.preload", "/etc/ssh/"))]
+        out.append(Result("CHG-007", "integrity", "Critical system files changed since last scan", "high" if sensitive else "medium",
+                          "warn" if touched else "pass",
+                          "Security-relevant configuration changed (accounts, sudo, PAM, SSH, shell startup files). Make sure every "
+                          "change was made by you or a NovaShield playbook." if touched else "",
+                          evidence="; ".join([f"changed {p}" for p in changed[:12]] + [f"new {p}" for p in added[:6]] + [f"removed {p}" for p in removed[:6]])))
+    if ci.get("bins") and pi.get("bins"):
+        changed_bins = sorted(p for p, h in ci["bins"].items() if p in pi["bins"] and pi["bins"][p] != h)
+        flagged = {m["path"] for m in ci.get("modified", []) if m.get("content") and not m.get("config")}
+        verified = ci.get("verify_tool") and ci.get("verify_done")
+        unexplained = [p for p in changed_bins if p in flagged or not verified]
+        if changed_bins:
+            out.append(Result("CHG-008", "integrity", "System binaries changed since last scan", "high" if unexplained else "info",
+                              "warn" if unexplained else "info",
+                              ("Core programs (sudo, ssh, ps, ls ...) changed and the package manager cannot confirm the new files. "
+                               "Replaced binaries are a classic rootkit technique." if unexplained else
+                               "Core programs were replaced by package updates (verified against the package database)."),
+                              evidence=", ".join(changed_bins[:15])))
     names = lambda f: {c["name"] for c in f.get("containers", {}).get("containers", [])}  # noqa: E731
     new_ctrs = sorted(names(ctx.facts) - names(prev))
     if new_ctrs:
@@ -886,6 +910,70 @@ def integrity(ctx: Context) -> list[Result]:
         out.append(Result("INT-002", "integrity", "Executable files in temp directories", "medium", "warn" if tmpx else "pass",
                           "Malware droppers often place binaries in /tmp, /var/tmp or /dev/shm." if tmpx else "",
                           evidence=", ".join(tmpx[:10])))
+    integ = ctx.facts.get("integrity")
+    if integ is not None:
+        sysdirs = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/", "/lib/", "/lib64/", "/usr/lib64/", "/usr/libexec/")
+        bad = [m["path"] for m in integ.get("modified", []) if m.get("content") and not m.get("config") and m["path"].startswith(sysdirs)]
+        if integ.get("verify_tool") and integ.get("verify_done"):
+            out.append(Result("INT-003", "integrity", "System programs match their packages", "critical", "fail" if bad else "pass",
+                              (f"{len(bad)} program/library file(s) of core packages (ssh, sudo, coreutils, PAM, libc ...) differ from what "
+                               f"the package installed ({integ['verify_tool']} verification). Unless you patched them yourself, assume a rootkit."
+                               if bad else f"Core packages verified with {integ['verify_tool']}: no modified programs or libraries."),
+                              evidence=", ".join(bad[:15]),
+                              remediation="Isolate the host. Compare with a known-good system, reinstall the affected packages from "
+                                          "trusted media and investigate how the attacker got in - or rebuild the server."))
+        else:
+            out.append(Result("INT-003", "integrity", "System programs match their packages", "medium", "na",
+                              "No package verification available (dpkg, rpm or apk) or it did not finish."))
+        pre = integ.get("preload") or []
+        out.append(Result("INT-004", "integrity", "Libraries force-loaded into every process (/etc/ld.so.preload)", "high",
+                          "fail" if pre else "pass",
+                          "Every program loads these libraries first. Userland rootkits use this to hide processes, files and "
+                          "network connections." if pre else "No global preload libraries.", evidence=", ".join(pre),
+                          remediation="Unless you installed this yourself (rare), treat the host as compromised: inspect the library, "
+                                      "remove the entry from a rescue system and rebuild."))
+    return out
+
+
+# =========================================================================== internet view (Shodan InternetDB)
+
+
+@check(kind="any")
+def internet_view(ctx: Context) -> list[Result]:
+    from .internetdb import BAD_TAGS, EOL_TAGS, RISKY_PORTS
+
+    views = [v for v in ctx.facts.get("internet_view") or [] if not v.get("error")]
+    if not views:
+        return []
+    out: list[Result] = []
+    seen = [(v["ip"], p) for v in views for p in v.get("ports", [])]
+    risky = [(ip, p) for ip, p in seen if p in RISKY_PORTS]
+    out.append(Result("EXP-101", "exposure", "Ports internet scanners know about", "high" if risky else "info",
+                      "fail" if risky else "info",
+                      ("Internet-wide scanners (Shodan) list services on this address that should never face the internet: "
+                       + ", ".join(f"{p} {RISKY_PORTS[p]}" for _, p in risky[:8]) + ". Attackers query the same databases."
+                       if risky else ("Visible to internet scanners: " + ", ".join(f"{ip}:{p}" for ip, p in seen[:20]) if seen else
+                                      "Internet scanners list no open ports for this address.")),
+                      evidence=", ".join(f"{ip}:{p}" for ip, p in seen[:30]),
+                      remediation="Close these ports in the firewall / router (port forwarding) or restrict them to a VPN."))
+    vulns = sorted({c for v in views for c in v.get("vulns", [])})
+    out.append(Result("EXP-102", "exposure", "Known vulnerabilities visible from the internet", "high", "warn" if vulns else "pass",
+                      (f"Shodan matches {len(vulns)} CVE(s) to the software versions your public services announce. "
+                       "It guesses from banners, so some may already be patched - but attackers see the same list."
+                       if vulns else "No CVEs inferred from your public service banners."),
+                      evidence=", ".join(vulns[:25]),
+                      remediation="Update the exposed services and hide version banners (server_tokens off, ServerTokens Prod)."))
+    tags = sorted({t for v in views for t in v.get("tags", [])})
+    bad = [t for t in tags if t in BAD_TAGS]
+    eol = [t for t in tags if t in EOL_TAGS]
+    if bad:
+        out.append(Result("EXP-103", "exposure", "Address flagged as compromised or malicious", "critical", "fail",
+                          f"Internet scanners tag this address as {', '.join(bad)}. It may be infected or have been abused before.",
+                          evidence=", ".join(tags), remediation="Investigate the system immediately (processes, persistence, outgoing connections)."))
+    if eol:
+        out.append(Result("EXP-104", "exposure", "End-of-life software visible from the internet", "medium", "warn",
+                          "Scanners detect unsupported software versions on this address - they no longer get security fixes.",
+                          evidence=", ".join(eol + [c for v in views for c in v.get("cpes", [])][:10])))
     return out
 
 

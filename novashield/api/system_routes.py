@@ -69,6 +69,12 @@ def build_dashboard(db: Session) -> dict[str, Any]:
             if t.get("days_left") is not None and t["days_left"] < 30:
                 certs.append({"host_id": hid, "host": t.get("host"), "days_left": t["days_left"]})
     name = {h.id: h.name for h in hosts}
+    exposure = []
+    for hid, s in latest.items():
+        for v in (s.facts or {}).get("internet_view") or []:
+            if v.get("known") and (v.get("ports") or v.get("vulns") or v.get("tags")):
+                exposure.append({"host_id": hid, "host": name.get(hid, "?"), "ip": v["ip"], "ports": v.get("ports", [])[:20],
+                                 "vulns": len(v.get("vulns", [])), "tags": v.get("tags", [])[:6]})
     return {
         "hosts": {"total": len(hosts), "online": sum(1 for h in hosts if h.status == "online"),
                   "offline": sum(1 for h in hosts if h.status in ("offline", "error")),
@@ -99,6 +105,7 @@ def build_dashboard(db: Session) -> dict[str, Any]:
                    "degraded": sum(1 for h in hosts if h.health_status == "degraded"),
                    "critical": sum(1 for h in hosts if h.health_status == "critical")},
         "certs_expiring": certs,
+        "internet_exposure": exposure,
         "shield_mode": all_settings(db).get("shield_mode"),
         "jobs_running": db.query(Job).filter(Job.status.in_(["queued", "running"])).count(),
         "recent": [{"ts": iso(a.ts), "actor": a.actor, "action": a.action, "target": a.target, "detail": a.detail[:200]}

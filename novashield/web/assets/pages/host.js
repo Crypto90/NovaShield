@@ -15,6 +15,7 @@ const KIND_TABS = {
   portainer: ["overview", "inventory", "findings", "containers", "history"],
 };
 const tabsFor = (h) => KIND_TABS[h.kind] || ["overview", "inventory", "findings", "network", "history"];
+const RISKY_PORTS = new Set([21, 23, 135, 139, 161, 445, 1433, 1521, 1883, 2375, 3306, 3389, 5000, 5432, 5900, 5984, 6379, 8086, 9000, 9200, 10250, 11211, 27017]);
 const SEV_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
 const ST_ORDER = { fail: 0, warn: 1, info: 2, pass: 3, na: 4 };
 
@@ -295,7 +296,17 @@ const TAB_VIEWS = {
   network(d) {
     const fx = d.facts || {}, ext = fx.external || {}, h = d.host, pg = d.pg;
     const listening = fx.listening || [];
-    return html`<div class="grid g2" style="margin-bottom:16px">
+    const iv = fx.internet_view || [];
+    return html`${iv.length ? html`<div class="card" style="margin-bottom:16px"><div class="head"><h3>Internet view</h3><span class="small muted">what internet-wide scanners (Shodan InternetDB) know - attackers see the same</span></div>
+      ${iv.map((v) => v.error ? html`<div class="notice warn">${v.ip}: ${v.error}</div>` : html`<div class="kv" style="margin-bottom:10px">
+        <div>Address</div><div class="mono">${v.ip} ${v.known ? "" : html`<span class="pill ok">not listed</span>`}</div>
+        ${v.known ? html`<div>Open ports</div><div>${v.ports.map((p) => html`<span class="pill ${RISKY_PORTS.has(p) ? "bad" : ""}" style="margin:1px">${p}</span>`)}</div>
+        ${v.hostnames.length ? html`<div>Hostnames</div><div class="small">${v.hostnames.join(", ")}</div>` : ""}
+        ${v.tags.length ? html`<div>Tags</div><div>${v.tags.map((t) => html`<span class="pill ${["compromised", "malware", "c2", "botnet"].includes(t) ? "bad" : t.startsWith("eol") ? "warn" : ""}" style="margin:1px">${t}</span>`)}</div>` : ""}
+        ${v.vulns.length ? html`<div>Inferred CVEs</div><div class="small mono">${v.vulns.slice(0, 16).join(", ")}${v.vulns.length > 16 ? ` (+${v.vulns.length - 16})` : ""}</div>` : ""}
+        ${v.cpes.length ? html`<div>Detected software</div><div class="small mono">${v.cpes.slice(0, 8).join(", ")}</div>` : ""}` : ""}
+        <div>Checked</div><div class="small muted">${ago(v.checked)}</div></div>`)}</div>` : ""}
+    ${h.kind !== "linux" ? "" : html`<div class="grid g2" style="margin-bottom:16px">
       <div class="card"><div class="head"><h3>Active Shield on this host</h3><button class="btn sm ${h.shield_enabled ? "danger" : "primary"}" data-action="shieldToggle">${h.shield_enabled ? "Disable" : "Enable"}</button></div>
         <p class="muted small">Drops blocked attackers before your firewall and Docker see them, rate-limits SSH and enforces Port Guard. Rules live in a separate nftables table (<code>inet novashield</code>) and survive reboots.</p>
         <div class="kv"><div>Status</div><div>${h.shield_enabled ? html`<span class="pill ok">${h.shield_status || "pending sync"}</span>` : html`<span class="pill">off</span>`}</div>
@@ -315,7 +326,7 @@ const TAB_VIEWS = {
           <div class="field"><label>TCP new conn/s</label><input name="new_per_sec" type="number" value="20"></div>
           <div class="field"><label>TCP max concurrent</label><input name="max_conns" type="number" value="100"></div>
           <div class="field"><label>UDP packets/s</label><input name="pps" type="number" value="400"></div>
-          <div class="field"><button class="btn primary">Add rule</button></div></form></div></div>
+          <div class="field"><button class="btn primary">Add rule</button></div></form></div></div>`}
     <div class="grid g2" style="margin-bottom:16px">
       <div class="card"><h3>Listening services (on the host)</h3>${listening.length ? html`<table><thead><tr><th>Proto</th><th>Port</th><th>Bound to</th><th>Process</th><th>Exposure</th></tr></thead><tbody>
         ${listening.map((l) => html`<tr><td>${l.proto}</td><td class="mono">${l.port}</td><td class="mono small">${l.addr}</td><td>${l.process || "–"}</td>

@@ -563,6 +563,42 @@ def parse_websites(lines: list[str]) -> dict[str, Any]:
     return {"servers": m.get("server", []), "domains": domains, "ns_protect": bool(m.get("ns_protect"))}
 
 
+def parse_integrity(lines: list[str]) -> dict[str, Any]:
+    """Hashes of critical files/binaries, /etc/ld.so.preload and package verification results.
+
+    dpkg --verify / rpm -V lines look like "??5??????   /usr/bin/ls" or "S.5....T.  c /etc/ssh/sshd_config";
+    the 3rd flag (5) means the file content differs from the package. Config files ("c") change legitimately.
+    """
+    files: dict[str, str] = {}
+    bins: dict[str, str] = {}
+    preload: list[str] = []
+    modified: list[dict[str, Any]] = []
+    tool, done = "", False
+    for line in lines:
+        key, _, val = line.partition("=")
+        if key in ("f", "b") and "|" in val:
+            h, _, path = val.partition("|")
+            if re.fullmatch(r"[0-9a-f]{64}", h):
+                (files if key == "f" else bins)[path] = h
+        elif key == "preload":
+            preload.append(val.strip()[:200])
+        elif key == "verify_tool":
+            tool = val.strip()
+        elif key == "verify_done":
+            done = True
+        elif key == "v":
+            m = re.match(r"^(missing|[.?A-Za-z0-9]{8,9})\s+(?:([cdglr])\s+)?(/\S.*)$", val.strip())
+            if not m:
+                continue
+            flags, attr, path = m.group(1), m.group(2) or "", m.group(3)
+            content = len(flags) >= 3 and flags[2] == "5"
+            modified.append({"path": path, "flags": flags, "config": attr == "c", "content": content})
+        elif key == "a":
+            st, _, path = val.partition(" ")
+            modified.append({"path": "/" + path.lstrip("/"), "flags": st, "config": False, "content": st in ("U", "D")})
+    return {"files": files, "bins": bins, "preload": preload, "verify_tool": tool, "verify_done": done, "modified": modified}
+
+
 def parse_proxmox(lines: list[str]) -> dict[str, Any]:
     m = kv_multi(lines)
     if not m.get("version"):
@@ -613,6 +649,8 @@ def parse_all(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
             "websites": parse_websites(s.get("websites", [])),
             "proxmox": parse_proxmox(s.get("proxmox", [])),
         })
+        if "integrity" in s:
+            facts["integrity"] = parse_integrity(s["integrity"])
     raw = {
         "ssh_log": s.get("ssh_log", []),
         "web_log": s.get("web_log", []),

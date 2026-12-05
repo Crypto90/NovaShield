@@ -18,6 +18,7 @@ from .db import session_scope
 from .models import Finding, HealthSample, Host, RiskAcceptance, Scan, Vulnerability, utcnow
 from .notify import notify
 from .scanner import checks as checks_mod
+from .scanner import internetdb
 from .scanner.external import external_scan
 from .scanner.parse import parse_all
 from .scanner.scoring import category_scores, grade, health_status, score
@@ -420,6 +421,13 @@ async def _scan(host_id: int, trigger: str) -> int | None:
                     if was == "online":
                         notify("host_down", "high", f"{name} is unreachable", "No TCP port answered.", host=name,
                                dedup_key=f"down:{host_id}")
+
+    if settings.get("exposure_check_enabled", True):
+        wan = [(facts.get("fritzbox") or {}).get("wan_ip") or ""]
+        try:
+            facts["internet_view"] = await internetdb.exposure([address] + [w for w in wan if w])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("internet exposure lookup failed for %s: %s", name, exc)
 
     with session_scope() as db:
         settings = {**settings, "_port_guard": list(db.get(Host, host_id).port_guard or [])}
