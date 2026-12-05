@@ -2,7 +2,9 @@ name: Container image
 
 # Builds multi-arch images (amd64 + arm64, e.g. Raspberry Pi) and publishes them to
 #   ghcr.io/<owner>/novashield
-# Tags: latest (default branch), <branch>, sha-<short>, and <version> for v* tags.
+# Tags: latest and <app version> (default branch), <branch>, sha-<short>, and <version> for v* tags.
+# Every image carries an SBOM and a build provenance attestation (who built it, from which commit).
+# Deployments should pin a version (or digest) and update deliberately - no auto-updaters.
 on:
   push:
     branches: ["**"]
@@ -18,8 +20,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Image name (lowercase)
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/novashield" >> "$GITHUB_ENV"
+      - name: Image name (lowercase) and app version
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/novashield" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' novashield/__init__.py)" >> "$GITHUB_ENV"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -33,6 +37,7 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ env.APP_VERSION }},enable={{is_default_branch}}
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -50,3 +55,5 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true

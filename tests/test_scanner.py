@@ -151,3 +151,23 @@ def test_collector_syntax_and_probe_run():
                          capture_output=True, text=True, timeout=120).stdout
     facts, _ = parse.parse_all(out)
     assert facts["health"].get("nproc", 0) >= 1 and "kernel" in facts["meta"]
+
+
+def test_container_drift_and_image_changes():
+    from novashield.scanner.parse import parse_containers
+
+    fields = ["docker", "/web", "nginx:1.27", "running", "", "0", "false", "bridge", "", "", "", "", "false", "0", "always",
+              "2026-11-01T00:00:00Z", "sha256:{img}", "0.0.0.0:80->80/tcp,", "0", "2026-11-01T00:00:00Z"]
+    ctr = "ctr=" + "|".join(fields)
+    lines = ["runtime=docker|27.3.1", ctr.format(img="b" * 64), "drift=docker|web|12|2|A /usr/bin/xmrig,C /etc/passwd"]
+    cur = parse_containers(lines)
+    assert cur["containers"][0]["drift"] == {"changes": 12, "suspicious": 2, "sample": ["A /usr/bin/xmrig", "C /etc/passwd"]}
+    prev = parse_containers(["runtime=docker|27.3.1", ctr.format(img="a" * 64)])
+    ctx = checks.Context(kind="linux", facts={"containers": cur}, previous={"containers": prev})
+    res = {r.check_id: r for r in checks._container_integrity(ctx, cur["containers"], cur["containers"])}
+    assert res["CTR-015"].status == "fail" and "xmrig" in res["CTR-015"].evidence
+    assert res["CTR-017"].status == "warn" and "web" in res["CTR-017"].evidence
+    clean = parse_containers(["runtime=docker|27.3.1", ctr.format(img="a" * 64), "drift=docker|web|3|0|"])
+    ctx = checks.Context(kind="linux", facts={"containers": clean}, previous={"containers": prev})
+    res = {r.check_id: r for r in checks._container_integrity(ctx, clean["containers"], clean["containers"])}
+    assert res["CTR-015"].status == "pass" and "CTR-017" not in res and "CTR-016" not in res

@@ -506,6 +506,15 @@ def parse_containers(lines: list[str]) -> dict[str, Any]:
             "image_id": p[16], "ports": [x for x in p[17].split(",") if x], "exit_code": _int(p[18], 0),
             "started": p[19], "image_created": img.get("created", ""), "image_tags": img.get("tags", []),
         })
+    drift: dict[str, dict[str, Any]] = {}
+    for line in m.get("drift", []):
+        p = line.split("|")
+        if len(p) >= 4:
+            drift[p[1]] = {"changes": _int(p[2], 0), "suspicious": _int(p[3], 0),
+                           "sample": [x for x in (p[4] if len(p) > 4 else "").split(",") if x]}
+    for c in containers:
+        if c["name"] in drift:
+            c["drift"] = drift[c["name"]]
     trivy = {}
     for t in m.get("trivy", []):
         image, _, data = t.partition("|")

@@ -6,9 +6,13 @@
 #
 # Home / LAN mode (host networking: discovery, honeypot ports, local servers). For a VPS replace
 # "network_mode: host" with:   ports: ["8443:8443"]
+#
+# The image is pinned to a version on purpose: update deliberately by raising NOVASHIELD_VERSION after
+# reading the release notes (then "Update the stack" with "Re-pull image"). Do not point auto-updaters such as
+# Watchtower at security tooling - a poisoned upstream image would be deployed without review.
 services:
   novashield:
-    image: ghcr.io/crypto90/novashield:latest
+    image: ghcr.io/crypto90/novashield:${NOVASHIELD_VERSION:-0.3.0}
     container_name: novashield
     restart: unless-stopped
     network_mode: host

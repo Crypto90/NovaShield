@@ -16,6 +16,17 @@ DEFAULTS = {"port": 443, "scheme": "https", "verify_tls": True}
 FIELDS = {"username": "", "secret": "Portainer access token (My account > Access tokens)",
           "help": "NovaShield reads environments, stacks and containers. Updating stacks needs an admin token."}
 DOCKER_TYPES = {1, 2, 4}  # local docker, agent, edge agent
+DRIFT_RE = re.compile(r"^/((usr/)?(local/)?(s?bin|lib(32|64)?)/|etc/(passwd|shadow|group|sudoers|ld\.so\.preload|crontab|cron\.|profile\.d/|rc\.local)|"
+                      r"root/\.(ssh|bashrc|profile)|(tmp|dev/shm|var/tmp)/\.[^/]+$)")
+MAX_DRIFT_CHECKS = 40
+
+
+def drift_of(changes: list[dict] | None) -> dict:
+    """Docker's /changes list (Kind 0 = modified, 1 = added, 2 = deleted) -> drift summary like the collector's."""
+    sus = [f"{'C' if ch.get('Kind') == 0 else 'A'} {ch.get('Path', '')}" for ch in changes or []
+           if ch.get("Kind") in (0, 1) and DRIFT_RE.match(ch.get("Path", "")) and "__pycache__" not in ch.get("Path", "")
+           and not ch.get("Path", "").endswith(".pyc")]
+    return {"changes": len(changes or []), "suspicious": len(sus), "sample": sus[:6]}
 
 
 def _h(api: ApiTarget) -> dict[str, str]:
@@ -41,6 +52,7 @@ def _ts(v: Any) -> str:
 async def collect(api: ApiTarget) -> dict:
     containers: list[dict] = []
     envs_out: list[dict] = []
+    drift_budget = MAX_DRIFT_CHECKS
     async with api.client(timeout=30) as c:
         status = await _get(c, api, "/api/status")
         envs = await _get(c, api, "/api/endpoints")
@@ -63,11 +75,18 @@ async def collect(api: ApiTarget) -> dict:
             for ct in listing[:300]:
                 name = (ct.get("Names") or ["/?"])[0].lstrip("/")
                 detail: dict = {}
+                drift = None
                 if ct.get("State") == "running":
                     try:
                         detail = await _get(c, api, f"/api/endpoints/{eid}/docker/containers/{ct['Id']}/json")
                     except (ApiError, httpx.HTTPError):
                         detail = {}
+                    if drift_budget > 0:
+                        drift_budget -= 1
+                        try:
+                            drift = drift_of(await _get(c, api, f"/api/endpoints/{eid}/docker/containers/{ct['Id']}/changes"))
+                        except (ApiError, httpx.HTTPError, AttributeError):
+                            drift = None
                 hc = detail.get("HostConfig") or {}
                 state = detail.get("State") or {}
                 ports = [f"{p.get('IP', '0.0.0.0')}:{p['PublicPort']}->{p.get('PrivatePort')}/{p.get('Type', 'tcp')}"
@@ -89,7 +108,7 @@ async def collect(api: ApiTarget) -> dict:
                     "created": _ts(ct.get("Created")), "image_id": ct.get("ImageID", ""), "ports": ports,
                     "exit_code": int(state.get("ExitCode") or 0), "started": state.get("StartedAt", ""),
                     "image_created": _ts(img.get("Created")), "image_tags": img.get("RepoTags") or [],
-                    "stack": (ct.get("Labels") or {}).get("com.docker.compose.project", ""),
+                    "stack": (ct.get("Labels") or {}).get("com.docker.compose.project", ""), "drift": drift,
                 })
     stacks_out = [{"id": s.get("Id"), "name": s.get("Name", ""), "env": env_names.get(s.get("EndpointId"), s.get("EndpointId")),
                    "env_id": s.get("EndpointId"), "type": {1: "swarm", 2: "compose", 3: "kubernetes"}.get(s.get("Type"), "?"),
@@ -119,7 +138,11 @@ async def collect(api: ApiTarget) -> dict:
                       [[s["name"], s["env"], s["type"], "git" if s["git"] else "editor/file", "active" if s["active"] else "inactive", s["updated"], s["id"], s["env_id"]]
                        for s in stacks_out],
                       actions=[{"label": "Update (pull & redeploy)", "action": "redeploy_stack", "params": {"stack_id": 6, "env_id": 7},
-                                "confirm": "Pull the newest images and redeploy this stack? Containers restart."}]),
+                                "confirm": "Pull the newest images and redeploy this stack? Containers restart. NovaShield refuses "
+                                           "if a container of the stack was modified at runtime (evidence would be lost)."},
+                               {"label": "Redeploy despite drift", "action": "redeploy_stack", "params": {"stack_id": 6, "env_id": 7, "force": True},
+                                "confirm": "Only after you inspected and saved the modified containers (docker export): they are "
+                                           "replaced and the evidence is lost. Redeploy anyway?"}]),
         section_table("Containers", ["Container", "Image", "State", "Ports", "Image age (days)"],
                       [[ct["name"], ct["image"], ct["health"] or ct["state"], ", ".join(ct["ports"]), _age(ct["image_created"]), ct["env_id"], ct["id"]]
                        for ct in containers],
@@ -137,10 +160,26 @@ def _age(ts: str) -> Any:
 
 
 async def redeploy_stack(api: ApiTarget, params: dict) -> str:
+    """Pull & redeploy a stack - refused while one of its containers shows runtime drift (unless forced)."""
     sid, eid = int(params["stack_id"]), int(params["env_id"])
     async with api.client(timeout=300) as c:
         stack = await _get(c, api, f"/api/stacks/{sid}")
         env = stack.get("Env") or []
+        if not params.get("force"):
+            listing = await _get(c, api, f"/api/endpoints/{eid}/docker/containers/json",
+                                 filters='{"label":["com.docker.compose.project=' + str(stack.get("Name", "")) + '"]}')
+            tampered = []
+            for ct in (listing if isinstance(listing, list) else [])[:50]:
+                try:
+                    d = drift_of(await _get(c, api, f"/api/endpoints/{eid}/docker/containers/{ct['Id']}/changes"))
+                except (ApiError, httpx.HTTPError):
+                    continue
+                if d["suspicious"]:
+                    tampered.append(f"{(ct.get('Names') or ['?'])[0].lstrip('/')} ({', '.join(d['sample'][:3])})")
+            if tampered:
+                raise ApiError("not redeployed: containers of this stack were modified at runtime - " + "; ".join(tampered) +
+                               ". A redeploy would replace them and destroy the evidence. Inspect and save them first "
+                               "(docker diff / docker export), then use 'Redeploy despite drift'.")
         if stack.get("GitConfig"):
             ref = stack["GitConfig"].get("ReferenceName", "")
             r = await c.put(f"/api/stacks/{sid}/git/redeploy", params={"endpointId": eid}, headers=_h(api),

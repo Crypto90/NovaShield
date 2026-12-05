@@ -300,6 +300,13 @@ for rt in docker podman; do
   [ -n "$ids" ] && $TO $rt inspect --format '{{.Name}}|{{.Config.Image}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.RestartCount}}|{{.HostConfig.Privileged}}|{{.HostConfig.NetworkMode}}|{{.HostConfig.PidMode}}|{{join .HostConfig.CapAdd ","}}|{{range .Mounts}}{{.Source}}:{{.Destination}}:{{.RW}};{{end}}|{{.Config.User}}|{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.Memory}}|{{.HostConfig.RestartPolicy.Name}}|{{.Created}}|{{.Image}}|{{range $p, $c := .NetworkSettings.Ports}}{{range $c}}{{.HostIp}}:{{.HostPort}}->{{$p}},{{end}}{{end}}|{{.State.ExitCode}}|{{.State.StartedAt}}' $ids 2>/dev/null | sed "s/^/ctr=$rt|/"
   imgs=$($rt ps -a --format '{{.Image}}' 2>/dev/null | sort -u | head -100)
   [ -n "$imgs" ] && $TO $rt image inspect --format '{{.Id}}|{{.Created}}|{{join .RepoTags ","}}|{{join .RepoDigests ","}}' $imgs 2>/dev/null | sed "s/^/img=$rt|/"
+  # runtime drift: files changed inside running containers since they started (immutable images should not change)
+  for n in $($rt ps --format '{{.Names}}' 2>/dev/null | head -40); do
+    $TO $rt diff "$n" 2>/dev/null | awk -v rt="$rt" -v n="$n" '
+      { t++ }
+      $1 ~ /^[AC]$/ && $2 !~ /__pycache__|\.pyc$/ && ($2 ~ /^\/(usr\/)?(local\/)?(s?bin|lib(32|64)?)\// || $2 ~ /^\/etc\/(passwd|shadow|group|sudoers|ld\.so\.preload|crontab|cron\.|profile\.d\/|rc\.local)/ || $2 ~ /^\/root\/\.(ssh|bashrc|profile)/ || $2 ~ /^\/(tmp|dev\/shm|var\/tmp)\/\.[^\/]+$/) { s++; if (s <= 6) e = e (e == "" ? "" : ",") $1 " " $2 }
+      END { print "drift=" rt "|" n "|" t + 0 "|" s + 0 "|" e }'
+  done
   if [ "${NS_TRIVY:-0}" = 1 ] && has trivy; then
     for i in $($rt ps --format '{{.Image}}' 2>/dev/null | sort -u | head -15); do
       echo "trivy=$i|$(timeout 180 trivy image -q --scanners vuln --severity CRITICAL,HIGH --format template --template '{{range .}}{{range .Vulnerabilities}}{{.Severity}} {{.VulnerabilityID}} {{.PkgName}} {{.FixedVersion}};{{end}}{{end}}' "$i" 2>/dev/null | head -c 20000)"

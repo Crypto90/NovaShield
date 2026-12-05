@@ -6,9 +6,10 @@ import re
 from datetime import date
 
 import httpx
+import pytest
 
 from novashield import integrations
-from novashield.integrations.base import ApiTarget
+from novashield.integrations.base import ApiError, ApiTarget
 from novashield.scanner import checks
 from novashield.scanner import windows as win
 from novashield.scanner.parse import parse_proxmox
@@ -105,7 +106,11 @@ def portainer_handler(request: httpx.Request) -> httpx.Response:
              "Status": "Up 3 days", "Ports": [{"IP": "0.0.0.0", "PrivatePort": 9443, "PublicPort": 9443, "Type": "tcp"}],
              "Mounts": [{"Source": "/var/run/docker.sock", "Destination": "/var/run/docker.sock", "RW": True}], "Created": 1700000000},
             {"Id": "fff000aaa111", "Names": ["/kuma"], "Image": "louislam/uptime-kuma:1", "ImageID": "sha256:k", "State": "restarting",
-             "Status": "Restarting (1) 5 seconds ago", "Ports": [], "Mounts": [], "Created": 1700000000}],
+             "Status": "Restarting (1) 5 seconds ago", "Ports": [], "Mounts": [], "Created": 1700000000},
+            {"Id": "eee000bbb222", "Names": ["/watchtower"], "Image": "containrrr/watchtower:latest", "ImageID": "sha256:w", "State": "exited",
+             "Status": "Exited (0)", "Ports": [], "Mounts": [], "Created": 1700000000}],
+        "/api/endpoints/1/docker/containers/abc123def456/changes": [{"Kind": 0, "Path": "/usr"}, {"Kind": 1, "Path": "/usr/bin/xmrig"},
+                                                                    {"Kind": 1, "Path": "/tmp/sess_1"}],
         "/api/endpoints/1/docker/images/json": [{"Id": "sha256:p", "Created": 1600000000, "RepoTags": ["portainer/portainer-ce:2.21.4"]}],
         "/api/endpoints/1/docker/containers/abc123def456/json": {"RestartCount": 0, "HostConfig": {"Privileged": False, "NetworkMode": "bridge",
                                                                  "RestartPolicy": {"Name": "always"}}, "State": {"ExitCode": 0}, "Config": {"User": ""}},
@@ -124,6 +129,8 @@ def test_portainer():
     assert by_id(res, "CTR-004")[0].status == "fail" and by_id(res, "CTR-005")[0].status == "fail"  # docker.sock + public admin UI
     stacks = next(s for s in facts["inventory"]["sections"] if s["title"] == "Stacks")
     assert stacks["rows"][0][6] == 5 and stacks["actions"][0]["action"] == "redeploy_stack"
+    assert by_id(res, "CTR-015")[0].status == "fail" and "xmrig" in by_id(res, "CTR-015")[0].evidence  # runtime drift
+    assert by_id(res, "CTR-016")[0].status == "warn" and "watchtower" in by_id(res, "CTR-016")[0].evidence
 
 
 def test_portainer_redeploy_action():
@@ -138,6 +145,29 @@ def test_portainer_redeploy_action():
     api = ApiTarget(address="p.example", port=443, secret="s", transport=httpx.MockTransport(handler))
     msg = asyncio.run(integrations.action("portainer", api, "redeploy_stack", {"stack_id": 5, "env_id": 1}))
     assert "redeployed" in msg and ("PUT", "/api/stacks/5/git/redeploy", {"endpointId": "1"}) in calls
+
+
+def test_portainer_redeploy_refused_while_containers_show_drift():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        p = request.url.path
+        if p == "/api/stacks/5":
+            return httpx.Response(200, json={"Id": 5, "Name": "web", "Env": [], "GitConfig": {"ReferenceName": "refs/heads/main"}})
+        if p == "/api/endpoints/1/docker/containers/json":
+            assert "com.docker.compose.project=web" in request.url.params["filters"]
+            return httpx.Response(200, json=[{"Id": "abc123", "Names": ["/web-app-1"]}])
+        if p == "/api/endpoints/1/docker/containers/abc123/changes":
+            return httpx.Response(200, json=[{"Kind": 0, "Path": "/etc/passwd"}, {"Kind": 1, "Path": "/dev/shm/.k"}])
+        return httpx.Response(200, json={})
+
+    api = ApiTarget(address="p.example", port=443, secret="s", transport=httpx.MockTransport(handler))
+    with pytest.raises(ApiError, match="destroy the evidence"):
+        asyncio.run(integrations.action("portainer", api, "redeploy_stack", {"stack_id": 5, "env_id": 1}))
+    assert not any(m == "PUT" for m, _ in calls)
+    msg = asyncio.run(integrations.action("portainer", api, "redeploy_stack", {"stack_id": 5, "env_id": 1, "force": True}))
+    assert "redeployed" in msg and ("PUT", "/api/stacks/5/git/redeploy") in calls
 
 
 def test_mikrotik():

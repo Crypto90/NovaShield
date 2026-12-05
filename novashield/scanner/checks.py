@@ -878,10 +878,54 @@ def containers(ctx: Context) -> list[Result]:
                           "critical" if crit else "high", "fail" if crit or high else "pass",
                           f"{crit} critical and {high} high CVEs in running images." if crit or high else "No high/critical CVEs.",
                           evidence="; ".join(f"{img}: {len(v)}" for img, v in trivy.items() if v)))
+    out += _container_integrity(ctx, ctrs, running)
     root = [c["name"] for c in running if c.get("user") in ("", "0", "root")]
     out.append(Result("CTR-014", "containers", "Containers running as root", "info", "info",
                       f"{len(root)} of {len(running)} running containers run as root (common, but non-root images limit impact).",
                       evidence=", ".join(root[:20])))
+    return out
+
+
+AUTO_UPDATERS = re.compile(r"(^|/)(watchtower|ouroboros|containrrr/[a-z-]+|wud|whats-up-docker|shepherd)(:|@|$)", re.I)
+
+
+def _container_integrity(ctx: Context, ctrs: list[dict], running: list[dict]) -> list[Result]:
+    """Compromise indicators and supply-chain risks: runtime drift, unattended image updates, images that changed."""
+    out: list[Result] = []
+    measured = [c for c in running if c.get("drift") is not None]
+    bad = [c for c in measured if (c["drift"] or {}).get("suspicious")]
+    if bad:
+        out.append(Result("CTR-015", "containers", "Container files changed at runtime (possible compromise)", "high", "fail",
+                          "Binaries, libraries or account files inside running containers differ from their image. Images are "
+                          "immutable - this happens when an attacker drops tools into a container, or when someone installs "
+                          "packages into a running container.",
+                          evidence="; ".join(f"{c['name']}: {', '.join(c['drift']['sample'][:4])}" for c in bad[:8]),
+                          remediation="Keep the evidence BEFORE restarting or updating: docker diff <name>; docker export <name> > "
+                                      "<name>-evidence.tar; docker logs <name>. Then find the entry point, rebuild from a trusted "
+                                      "image and rotate the secrets the container held. Do not just pull & redeploy - that "
+                                      "replaces the container and destroys the evidence."))
+    elif measured:
+        out.append(_pass("CTR-015", "containers", "Container files changed at runtime (possible compromise)", "high",
+                         f"No binaries, libraries or account files changed in {len(measured)} running containers."))
+    upd = sorted({c["name"] for c in ctrs if AUTO_UPDATERS.search(c.get("image", "").split("@")[0].rsplit(":", 1)[0] + ":")})
+    if upd:
+        out.append(Result("CTR-016", "containers", "Containers are updated automatically (Watchtower & co.)", "medium", "warn",
+                          "Unattended pull-and-restart deploys whatever the registry serves: a hijacked or poisoned upstream "
+                          "image is rolled out without review, and a compromised container is replaced before anyone can "
+                          "inspect it - the evidence is gone and the cause stays.",
+                          evidence=", ".join(upd),
+                          remediation="Use notifications instead (NovaShield reports outdated images, or diun in notify-only mode), "
+                                      "pin images by version or digest, and update deliberately after checking the changelog."))
+    prev = {c.get("name"): c for c in ((ctx.previous or {}).get("containers") or {}).get("containers", [])}
+    changed = [f"{c['name']}: {c.get('image', '')} {str(prev[c['name']].get('image_id', ''))[7:19]} -> {str(c.get('image_id', ''))[7:19]}"
+               for c in running if c.get("name") in prev and c.get("image_id") and prev[c["name"]].get("image_id")
+               and c["image_id"] != prev[c["name"]]["image_id"]]
+    if changed:
+        out.append(Result("CTR-017", "containers", "Containers run a different image than at the last scan", "low", "warn",
+                          "Expected after a deliberate update. If nobody updated these containers, find out who did - an "
+                          "auto-updater, a CI job or someone with access to Docker - and whether the new image is trusted.",
+                          evidence="; ".join(changed[:10]),
+                          remediation="Pin images by digest (image@sha256:...) so a moved tag cannot change what runs."))
     return out
 
 
