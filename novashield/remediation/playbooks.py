@@ -873,6 +873,40 @@ WAF_EXCLUSIONS = ["wordpress", "nextcloud", "drupal", "dokuwiki", "phpmyadmin", 
 WAF_LOG_DIR = "/var/log/novashield-waf"
 
 
+WAF_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/%@+-]{0,200}$")
+
+
+def waf_policy_clean(policy: dict[str, Any]) -> dict[str, Any]:
+    """Validate the central WAF policy (raises PlaybookError)."""
+    p = dict(policy or {})
+    mode = "block" if str(p.get("mode") or "detect") == "block" else "detect"
+    _, pl, threshold, excl = _waf_settings({**p, "mode": mode})
+    rules = []
+    for r in p.get("rules") or []:
+        try:
+            rid = int(r.get("id"))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise PlaybookError("rule exclusion: the rule id must be a number") from exc
+        if not 1 <= rid <= 99_999_999 or 109000 <= rid <= 109999:
+            raise PlaybookError(f"rule exclusion: invalid rule id {rid}")
+        path = str(r.get("path") or "").strip()
+        if path and not WAF_PATH_RE.match(path):
+            raise PlaybookError(f"rule exclusion: invalid path {path!r} (must start with /, no spaces or quotes)")
+        rules.append({"id": rid, "path": path, "note": str(r.get("note") or "")[:200], "added": str(r.get("added") or "")[:40]})
+    if len(rules) > 90:
+        raise PlaybookError("at most 90 rule exclusions")
+    return {"mode": mode, "paranoia": pl, "threshold": threshold, "exclusions": ",".join(excl), "rules": rules}
+
+
+def waf_policy_hash(policy: dict[str, Any]) -> str:
+    import hashlib
+    import json
+
+    p = waf_policy_clean(policy)
+    p["rules"] = [{"id": r["id"], "path": r["path"]} for r in p["rules"]]
+    return hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest()[:12]
+
+
 def _waf_settings(p: dict[str, Any]) -> tuple[str, int, int, list[str]]:
     mode = "On" if str(p.get("mode") or "detect") == "block" else "DetectionOnly"
     try:
@@ -887,13 +921,22 @@ def _waf_settings(p: dict[str, Any]) -> tuple[str, int, int, list[str]]:
     return mode, pl, threshold, excl
 
 
-def _waf_base(mode: str, pl: int, threshold: int, excl: list[str]) -> str:
-    """Engine settings + CRS tuning. Rule ids 109000-109099 are NovaShield's."""
+def _waf_base(mode: str, pl: int, threshold: int, excl: list[str], rules: list[dict] | None = None,
+              policy_hash: str = "") -> str:
+    """Engine settings + CRS tuning + rule exclusions. Rule ids 109000-109999 are NovaShield's."""
     setvars = [f"setvar:tx.paranoia_level={pl}", f"setvar:tx.blocking_paranoia_level={pl}",
                f"setvar:tx.inbound_anomaly_score_threshold={threshold}", "setvar:tx.outbound_anomaly_score_threshold=4"]
     setvars += [f"setvar:tx.crs_exclusions_{x}=1" for x in excl]
+    excl_lines = []
+    for i, r in enumerate(rules or []):
+        rid = 109100 + i
+        if r.get("path"):
+            excl_lines.append(f'SecRule REQUEST_FILENAME "@beginsWith {r["path"]}" "id:{rid},phase:1,pass,nolog,t:none,ctl:ruleRemoveById={int(r["id"])}"')
+        else:
+            excl_lines.append(f'SecAction "id:{rid},phase:1,pass,nolog,t:none,ctl:ruleRemoveById={int(r["id"])}"')
     return "\n".join([
         "# Managed by NovaShield (playbook waf_modsecurity) - re-run the playbook to change it",
+        *( [f"# NovaShield WAF policy {policy_hash}"] if policy_hash else []),
         f"SecRuleEngine {mode}",
         "SecRequestBodyAccess On",
         "SecRequestBodyLimit 13107200",
@@ -915,6 +958,7 @@ def _waf_base(mode: str, pl: int, threshold: int, excl: list[str]) -> str:
         "SecCookieFormat 0",
         "SecStatusEngine Off",
         f'SecAction "id:109000,phase:1,nolog,pass,t:none,{",".join(setvars)}"',
+        *excl_lines,
     ])
 
 
@@ -935,8 +979,13 @@ APCTL=$(command -v apache2ctl || command -v apachectl)
 if [ -n "$APCTL" ] && [ $removed = 1 ]; then $APCTL configtest && ($APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd); fi
 log "NovaShield WAF removed (packages stay installed)"
 """
+    rules, phash = [], ""
+    if p.get("use_policy", True) and info.get("waf_policy") is not None:
+        pol = waf_policy_clean(info["waf_policy"])
+        p = {**p, "mode": pol["mode"], "paranoia": pol["paranoia"], "threshold": pol["threshold"], "exclusions": pol["exclusions"]}
+        rules, phash = pol["rules"], waf_policy_hash(pol)
     mode, pl, threshold, excl = _waf_settings(p)
-    base = _waf_base(mode, pl, threshold, excl)
+    base = _waf_base(mode, pl, threshold, excl, rules, phash)
     nginx = PRELUDE + rf"""
 has nginx || {{ log "nginx is not installed"; exit 10; }}
 [ "$PM" = apt ] || {{ log "ModSecurity for nginx is installed from Debian/Ubuntu packages - on this system use Apache or a reverse proxy with a WAF"; exit 10; }}
@@ -1165,6 +1214,8 @@ PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
              "to blocking. Blocked requests feed the fleet-wide shield. Validated before reload, restored on error.",
              "medium", "exposure", build_waf,
              params=[Param("action", "Action", "choice", "install", ["install", "remove"]),
+                     Param("use_policy", "Use the central WAF policy (Active Shield → WAF policy)", "bool", True,
+                           help="One policy for every server, including rule exclusions. Turn off to use the values below for this server only."),
                      Param("mode", "Mode", "choice", "detect", ["detect", "block"], "detect = log only; block = return 403"),
                      Param("paranoia", "Paranoia level (1-4)", "int", 1, help="1 = few false positives; 2+ catches more but needs tuning"),
                      Param("threshold", "Inbound anomaly score threshold", "int", 5, help="5 = CRS default; raise if legitimate requests get blocked"),

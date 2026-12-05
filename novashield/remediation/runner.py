@@ -29,7 +29,9 @@ def host_info(db, host: Host) -> dict[str, Any]:
     ports = [int(p) for p in (facts.get("sshd", {}).get("config", {}).get("port", []) or []) if str(p).isdigit()]
     if host.port and host.port not in ports:
         ports.append(host.port)
-    return {"ssh_ports": sorted(set(ports or [22])), "user": host.username,
+    from ..settings_store import get_setting
+
+    return {"ssh_ports": sorted(set(ports or [22])), "user": host.username, "waf_policy": get_setting(db, "waf_policy"),
             "cred_kind": host.credential.kind if host.credential else None,
             "ns_ip": host.observed_source_ip or "", "facts": facts, "os": facts.get("os", {})}
 

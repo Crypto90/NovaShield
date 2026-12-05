@@ -618,6 +618,13 @@ def get_settings_api(p: Principal = Depends(current_principal), db: Session = De
 async def put_settings(values: dict[str, Any], p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
     if values.get("shield_mode") not in (None, "off", "monitor", "protect"):
         raise HTTPException(400, "shield_mode must be off, monitor or protect")
+    if "waf_policy" in values:
+        from ..remediation import playbooks as pbs
+
+        try:
+            values["waf_policy"] = pbs.waf_policy_clean(values["waf_policy"] if isinstance(values["waf_policy"], dict) else {})
+        except pbs.PlaybookError as exc:
+            raise HTTPException(400, f"WAF policy: {exc}") from exc
     if "shield_allowlist" in values:
         try:
             values["shield_allowlist"] = [str(ipaddress.ip_network(str(x).strip(), strict=False)) for x in values["shield_allowlist"] if str(x).strip()]

@@ -78,3 +78,24 @@ def test_waf_modsecurity_playbook_and_check():
     assert r.status == "fail" and r.playbook == "waf_modsecurity"
     assert run({"servers": ["nginx|x"], "waf": ["modsecurity-nginx"], "waf_mode": "DetectionOnly"}).status == "warn"
     assert run({"servers": ["apache2|x"], "waf": ["modsecurity-apache"], "waf_mode": "On"}).status == "pass"
+
+
+def test_central_waf_policy():
+    pol = {"mode": "block", "paranoia": 2, "threshold": 7, "exclusions": "wordpress",
+           "rules": [{"id": 942100, "path": "/api/upload", "note": "upload form"}, {"id": "920350"}]}
+    clean = pbs.waf_policy_clean(pol)
+    assert clean["rules"][1] == {"id": 920350, "path": "", "note": "", "added": ""}
+    h = pbs.waf_policy_hash(pol)
+    assert h == pbs.waf_policy_hash({**pol, "rules": [{**r, "note": "other note"} for r in pol["rules"]]})  # notes do not matter
+    assert h != pbs.waf_policy_hash({**pol, "mode": "detect"})
+    for bad in ({"rules": [{"id": 109000}]}, {"rules": [{"id": 942100, "path": "/x\" ; SecRuleEngine Off"}]},
+                {"rules": [{"id": "abc"}]}, {"exclusions": "notanapp"}):
+        with pytest.raises(pbs.PlaybookError):
+            pbs.waf_policy_clean(bad)
+    info = {"os": {"id": "ubuntu"}, "waf_policy": pol}
+    script = pbs.render(pbs.get("waf_modsecurity"), info, {"action": "install", "mode": "detect", "server": "nginx"}, "T")
+    assert "SecRuleEngine On" in script and f"# NovaShield WAF policy {h}" in script  # the central policy wins
+    assert 'SecRule REQUEST_FILENAME "@beginsWith /api/upload" "id:109100,phase:1,pass,nolog,t:none,ctl:ruleRemoveById=942100"' in script
+    assert 'SecAction "id:109101,phase:1,pass,nolog,t:none,ctl:ruleRemoveById=920350"' in script
+    own = pbs.render(pbs.get("waf_modsecurity"), info, {"action": "install", "use_policy": False, "mode": "detect", "server": "nginx"}, "T")
+    assert "SecRuleEngine DetectionOnly" in own and "NovaShield WAF policy" not in own

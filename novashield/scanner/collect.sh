@@ -366,6 +366,8 @@ if has nginx && $TO nginx -T 2>/dev/null | grep -qE '^[[:space:]]*modsecurity[[:
 if ( apache2ctl -M 2>/dev/null || httpd -M 2>/dev/null ) | grep -q security2_module; then echo "waf=modsecurity-apache"; fi
 grep -hsE '^[[:space:]]*SecRuleEngine' /etc/nginx/novashield-waf/main.conf /etc/modsecurity/novashield-waf.conf /etc/httpd/modsecurity.d/novashield-waf.conf \
   /etc/modsecurity/modsecurity.conf /etc/httpd/conf.d/mod_security.conf 2>/dev/null | head -1 | awk '{print "waf_mode="$2}'
+grep -hs '^# NovaShield WAF policy ' /etc/nginx/novashield-waf/main.conf /etc/modsecurity/novashield-waf.conf /etc/httpd/modsecurity.d/novashield-waf.conf \
+  2>/dev/null | head -1 | awk '{print "waf_policy="$5}'
 
 # ------------------------------------------------------------------ certificates on disk (web server / Let's Encrypt)
 sec certs

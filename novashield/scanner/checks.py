@@ -1095,12 +1095,31 @@ def waf(ctx: Context) -> list[Result]:
     if mode == "detectiononly":
         return [Result("WAF-001", "exposure", "Web application firewall", "low", "warn",
                        "ModSecurity runs in detection mode - attacks are logged but not blocked.",
-                       remediation="When the alerts look right (no false positives for your apps), re-run the playbook with mode=block.",
-                       playbook="waf_modsecurity")]
+                       remediation="When the alerts look right (no false positives for your apps), switch the WAF policy to "
+                                   "blocking (Active Shield → WAF policy) and roll it out.",
+                       playbook="waf_modsecurity")] + _waf_policy_drift(ctx, w)
     if mode == "off":
         return [Result("WAF-001", "exposure", "Web application firewall", "medium", "fail", "ModSecurity is installed but its rule engine is off.",
                        playbook="waf_modsecurity")]
-    return [_pass("WAF-001", "exposure", "Web application firewall", "medium", f"ModSecurity blocking ({', '.join(w['waf'])}).")]
+    return [_pass("WAF-001", "exposure", "Web application firewall", "medium", f"ModSecurity blocking ({', '.join(w['waf'])}).")] \
+        + _waf_policy_drift(ctx, w)
+
+
+def _waf_policy_drift(ctx: Context, w: dict[str, Any]) -> list[Result]:
+    from ..remediation.playbooks import PlaybookError, waf_policy_hash
+
+    try:
+        want = waf_policy_hash(ctx.settings.get("waf_policy") or {})
+    except PlaybookError:
+        return []
+    have = w.get("waf_policy") or ""
+    if have == want:
+        return [_pass("WAF-002", "exposure", "WAF follows the central policy", "low", f"policy {want}")]
+    return [Result("WAF-002", "exposure", "WAF differs from the central policy", "low", "warn",
+                   "This server's ModSecurity settings or rule exclusions are not the ones in Active Shield → WAF policy "
+                   + ("(it was configured by hand or with per-server values)." if not have else f"(server: {have}, policy: {want})."),
+                   remediation="Active Shield → WAF policy → Roll out, or run the WAF playbook with 'Use the central WAF policy'.",
+                   playbook="waf_modsecurity")]
 
 
 # =========================================================================== certificates on the server

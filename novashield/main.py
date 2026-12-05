@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, geo, honeypot, monitors, notify, realtime, scheduler, ssh_honeypot, telegram_bot
-from .api import act_routes, agent_routes, ai_routes, auth_routes, host_routes, monitor_routes, sso_routes, system_routes
+from .api import act_routes, agent_routes, ai_routes, auth_routes, host_routes, monitor_routes, sso_routes, system_routes, waf_routes
 from .config import get_settings
 from .db import init_engine, session_scope
 from .settings_store import all_settings
@@ -102,6 +102,7 @@ def create_app() -> FastAPI:
     app.include_router(act_routes.router)
     app.include_router(sso_routes.router)
     app.include_router(agent_routes.router)
+    app.include_router(waf_routes.router)
 
     @app.get("/healthz", include_in_schema=False)
     def healthz():

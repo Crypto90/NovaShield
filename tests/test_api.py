@@ -172,3 +172,16 @@ def test_dedicated_user_setup_script_and_verified_fingerprints(client):
     assert h["options"]["host_key_fps"][0].startswith("SHA256:/qEk") and len(h["options"]["host_key_fps"]) == 2
     assert client.patch(f"/api/hosts/{h['id']}", headers=H, json={"options": {"host_key_fps": "not a fingerprint"}}).status_code == 400
     assert client.post(f"/api/hosts/{h['id']}/switch-user", headers=H, json={"user": "root"}).status_code in (400, 422)
+
+
+def test_waf_policy_api(client):
+    w = client.get("/api/waf").json()
+    assert w["policy"]["mode"] == "detect" and len(w["hash"]) == 12
+    assert client.put("/api/waf/policy", headers=H, json={**w["policy"], "rules": [{"id": 109001}]}).status_code == 400
+    r = client.post("/api/waf/exclusions", headers=H, json={"id": 942100, "path": "/api/upload", "note": "upload form"})
+    assert r.status_code == 200 and r.json()["hash"] != w["hash"]
+    assert client.post("/api/waf/exclusions", headers=H, json={"id": 942100, "path": "/api/upload"}).status_code == 409
+    assert client.post("/api/waf/exclusions", headers=H, json={"id": 942100, "path": "no-slash"}).status_code == 400
+    assert client.put("/api/settings", headers=H, json={"waf_policy": {"mode": "block", "rules": [{"id": "x"}]}}).status_code == 400
+    r = client.post("/api/waf/rollout", headers=H, json={})
+    assert r.status_code == 200 and r.json()["started"] == []

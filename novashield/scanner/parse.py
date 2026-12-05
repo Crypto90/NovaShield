@@ -572,7 +572,7 @@ def parse_websites(lines: list[str]) -> dict[str, Any]:
     m = kv_multi(lines)
     domains = sorted({d.lower() for d in m.get("domain", []) if not d.startswith("*") and d not in ("localhost", "_")})
     return {"servers": m.get("server", []), "domains": domains, "ns_protect": bool(m.get("ns_protect")),
-            "waf": m.get("waf", []), "waf_mode": (m.get("waf_mode") or [""])[0]}
+            "waf": m.get("waf", []), "waf_mode": (m.get("waf_mode") or [""])[0], "waf_policy": (m.get("waf_policy") or [""])[0]}
 
 
 def parse_certs(lines: list[str]) -> dict[str, Any]:
