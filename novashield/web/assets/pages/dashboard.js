@@ -62,7 +62,11 @@ export default {
     <div class="grid g3">
       <div class="card"><h3>Live attack feed</h3><div class="feed">${d.recent_attacks.length ? d.recent_attacks.map((e) => html`<div class="item"><span class="t">${ago(e.ts)}</span>
         <span><b class="mono">${e.ip}</b> · ${KIND_LABEL[e.kind] || e.kind} ×${e.count} <span class="faint">→ ${e.host}</span></span></div>`) : html`<div class="empty">Quiet so far</div>`}</div></div>
-      <div class="card">${(d.internet_exposure || []).length ? html`<h3>Visible from the internet</h3><div class="feed" style="margin-bottom:14px">${d.internet_exposure.map((x) => html`<div class="item">
+      <div class="card">${(d.alarms || []).length ? html`<h3>Active alarms</h3><div class="feed" style="margin-bottom:14px">${d.alarms.map((a) => html`<div class="item">
+          <span class="t"><span class="pill ${a.level === "crit" ? "bad" : "warn"}">${a.level === "crit" ? "critical" : "warning"}</span></span>
+          <span><a href="#/hosts/${a.host_id}">${a.host}</a> · ${a.title} <b>${a.value === null || a.value === undefined ? "" : `${a.value}${a.unit || ""}`}</b>
+            <div class="small faint">since ${ago(a.since)}</div></span></div>`)}</div>` : ""}
+        ${(d.internet_exposure || []).length ? html`<h3>Visible from the internet</h3><div class="feed" style="margin-bottom:14px">${d.internet_exposure.map((x) => html`<div class="item">
           <span class="t">${x.vulns ? html`<span class="pill bad">${x.vulns} CVE</span>` : html`<span class="pill">${x.ports.length} ports</span>`}</span>
           <span><a href="#/hosts/${x.host_id}/network">${x.host}</a> <span class="mono small faint">${x.ip}</span><div class="small muted mono">${x.ports.join(", ")}${x.tags.length ? " · " + x.tags.join(", ") : ""}</div></span></div>`)}</div>` : ""}
         <h3>Expiring certificates</h3>${d.certs_expiring.length ? html`<div class="feed">${d.certs_expiring.map((c) => html`<div class="item"><span class="t ${c.days_left < 7 ? "st-fail" : "st-warn"}">${c.days_left}d</span><a href="#/hosts/${c.host_id}">${c.host}</a></div>`)}</div>` : html`<div class="empty">All certificates valid for 30+ days</div>`}

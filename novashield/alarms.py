@@ -1,0 +1,132 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Per-metric resource alarms: disk space and inodes per mount, memory, swap, CPU and load.
+
+Each metric has a warning and a critical level. CPU, load, memory and swap must stay above the
+threshold for a while (default 10 minutes) so short spikes do not page you; disks alarm at once.
+Every change of level is notified once (escalation, de-escalation is silent) and the return to
+normal is notified too. A trend forecast warns days before a disk runs full.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from .models import HealthSample, Host, utcnow
+from .notify import notify
+
+LEVELS = {"ok": 0, "warn": 1, "crit": 2}
+SEVERITY = {"warn": "medium", "crit": "high"}
+
+
+def _level(value: float | None, warn: float, crit: float) -> str:
+    if value is None:
+        return "ok"
+    return "crit" if value >= crit else "warn" if value >= warn else "ok"
+
+
+def _sustained_level(samples: list[HealthSample], get, warn: float, crit: float, minutes: float, now: datetime) -> tuple[str, float | None]:
+    """Level that held for the whole window (the lowest level of all samples in it)."""
+    if not samples:
+        return "ok", None
+    current = get(samples[-1])
+    if minutes <= 0:
+        return _level(current, warn, crit), current
+    window = [s for s in samples if s.ts >= now - timedelta(minutes=minutes) and get(s) is not None]
+    if len(window) < 2 or (now - window[0].ts).total_seconds() < minutes * 60 * 0.6:
+        return "ok", current  # not enough history yet to call it sustained
+    levels = [_level(get(s), warn, crit) for s in window]
+    return min(levels, key=lambda lv: LEVELS[lv]), current
+
+
+def disk_forecast(samples: list[HealthSample], now: datetime) -> float | None:
+    """Days until the fullest disk reaches 100 %, from the linear trend of the last week (None = not filling up)."""
+    pts = [((s.ts - now).total_seconds() / 86400.0, float(s.disk_pct)) for s in samples
+           if s.disk_pct is not None and s.ts >= now - timedelta(days=7)]
+    if len(pts) < 6 or pts[-1][0] - pts[0][0] < 1.0:  # need at least a day of data
+        return None
+    n = len(pts)
+    mx, my = sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n
+    var = sum((p[0] - mx) ** 2 for p in pts)
+    if var <= 0:
+        return None
+    slope = sum((p[0] - mx) * (p[1] - my) for p in pts) / var  # percentage points per day
+    if slope < 0.3:
+        return None
+    return max(0.0, (100.0 - pts[-1][1]) / slope)
+
+
+def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str, Any], now: datetime | None = None) -> list[dict[str, Any]]:
+    """Update host.alarm_state from the latest measurements and notify level changes. Returns the active alarms."""
+    if settings.get("health_alarms") is False:
+        return []
+    now = now or utcnow()
+    s = settings
+    minutes = float(s.get("health_sustain_minutes", 10) or 0)
+    samples = (db.query(HealthSample).filter(HealthSample.host_id == host.id, HealthSample.online.is_(True),
+                                             HealthSample.ts >= now - timedelta(days=7)).order_by(HealthSample.ts).all())
+    found: dict[str, tuple[str, str, float | None, str]] = {}  # key -> (level, title, value, unit text)
+    dw, dc = float(s.get("health_disk_warn", 85)), float(s.get("health_disk_crit", 95))
+    for d in facts.get("disks", []) or []:
+        if d.get("mount"):
+            found[f"disk:{d['mount']}"] = (_level(float(d.get("pct") or 0), dw, dc), f"Disk {d['mount']}", d.get("pct"), "% used")
+    for d in facts.get("inodes", []) or []:
+        if d.get("mount") and d.get("size"):
+            found[f"inode:{d['mount']}"] = (_level(float(d.get("pct") or 0), dw, dc), f"Inodes {d['mount']}", d.get("pct"), "% used")
+    recent = [x for x in samples if x.ts >= now - timedelta(minutes=max(minutes, 1) * 2)]
+    for key, title, get, w, c in (
+        ("cpu", "CPU", lambda x: x.cpu_pct, float(s.get("health_cpu_warn", 90)), float(s.get("health_cpu_crit", 98))),
+        ("load", "Load per core", lambda x: (x.load1 / max(1, x.cpu_count or 1)) if x.load1 is not None else None,
+         float(s.get("health_load_warn", 2.0)), float(s.get("health_load_crit", 4.0))),
+        ("mem", "Memory", lambda x: x.mem_pct, float(s.get("health_mem_warn", 90)), float(s.get("health_mem_crit", 97))),
+        ("swap", "Swap", lambda x: x.swap_pct, float(s.get("health_swap_warn", 50)), float(s.get("health_swap_crit", 90))),
+    ):
+        if recent and get(recent[-1]) is not None:
+            lv, val = _sustained_level(recent, get, w, c, minutes, now)
+            found[key] = (lv, title, val, "" if key == "load" else "%")
+    days = disk_forecast(samples, now)
+    horizon = float(s.get("health_disk_forecast_days", 7) or 0)
+    if horizon > 0:
+        lv = "warn" if days is not None and days < horizon else "ok"
+        found["disk_forecast"] = (lv, "Disk filling up", round(days, 1) if days is not None else None, " days left")
+
+    state: dict[str, Any] = dict(host.alarm_state or {})
+    link = f"/#/hosts/{host.id}"
+    for key, (lv, title, val, unit) in found.items():
+        prev = (state.get(key) or {}).get("level", "ok")
+        shown = f"{val:g}{unit}" if isinstance(val, (int, float)) else ""
+        if lv != prev:
+            if LEVELS[lv] > LEVELS[prev]:
+                extra = f" - sustained for {minutes:g} min" if key in ("cpu", "load", "mem", "swap") and minutes > 0 else ""
+                text = (f"{title} on {host.name}: {shown}{extra}" if key != "disk_forecast" else
+                        f"The fullest disk on {host.name} will be full in about {val:g} days at the current rate.")
+                notify("health", SEVERITY[lv], f"{'CRITICAL' if lv == 'crit' else 'Warning'}: {title} {shown} on {host.name}"
+                       if key != "disk_forecast" else f"Disk on {host.name} fills up in ~{val:g} days", text, host=host.name,
+                       dedup_key=f"alarm:{host.id}:{key}:{lv}", link_path=link)
+            elif lv == "ok":
+                notify("health", "low", f"Recovered: {title} on {host.name}" + (f" ({shown})" if shown and key != "disk_forecast" else ""),
+                       f"Back below the warning threshold after {_since(state.get(key), now)}.", host=host.name,
+                       dedup_key=f"alarm:{host.id}:{key}:ok", link_path=link)
+            if lv == "ok":
+                state.pop(key, None)
+            else:
+                state[key] = {"level": lv, "since": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "value": val, "title": title, "unit": unit}
+        elif lv != "ok":
+            state[key] = {**(state.get(key) or {}), "value": val, "title": title, "unit": unit}
+        else:
+            state.pop(key, None)
+    for key in [k for k in state if k not in found and k.startswith(("disk:", "inode:"))]:
+        state.pop(key)  # a mount that disappeared
+    host.alarm_state = state
+    return [{"key": k, **v} for k, v in state.items() if v.get("level") in ("warn", "crit")]
+
+
+def _since(entry: dict | None, now: datetime) -> str:
+    try:
+        start = datetime.strptime((entry or {}).get("since", ""), "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return "a while"
+    mins = int((now - start).total_seconds() // 60)
+    return f"{mins} min" if mins < 120 else f"{mins // 60} h"

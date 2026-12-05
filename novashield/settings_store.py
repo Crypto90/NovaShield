@@ -45,6 +45,14 @@ DEFAULTS: dict[str, Any] = {
     "health_mem_warn": 90,
     "health_load_warn": 2.0,  # load per CPU core
     "health_swap_warn": 50,
+    "health_alarms": True,  # per-metric alarms with recovery messages
+    "health_cpu_warn": 90,  # CPU busy %
+    "health_cpu_crit": 98,
+    "health_mem_crit": 97,
+    "health_swap_crit": 90,
+    "health_load_crit": 4.0,
+    "health_sustain_minutes": 10,  # CPU, load, memory and swap must stay high this long (0 = alarm at once)
+    "health_disk_forecast_days": 7,  # warn when a disk will be full within this many days (0 = off)
     # Uptime status page & weekly report
     "status_page_enabled": False,  # public page at /status (no login) with monitors marked public
     "status_page_title": "",

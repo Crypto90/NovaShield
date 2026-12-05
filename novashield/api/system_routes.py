@@ -106,6 +106,9 @@ def build_dashboard(db: Session) -> dict[str, Any]:
                    "critical": sum(1 for h in hosts if h.health_status == "critical")},
         "certs_expiring": certs,
         "internet_exposure": exposure,
+        "alarms": sorted([{"host_id": h.id, "host": h.name, **v} for h in hosts for k, v in (h.alarm_state or {}).items()
+                          if isinstance(v, dict) and v.get("level") in ("warn", "crit")],
+                         key=lambda a: (a["level"] != "crit", a["host"])),
         "shield_mode": all_settings(db).get("shield_mode"),
         "jobs_running": db.query(Job).filter(Job.status.in_(["queued", "running"])).count(),
         "recent": [{"ts": iso(a.ts), "actor": a.actor, "action": a.action, "target": a.target, "detail": a.detail[:200]}

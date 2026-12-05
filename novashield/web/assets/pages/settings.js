@@ -156,7 +156,10 @@ export default {
     },
     async health(form) {
       const d = formData(form);
-      await put("/settings", { health_disk_warn: d.health_disk_warn, health_disk_crit: d.health_disk_crit, health_mem_warn: d.health_mem_warn, health_load_warn: d.health_load_warn, health_swap_warn: d.health_swap_warn });
+      await put("/settings", { health_alarms: d.health_alarms, health_disk_warn: d.health_disk_warn, health_disk_crit: d.health_disk_crit,
+        health_cpu_warn: d.health_cpu_warn, health_cpu_crit: d.health_cpu_crit, health_mem_warn: d.health_mem_warn, health_mem_crit: d.health_mem_crit,
+        health_swap_warn: d.health_swap_warn, health_swap_crit: d.health_swap_crit, health_load_warn: d.health_load_warn, health_load_crit: d.health_load_crit,
+        health_sustain_minutes: d.health_sustain_minutes, health_disk_forecast_days: d.health_disk_forecast_days });
       toast("Saved", "ok"); reload();
     },
     async channel(form) {
@@ -281,10 +284,16 @@ const VIEWS = {
   },
   health(d) {
     const s = d.settings.values;
-    return html`<form data-form="health" class="card" style="max-width:640px"><h3>Health alert thresholds</h3>
-      <div class="grid g2">${num("Disk warning %", "health_disk_warn", s.health_disk_warn)}${num("Disk critical %", "health_disk_crit", s.health_disk_crit)}
-      ${num("Memory warning %", "health_mem_warn", s.health_mem_warn)}${num("Swap warning %", "health_swap_warn", s.health_swap_warn)}
-      ${num("Load per CPU core", "health_load_warn", s.health_load_warn)}</div>
+    return html`<form data-form="health" class="card" style="max-width:760px"><h3>Resource alarms</h3>
+      ${chk("Send alarms for disk, CPU, memory and swap (each metric separately, with a message when it recovers)", "health_alarms", s.health_alarms)}
+      <div class="grid g2" style="margin-top:8px">${num("Disk / inodes warning %", "health_disk_warn", s.health_disk_warn)}${num("Disk / inodes critical %", "health_disk_crit", s.health_disk_crit)}
+      ${num("CPU busy warning %", "health_cpu_warn", s.health_cpu_warn)}${num("CPU busy critical %", "health_cpu_crit", s.health_cpu_crit)}
+      ${num("Memory warning %", "health_mem_warn", s.health_mem_warn)}${num("Memory critical %", "health_mem_crit", s.health_mem_crit)}
+      ${num("Swap warning %", "health_swap_warn", s.health_swap_warn)}${num("Swap critical %", "health_swap_crit", s.health_swap_crit)}
+      ${num("Load per CPU core - warning", "health_load_warn", s.health_load_warn)}${num("Load per CPU core - critical", "health_load_crit", s.health_load_crit)}
+      ${num("CPU, load, memory and swap must stay high for (minutes)", "health_sustain_minutes", s.health_sustain_minutes, "Short spikes do not alarm. 0 = alarm on the first measurement.")}
+      ${num("Warn when a disk will be full within (days)", "health_disk_forecast_days", s.health_disk_forecast_days, "Trend of the last 7 days. 0 = off.")}</div>
+      <p class="small faint">Measured every probe (default 5 minutes). Alarms go to channels subscribed to "Health problem".</p>
       <p class="small faint">Also detected automatically: failed services, restart loops, OOM kills, zombie and stuck processes, runaway CPU hogs, kernel errors, read-only root filesystem, unhealthy containers.</p>
       <button class="btn primary" ${admin() ? "" : "disabled"}>Save</button></form>`;
   },

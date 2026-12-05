@@ -25,7 +25,9 @@ from .scanner.scoring import category_scores, grade, health_status, score
 from .scanner.vulns import ecosystem_for, lookup
 from .scanner import windows as win
 from .settings_store import all_settings
-from . import integrations, shield
+from . import alarms, integrations, shield
+
+ALARM_CHECKS = {"HLT-001", "HLT-002", "HLT-003", "HLT-004", "HLT-005"}  # notified per metric by alarms.py
 
 log = logging.getLogger("novashield.engine")
 
@@ -502,6 +504,8 @@ async def _scan(host_id: int, trigger: str) -> int | None:
                                 cpu_pct=h.get("cpu_pct"), mem_pct=h.get("mem_pct"), swap_pct=h.get("swap_pct"),
                                 disk_pct=max([d["pct"] for d in facts.get("disks", [])] or [0]),
                                 failed_units=len(h.get("failed_units", [])), attacks=stats.get("ssh_failures_24h", 0)))
+            db.flush()
+            alarms.evaluate(db, host, facts, settings)
     _scan_notifications(host_id, name, findings, prev_fail, s, prev_score, vulns, prev_facts is not None)
     log.info("scan %s of %s finished: score=%s grade=%s health=%s (%.1fs)", scan_id, name, s, g, hs, time.monotonic() - started)
     return scan_id
@@ -529,7 +533,8 @@ def _scan_notifications(host_id: int, name: str, findings: list[dict], prev_fail
         notify("change", sev, f"Changes detected on {name}",
                "\n".join(f"- {f['title']}: {f['evidence'][:200]}" for f in changes), host=name,
                dedup_key=f"chg:{host_id}:{hash(tuple(f['evidence'] for f in changes))}", link_path=link)
-    hb = [f for f in findings if f["category"] == "health" and f["status"] == "fail" and f["severity"] in ("high", "critical")]
+    hb = [f for f in findings if f["category"] == "health" and f["status"] == "fail" and f["severity"] in ("high", "critical")
+          and f["check_id"] not in ALARM_CHECKS]  # disk/CPU/memory/swap have their own alarms
     if hb:
         notify("health", "high" if all(f["severity"] != "critical" for f in hb) else "critical",
                f"Health problems on {name}", "\n".join(f"- {f['title']}: {f['detail'][:140]} {f['evidence'][:120]}" for f in hb),
@@ -606,9 +611,11 @@ async def _probe(host_id: int) -> None:
                             cpu_pct=h.get("cpu_pct"), mem_pct=h.get("mem_pct"), swap_pct=h.get("swap_pct"),
                             disk_pct=max([d["pct"] for d in facts.get("disks", [])] or [0]),
                             failed_units=len(h.get("failed_units", [])), attacks=ires.attack_events, latency_ms=round(latency, 1)))
+        db.flush()
+        alarms.evaluate(db, host, facts, settings)
     _after_block(newly)
-    if hstat and hstat != prev_health and hstat in ("degraded", "critical"):
-        bad = [r for r in hd if r["status"] == "fail"]
+    bad = [r for r in hd if r["status"] == "fail" and r["check_id"] not in ALARM_CHECKS]
+    if hstat and hstat != prev_health and hstat in ("degraded", "critical") and bad:
         notify("health", "critical" if hstat == "critical" else "medium", f"{name} health is {hstat}",
                "\n".join(f"- {r['title']}: {r['detail'][:120]} {r['evidence'][:100]}" for r in bad[:8]), host=name,
                dedup_key=f"hstate:{host_id}:{hstat}", link_path=f"/#/hosts/{host_id}")

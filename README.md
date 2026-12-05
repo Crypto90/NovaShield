@@ -8,7 +8,7 @@
   <img alt="Docker" src="https://img.shields.io/badge/docker-ready-22d3ee?style=for-the-badge&logo=docker&logoColor=white">
   <img alt="Agentless" src="https://img.shields.io/badge/agentless-SSH-a78bfa?style=for-the-badge">
   <img alt="Self-hosted" src="https://img.shields.io/badge/self--hosted-100%25-a78bfa?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-117%20passing-2ee59d?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-120%20passing-2ee59d?style=for-the-badge">
   <a href="https://ko-fi.com/crypto90"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/support-Ko--fi-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white"></a>
 </p>
 
@@ -123,7 +123,7 @@ Uptime monitors, file integrity, change detection and phone alerts with one-tap 
 <tr><td valign="top"><b>⚡ Realtime</b></td><td>Persistent SSH log streams (no agent): attackers blocked within ~2 seconds on every protected system · instant alerts for logins (critical after brute force), new users and sudo grants, OOM kills, disk errors and SYN floods</td></tr>
 <tr><td valign="top"><b>🎮 Port Guard</b></td><td>Per-IP flood/DDoS limits for any TCP or UDP port - web, game servers (Minecraft, CS2/Source, Rust, ARK, Valheim, FiveM, TeamSpeak, Palworld …) and custom services, including Docker-published ports</td></tr>
 <tr><td valign="top"><b>🔌 More system types</b></td><td><b>Windows</b> (OpenSSH + PowerShell: Defender, firewall, updates, RDP/NLA, SMBv1, BitLocker, failed logons) · <b>FRITZ!Box</b> (port forwardings, UPnP, remote access, firmware, Wi-Fi, devices) · <b>Portainer</b> (all environments, stacks - one-click "pull & redeploy") · <b>OPNsense</b> · <b>MikroTik</b> · <b>Proxmox VE</b> · <b>AWS</b> (EC2 security groups, IMDSv2, public snapshots/AMIs, encryption; Elastic Beanstalk health, retired platforms, managed updates)</td></tr>
-<tr><td valign="top"><b>❤ Health</b></td><td>Load, CPU, memory, swap, disks & inodes · failed services & restart loops · OOM kills · zombie and stuck processes · runaway CPU hogs · read-only root filesystem · kernel errors - with charts and history</td></tr>
+<tr><td valign="top"><b>❤ Health & alarms</b></td><td>Disk space and inodes per mount, CPU, load, memory and swap every 5 minutes with <b>warning and critical alarms</b> per metric (CPU, load, memory and swap only when sustained, e.g. 10 min) and recovery messages · "disk full in N days" forecast · failed services & restart loops · OOM kills · zombie and stuck processes · runaway CPU hogs · read-only root filesystem · kernel errors - with charts, history and an active-alarms overview</td></tr>
 <tr><td valign="top"><b>⏱ Uptime & status page</b></td><td>HTTP(S) and TCP monitors every minute (status codes, keywords, response time, certificate expiry) · alerts after two failed checks · 90-day history · optional public <code>/status</code> page</td></tr>
 <tr><td valign="top"><b>🛠 Playbooks</b></td><td>Security / all updates · automatic updates · fail2ban · firewall policy · SSH hardening (keys only, modern + post-quantum crypto) · kernel hardening · auditd · time sync · Docker hardening · <b>ModSecurity WAF</b> · nginx / Apache protection · reboot · <b>isolate host</b> · kill process · optional custom scripts</td></tr>
 <tr><td valign="top"><b>🤖 Automation</b></td><td>Scheduled scans and health probes · auto security updates, auto low-risk hardening and auto reboots inside your maintenance window · daily backups</td></tr>
@@ -270,7 +270,7 @@ Environment variables are documented in [`.env.example`](.env.example); everythi
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt pytest
-python -m pytest                                                     # 117 tests
+python -m pytest                                                     # 120 tests
 NOVASHIELD_TLS=off NOVASHIELD_DATA_DIR=./data python -m novashield   # http://localhost:8443
 ```
 

@@ -105,6 +105,7 @@ class Host(Base):
 
     host_key: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # pinned (TOFU)
     host_key_fp: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    alarm_state: Mapped[dict] = mapped_column(JSON, default=dict)  # per-metric resource alarms (novashield/alarms.py)
 
     status: Mapped[str] = mapped_column(String(24), default="unknown")  # online|offline|error|hostkey_mismatch|unknown
     status_detail: Mapped[str] = mapped_column(Text, default="")
