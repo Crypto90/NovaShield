@@ -394,3 +394,55 @@ class HoneypotSession(Base):
     logged_in: Mapped[bool] = mapped_column(Boolean, default=False)
     commands: Mapped[list] = mapped_column(JSON, default=list)
     urls: Mapped[list] = mapped_column(JSON, default=list)
+
+
+class Monitor(Base):
+    """Uptime monitor: HTTP(S) or TCP check run every interval_s seconds from the NovaShield machine."""
+
+    __tablename__ = "monitors"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(128))
+    kind: Mapped[str] = mapped_column(String(8), default="http")  # http | tcp
+    target: Mapped[str] = mapped_column(String(512))  # URL for http, host:port for tcp
+    interval_s: Mapped[int] = mapped_column(Integer, default=60)
+    timeout_s: Mapped[int] = mapped_column(Integer, default=10)
+    expect_status: Mapped[str] = mapped_column(String(32), default="200-399")
+    expect_text: Mapped[str] = mapped_column(String(256), default="")
+    verify_tls: Mapped[bool] = mapped_column(Boolean, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    public: Mapped[bool] = mapped_column(Boolean, default=False)  # shown on the public status page
+    host_id: Mapped[Optional[int]] = mapped_column(ForeignKey("hosts.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    status: Mapped[str] = mapped_column(String(16), default="unknown")  # up | down | unknown
+    fails: Mapped[int] = mapped_column(Integer, default=0)
+    last_check: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    last_change: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    last_latency_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    cert_days_left: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    cert_checked: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class MonitorResult(Base):
+    __tablename__ = "monitor_results"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    monitor_id: Mapped[int] = mapped_column(ForeignKey("monitors.id", ondelete="CASCADE"), index=True)
+    ts: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    ok: Mapped[bool] = mapped_column(Boolean, default=True)
+    latency_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    code: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    error: Mapped[str] = mapped_column(String(255), default="")
+
+
+class MonitorDaily(Base):
+    """Per-day totals of a monitor (raw results are kept for a week, these for the 90-day history)."""
+
+    __tablename__ = "monitor_daily"
+    __table_args__ = (UniqueConstraint("monitor_id", "day"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    monitor_id: Mapped[int] = mapped_column(ForeignKey("monitors.id", ondelete="CASCADE"), index=True)
+    day: Mapped[str] = mapped_column(String(10))  # YYYY-MM-DD (UTC)
+    checks: Mapped[int] = mapped_column(Integer, default=0)
+    ok: Mapped[int] = mapped_column(Integer, default=0)
+    latency_sum: Mapped[int] = mapped_column(Integer, default=0)
+    latency_n: Mapped[int] = mapped_column(Integer, default=0)

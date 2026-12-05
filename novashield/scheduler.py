@@ -106,6 +106,15 @@ async def tick() -> None:
         from . import ai
 
         spawn(ai.daily_briefing())
+    with session_scope() as db:
+        from . import report
+
+        if report.due(db, settings, datetime.now()):
+            try:
+                r = report.send(db)
+                log.info("weekly report sent: %s", report.summary_line(r))
+            except Exception:  # noqa: BLE001
+                log.exception("weekly report failed")
     if time.time() - _state["retention"] > 6 * 3600:
         _state["retention"] = time.time()
         retention(settings)
@@ -237,6 +246,9 @@ def retention(settings: dict[str, Any]) -> None:
                 db.delete(s)
         db.query(HealthSample).filter(HealthSample.ts < utcnow() - timedelta(days=min(days, 30))).delete()
         db.query(ThreatEvent).filter(ThreatEvent.ts < utcnow() - timedelta(days=min(days, 30))).delete()
+        from . import monitors
+
+        monitors.retention(db)
         db.query(ThreatIP).filter(ThreatIP.status == "observed", ThreatIP.last_seen < utcnow() - timedelta(days=30)).delete()
         db.query(AuditLog).filter(AuditLog.ts < utcnow() - timedelta(days=max(days, 365))).delete()
     log.info("retention cleanup done (keep %s days)", days)

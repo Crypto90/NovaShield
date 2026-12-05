@@ -11,15 +11,19 @@ import discovery from "./pages/discovery.js";
 import jobs from "./pages/jobs.js";
 import settings from "./pages/settings.js";
 import audit from "./pages/audit.js";
+import monitorsPage from "./pages/monitors.js";
+import reportPage from "./pages/report.js";
 
 export const state = { me: null, status: null, page: null, params: [], data: null, timer: null, badges: {} };
 
 const ROUTES = {
   "": dashboard, dashboard, hosts, host, shield: shieldPage, ai: aiPage, discovery, jobs, settings, audit,
+  monitors: monitorsPage, report: reportPage,
 };
 const NAV = [
-  ["dashboard", "◈", "Dashboard"], ["hosts", "▣", "Systems"], ["shield", "⛨", "Active Shield"], ["ai", "✦", "AI Autopilot"],
-  ["discovery", "◎", "Discovery"], ["jobs", "▶", "Jobs"], ["settings", "⚙", "Settings"], ["audit", "☰", "Audit log"],
+  ["dashboard", "◈", "Dashboard"], ["hosts", "▣", "Systems"], ["shield", "⛨", "Active Shield"], ["monitors", "◷", "Uptime"],
+  ["ai", "✦", "AI Autopilot"], ["discovery", "◎", "Discovery"], ["jobs", "▶", "Jobs"], ["report", "▤", "Report"],
+  ["settings", "⚙", "Settings"], ["audit", "☰", "Audit log"],
 ];
 
 function parseHash() {

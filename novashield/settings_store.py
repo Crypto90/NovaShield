@@ -45,6 +45,12 @@ DEFAULTS: dict[str, Any] = {
     "health_mem_warn": 90,
     "health_load_warn": 2.0,  # load per CPU core
     "health_swap_warn": 50,
+    # Uptime status page & weekly report
+    "status_page_enabled": False,  # public page at /status (no login) with monitors marked public
+    "status_page_title": "",
+    "report_weekly": True,  # weekly security report to channels subscribed to "report"
+    "report_day": 1,  # ISO weekday, 1 = Monday
+    "report_hour": 8,  # server local time
     # Notifications
     "notify_cooldown_minutes": 60,
     "public_url": "",

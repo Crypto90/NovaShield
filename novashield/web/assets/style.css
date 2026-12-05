@@ -245,3 +245,32 @@ tr.click:hover td, tbody tr:hover td { background: rgba(124,92,255,.06); }
 .worldmap path.has:hover { stroke: #e9e6ff; stroke-width: 1; }
 .worldmap path.sel { stroke: #22d3ee; stroke-width: 1.4; }
 .legend .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 5px; vertical-align: -2px; }
+
+/* ---- public status page ---- */
+.statuspage { min-height: 100vh; }
+.sp-wrap { max-width: 860px; margin: 0 auto; padding: 40px 20px; display: flex; flex-direction: column; gap: 14px; }
+.sp-head { display: flex; align-items: center; gap: 12px; }
+.sp-head h1 { margin: 0; font-size: 26px; }
+.sp-overall { font-size: 18px; font-weight: 600; }
+.sp-overall.ok { border-color: rgba(52, 211, 153, .45); }
+.sp-overall.warn { border-color: rgba(251, 191, 36, .5); }
+.sp-overall.bad { border-color: rgba(248, 113, 113, .6); }
+.sp-bars, .ut-bars { display: flex; gap: 2px; margin: 12px 0 6px; height: 34px; }
+.ut-bars { height: 22px; margin: 6px 0 2px; }
+.sp-bars i, .ut-bars i { flex: 1; border-radius: 3px; background: rgba(150, 165, 255, .12); }
+.sp-bars i.ok, .ut-bars i.ok { background: #34d399; }
+.sp-bars i.warn, .ut-bars i.warn { background: #fbbf24; }
+.sp-bars i.bad, .ut-bars i.bad { background: #f87171; }
+.statuspage footer { text-align: center; margin-top: 10px; }
+
+/* ---- printable report ---- */
+@media print {
+  body { background: #fff !important; color: #111 !important; }
+  .sidebar, .no-print, .toasts, .demo-banner, .legal { display: none !important; }
+  .main, .content { margin: 0 !important; padding: 0 !important; }
+  .card { background: #fff !important; border: 1px solid #ddd !important; box-shadow: none !important; break-inside: avoid; }
+  .card, .card * { color: #111 !important; }
+  .pill { border: 1px solid #999 !important; background: #fff !important; }
+  a { color: #111 !important; text-decoration: none; }
+  body::before, body::after { display: none !important; }
+}

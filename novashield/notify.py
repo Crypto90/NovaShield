@@ -52,6 +52,7 @@ EVENTS: dict[str, str] = {
     "update": "New NovaShield version available",
     "monitor": "Uptime monitors (site down / recovered)",
     "integration": "Integration findings (router, Portainer, firewall ...)",
+    "report": "Weekly security report",
     "test": "Test notification",
 }
 
@@ -102,12 +103,12 @@ def set_loop(loop: asyncio.AbstractEventLoop) -> None:
 
 
 def notify(event: str, severity: str, title: str, message: str = "", host: str = "",
-           dedup_key: str | None = None, link_path: str = "") -> None:
+           dedup_key: str | None = None, link_path: str = "", html_body: str = "") -> None:
     """Fire-and-forget alert. Safe to call from sync or async code."""
     if _loop is None or _loop.is_closed():
         log.debug("notify skipped (no running loop): %s", title)
         return
-    if event not in ("ai", "ai_briefing", "test"):
+    if event not in ("ai", "ai_briefing", "test", "report"):
         try:
             from . import ai
 
@@ -115,6 +116,8 @@ def notify(event: str, severity: str, title: str, message: str = "", host: str =
         except Exception:  # noqa: BLE001
             log.exception("AI hook failed")
     n = Notification(event, severity, title, message, host)
+    if html_body:
+        n.extra["html"] = html_body
     coro = _deliver(n, dedup_key, link_path)
     try:
         running = asyncio.get_running_loop()
@@ -157,7 +160,7 @@ async def _deliver(n: Notification, dedup_key: str | None, link_path: str) -> No
                 (c.id, c.kind, c.name, _decrypt_config(c))
                 for c in db.query(NotificationChannel).filter(NotificationChannel.enabled.is_(True)).all()
                 if (n.event == "test" or "*" in (c.events or []) or n.event in (c.events or []))
-                and SEVERITY_LEVEL.get(n.severity, 0) >= SEVERITY_LEVEL.get(c.min_severity, 0)
+                and (n.event == "report" or SEVERITY_LEVEL.get(n.severity, 0) >= SEVERITY_LEVEL.get(c.min_severity, 0))
             ]
         if not channels:
             return
@@ -249,6 +252,8 @@ def _send_email(cfg: dict, n: Notification) -> None:
     to = cfg.get("to_addrs") or ""
     msg["To"] = ", ".join(a.strip() for a in to.replace(";", ",").split(",") if a.strip())
     msg.set_content(n.text())
+    if n.extra.get("html"):
+        msg.add_alternative(n.extra["html"], subtype="html")
     port = int(cfg.get("smtp_port") or 587)
     security = cfg.get("security", "starttls")
     ctx = ssl.create_default_context()
