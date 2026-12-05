@@ -231,10 +231,12 @@ async def sso_put(values: dict[str, Any], request: Request, p: Principal = Depen
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     if out["enabled"]:
+        db.rollback()  # validated only: no write transaction may stay open while the provider is contacted
         try:
             await oidc.discovery(out["issuer"])
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(400, f"cannot read the provider configuration: {exc}") from exc
+        out = oidc.set_config(db, values)
     audit(db, p.username, "sso.updated", out["issuer"], ", ".join(k for k in values if k != "client_secret"), ip=p.ip)
     db.commit()
     return {"config": out, "redirect_uri": _redirect_uri(request, db)}

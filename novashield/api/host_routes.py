@@ -568,7 +568,9 @@ async def bulk(body: BulkIn, p: Principal = Depends(require("operator")), db: Se
             if h.kind == "linux":
                 h.auto_security_updates = body.action == "auto_patch_on"
         elif body.action == "delete":
+            db.commit()  # never keep a write transaction open while the next server is cleaned up over SSH
             results[hid] = (await _delete_host(db, hid, p.username, p.ip, body.cleanup))["cleanup"]
+            db.commit()
         done += 1
     if body.action.startswith("shield"):
         realtime.broadcast_block([])

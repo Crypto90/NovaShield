@@ -161,3 +161,38 @@ def test_live_metrics_and_fast_critical_alarm(monkeypatch):
         alarms.evaluate(db, h, {"disks": [{"mount": "/", "pct": 50}]}, settings, now=now, samples=[],
                         parts=alarms.PROBE_PARTS_WITH_STREAM)
         assert h.alarm_state["mem"]["level"] == "crit"
+
+
+def _as_root(argv: list[str], env: dict[str, str], stdin: str = "") -> subprocess.CompletedProcess:
+    """Run as root (directly, or through passwordless sudo as on CI runners); skip when neither works."""
+    base = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    if os.geteuid() == 0:
+        return subprocess.run(argv, env={**base, **env}, input=stdin, capture_output=True, text=True, timeout=60)
+    if shutil.which("sudo") and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
+        return subprocess.run(["sudo", "-n", "env", *[f"{k}={v}" for k, v in {**base, **env}.items()], *argv],
+                              input=stdin, capture_output=True, text=True, timeout=60)
+    pytest.skip("needs root or passwordless sudo")
+
+
+# what sudo leaves in the environment of the account that called it (an account sudo -l does not list as admin)
+SUDO_ENV = {"SUDO_UID": "65534", "SUDO_GID": "65534", "SUDO_USER": "nobody", "SUDO_COMMAND": "/bin/sh -s"}
+
+
+def test_legacy_servers_run_the_temporary_gate_through_sudo():
+    """0.3.0 regression: on servers without the installed gate NovaShield runs a temporary copy through sudo -
+    the copy must not mistake that for NovaShield's restricted account (shield sync failed on every legacy server)."""
+    data = gate.shield_data(SETS, [22], True, True, PG)
+    r = _as_root(["sh", "-c", gate.local_script(["render"], data)], {**SUDO_ENV, "NS_SSH_CLIENT": f"{NOVASHIELD_IP} 50000 22"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "table inet novashield {" in r.stdout and NOVASHIELD_IP in r.stdout and "203.0.113.0/24" in r.stdout
+
+
+def test_installed_gate_still_refuses_sudo_callers():
+    """The protection of the installed gate is unchanged: an account whose sudo rights only cover the gate cannot
+    use it outside the forced SSH command - not even by forging the temporary-copy mark."""
+    src = (gate.HERE / "gate.sh").read_text()
+    for path in (f"{gate.LIB}/gate", "/usr/local/bin/novashield-gate"):
+        r = _as_root(["sh", "-c", src, path, "render"], {**SUDO_ENV, "NS_GATE_COPY": "1"}, stdin="mode drop\n")
+        assert r.returncode == 126 and "only through NovaShield's SSH key" in r.stderr, (path, r.stdout, r.stderr)
+    r = _as_root(["sh", str(gate.HERE / "gate.sh"), "render"], SUDO_ENV, stdin="mode drop\n")
+    assert r.returncode == 126 and "only through NovaShield's SSH key" in r.stderr

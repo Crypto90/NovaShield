@@ -314,7 +314,9 @@ def local_script(args: list[str], data: str = "") -> str:
     return ("G=$(mktemp) && D=$(mktemp) || exit 5\n"
             f"cat > \"$G\" <<'NOVASHIELD_GATE_EOF'\n{files()['gate']}NOVASHIELD_GATE_EOF\n"
             f"cat > \"$D\" <<'NOVASHIELD_DATA_EOF'\n{data}NOVASHIELD_DATA_EOF\n"
-            f"NS_CLIENT=\"${{NS_SSH_CLIENT%% *}}\" sh \"$G\" {' '.join(args)} < \"$D\"\nrc=$?\nrm -f \"$G\" \"$D\"\nexit $rc\n")
+            # the caller already has full root through sudo - the copy runs as root, not "as the sudo caller"
+            "( unset SUDO_UID SUDO_GID SUDO_USER SUDO_COMMAND; NS_GATE_COPY=1 "
+            f"NS_CLIENT=\"${{NS_SSH_CLIENT%% *}}\" sh \"$G\" {' '.join(args)} < \"$D\" )\nrc=$?\nrm -f \"$G\" \"$D\"\nexit $rc\n")
 
 
 # --------------------------------------------------------------------------- shield data

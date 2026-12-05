@@ -9,6 +9,7 @@ _tmp = tempfile.mkdtemp(prefix="novashield-test-")
 os.environ["NOVASHIELD_DATA_DIR"] = _tmp
 os.environ["NOVASHIELD_SECRET_KEY"] = "test-secret-key-for-unit-tests-only-0123456789"
 os.environ["NOVASHIELD_DATABASE_URL"] = f"sqlite:///{_tmp}/test.db"
+os.environ["NOVASHIELD_WATCHDOG_SECONDS"] = "0"  # tests that exercise the watchdog start their own
 
 
 @pytest.fixture(scope="session", autouse=True)

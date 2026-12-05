@@ -3,6 +3,7 @@
 """Database engine and session handling (SQLite by default, any SQLAlchemy URL works)."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -17,6 +18,19 @@ class Base(DeclarativeBase):
 
 _engine: Engine | None = None
 _SessionLocal: sessionmaker[Session] | None = None
+# How long a statement waits for SQLite's write lock. On the event loop a wait blocks every request, the
+# realtime streams and the scheduler, so it must stay short there (the statement fails instead); worker
+# threads (sync endpoints, dependencies) may wait longer.
+LOOP_BUSY_MS = 5000
+THREAD_BUSY_MS = 30000
+
+
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
 
 
 def init_engine(url: str) -> Engine:
@@ -40,6 +54,14 @@ def init_engine(url: str) -> Engine:
             cur.execute("PRAGMA foreign_keys=ON")
             cur.execute("PRAGMA synchronous=NORMAL")
             cur.close()
+
+        @event.listens_for(_engine, "before_cursor_execute")
+        def _busy_timeout(conn, cursor, statement, parameters, context, executemany):  # pragma: no cover - trivial
+            want = LOOP_BUSY_MS if _on_event_loop() else THREAD_BUSY_MS
+            info = conn.connection.info
+            if info.get("busy_ms") != want:
+                cursor.connection.execute(f"PRAGMA busy_timeout={int(want)}")
+                info["busy_ms"] = want
 
     _SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False)
     from . import models  # noqa: F401  (register tables)

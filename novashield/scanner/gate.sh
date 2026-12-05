@@ -406,11 +406,19 @@ if [ "$(id -u)" != 0 ]; then
 fi
 
 # Stage 2: root
+# A temporary copy started by NovaShield on a legacy server (full sudo, no gate installed) marks itself
+# with NS_GATE_COPY=1. The installed gate never honours the mark: sudo removes it from the environment anyway,
+# and the check below ignores it when this file runs from its installed path.
+COPY=0
+case "$0" in
+  "$LIB/gate"|/usr/local/bin/novashield-gate) ;;
+  *) [ "${NS_GATE_COPY:-}" = 1 ] && COPY=1 ;;
+esac
 if [ "${1:-}" = __root ]; then
   CLIENT=${2:-}
   isip "$CLIENT" || CLIENT=""
   shift 2
-elif [ -n "${SUDO_UID:-}" ] && [ "$SUDO_UID" != 0 ] && \
+elif [ "$COPY" = 0 ] && [ -n "${SUDO_UID:-}" ] && [ "$SUDO_UID" != 0 ] && \
      ! sudo -l -U "${SUDO_USER:-nobody}" 2>/dev/null | grep -qE '\) *([A-Z_]+: *)*ALL *$'; then
   # called through sudo by an account that may run nothing but the gate (NovaShield's account): the tier applies.
   # Administrators with full sudo rights (sudo novashield-gate ..., sudo -i) count as root.

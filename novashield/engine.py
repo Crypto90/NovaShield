@@ -389,13 +389,13 @@ async def sync_shield(conn: Connection, host_id: int, force: bool = False, table
         if host.shield_enabled and access.get("shield_disabled"):
             host.shield_status = "error: switched off on the server by its admin (novashield-gate shield-on allows it again)"
             return "disabled on host"
-        if not host.shield_enabled:
-            if host.shield_status in ("active",) or force:
-                res = await gate_call(conn, access, "shield-remove", timeout=60)
-                host = db.get(Host, host_id)
-                host.shield_status = "" if res.exit_status == 0 else f"error: {res.stdout[-200:]}{res.stderr[-200:]}"
-                host.shield_hash = ""
+        remove = not host.shield_enabled and (host.shield_status in ("active",) or force)
+        if not host.shield_enabled and not remove:
             return "disabled"
+    if remove:
+        return await _remove_shield(conn, host_id, access)
+    with session_scope() as db:
+        host = db.get(Host, host_id)
         sets = shield.desired_sets(db, settings)
         ssh_ports = sorted(set((host.facts or {}).get("ssh_ports") or []) | {host.port or 22})
         pg = list(host.port_guard or [])
@@ -406,6 +406,21 @@ async def sync_shield(conn: Connection, host_id: int, force: bool = False, table
             return "unchanged"
         data = gate.shield_data(sets, ssh_ports, host.shield_ssh_ratelimit, host.shield_drop_invalid, pg, observe)
     res = await gate_call(conn, access, "shield-sync", data=data, timeout=180)
+    return await _confirm_shield(host_id, name, access, res, h)
+
+
+async def _remove_shield(conn: Connection, host_id: int, access: dict[str, Any]) -> str:
+    # no database session is open while the server answers (a session must never wait across an await)
+    res = await gate_call(conn, access, "shield-remove", timeout=60)
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if host is not None:
+            host.shield_status = "" if res.exit_status == 0 else f"error: {res.stdout[-200:]}{res.stderr[-200:]}"
+            host.shield_hash = ""
+    return "disabled"
+
+
+async def _confirm_shield(host_id: int, name: str, access: dict[str, Any], res, h: str) -> str:
     m = gate.TOKEN_RE.search(res.stdout)
     if res.exit_status != 0 or not m:
         msg = (res.stdout + res.stderr).strip()[-400:]

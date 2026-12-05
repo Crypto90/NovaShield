@@ -34,6 +34,10 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     init_engine(settings.database_url)
     notify.set_loop(asyncio.get_running_loop())
+    from .watchdog import Watchdog, limit_from_env
+
+    dog = Watchdog(limit_from_env())
+    dog.start()
     with session_scope() as db:
         host_routes.ensure_managed_key(db)
         token = auth_routes.ensure_setup_token(db)
@@ -61,6 +65,7 @@ async def lifespan(app: FastAPI):
         mon_task.cancel()
         tg_task.cancel()
     realtime.stop_all()
+    dog.stop()
     await honeypot.reconfigure([])
     await ssh_honeypot.reconfigure(0)
 

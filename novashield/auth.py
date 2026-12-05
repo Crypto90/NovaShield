@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .crypto import new_token, token_hash
-from .db import get_db
+from .db import get_db, session_scope
 from .models import ApiToken, User, UserSession, utcnow
 
 COOKIE_NAME = "ns_session"
@@ -105,12 +105,40 @@ def destroy_session(db: Session, token: str) -> None:
     db.query(UserSession).filter(UserSession.token_hash == token_hash(token)).delete()
 
 
+# Authentication only READS the request's session. A write there (e.g. a token's last_used) would keep
+# SQLite's write lock for the whole request - and endpoints that await SSH or HTTP calls while background
+# code writes through its own session would then wait for a lock held by their own request.
+_TOKEN_TOUCH_SECONDS = 60
+_token_touched: dict[int, float] = {}
+_touch_lock = Lock()
+
+
+def _short_write(fn) -> None:
+    """Run a small bookkeeping write in its own transaction, committed at once; never fail the request."""
+    try:
+        with session_scope() as db:
+            fn(db)
+    except Exception:  # noqa: BLE001 - bookkeeping only (e.g. the database is busy)
+        pass
+
+
+def _touch_token(token_id: int) -> None:
+    """Record when a token was last used - at most once a minute, in a separate short transaction."""
+    now = time.monotonic()
+    with _touch_lock:
+        if now - _token_touched.get(token_id, -1e9) < _TOKEN_TOUCH_SECONDS:
+            return
+        _token_touched[token_id] = now
+    _short_write(lambda db: db.query(ApiToken).filter(ApiToken.id == token_id).update({"last_used": utcnow()}))
+
+
 def _from_session(db: Session, token: str) -> User | None:
     sess = db.query(UserSession).filter(UserSession.token_hash == token_hash(token)).first()
     if not sess:
         return None
     if sess.expires_at < utcnow():
-        db.delete(sess)
+        sid = sess.id
+        _short_write(lambda w: w.query(UserSession).filter(UserSession.id == sid).delete())
         return None
     return db.get(User, sess.user_id)
 
@@ -119,8 +147,9 @@ def _from_api_token(db: Session, token: str) -> User | None:
     row = db.query(ApiToken).filter(ApiToken.token_hash == token_hash(token)).first()
     if not row:
         return None
-    row.last_used = utcnow()
-    return db.get(User, row.user_id)
+    user = db.get(User, row.user_id)
+    _touch_token(row.id)
+    return user
 
 
 def current_principal(request: Request, db: Session = Depends(get_db)) -> Principal:
