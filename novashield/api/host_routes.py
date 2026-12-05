@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import timedelta
 from typing import Any
 
@@ -132,12 +133,17 @@ def ensure_managed_key(db: Session) -> None:
 # =========================================================================== hosts
 
 
+KIND_PATTERN = "^(linux|windows|endpoint|fritzbox|portainer|opnsense|mikrotik)$"
+SSH_USER_RE = re.compile(r"^[a-zA-Z0-9_.\-]+$")
+
+
 class HostIn(BaseModel):
     name: str = Field(min_length=1, max_length=128)
-    kind: str = Field(default="linux", pattern="^(linux|endpoint)$")
+    kind: str = Field(default="linux", pattern=KIND_PATTERN)
     address: str = Field(min_length=1, max_length=255)
     port: int = Field(default=22, ge=1, le=65535)
-    username: str = Field(default="root", min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.\-]+$")
+    username: str = Field(default="root", max_length=128, pattern=r"^[^\s]*$")
+    options: dict[str, Any] = {}
     credential_id: int | None = None
     password: str | None = Field(default=None, max_length=1024)  # creates a password credential inline
     sudo_mode: str = Field(default="nopasswd", pattern="^(none|nopasswd|password)$")
@@ -159,7 +165,8 @@ class HostPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     address: str | None = Field(default=None, max_length=255)
     port: int | None = Field(default=None, ge=1, le=65535)
-    username: str | None = Field(default=None, max_length=64, pattern=r"^[a-zA-Z0-9_.\-]+$")
+    username: str | None = Field(default=None, max_length=128, pattern=r"^[^\s]*$")
+    options: dict[str, Any] | None = None
     credential_id: int | None = None
     password: str | None = Field(default=None, max_length=1024)
     sudo_mode: str | None = Field(default=None, pattern="^(none|nopasswd|password)$")
@@ -178,7 +185,7 @@ class HostPatch(BaseModel):
     port_guard: list[dict[str, Any]] | None = None
 
 
-HOST_FIELDS = ["id", "name", "kind", "address", "port", "username", "credential_id", "sudo_mode", "tags", "notes",
+HOST_FIELDS = ["id", "name", "kind", "address", "port", "username", "credential_id", "sudo_mode", "tags", "notes", "options",
                "enabled", "expected_ports", "web_urls", "host_key_fp", "status", "status_detail", "last_seen",
                "last_scan_at", "last_probe_at", "score", "grade", "health_score", "health_status", "os_id", "os_name",
                "os_version", "kernel", "auto_security_updates", "auto_harden", "auto_reboot", "shield_enabled",
@@ -255,6 +262,12 @@ def _apply(db: Session, h: Host, data: dict[str, Any], actor: str) -> None:
         except (ValueError, TypeError) as exc:
             raise HTTPException(400, f"Port Guard: {exc}") from exc
         realtime.broadcast_block([])  # resync the host's ruleset
+    if data.get("options") is not None:
+        o = data["options"]
+        h.options = {k: v for k, v in {"scheme": o.get("scheme") if o.get("scheme") in ("http", "https") else None,
+                                       "verify_tls": bool(o["verify_tls"]) if "verify_tls" in o else None}.items() if v is not None}
+    if h.kind in ("linux", "windows") and h.username and not SSH_USER_RE.match(h.username):
+        raise HTTPException(400, "invalid SSH user name")
     if data.get("tags") is not None:
         h.tags = clean_tags(data["tags"])
     if data.get("expected_ports") is not None:
@@ -278,7 +291,7 @@ async def create_host(body: HostIn, p: Principal = Depends(require("operator")),
         raise HTTPException(409, "a host with this name exists")
     h = Host(name=body.name, kind=body.kind, address=_validate_address(body.address))
     data = body.model_dump()
-    if body.kind == "linux" and not body.credential_id and not body.password:
+    if body.kind in ("linux", "windows") and not body.credential_id and not body.password:
         managed = db.query(Credential).filter(Credential.managed.is_(True), Credential.name == "NovaShield key").first()
         data["credential_id"] = managed.id if managed else None
     db.add(h)
@@ -469,6 +482,38 @@ def host_vulns(hid: int, p: Principal = Depends(current_principal), db: Session 
     rows = db.query(Vulnerability).filter(Vulnerability.scan_id == s.id).all()
     return [model_dict(v, ["id", "package", "installed_version", "fixed_version", "vuln_id", "aliases", "severity",
                            "cvss", "summary", "source", "security_update"]) for v in rows]
+
+
+@router.get("/integrations")
+def integrations_meta(p: Principal = Depends(current_principal)):
+    from .. import integrations
+
+    return integrations.meta()
+
+
+class IntegrationActionIn(BaseModel):
+    action: str = Field(max_length=64)
+    params: dict[str, Any] = {}
+
+
+@router.post("/hosts/{hid}/integration-action")
+async def integration_action(hid: int, body: IntegrationActionIn, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    from .. import integrations
+    from ..config import get_settings
+
+    h = db.get(Host, hid)
+    if not h or h.kind not in integrations.API_KINDS:
+        raise HTTPException(404, "not an integration")
+    if get_settings().demo_mode:
+        raise HTTPException(400, "demo mode - actions are disabled")
+    api = engine.build_api_target(h)
+    try:
+        msg = await integrations.action(h.kind, api, body.action, body.params)
+    except Exception as exc:  # noqa: BLE001
+        audit(db, p.username, f"integration.{body.action}", h.name, f"failed: {exc}", ip=p.ip)
+        raise HTTPException(400, f"{type(exc).__name__}: {exc}") from exc
+    audit(db, p.username, f"integration.{body.action}", h.name, f"{body.params} -> {msg}", ip=p.ip)
+    return {"ok": True, "message": msg}
 
 
 @router.get("/hosts/{hid}/portguard")

@@ -1,0 +1,168 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Portainer (CE/BE) via its REST API. Create an access token: Portainer > My account > Access tokens."""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+
+from .base import ApiError, ApiTarget, section_kv, section_table
+
+LABEL = "Portainer (all Docker environments)"
+DEFAULTS = {"port": 443, "scheme": "https", "verify_tls": True}
+FIELDS = {"username": "", "secret": "Portainer access token (My account > Access tokens)",
+          "help": "NovaShield reads environments, stacks and containers. Updating stacks needs an admin token."}
+DOCKER_TYPES = {1, 2, 4}  # local docker, agent, edge agent
+
+
+def _h(api: ApiTarget) -> dict[str, str]:
+    return {"X-API-Key": api.secret}
+
+
+async def _get(c: httpx.AsyncClient, api: ApiTarget, path: str, **params: Any) -> Any:
+    r = await c.get(path, headers=_h(api), params=params or None)
+    if r.status_code in (401, 403):
+        raise ApiError("Portainer rejected the access token")
+    if r.status_code >= 400:
+        raise ApiError(f"GET {path} -> HTTP {r.status_code}")
+    return r.json()
+
+
+def _ts(v: Any) -> str:
+    try:
+        return datetime.fromtimestamp(int(v), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return ""
+
+
+async def collect(api: ApiTarget) -> dict:
+    containers: list[dict] = []
+    envs_out: list[dict] = []
+    async with api.client(timeout=30) as c:
+        status = await _get(c, api, "/api/status")
+        envs = await _get(c, api, "/api/endpoints")
+        stacks = await _get(c, api, "/api/stacks")
+        env_names = {e.get("Id"): e.get("Name", "") for e in envs}
+        for e in envs:
+            snap = (e.get("Snapshots") or [{}])[0] if e.get("Snapshots") else {}
+            up = e.get("Status") == 1
+            envs_out.append({"id": e.get("Id"), "name": e.get("Name", ""), "type": e.get("Type"), "url": e.get("URL", ""), "up": up,
+                             "docker": snap.get("DockerVersion", ""), "running": snap.get("RunningContainerCount"),
+                             "stopped": snap.get("StoppedContainerCount")})
+            if e.get("Type") not in DOCKER_TYPES or not up:
+                continue
+            eid = e["Id"]
+            try:
+                listing = await _get(c, api, f"/api/endpoints/{eid}/docker/containers/json", all=1)
+                images = {i.get("Id"): i for i in await _get(c, api, f"/api/endpoints/{eid}/docker/images/json")}
+            except (ApiError, httpx.HTTPError):
+                continue
+            for ct in listing[:300]:
+                name = (ct.get("Names") or ["/?"])[0].lstrip("/")
+                detail: dict = {}
+                if ct.get("State") == "running":
+                    try:
+                        detail = await _get(c, api, f"/api/endpoints/{eid}/docker/containers/{ct['Id']}/json")
+                    except (ApiError, httpx.HTTPError):
+                        detail = {}
+                hc = detail.get("HostConfig") or {}
+                state = detail.get("State") or {}
+                ports = [f"{p.get('IP', '0.0.0.0')}:{p['PublicPort']}->{p.get('PrivatePort')}/{p.get('Type', 'tcp')}"
+                         for p in ct.get("Ports") or [] if p.get("PublicPort")]
+                img = images.get(ct.get("ImageID"), {})
+                health = ""
+                m = re.search(r"\((healthy|unhealthy|health: starting)\)", ct.get("Status", ""))
+                if m:
+                    health = m.group(1).replace("health: ", "")
+                containers.append({
+                    "runtime": f"portainer:{e.get('Name', eid)}", "env_id": eid, "id": ct.get("Id", "")[:12],
+                    "name": f"{e.get('Name', eid)}/{name}", "image": ct.get("Image", ""), "state": ct.get("State", ""), "health": health,
+                    "restarts": int(detail.get("RestartCount") or 0), "privileged": bool(hc.get("Privileged")),
+                    "network": hc.get("NetworkMode", (ct.get("HostConfig") or {}).get("NetworkMode", "")), "pid": hc.get("PidMode", ""),
+                    "cap_add": hc.get("CapAdd") or [], "mounts": [{"src": mt.get("Source", ""), "dst": mt.get("Destination", ""), "rw": bool(mt.get("RW"))}
+                                                               for mt in ct.get("Mounts") or []],
+                    "user": (detail.get("Config") or {}).get("User", ""), "readonly": bool(hc.get("ReadonlyRootfs")),
+                    "memory": hc.get("Memory") or 0, "restart_policy": (hc.get("RestartPolicy") or {}).get("Name", ""),
+                    "created": _ts(ct.get("Created")), "image_id": ct.get("ImageID", ""), "ports": ports,
+                    "exit_code": int(state.get("ExitCode") or 0), "started": state.get("StartedAt", ""),
+                    "image_created": _ts(img.get("Created")), "image_tags": img.get("RepoTags") or [],
+                    "stack": (ct.get("Labels") or {}).get("com.docker.compose.project", ""),
+                })
+    stacks_out = [{"id": s.get("Id"), "name": s.get("Name", ""), "env": env_names.get(s.get("EndpointId"), s.get("EndpointId")),
+                   "env_id": s.get("EndpointId"), "type": {1: "swarm", 2: "compose", 3: "kubernetes"}.get(s.get("Type"), "?"),
+                   "active": s.get("Status") == 1, "git": bool(s.get("GitConfig")), "updated": _ts(s.get("UpdateDate") or s.get("CreationDate"))}
+                  for s in stacks]
+    version = status.get("Version", "")
+    latest = ""
+    try:
+        async with httpx.AsyncClient(timeout=10, headers={"User-Agent": "NovaShield", "Accept": "application/vnd.github+json"},
+                                     transport=api.transport) as gh:
+            r = await gh.get("https://api.github.com/repos/portainer/portainer/releases/latest")
+            if r.status_code == 200:
+                latest = r.json().get("tag_name", "")
+    except httpx.HTTPError:
+        latest = ""
+    facts = {
+        "os": {"id": "portainer", "pretty": f"Portainer {version}", "version_id": version},
+        "meta": {"hostname": api.address},
+        "portainer": {"version": version, "latest_release": latest, "environments": envs_out, "stacks": stacks_out},
+        "containers": {"runtimes": {"portainer": version}, "containers": containers, "sock": "", "daemon": {}, "trivy": {}, "kubernetes": []},
+    }
+    facts["inventory"] = {"sections": [
+        section_kv("Portainer", {"Version": version, "Environments": len(envs_out), "Stacks": len(stacks_out), "Containers": len(containers)}),
+        section_table("Environments", ["Name", "Status", "Docker", "Running", "Stopped", "URL"],
+                      [[e["name"], "up" if e["up"] else "DOWN", e["docker"], e["running"], e["stopped"], e["url"]] for e in envs_out]),
+        section_table("Stacks", ["Name", "Environment", "Type", "Source", "Status", "Updated"],
+                      [[s["name"], s["env"], s["type"], "git" if s["git"] else "editor/file", "active" if s["active"] else "inactive", s["updated"], s["id"], s["env_id"]]
+                       for s in stacks_out],
+                      actions=[{"label": "Update (pull & redeploy)", "action": "redeploy_stack", "params": {"stack_id": 6, "env_id": 7},
+                                "confirm": "Pull the newest images and redeploy this stack? Containers restart."}]),
+        section_table("Containers", ["Container", "Image", "State", "Ports", "Image age (days)"],
+                      [[ct["name"], ct["image"], ct["health"] or ct["state"], ", ".join(ct["ports"]), _age(ct["image_created"]), ct["env_id"], ct["id"]]
+                       for ct in containers],
+                      actions=[{"label": "Restart", "action": "restart_container", "params": {"env_id": 5, "container_id": 6},
+                                "confirm": "Restart this container?"}]),
+    ]}
+    return facts
+
+
+def _age(ts: str) -> Any:
+    try:
+        return (datetime.now(timezone.utc) - datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)).days
+    except ValueError:
+        return ""
+
+
+async def redeploy_stack(api: ApiTarget, params: dict) -> str:
+    sid, eid = int(params["stack_id"]), int(params["env_id"])
+    async with api.client(timeout=300) as c:
+        stack = await _get(c, api, f"/api/stacks/{sid}")
+        env = stack.get("Env") or []
+        if stack.get("GitConfig"):
+            ref = stack["GitConfig"].get("ReferenceName", "")
+            r = await c.put(f"/api/stacks/{sid}/git/redeploy", params={"endpointId": eid}, headers=_h(api),
+                            json={"env": env, "prune": False, "pullImage": True, "repositoryReferenceName": ref})
+        else:
+            content = (await _get(c, api, f"/api/stacks/{sid}/file")).get("StackFileContent", "")
+            r = await c.put(f"/api/stacks/{sid}", params={"endpointId": eid}, headers=_h(api),
+                            json={"stackFileContent": content, "env": env, "prune": False, "pullImage": True})
+    if r.status_code >= 400:
+        raise ApiError(f"redeploy failed (HTTP {r.status_code}): {r.text[:200]}")
+    return f"stack {stack.get('Name', sid)} redeployed with freshly pulled images"
+
+
+async def restart_container(api: ApiTarget, params: dict) -> str:
+    eid, cid = int(params["env_id"]), str(params["container_id"])
+    if not re.match(r"^[0-9a-f]{6,64}$", cid):
+        raise ApiError("invalid container id")
+    async with api.client(timeout=120) as c:
+        r = await c.post(f"/api/endpoints/{eid}/docker/containers/{cid}/restart", headers=_h(api))
+    if r.status_code >= 400:
+        raise ApiError(f"restart failed (HTTP {r.status_code})")
+    return f"container {cid} restarted"
+
+
+ACTIONS = {"redeploy_stack": redeploy_stack, "restart_container": restart_container}

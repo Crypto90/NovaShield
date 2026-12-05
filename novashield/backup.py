@@ -18,7 +18,7 @@ import sqlite3
 import tempfile
 import time
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -66,7 +66,7 @@ def create_backup(passphrase: str, include_key: bool = True) -> bytes:
         snapshot_db(db_copy)
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            z.writestr("manifest.json", json.dumps({"format": 1, "version": __version__, "created": datetime.utcnow().isoformat() + "Z",
+            z.writestr("manifest.json", json.dumps({"format": 1, "version": __version__, "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                                                     "includes_key": include_key}))
             z.write(db_copy, "novashield.db")
             if include_key:

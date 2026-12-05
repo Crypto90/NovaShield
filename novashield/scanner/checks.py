@@ -66,23 +66,27 @@ class Context:
 
 
 Check = Callable[[Context], list[Result]]
-_REGISTRY: list[tuple[str, Check]] = []  # (kind, fn) kind: linux | any
+_REGISTRY: list[tuple[tuple[str, ...], Check]] = []  # (kinds, fn); "any" matches every system type
 
 
-def check(kind: str = "linux"):
+def check(kind: str | tuple[str, ...] = "linux"):
+    kinds = (kind,) if isinstance(kind, str) else tuple(kind)
+
     def deco(fn: Check) -> Check:
-        _REGISTRY.append((kind, fn))
+        _REGISTRY.append((kinds, fn))
         return fn
 
     return deco
 
 
 def run_checks(ctx: Context) -> list[Result]:
+    from . import checks_integrations  # noqa: F401  (registers checks for API-based system types)
+
     results: list[Result] = []
-    for kind, fn in _REGISTRY:
-        if kind == "linux" and ctx.kind != "linux":
+    for kinds, fn in _REGISTRY:
+        if "any" not in kinds and ctx.kind not in kinds:
             continue
-        if kind == "linux" and "sshd" not in ctx.facts and fn.__name__ not in _HEALTH_FNS:
+        if ctx.kind == "linux" and "linux" in kinds and "sshd" not in ctx.facts and fn.__name__ not in _HEALTH_FNS:
             continue
         try:
             results.extend(fn(ctx))
@@ -689,7 +693,7 @@ def _age_days(ts: str, today: date) -> int | None:
         return None
 
 
-@check()
+@check(kind=("linux", "portainer"))
 def containers(ctx: Context) -> list[Result]:
     d = ctx.facts.get("containers", {})
     if not d.get("runtimes"):
@@ -984,7 +988,7 @@ def exposure(ctx: Context) -> list[Result]:
 # =========================================================================== health
 
 
-@check(kind="linux")
+@check(kind=("linux", "windows"))
 def health(ctx: Context) -> list[Result]:
     return health_results(ctx.facts, ctx.settings)
 

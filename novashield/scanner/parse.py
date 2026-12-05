@@ -563,6 +563,17 @@ def parse_websites(lines: list[str]) -> dict[str, Any]:
     return {"servers": m.get("server", []), "domains": domains, "ns_protect": bool(m.get("ns_protect"))}
 
 
+def parse_proxmox(lines: list[str]) -> dict[str, Any]:
+    m = kv_multi(lines)
+    if not m.get("version"):
+        return {}
+    guests = lambda key: [dict(zip(("id", "name", "status"), (v.split("|") + ["", "", ""])[:3])) for v in m.get(key, [])]  # noqa: E731
+    return {"version": m["version"][0], "enterprise_repo": m.get("enterprise_repo", []), "subscription": (m.get("subscription") or [""])[0],
+            "backup_jobs": _int((m.get("backup_jobs") or ["0"])[0], 0), "backup_cron": _int((m.get("backup_cron") or ["0"])[0], 0),
+            "tfa_root": (_int((m.get("tfa_root") or ["0"])[0], 0) or 0) > 0, "fw_cluster": (m.get("fw_cluster") or [""])[0],
+            "vms": guests("vm"), "cts": guests("ct")}
+
+
 def parse_all(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return (facts, raw) where raw holds bulky data not stored with the scan (logs, packages)."""
     s = split_sections(output)
@@ -600,6 +611,7 @@ def parse_all(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
             "ssh_keys": parse_ssh_keys(s.get("ssh_keys", [])),
             "persistence": parse_persistence(s.get("persistence", [])),
             "websites": parse_websites(s.get("websites", [])),
+            "proxmox": parse_proxmox(s.get("proxmox", [])),
         })
     raw = {
         "ssh_log": s.get("ssh_log", []),

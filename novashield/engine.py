@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from datetime import timedelta
@@ -21,8 +22,9 @@ from .scanner.external import external_scan
 from .scanner.parse import parse_all
 from .scanner.scoring import category_scores, grade, health_status, score
 from .scanner.vulns import ecosystem_for, lookup
+from .scanner import windows as win
 from .settings_store import all_settings
-from . import shield
+from . import integrations, shield
 
 log = logging.getLogger("novashield.engine")
 
@@ -65,6 +67,17 @@ def build_target(host: Host) -> Target:
     if host.sudo_password_enc:
         t.sudo_password = vault.decrypt(host.sudo_password_enc, "sudo")
     return t
+
+
+def build_api_target(host: Host) -> integrations.ApiTarget:
+    mod = integrations.MODULES[host.kind]
+    opts = {**mod.DEFAULTS, **(host.options or {})}
+    secret = ""
+    if host.credential is not None:
+        secret = get_vault().decrypt(host.credential.secret_enc, "credential")
+    return integrations.ApiTarget(address=host.address, port=host.port or int(opts.get("port", 443)), username=host.username or "",
+                                  secret=secret, scheme=opts.get("scheme", "https"), verify_tls=bool(opts.get("verify_tls", True)),
+                                  options=opts)
 
 
 async def open_host(host_id: int, purpose: str = "scan") -> Connection:
@@ -193,6 +206,29 @@ def _ingest_logs(db, host: Host, facts: dict[str, Any], raw: dict[str, Any], set
     return res
 
 
+def _scan_failed(host_id: int, scan_id: int, error: str) -> int:
+    _mark_offline(host_id, error)
+    with session_scope() as db:
+        s = db.get(Scan, scan_id)
+        s.status, s.error, s.finished_at = "failed", error[:2000], utcnow()
+    return scan_id
+
+
+def _ingest_windows(db, host: Host, raw: dict[str, Any], settings: dict[str, Any]) -> shield.IngestResult:
+    now = utcnow()
+    events = []
+    for item in raw.get("win_failed") or []:
+        ip = shield.valid_ip(str(item.get("ip", "")))
+        if ip and int(item.get("count") or 0) > 0:
+            events.append(shield.LogEvent(now, ip, "win_logon_failed", f"{item['count']} failed logons", extra={"count": int(item["count"])}))
+    res = shield.ingest(db, host, events, settings, now)
+    if raw.get("win_now"):
+        cur = dict(host.log_cursors or {})
+        cur["win"] = float(raw["win_now"])
+        host.log_cursors = cur
+    return res
+
+
 def _after_block(newly: list) -> None:
     if newly:
         from . import realtime
@@ -297,19 +333,52 @@ async def _scan(host_id: int, trigger: str) -> int | None:
                 table = "table=1" in facts.get("shield", {}).get("lines", [])
                 await sync_shield(conn, host_id, table_present=table if facts.get("shield", {}).get("nft") else None)
         except (SSHError, OSError, asyncio.TimeoutError) as exc:
-            _mark_offline(host_id, str(exc))
+            return _scan_failed(host_id, scan_id, str(exc))
+    elif kind == "windows":
+        try:
+            conn = await open_host(host_id)
+            async with conn:
+                with session_scope() as db:
+                    since = int(float((db.get(Host, host_id).log_cursors or {}).get("win", 0) or 0))
+                res = await conn.run(win.command(since), input=win.SCRIPT, timeout=900)
+            text = res.stdout[res.stdout.find("{"):] if "{" in res.stdout else ""
+            if not text:
+                raise SSHError(f"PowerShell collector returned no data (exit {res.exit_status}): {res.stderr.strip()[:300]}")
+            data = json.loads(text)
+            facts = win.to_facts(data)
+            raw = {"win_failed": data.get("failedLogons") or [], "win_now": data.get("now")}
             with session_scope() as db:
-                s = db.get(Scan, scan_id)
-                s.status, s.error, s.finished_at = "failed", str(exc)[:2000], utcnow()
-            return scan_id
+                h = db.get(Host, host_id)
+                h.facts = {**(h.facts or {}), **_summary_facts(facts)}
+        except (SSHError, OSError, asyncio.TimeoutError, ValueError) as exc:
+            return _scan_failed(host_id, scan_id, str(exc))
+    elif kind in integrations.API_KINDS:
+        try:
+            with session_scope() as db:
+                api = build_api_target(db.get(Host, host_id))
+            facts = await integrations.collect(kind, api)
+            with session_scope() as db:
+                h = db.get(Host, host_id)
+                h.facts = {**(h.facts or {}), "os_pretty": facts.get("os", {}).get("pretty", "")}
+            if kind == "fritzbox":
+                from . import discovery
+
+                await discovery.upsert_router_devices(facts.get("fritzbox", {}).get("hosts", []), source=name)
+        except Exception as exc:  # noqa: BLE001 - any API/network/parse error marks the system unreachable
+            return _scan_failed(host_id, scan_id, f"{type(exc).__name__}: {exc}")
 
     with session_scope() as db:
         host = db.get(Host, host_id)
         if facts:
             _mark_online(db, host, facts)
-        ires = _ingest_logs(db, host, facts, raw, settings) if kind == "linux" else shield.IngestResult()
+        if kind == "linux":
+            ires = _ingest_logs(db, host, facts, raw, settings)
+        elif kind == "windows":
+            ires = _ingest_windows(db, host, raw, settings)
+        else:
+            ires = shield.IngestResult()
         newly = shield.evaluate(db, settings, ires.touched)
-        stats = shield.host_threat_stats(db, host_id) if kind == "linux" else {}
+        stats = shield.host_threat_stats(db, host_id) if kind in ("linux", "windows") else {}
         if ires.suspicious:
             stats["suspicious_logins"] = ires.suspicious
     _after_block(newly)
@@ -527,6 +596,30 @@ async def _probe(host_id: int) -> None:
 async def test_connection(host_id: int) -> dict[str, Any]:
     if _demo():
         return {"ok": False, "error": "demo mode - no SSH connections"}
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        kind = host.kind
+        api = build_api_target(host) if kind in integrations.API_KINDS else None
+    if api is not None:
+        try:
+            facts = await integrations.collect(kind, api)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        return {"ok": True, "uname": facts.get("os", {}).get("pretty", ""), "root": True, "host_key_fp": "n/a (API)"}
+    if kind == "windows":
+        try:
+            conn = await open_host(host_id, "test")
+        except SSHError as exc:
+            return {"ok": False, "error": str(exc)}
+        async with conn:
+            r = await conn.run('powershell -NoProfile -NonInteractive -Command "[Environment]::OSVersion.VersionString; '
+                               '([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)"', timeout=60)
+        lines = r.stdout.strip().splitlines()
+        admin = bool(lines) and lines[-1].strip().lower() == "true"
+        with session_scope() as db:
+            fp = db.get(Host, host_id).host_key_fp
+        return {"ok": r.exit_status == 0, "uname": lines[0] if lines else "", "root": admin, "host_key_fp": fp,
+                "privilege_error": "" if admin else "the SSH user is not an administrator", "error": r.stderr[:300]}
     try:
         conn = await open_host(host_id, "test")
     except HostKeyMismatch as exc:

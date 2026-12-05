@@ -3,10 +3,18 @@
 import { html, raw, get, post, patch, del, gauge, lineChart, gradeBadge, sevBadge, statusIcon, healthPill, statusDot, scoreBar,
   ago, dt, dur, num, pct, bytesMB, toast, modal, closeModal, confirmDialog, formData, csv, KIND_LABEL, CAT_ICON } from "../lib.js";
 import { state, reload } from "../app.js";
-import { hostFormView, hostFormActions, hostFormChanges, saveHostForm, openEditHost } from "./hosts.js";
+import { hostFormView, hostFormActions, hostFormChanges, saveHostForm, openEditHost, HOST_KIND_LABEL } from "./hosts.js";
 
-const TABS = [["overview", "Overview"], ["findings", "Findings"], ["vulns", "Updates & CVEs"], ["network", "Network & Port Guard"],
+const TABS = [["overview", "Overview"], ["inventory", "Inventory"], ["findings", "Findings"], ["vulns", "Updates & CVEs"], ["network", "Network & Port Guard"],
   ["containers", "Containers"], ["attacks", "Attacks"], ["jobs", "Jobs"], ["history", "History"]];
+const API_KINDS = ["fritzbox", "portainer", "opnsense", "mikrotik"];
+const KIND_TABS = {
+  linux: ["overview", "findings", "vulns", "network", "containers", "attacks", "jobs", "history"],
+  windows: ["overview", "inventory", "findings", "network", "attacks", "history"],
+  endpoint: ["overview", "findings", "network", "attacks", "history"],
+  portainer: ["overview", "inventory", "findings", "containers", "history"],
+};
+const tabsFor = (h) => KIND_TABS[h.kind] || ["overview", "inventory", "findings", "network", "history"];
 const SEV_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
 const ST_ORDER = { fail: 0, warn: 1, info: 2, pass: 3, na: 4 };
 
@@ -28,7 +36,7 @@ export default {
     out.findings = f.findings; out.scan = f.scan;
     if (tab === "overview") out.health = await get(`/hosts/${id}/health?hours=24`);
     if (tab === "vulns") out.vulns = await get(`/hosts/${id}/vulns`);
-    if ((tab === "network" || tab === "containers" || tab === "overview") && f.scan) out.facts = (await get(`/scans/${f.scan.id}`)).facts;
+    if (["network", "containers", "overview", "inventory"].includes(tab) && f.scan) out.facts = (await get(`/scans/${f.scan.id}`)).facts;
     if (tab === "network") out.pg = await get(`/hosts/${id}/portguard`);
     if (tab === "attacks") out.threats = await get(`/hosts/${id}/threats`);
     if (tab === "jobs" || tab === "overview") { out.jobs = await get(`/jobs?host_id=${id}`); out.jobsRunning = out.jobs.some((j) => ["queued", "running"].includes(j.status)); }
@@ -36,7 +44,7 @@ export default {
     return out;
   },
   view(d) {
-    if (d.isNew) return html`<div class="pagehead"><div><h1>Add system</h1><div class="sub">Linux servers get the full audit, hardening and live protection. Any other device or website gets network checks.</div></div></div>
+    if (d.isNew) return html`<div class="pagehead"><div><h1>Add system</h1><div class="sub">Linux servers get the full audit, hardening and live protection. Windows, routers, firewalls and Portainer are audited through their management interfaces. Any other device or website gets network checks.</div></div></div>
       <div class="card" style="max-width:980px">${d.form}</div>`;
     const h = d.host;
     const f = h.facts || {};
@@ -44,15 +52,16 @@ export default {
     <div class="pagehead">
       <div class="row" style="gap:16px">${gradeBadge(h.grade, "lg")}
         <div><h1 style="margin:0">${h.name} ${statusDot(h.status)}</h1>
-          <div class="sub">${h.address}${h.kind === "linux" ? `:${h.port}` : ""} · ${h.kind === "linux" ? (h.os_name || "Linux") : "network device / website"}
+          <div class="sub">${h.address}${h.kind !== "endpoint" ? `:${h.port}` : ""} · ${h.os_name || HOST_KIND_LABEL[h.kind] || h.kind}
           ${h.kernel ? ` · kernel ${h.kernel}` : ""}${f.uptime_s ? ` · up ${dur(f.uptime_s)}` : ""} · scanned ${ago(h.last_scan_at)}</div>
           <div class="row" style="gap:6px;margin-top:6px">${h.enabled === false ? html`<span class="pill warn">monitoring paused</span>` : ""}${healthPill(h.health_status)}
-            ${h.shield_enabled ? html`<span class="pill ok">⛨ shield ${h.shield_status || ""}</span>` : html`<span class="pill">shield off</span>`}
+            ${h.kind !== "linux" ? "" : h.shield_enabled ? html`<span class="pill ok">⛨ shield ${h.shield_status || ""}</span>` : html`<span class="pill">shield off</span>`}
             ${h.realtime && h.realtime.connected ? html`<span class="pill cyan">● realtime protection</span>` : ""}
             ${(h.tags || []).map((t) => html`<span class="pill violet">${t}</span>`)}</div></div></div>
       <div class="row">
         ${h.scanning ? html`<span class="pill cyan"><span class="spinner"></span> scanning</span>` : html`<button class="btn primary" data-action="scan">⟳ Scan now</button>`}
-        ${h.kind === "linux" ? html`<button class="btn" data-action="runPlaybook">▶ Run playbook</button><button class="btn" data-action="test">Test connection</button>` : ""}
+        ${h.kind === "linux" ? html`<button class="btn" data-action="runPlaybook">▶ Run playbook</button>` : ""}
+        ${h.kind !== "endpoint" ? html`<button class="btn" data-action="test">Test connection</button>` : ""}
         <button class="btn" data-action="aiAnalyze">✦ AI analysis</button>
         <button class="btn" data-action="edit">Edit</button><button class="btn danger" data-action="remove">Delete</button>
       </div>
@@ -62,7 +71,7 @@ export default {
     ${h.status === "offline" && h.status_detail ? html`<div class="notice warn">Unreachable: ${h.status_detail}</div>` : ""}
     ${h.status === "online" && h.status_detail ? html`<div class="notice warn">${h.status_detail}</div>` : ""}
     ${h.last_scan && h.last_scan.status === "failed" ? html`<div class="notice bad">Last scan failed: ${h.last_scan.error}</div>` : ""}
-    <div class="tabs">${TABS.filter(([k]) => h.kind === "linux" || ["overview", "findings", "network", "attacks", "history"].includes(k)).map(([k, l]) => html`<a href="#/hosts/${h.id}/${k}" class="${d.tab === k ? "active" : ""}">${l}</a>`)}</div>
+    <div class="tabs">${TABS.filter(([k]) => tabsFor(h).includes(k)).map(([k, l]) => html`<a href="#/hosts/${h.id}/${k}" class="${d.tab === k ? "active" : ""}">${l}</a>`)}</div>
     ${TAB_VIEWS[d.tab] ? TAB_VIEWS[d.tab](d) : ""}`;
   },
   actions: {
@@ -70,7 +79,8 @@ export default {
     async scan() { await post(`/hosts/${state.data.host.id}/scan`); toast("Scan started", "ok"); reload(); },
     async test() {
       const r = await post(`/hosts/${state.data.host.id}/test`);
-      if (r.ok) toast(`Connected ✓ ${r.root ? "with root privileges" : "WITHOUT root: " + r.privilege_error}. Host key ${r.host_key_fp}`, r.root ? "ok" : "err");
+      if (r.ok && API_KINDS.includes(state.data.host.kind)) toast(`Connected ✓ ${r.uname || ""}`, "ok");
+      else if (r.ok) toast(`Connected ✓ ${r.root ? (state.data.host.kind === "windows" ? "as administrator" : "with root privileges") : "WITHOUT " + (state.data.host.kind === "windows" ? "administrator rights" : "root") + ": " + (r.privilege_error || "")}. Host key ${r.host_key_fp}`, r.root ? "ok" : "err");
       else toast(`Connection failed: ${r.error}`, "err");
     },
     async edit() { await openEditHost(state.data.host); },
@@ -128,6 +138,16 @@ export default {
       await patch(`/hosts/${h.id}`, { shield_enabled: !h.shield_enabled });
       toast(h.shield_enabled ? "Active Shield disabled for this host" : "Active Shield enabled - syncing ruleset", "ok"); reload();
     },
+    async intAction(el) {
+      const h = state.data.host;
+      if (el.dataset.confirm && !(await confirmDialog(el.dataset.label, el.dataset.confirm, { ok: el.dataset.label }))) return;
+      el.disabled = true;
+      try {
+        const r = await post(`/hosts/${h.id}/integration-action`, { action: el.dataset.a, params: JSON.parse(el.dataset.p || "{}") });
+        toast(r.message || "Done", "ok");
+        setTimeout(reload, 1500);
+      } catch (e) { toast(e.message, "err"); el.disabled = false; }
+    },
     preview: previewPlaybook,
     pbChange: () => {},
   },
@@ -161,6 +181,33 @@ export default {
 
 // ------------------------------------------------------------------ tabs
 
+function cell(v) {
+  if (v === true || v === "yes") return html`<span class="pill ok">yes</span>`;
+  if (v === false || v === "no") return html`<span class="pill">no</span>`;
+  return v === "" || v === null || v === undefined ? "–" : String(v);
+}
+
+// Generic renderer for facts.inventory (integrations and Windows): kv cards and tables with optional row actions.
+function inventoryCards(d, limit) {
+  const sections = (((d.facts || {}).inventory) || {}).sections || [];
+  if (limit) {
+    const kv = sections.filter((s) => s.type === "kv").slice(0, limit);
+    if (!kv.length) return "";
+    return html`<div class="grid g${Math.min(3, Math.max(2, kv.length))}">${kv.map((s) => html`<div class="card"><h3>${s.title}</h3><div class="kv">
+      ${s.items.map(([k, v]) => html`<div>${k}</div><div>${cell(v)}</div>`)}</div></div>`)}</div>
+      ${sections.some((s) => s.type === "table") ? html`<div class="small muted" style="margin-top:10px"><a href="#/hosts/${d.host.id}/inventory">Full inventory →</a></div>` : ""}`;
+  }
+  return sections.map((s) => s.type === "kv"
+    ? html`<div class="card" style="margin-bottom:16px"><h3>${s.title}</h3><div class="kv">${s.items.map(([k, v]) => html`<div>${k}</div><div>${cell(v)}</div>`)}</div></div>`
+    : html`<div class="card" style="margin-bottom:16px"><div class="head"><h3>${s.title} <span class="faint small">${s.rows.length}</span></h3></div>
+      ${s.note ? html`<div class="small muted" style="margin-bottom:8px">${s.note}</div>` : ""}
+      ${s.rows.length ? html`<div class="table-wrap"><table><thead><tr>${s.columns.map((c) => html`<th>${c}</th>`)}${s.actions.length ? html`<th></th>` : ""}</tr></thead><tbody>
+      ${s.rows.map((r) => html`<tr>${s.columns.map((_, i) => html`<td class="small">${cell(r[i])}</td>`)}
+        ${s.actions.length ? html`<td style="white-space:nowrap">${s.actions.map((a) => html`<button class="btn sm" data-action="intAction" data-a="${a.action}" data-label="${a.label}"
+          data-confirm="${a.confirm || ""}" data-p="${JSON.stringify(Object.fromEntries(Object.entries(a.params || {}).map(([k, i]) => [k, r[i]])))}">${a.label}</button>`)}</td>` : ""}</tr>`)}
+      </tbody></table></div>` : html`<div class="empty">None</div>`}</div>`);
+}
+
 const TAB_VIEWS = {
   overview(d) {
     const h = d.host, f = h.facts || {}, cats = (d.scan && d.scan.summary && d.scan.summary.categories) || {};
@@ -180,16 +227,16 @@ const TAB_VIEWS = {
         <a href="#/hosts/${h.id}/findings" style="color:inherit;text-decoration:none"><div class="row" style="gap:8px"><span style="width:22px">${CAT_ICON[c] || "•"}</span><span class="grow">${(h.categories || {})[c] || c}</span>
         <span class="small ${v.fail ? "st-fail" : v.warn ? "st-warn" : "st-pass"}">${v.fail ? `${v.fail} open` : v.warn ? `${v.warn} warn` : "ok"}</span></div>${scoreBar(v.score)}</a>`)}</div>` : html`<div class="empty">Waiting for the first scan</div>`}</div>
     </div>
-    <div class="grid g2" style="margin-bottom:16px">
+    <div class="grid ${["linux", "windows"].includes(h.kind) ? "g2" : ""}" style="margin-bottom:16px">
       <div class="card"><div class="head"><h3>Fix first</h3><a class="small" href="#/hosts/${h.id}/findings">All findings →</a></div>
         ${failing.length ? failing.map((x) => html`<div class="row" style="padding:7px 0;border-bottom:1px solid rgba(150,165,255,.07)">${sevBadge(x.severity)}<span class="grow">${x.title}</span>
           ${x.playbook && h.kind === "linux" ? html`<button class="btn sm primary" data-action="fix" data-pb="${x.playbook}">Fix</button>` : ""}</div>`) : html`<div class="empty">Nothing urgent 🎉</div>`}</div>
-      <div class="card"><h3>Health · 24h</h3>${lineChart(series)}
+      ${!["linux", "windows"].includes(h.kind) ? "" : html`<div class="card"><h3>Health · 24h</h3>${lineChart(series)}
         <div class="kv" style="margin-top:10px"><div>Load</div><div>${hn.load1 ?? "–"} / ${hn.load5 ?? "–"} / ${hn.load15 ?? "–"} (${hn.nproc || f.nproc || "?"} cores)</div>
         <div>Memory</div><div>${pct(hn.mem_pct)} of ${f.mem_total_mb ? bytesMB(f.mem_total_mb) : "?"}</div>
-        ${(f.failing_health || []).length ? html`<div>Problems</div><div>${f.failing_health.map((x) => html`<div>${sevBadge(x.severity)} ${x.title}: <span class="muted">${x.evidence || x.detail}</span></div>`)}</div>` : ""}</div></div>
+        ${(f.failing_health || []).length ? html`<div>Problems</div><div>${f.failing_health.map((x) => html`<div>${sevBadge(x.severity)} ${x.title}: <span class="muted">${x.evidence || x.detail}</span></div>`)}</div>` : ""}</div></div>`}
     </div>
-    <div class="grid g3">
+    ${h.kind !== "linux" ? inventoryCards(d, 3) : html`<div class="grid g3">
       <div class="card"><h3>System</h3><div class="kv">
         <div>OS</div><div>${f.os_pretty || h.os_name || "–"}</div><div>Kernel</div><div>${h.kernel || "–"}</div><div>CPU</div><div>${f.cpu_model || "–"}</div>
         <div>Virtualization</div><div>${f.virt || "bare metal / unknown"}</div><div>SSH</div><div class="small">${f.ssh_version || "–"}</div>
@@ -207,7 +254,13 @@ const TAB_VIEWS = {
         <div>Realtime</div><div>${h.realtime && h.realtime.connected ? html`<span class="pill cyan">streaming logs</span>` : html`<span class="pill">${h.realtime && h.realtime.error ? "reconnecting" : "off"}</span>`}</div></div>
         <div class="row" style="margin-top:10px"><button class="btn sm" data-action="edit">Change</button></div>
         ${(d.jobs || []).length ? html`<h4 style="margin-top:14px">Recent jobs</h4>${d.jobs.slice(0, 4).map((j) => html`<div class="small"><a href="#/jobs/${j.id}">${j.title}</a> <span class="pill ${jobCls(j.status)}">${j.status}</span> <span class="faint">${ago(j.started_at)}</span></div>`)}` : ""}</div>
-    </div>`;
+    </div>`}`;
+  },
+
+  inventory(d) {
+    const sections = (((d.facts || {}).inventory) || {}).sections || [];
+    if (!sections.length) return html`<div class="card empty">${d.scan ? "This system reported no inventory." : "Waiting for the first scan."}</div>`;
+    return inventoryCards(d, 0);
   },
 
   findings(d) {
@@ -281,7 +334,7 @@ const TAB_VIEWS = {
     const list = c.containers || [];
     if (!Object.keys(c.runtimes || {}).length) return html`<div class="card empty">No Docker or Podman found on this host.</div>`;
     return html`<div class="card"><div class="head"><h3>Containers · ${Object.entries(c.runtimes).map(([k, v]) => `${k} ${v}`).join(", ")}</h3>
-      <button class="btn sm" data-action="fix" data-pb="docker_hardening">Harden Docker daemon</button></div>
+      ${d.host.kind === "linux" ? html`<button class="btn sm" data-action="fix" data-pb="docker_hardening">Harden Docker daemon</button>` : ""}</div>
       <div class="table-wrap"><table><thead><tr><th>Name</th><th>Image</th><th>State</th><th>Ports</th><th>Risk flags</th><th>Image age</th></tr></thead><tbody>
       ${list.map((x) => {
         const flags = [];

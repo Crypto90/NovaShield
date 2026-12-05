@@ -345,4 +345,21 @@ for a in apache2 httpd; do
   ( apache2ctl -S 2>/dev/null || httpd -S 2>/dev/null ) | grep -oE '(namevhost|alias) [A-Za-z0-9.-]+\.[A-Za-z]{2,}' | awk '{print "domain="$2}' | sort -u | head -40
 done
 has caddy && echo "server=caddy|$(caddy version 2>/dev/null | head -1)"
+
+# ------------------------------------------------------------------ Proxmox VE
+sec proxmox
+if has pveversion; then
+  echo "version=$(pveversion 2>/dev/null | head -1)"
+  grep -rhsE '^[[:space:]]*deb[[:space:]].*enterprise\.proxmox\.com' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null | head -3 | sed 's/^/enterprise_repo=/'
+  for f in /etc/apt/sources.list.d/*.sources; do
+    [ -f "$f" ] && grep -q 'enterprise\.proxmox\.com' "$f" && ! grep -qiE '^Enabled:[[:space:]]*(no|false)' "$f" && echo "enterprise_repo=$f"
+  done
+  echo "subscription=$(pvesubscription get 2>/dev/null | sed -n 's/^status: *//p' | head -1)"
+  [ -f /etc/pve/jobs.cfg ] && echo "backup_jobs=$(grep -c '^vzdump:' /etc/pve/jobs.cfg)"
+  [ -f /etc/pve/vzdump.cron ] && echo "backup_cron=$(grep -cvE '^[[:space:]]*(#|$|PATH)' /etc/pve/vzdump.cron)"
+  echo "tfa_root=$(grep -c 'root@pam' /etc/pve/priv/tfa.cfg 2>/dev/null)"
+  echo "fw_cluster=$(sed -n 's/^enable: *//p' /etc/pve/firewall/cluster.fw 2>/dev/null | head -1)"
+  qm list 2>/dev/null | tail -n +2 | awk '{print "vm="$1"|"$2"|"$3}' | head -200
+  pct list 2>/dev/null | tail -n +2 | awk '{print "ct="$1"|"$NF"|"$2}' | head -200
+fi
 exit 0

@@ -28,8 +28,8 @@ export default {
       ${list.map((h) => html`<tr class="click" data-action="go" data-href="/hosts/${h.id}">
         <td><input type="checkbox" data-change="sel" data-id="${h.id}" ${sel.has(h.id) ? "checked" : ""}></td>
         <td>${statusDot(h.status)}</td>
-        <td><b>${h.name}</b>${h.enabled === false ? html` <span class="pill warn">paused</span>` : ""}<div class="small muted">${h.kind === "linux" ? (h.os_name || "Linux server") : "Network device / website"}${(h.tags || []).map((t) => html` <span class="pill violet">${t}</span>`)}</div></td>
-        <td class="mono small">${h.address}${h.kind === "linux" ? `:${h.port}` : ""}</td>
+        <td><b>${h.name}</b>${h.enabled === false ? html` <span class="pill warn">paused</span>` : ""}<div class="small muted">${h.os_name || HOST_KIND_LABEL[h.kind] || h.kind}${(h.tags || []).map((t) => html` <span class="pill violet">${t}</span>`)}</div></td>
+        <td class="mono small">${h.address}${h.kind !== "endpoint" ? `:${h.port}` : ""}</td>
         <td>${h.scanning ? html`<span class="spinner"></span>` : gradeBadge(h.grade, "sm")}</td>
         <td><div class="row" style="gap:8px"><div class="grow">${scoreBar(h.score)}</div><span class="small">${h.score ?? "–"}</span></div></td>
         <td>${healthPill(h.health_status)}</td>
@@ -79,50 +79,82 @@ function rerender() { document.getElementById("main").innerHTML = state.page.vie
 
 // ------------------------------------------------------------------ shared host form
 
+export const KINDS = [
+  ["linux", "Linux / Unix server", "SSH · full audit, hardening, live protection"],
+  ["windows", "Windows", "OpenSSH · Defender, updates, firewall, RDP"],
+  ["endpoint", "Network device / website", "Ports, TLS, headers, leaked files, uptime"],
+  ["fritzbox", "FRITZ!Box", "Port forwardings, UPnP, firmware, Wi-Fi, devices"],
+  ["portainer", "Portainer", "All Docker environments, stacks, containers"],
+  ["opnsense", "OPNsense", "Firewall firmware updates and services"],
+  ["mikrotik", "MikroTik", "RouterOS hardening and updates"],
+];
+export const HOST_KIND_LABEL = Object.fromEntries(KINDS.map(([k, l]) => [k, l]));
+const SSH_KINDS = ["linux", "windows"];
+const API_KINDS = ["fritzbox", "portainer", "opnsense", "mikrotik"];
+
 export async function hostFormView(h, prefill = {}) {
-  const creds = await get("/credentials").catch(() => []);
+  const [creds, meta] = await Promise.all([get("/credentials").catch(() => []), get("/integrations").catch(() => ({}))]);
   const managed = creds.find((c) => c.managed && c.name === "NovaShield key");
   const isNew = !h;
   h = h || { kind: prefill.kind || "linux", name: prefill.name || "", address: prefill.ip || "", port: 22, username: "root",
-             sudo_mode: "nopasswd", tags: [], notes: "", expected_ports: [], web_urls: [], credential_id: managed && managed.id };
-  const credOpts = creds.map((c) => html`<option value="${c.id}" ${h.credential_id === c.id ? "selected" : ""}>${c.name} (${c.kind === "ssh_key" ? "SSH key" : "password"})</option>`);
+             sudo_mode: "nopasswd", tags: [], notes: "", expected_ports: [], web_urls: [], credential_id: managed && managed.id, options: {} };
+  const kind = h.kind;
+  const sshCreds = creds.filter((c) => c.kind === "ssh_key" || c.name.endsWith(" password"));
+  const credOpts = sshCreds.map((c) => html`<option value="${c.id}" ${h.credential_id === c.id ? "selected" : ""}>${c.name} (${c.kind === "ssh_key" ? "SSH key" : "password"})</option>`);
   const install = managed ? await get(`/credentials/${managed.id}/install`).catch(() => null) : null;
+  const winCmd = managed ? `Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Start-Service sshd; Set-Service sshd -StartupType Automatic; ` +
+    `Add-Content -Path "$env:ProgramData\\ssh\\administrators_authorized_keys" -Value '${managed.public_key}'; ` +
+    `icacls "$env:ProgramData\\ssh\\administrators_authorized_keys" /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F"` : "";
+  const m = meta[kind] || {};
+  const apiPort = h.id && API_KINDS.includes(kind) ? h.port : (m.defaults || {}).port || 443;
+  const verify = (h.options || {}).verify_tls ?? (m.defaults || {}).verify_tls ?? true;
+  const show = (kinds) => (kinds.includes(kind) ? "" : "hidden");
   return html`
-  <form data-form="saveHost" data-id="${h.id || ""}">
-    <div class="field"><label>Type</label><div class="seg" data-seg="kind">
-      <button type="button" class="${h.kind === "linux" ? "on" : ""}" data-action="segKind" data-v="linux">Linux / Unix server (SSH)</button>
-      <button type="button" class="${h.kind === "endpoint" ? "on" : ""}" data-action="segKind" data-v="endpoint">Network device / website</button></div>
-      <input type="hidden" name="kind" value="${h.kind}"></div>
+  <form data-form="saveHost" data-id="${h.id || ""}" data-meta="${JSON.stringify(meta)}">
+    <input type="hidden" name="kind" value="${kind}">
+    <div class="field"><label>Type</label><div class="kindgrid">${KINDS.map(([k, l, d]) => html`<button type="button" class="kindcard ${k === kind ? "on" : ""}" data-action="pickKind" data-v="${k}" ${h.id && k !== kind ? "disabled" : ""}>
+      <b>${l}</b><span>${d}</span></button>`)}</div></div>
     <div class="grid g2">
-      <div class="field"><label>Name</label><input name="name" value="${h.name}" required placeholder="web-01, Fritz!Box, shop.example.com"></div>
-      <div class="field"><label>Address (IP or hostname)</label><input name="address" value="${h.address}" required placeholder="203.0.113.10"></div>
+      <div class="field"><label>Name</label><input name="name" value="${h.name}" required placeholder="web-01, FRITZ!Box, shop.example.com"></div>
+      <div class="field"><label>Address (IP or hostname)</label><input name="address" value="${h.address || (isNew && m.defaults && m.defaults.address) || ""}" required placeholder="203.0.113.10"></div>
     </div>
-    <div data-show="linux" ${h.kind === "linux" ? "" : "hidden"}>
+    <div data-kinds="linux windows" ${show(SSH_KINDS)}>
       <div class="grid g3">
-        <div class="field"><label>SSH port</label><input name="port" type="number" value="${h.port || 22}"></div>
-        <div class="field"><label>SSH user</label><input name="username" value="${h.username || "root"}"></div>
-        <div class="field"><label>Privileges (non-root users)</label><select name="sudo_mode">
+        <div class="field"><label>SSH port</label><input name="ssh_port" type="number" value="${SSH_KINDS.includes(kind) ? h.port || 22 : 22}"></div>
+        <div class="field"><label>SSH user</label><input name="ssh_user" value="${SSH_KINDS.includes(kind) ? h.username || "root" : "root"}"></div>
+        <div class="field" data-kinds="linux" ${show(["linux"])}><label>Privileges (non-root users)</label><select name="sudo_mode">
           ${[["nopasswd", "sudo without password"], ["password", "sudo with password"], ["none", "no sudo (limited checks)"]].map(([v, l]) => html`<option value="${v}" ${h.sudo_mode === v ? "selected" : ""}>${l}</option>`)}</select></div>
       </div>
       <div class="grid g2">
         <div class="field"><label>Authentication</label><select name="credential_id" data-change="authSel">
-          ${credOpts}<option value="password" ${h.credential_kind === "password" ? "" : ""}>New password ...</option></select>
+          ${credOpts}<option value="password">New password ...</option></select>
           <div class="help">Recommended: the NovaShield key (Ed25519). Passwords are stored encrypted.</div></div>
         <div class="field" data-show-auth="password" hidden><label>SSH password</label><input name="password" type="password" autocomplete="new-password"></div>
-        <div class="field"><label>Sudo password (only for "sudo with password")</label><input name="sudo_password" type="password" autocomplete="new-password" placeholder="${h.has_sudo_password ? "•••••• (unchanged)" : ""}"></div>
+        <div class="field" data-kinds="linux" ${show(["linux"])}><label>Sudo password (only for "sudo with password")</label><input name="sudo_password" type="password" autocomplete="new-password" placeholder="${h.has_sudo_password ? "•••••• (unchanged)" : ""}"></div>
       </div>
-      ${install ? html`<div class="notice"><b>Install the NovaShield key</b> on the server (as the SSH user) - paste this once:
+      ${install ? html`<div class="notice" data-kinds="linux" ${show(["linux"])}><b>Install the NovaShield key</b> on the server (as the SSH user) - paste this once:
         <pre class="copy" data-action="copy" data-text="${install.command}" title="click to copy">${install.command}</pre>
         <div class="small muted" style="margin-top:6px">Fingerprint ${managed.fingerprint}. Click the command to copy it.</div></div>` : ""}
+      ${winCmd ? html`<div class="notice" data-kinds="windows" ${show(["windows"])}><b>Enable OpenSSH and install the NovaShield key</b> - run once in an <b>administrator</b> PowerShell
+        (connect with an administrator account):<pre class="copy" data-action="copy" data-text="${winCmd}" title="click to copy">${winCmd}</pre></div>` : ""}
     </div>
-    <div class="grid g2">
+    <div data-kinds="fritzbox portainer opnsense mikrotik" ${show(API_KINDS)}>
+      <div class="notice small" id="api-help">${(m.fields || {}).help || ""}</div>
+      <div class="grid g3">
+        <div class="field"><label>API port</label><input name="api_port" type="number" value="${apiPort}"></div>
+        <div class="field" id="api-user-field" ${(m.fields || {}).username === "" ? "hidden" : ""}><label id="api-user-label">${(m.fields || {}).username || "User"}</label><input name="api_user" value="${API_KINDS.includes(kind) ? h.username || "" : ""}" autocomplete="off"></div>
+        <div class="field"><label id="api-secret-label">${(m.fields || {}).secret || "Password / token"}</label><input name="api_secret" type="password" autocomplete="new-password" placeholder="${h.id ? "•••••• (unchanged)" : ""}"></div>
+      </div>
+      <label class="check"><input type="checkbox" name="verify_tls" ${verify ? "checked" : ""}> Verify the TLS certificate (turn off for devices with self-signed certificates in your LAN)</label>
+    </div>
+    <div class="grid g2" style="margin-top:8px">
       <div class="field"><label>Tags</label><input name="tags" value="${(h.tags || []).join(", ")}" placeholder="production, web, home"></div>
       <div class="field"><label>Expected open ports (optional)</label><input name="expected_ports" value="${(h.expected_ports || []).join(", ")}" placeholder="22, 80, 443">
         <div class="help">Anything else reachable is reported as unexpected.</div></div>
     </div>
     <div class="field"><label>Websites to check (optional, one per line)</label><textarea name="web_urls" placeholder="https://shop.example.com">${(h.web_urls || []).join("\n")}</textarea>
       <div class="help">Linux servers: domains configured in nginx/apache are discovered automatically.</div></div>
-    <div data-show="linux" ${h.kind === "linux" ? "" : "hidden"}>
+    <div data-kinds="linux" ${show(["linux"])}>
       <div class="grid g2">
         <div class="card"><h4>Automation (maintenance window)</h4>
           <label class="check"><input type="checkbox" name="auto_security_updates" ${h.auto_security_updates ? "checked" : ""}> Auto-install security updates</label>
@@ -142,11 +174,23 @@ export async function hostFormView(h, prefill = {}) {
 }
 
 export const hostFormActions = {
-  segKind(el) {
+  pickKind(el) {
     const form = el.closest("form");
-    form.querySelectorAll('[data-seg="kind"] button').forEach((b) => b.classList.toggle("on", b === el));
-    form.elements.kind.value = el.dataset.v;
-    form.querySelectorAll("[data-show]").forEach((d) => { d.hidden = d.dataset.show !== el.dataset.v; });
+    const kind = el.dataset.v;
+    const meta = JSON.parse(form.dataset.meta || "{}")[kind] || {};
+    form.querySelectorAll(".kindcard").forEach((b) => b.classList.toggle("on", b === el));
+    form.elements.kind.value = kind;
+    form.querySelectorAll("[data-kinds]").forEach((d) => { d.hidden = !d.dataset.kinds.split(" ").includes(kind); });
+    if (API_KINDS.includes(kind)) {
+      const f = meta.fields || {};
+      form.querySelector("#api-help").textContent = f.help || "";
+      form.querySelector("#api-user-label").textContent = f.username || "User";
+      form.querySelector("#api-user-field").hidden = f.username === "";
+      form.querySelector("#api-secret-label").textContent = f.secret || "Password / token";
+      form.elements.api_port.value = (meta.defaults || {}).port || 443;
+      form.elements.verify_tls.checked = (meta.defaults || {}).verify_tls !== false;
+      if (!form.elements.address.value && (meta.defaults || {}).address) form.elements.address.value = meta.defaults.address;
+    }
   },
   copy(el) { copyText(el.dataset.text); },
 };
@@ -159,18 +203,27 @@ export const hostFormChanges = {
 
 export async function saveHostForm(form) {
   const d = formData(form);
+  const kind = d.kind;
   const body = {
-    name: d.name.trim(), kind: d.kind, address: d.address.trim(), tags: csv(d.tags), notes: d.notes,
+    name: d.name.trim(), kind, address: d.address.trim(), tags: csv(d.tags), notes: d.notes,
     expected_ports: csv(d.expected_ports).map(Number).filter((n) => n > 0), enabled: d.enabled,
     web_urls: String(d.web_urls || "").split("\n").map((s) => s.trim()).filter(Boolean),
   };
-  if (d.kind === "linux") {
-    Object.assign(body, { port: Number(d.port) || 22, username: d.username.trim() || "root", sudo_mode: d.sudo_mode,
-      auto_security_updates: d.auto_security_updates, auto_harden: d.auto_harden, auto_reboot: d.auto_reboot,
-      shield_enabled: d.shield_enabled, shield_ssh_ratelimit: d.shield_ssh_ratelimit, shield_drop_invalid: d.shield_drop_invalid });
+  if (SSH_KINDS.includes(kind)) {
+    Object.assign(body, { port: Number(d.ssh_port) || 22, username: d.ssh_user.trim() || "root" });
     if (d.credential_id === "password") { if (!d.password) throw new Error("Enter the SSH password"); body.password = d.password; }
     else if (d.credential_id) body.credential_id = Number(d.credential_id);
+  }
+  if (kind === "linux") {
+    Object.assign(body, { sudo_mode: d.sudo_mode, auto_security_updates: d.auto_security_updates, auto_harden: d.auto_harden,
+      auto_reboot: d.auto_reboot, shield_enabled: d.shield_enabled, shield_ssh_ratelimit: d.shield_ssh_ratelimit, shield_drop_invalid: d.shield_drop_invalid });
     if (d.sudo_password) body.sudo_password = d.sudo_password;
+  }
+  if (kind === "windows") body.sudo_mode = "none";
+  if (API_KINDS.includes(kind)) {
+    Object.assign(body, { port: Number(d.api_port) || 443, username: (d.api_user || "").trim(), options: { verify_tls: d.verify_tls, scheme: "https" } });
+    if (d.api_secret) body.password = d.api_secret;
+    else if (!form.dataset.id) throw new Error("Enter the password / token for the API");
   }
   const id = form.dataset.id;
   if (id) {

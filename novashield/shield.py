@@ -35,13 +35,15 @@ CDN_RANGES = [
 WEIGHTS = {
     "ssh_failed": 1.0, "ssh_invalid_user": 1.5, "ssh_preauth": 0.5, "ssh_probe": 1.0,
     "web_exploit": 5.0, "web_injection": 10.0, "web_scanner": 10.0, "web_ai_crawler": 5.0,
-    "web_404": 0.25, "web_flood": 25.0, "web_bruteforce": 1.0, "honeypot": 25.0,
+    "web_404": 0.25, "web_flood": 25.0, "web_bruteforce": 1.0, "honeypot": 25.0, "win_logon_failed": 1.0,
+    "ssh_honeypot": 25.0,
 }
 KIND_LABEL = {
     "ssh_failed": "SSH password guessing", "ssh_invalid_user": "SSH invalid users", "ssh_preauth": "SSH pre-auth drops",
     "ssh_probe": "SSH protocol probing", "web_exploit": "exploit path probes", "web_injection": "injection attempts",
     "web_scanner": "vulnerability scanner", "web_ai_crawler": "AI crawler", "web_404": "404 flood",
     "web_flood": "request flood (L7 DDoS)", "web_bruteforce": "web login brute force", "honeypot": "honeypot",
+    "win_logon_failed": "Windows logon failures", "ssh_honeypot": "SSH honeypot login",
 }
 
 
@@ -363,7 +365,7 @@ def ingest(db: Session, host: Host, events: list[LogEvent], settings: dict[str, 
         else:
             grouped[(ev.ip, ev.kind)].append(ev)
     for (ip, kind), evs in grouped.items():
-        count = sum(e.extra.get("count", 1) if kind == "web_404" else 1 for e in evs)
+        count = sum(int(e.extra.get("count", 1)) for e in evs)
         last_ts = max(e.ts for e in evs)
         db.add(ThreatEvent(ip=ip, host_id=host.id, kind=kind, count=count, ts=last_ts, sample=evs[-1].sample[:500]))
         t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()

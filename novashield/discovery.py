@@ -31,7 +31,7 @@ log = logging.getLogger("novashield.discovery")
 PROBE_PORTS = [22, 80, 443, 445, 3389, 8080, 62078, 554, 9100, 5000, 8443, 1883, 53, 548, 139]
 DETAIL_PORTS = sorted({21, 22, 23, 25, 53, 80, 81, 111, 139, 443, 445, 515, 548, 554, 631, 1883, 2375, 3000, 3306,
                        3389, 5000, 5001, 5353, 5432, 5900, 6379, 7000, 8000, 8006, 8080, 8081, 8096, 8123, 8443,
-                       8883, 9000, 9090, 9100, 9443, 32400, 49152, 62078})
+                       8291, 8883, 9000, 9090, 9100, 9443, 32400, 49000, 49152, 49443, 62078})
 OUI_URL = "https://standards-oui.ieee.org/oui/oui.csv"
 _oui: dict[str, str] | None = None
 _running = False
@@ -160,13 +160,18 @@ def guess(ports: set[int], services: dict[str, str]) -> tuple[str, str]:
         return "Synology NAS", "linux" if 22 in ports else "endpoint"
     if "qnap" in text or "truenas" in text or "unraid" in text:
         return "NAS", "linux" if 22 in ports else "endpoint"
-    if any(k in text for k in ("fritz!box", "fritzbox", "openwrt", "luci", "routeros", "mikrotik", "pfsense", "opnsense",
-                               "unifi", "edgeos", "tp-link", "asuswrt", "speedport", "router")):
+    if "fritz!box" in text or "fritzbox" in text or 49443 in ports or 49000 in ports:
+        return "AVM FRITZ!Box router", "fritzbox"
+    if "opnsense" in text:
+        return "OPNsense firewall", "opnsense"
+    if "routeros" in text or "mikrotik" in text or 8291 in ports:
+        return "MikroTik router", "mikrotik"
+    if any(k in text for k in ("openwrt", "luci", "pfsense", "unifi", "edgeos", "tp-link", "asuswrt", "speedport", "router")):
         return "Router / firewall", "endpoint"
     if "home assistant" in text or 8123 in ports:
         return "Home Assistant", "linux" if 22 in ports else "endpoint"
     if "portainer" in text:
-        return "Docker host (Portainer)", "linux" if 22 in ports else "endpoint"
+        return "Portainer (Docker management)", "portainer"
     if 2375 in ports:
         return "Docker host (API exposed!)", "linux" if 22 in ports else "endpoint"
     if 554 in ports or "hikvision" in text or "dahua" in text or "camera" in text or "nvr" in text:
@@ -177,8 +182,8 @@ def guess(ports: set[int], services: dict[str, str]) -> tuple[str, str]:
         return "Apple iPhone / iPad", "endpoint"
     if ports & {548, 7000} and 22 not in ports:
         return "Apple Mac / AirPlay device", "endpoint"
-    if ports & {3389} or (ports & {445, 139} and 22 not in ports):
-        return "Windows PC / server", "endpoint"
+    if ports & {3389} or (ports & {445, 139} and 22 not in ports) or "windows" in ssh:
+        return "Windows PC / server", "windows" if 22 in ports else "endpoint"
     if ports & {1883, 8883}:
         return "IoT hub (MQTT)", "endpoint"
     if 32400 in ports or 8096 in ports:
@@ -292,3 +297,40 @@ async def run_discovery(networks: list[str] | None = None, notify_new: bool = Tr
         return {"networks": nets, "devices": len(found), "new": len(new), "errors": errors}
     finally:
         _running = False
+
+
+async def upsert_router_devices(devices: list[dict[str, Any]], source: str = "router") -> int:
+    """Merge the router's device list (names, MACs, online state) into the discovery inventory."""
+    if not devices:
+        return 0
+    oui = await load_oui()
+    now = utcnow()
+    new = []
+    from .settings_store import all_settings
+
+    with session_scope() as db:
+        notify_new = all_settings(db).get("discovery_notify_new", True)
+        managed = {h.address: h.id for h in db.query(Host).all()}
+        for d in devices:
+            ip = d.get("ip") or ""
+            if not ip:
+                continue
+            row = db.query(DiscoveredDevice).filter(DiscoveredDevice.ip == ip).first()
+            if row is None:
+                row = DiscoveredDevice(ip=ip, first_seen=now, network=f"via {source}", guess="Device (from router)", suggested_kind="endpoint")
+                db.add(row)
+                if d.get("active"):
+                    new.append(d)
+            row.mac = d.get("mac") or row.mac
+            row.vendor = vendor_for(row.mac, oui) or row.vendor
+            row.hostname = d.get("name") or row.hostname
+            row.online = bool(d.get("active"))
+            if d.get("active"):
+                row.last_seen = now
+            if ip in managed:
+                row.status, row.host_id = "managed", managed[ip]
+    if new and notify_new:
+        notify("new_device", "medium", f"{len(new)} new device(s) on your network",
+               "\n".join(f"- {d.get('ip')} {d.get('name') or ''} ({d.get('mac')})" for d in new[:15]),
+               dedup_key=f"newdev:{','.join(d.get('ip', '') for d in new)}", link_path="/#/discovery")
+    return len(new)
