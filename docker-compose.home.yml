@@ -1,0 +1,36 @@
+# NovaShield at home: host networking so it can discover every device on your LAN (ARP), run honeypot
+# ports and reach local servers directly. Linux hosts only (Docker Desktop on macOS/Windows has no host networking).
+#   docker compose -f docker-compose.home.yml up -d
+# Open https://<this machine>:8443
+services:
+  novashield:
+    build: .
+    image: novashield:latest
+    container_name: novashield
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - novashield-data:/data
+    environment:
+      TZ: ${TZ:-UTC}
+      NOVASHIELD_SECRET_KEY: ${NOVASHIELD_SECRET_KEY:-}
+      NOVASHIELD_TLS_HOSTNAMES: ${NOVASHIELD_TLS_HOSTNAMES:-}
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+  # Optional: a fully local AI model for NovaShield AI (no data leaves your network).
+  # Then set AI provider "Self-hosted" with base URL http://127.0.0.1:11434/v1 and e.g. model "qwen2.5:14b".
+  # ollama:
+  #   image: ollama/ollama:latest
+  #   restart: unless-stopped
+  #   network_mode: host
+  #   volumes:
+  #     - ollama:/root/.ollama
+
+volumes:
+  novashield-data:
+  # ollama:

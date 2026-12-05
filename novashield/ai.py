@@ -637,7 +637,7 @@ def on_event(event: str, severity: str, title: str, message: str, host: str, ded
         from . import notify as _n
 
         loop = _n._loop
-        if loop is None:
+        if loop is None or loop.is_closed():
             return
         asyncio.run_coroutine_threadsafe(_maybe_triage(event, severity, title, message, host, dedup_key), loop)
         return

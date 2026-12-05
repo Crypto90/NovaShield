@@ -99,8 +99,8 @@ def set_loop(loop: asyncio.AbstractEventLoop) -> None:
 def notify(event: str, severity: str, title: str, message: str = "", host: str = "",
            dedup_key: str | None = None, link_path: str = "") -> None:
     """Fire-and-forget alert. Safe to call from sync or async code."""
-    if _loop is None:
-        log.debug("notify skipped (no loop): %s", title)
+    if _loop is None or _loop.is_closed():
+        log.debug("notify skipped (no running loop): %s", title)
         return
     if event not in ("ai", "ai_briefing", "test"):
         try:

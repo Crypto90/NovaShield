@@ -1,0 +1,151 @@
+import shutil
+import subprocess
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from novashield.scanner import checks, parse, scoring, vulns
+from novashield.scanner.eol import eol_date
+
+COLLECT = Path(__file__).parent.parent / "novashield" / "scanner" / "collect.sh"
+
+SAMPLE = """@@NS:meta
+uid=0
+ssh_client=198.51.100.250 50000 22
+tz=+0000
+@@NS:os_release
+ID=debian
+VERSION_ID="11"
+PRETTY_NAME="Debian GNU/Linux 11 (bullseye)"
+@@NS:health
+loadavg=9.50 4.00 2.00 3/200 1
+nproc=2
+cpu=1000 800 1100 820
+mem_MemTotal=2048000
+mem_MemAvailable=102400
+mem_SwapTotal=0
+mem_SwapFree=0
+rootfs_opts=rw,relatime
+failed_units=nginx.service
+zombies=0
+dstate=0
+oom_24h=2
+@@NS:disks
+Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/sda1 1000 970 30 97% /
+@@NS:sshd
+#mode=effective
+permitrootlogin yes
+passwordauthentication yes
+maxauthtries 6
+x11forwarding yes
+ciphers aes128-cbc,chacha20-poly1305@openssh.com
+macs hmac-sha2-256-etm@openssh.com
+kexalgorithms curve25519-sha256
+@@NS:listening
+tcp   LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))
+tcp   LISTEN 0 128 0.0.0.0:6379 0.0.0.0:* users:(("redis-server",pid=2,fd=3))
+udp   UNCONN 0 0 0.0.0.0:27015 0.0.0.0:* users:(("srcds_linux",pid=3,fd=3))
+tcp   LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:(("postgres",pid=4,fd=3))
+@@NS:firewall
+#iptables
+-P INPUT ACCEPT
+@@NS:updates
+#pm=apt
+Inst openssl [1.1.1n-0+deb11u4] (1.1.1n-0+deb11u5 Debian-Security:11/oldstable-security [amd64])
+Inst vim [2:8.2.2434-3] (2:8.2.2434-3+deb11u1 Debian:11/oldstable [amd64])
+@@NS:accounts
+uid0=root
+uid0=toor
+shell=root:0:/bin/bash
+shadow_readable=1
+emptypw=guest
+@@NS:sysctl
+net.ipv4.tcp_syncookies=0
+kernel.randomize_va_space=2
+@@NS:process_names
+xmrig
+sshd
+srcds_linux
+@@NS:containers
+runtime=docker|27.0
+sock=666 root docker
+ctr=docker|/portainer|portainer/portainer-ce:latest|running||0|false|bridge|||/var/run/docker.sock:/var/run/docker.sock:true;||false|0|always|2025-01-01|sha256:abc|0.0.0.0:9443->9443/tcp,|0|2026-01-01
+@@NS:ssh_keys
+root|256 SHA256:newkey attacker@evil (ED25519)
+@@NS:shield
+nft=1
+"""
+
+
+@pytest.fixture(scope="module")
+def results():
+    facts, raw = parse.parse_all(SAMPLE)
+    prev = {"sshd": {}, "ssh_keys": [], "accounts": {"shell_users": ["root"]}, "listening": [], "persistence": {}}
+    ctx = checks.Context(kind="linux", facts=facts, settings={}, previous=prev, today=date(2026, 12, 5))
+    return {r.check_id: r for r in checks.run_checks(ctx)}, facts
+
+
+def test_parser(results):
+    _, facts = results
+    assert facts["os"]["id"] == "debian"
+    assert facts["health"]["mem_pct"] == 95.0 and facts["health"]["cpu_pct"] == 80.0
+    assert {(l["port"], l["exposed"]) for l in facts["listening"]} >= {(6379, True), (5432, False)}
+    assert facts["updates"]["security_count"] == 1
+    assert facts["containers"]["containers"][0]["name"] == "portainer"
+
+
+@pytest.mark.parametrize("cid,status,severity", [
+    ("SSH-001", "fail", "high"), ("SSH-002", "fail", "high"), ("SSH-007", "fail", "medium"), ("NET-001", "fail", "high"),
+    ("NET-003", "fail", "high"), ("NET-006", "fail", "medium"), ("UPD-001", "fail", "high"), ("UPD-005", "fail", "critical"),
+    ("ACC-001", "fail", "critical"), ("ACC-002", "fail", "critical"), ("KRN-001", "fail", "high"), ("INT-001", "fail", "critical"),
+    ("CTR-001", "fail", "high"), ("CTR-004", "fail", "high"), ("CTR-005", "fail", "high"), ("CHG-001", "warn", "high"),
+    ("HLT-001", "fail", "high"), ("HLT-003", "fail", "medium"), ("HLT-005", "fail", "medium"), ("HLT-006", "fail", "medium"),
+    ("HLT-010", "fail", "high"),
+])
+def test_checks_detect_problems(results, cid, status, severity):
+    res, _ = results
+    assert cid in res, f"{cid} missing"
+    assert (res[cid].status, res[cid].severity) == (status, severity), res[cid]
+
+
+def test_scoring_caps_critical(results):
+    res, _ = results
+    sec = [r.dict() | {"accepted": False} for r in res.values() if r.category != "health"]
+    s = scoring.score(sec)
+    assert s <= 49 and scoring.grade(s) == "F"
+    assert scoring.grade(96) == "A+" and scoring.grade(91) == "A" and scoring.grade(None) is None
+    accepted = [dict(f, accepted=True) for f in sec]
+    assert scoring.score(accepted) == 100
+
+
+def test_eol_dates():
+    assert eol_date("debian", "11") == date(2026, 8, 31)
+    assert eol_date("ubuntu", "24.04") == date(2029, 5, 31)
+    assert eol_date("rocky", "9.4") == date(2032, 5, 31)
+    assert eol_date("alpine", "3.20.3") == date(2026, 4, 1)
+    assert eol_date("centos", "9", "CentOS Stream") == date(2027, 5, 31)
+
+
+def test_cvss_and_ecosystems():
+    assert vulns.cvss3_score("CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H") == 8.1
+    assert vulns.cvss3_score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H") == 10.0
+    assert vulns.cvss3_score("CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:N") == 0.0
+    assert vulns.ecosystem_for({"id": "ubuntu", "version_id": "24.04"}) == "Ubuntu:24.04:LTS"
+    assert vulns.ecosystem_for({"id": "ubuntu", "version_id": "26.10"}) == "Ubuntu:26.10"
+    assert vulns.ecosystem_for({"id": "debian", "version_id": "12"}) == "Debian:12"
+    assert vulns.ecosystem_for({"id": "alpine", "version_id": "3.19.1"}) == "Alpine:v3.19"
+    assert vulns.ecosystem_for({"id": "rocky", "version_id": "9.3"}) == "Rocky Linux:9"
+    rec = {"severity": [{"type": "Ubuntu", "score": "high"}]}
+    assert vulns.classify(rec, None)[0] == "high"
+    assert vulns.classify({}, {"ecosystem_specific": {"urgency": "unimportant"}})[0] == "ignore"
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX shell")
+def test_collector_syntax_and_probe_run():
+    subprocess.run(["sh", "-n", str(COLLECT)], check=True)
+    out = subprocess.run(["sh", str(COLLECT)], env={"NS_MODE": "probe", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"},
+                         capture_output=True, text=True, timeout=120).stdout
+    facts, _ = parse.parse_all(out)
+    assert facts["health"].get("nproc", 0) >= 1 and "kernel" in facts["meta"]
