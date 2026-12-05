@@ -185,3 +185,27 @@ def test_waf_policy_api(client):
     assert client.put("/api/settings", headers=H, json={"waf_policy": {"mode": "block", "rules": [{"id": "x"}]}}).status_code == 400
     r = client.post("/api/waf/rollout", headers=H, json={})
     assert r.status_code == 200 and r.json()["started"] == []
+
+
+
+def test_admin_networks_and_posture(client):
+    from novashield.main import admin_nets, ip_allowed
+    import ipaddress
+
+    # the test client connects as "testclient" (not an IP): a list without it would lock the admin out
+    assert client.put("/api/settings", headers=H, json={"admin_networks": ["10.0.0.0/8"]}).status_code == 400
+    assert client.put("/api/settings", headers=H, json={"admin_networks": ["not-a-net"]}).status_code == 400
+    nets = [ipaddress.ip_network("10.0.0.0/8")]
+    assert ip_allowed("10.1.2.3", nets) and not ip_allowed("203.0.113.5", nets) and ip_allowed("127.0.0.1", nets)
+    assert ip_allowed("::ffff:10.0.0.7", nets)
+    admin_nets.__dict__.update(t=10**12, nets=nets, allow_act=True)  # simulate the setting
+    try:
+        assert client.get("/api/hosts").status_code == 403  # "testclient" is not in 10.0.0.0/8
+        assert client.get("/api/public/status").status_code != 403  # the public status page is not behind the admin networks
+        assert client.post("/api/agent/v1/stream", content="").status_code == 401  # agents reach their API (token required)
+        assert client.get("/api/gate/install.sh").status_code == 200
+    finally:
+        admin_nets.__dict__.update(t=0, nets=[])
+    items = {i["id"]: i for i in client.get("/api/system/posture").json()["items"]}
+    assert items["NS-01"]["status"] in ("warn", "fail") and items["NS-02"]["status"] in ("warn", "fail")
+    assert "NS-03" in items and "NS-04" in items

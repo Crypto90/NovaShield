@@ -9,8 +9,11 @@ from .base import ApiError, ApiTarget, section_kv, section_table
 
 LABEL = "MikroTik RouterOS 7 (router)"
 DEFAULTS = {"port": 443, "scheme": "https", "verify_tls": False}
-FIELDS = {"username": "RouterOS user (group 'read' is enough)", "secret": "Password",
-          "help": "Enable the REST API: /ip service enable www-ssl (with a certificate)."}
+FIELDS = {"username": "RouterOS user (read-only group)", "secret": "Password",
+          "help": "NovaShield only reads. Enable the REST API (/ip service enable www-ssl, with a certificate, limited to "
+                  "NovaShield's address) and create a read-only account: /user group add name=novashield-ro "
+                  "policy=read,api,rest-api,!write,!policy,!sensitive,!reboot,!password ; /user add name=novashield "
+                  "group=novashield-ro password=..."}
 
 
 async def collect(api: ApiTarget) -> dict:
@@ -45,8 +48,13 @@ async def collect(api: ApiTarget) -> dict:
         proxy = await get("/ip/proxy", {}) or {}
         snmp = await get("/snmp", {}) or {}
         snmp_comm = await get("/snmp/community", []) or []
+        groups = await get("/user/group", []) or []
     t = lambda v: str(v).lower() == "true"  # noqa: E731
     version = res.get("version", "")
+    me = next((u for u in users if u.get("name") == api.username), {})
+    grp = next((g for g in groups if g.get("name") == me.get("group")), None)
+    policy = [x.strip() for x in str((grp or {}).get("policy", "")).split(",") if x.strip()]
+    can_write = any(x in ("write", "policy", "sensitive", "reboot", "password") for x in policy) if grp else None
     mk = {
         "version": version, "board": res.get("board-name", ""), "uptime": res.get("uptime", ""),
         "installed": upd.get("installed-version", version), "latest": upd.get("latest-version", ""), "update_status": upd.get("status", ""),
@@ -56,6 +64,7 @@ async def collect(api: ApiTarget) -> dict:
         "input_rules": [r for r in fw if r.get("chain") == "input" and not t(r.get("disabled"))],
         "upnp": t(upnp.get("enabled")), "socks": t(socks.get("enabled")), "proxy": t(proxy.get("enabled")),
         "snmp": t(snmp.get("enabled")), "snmp_public": any(cm.get("name") == "public" and not t(cm.get("disabled")) for cm in snmp_comm),
+        "account_group": me.get("group", ""), "account_can_write": can_write,
     }
     facts = {"os": {"id": "routeros", "pretty": f"RouterOS {version} ({mk['board']})", "version_id": version},
              "meta": {"hostname": res.get("board-name", api.address)}, "mikrotik": mk}

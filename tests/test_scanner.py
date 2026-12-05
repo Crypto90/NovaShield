@@ -171,3 +171,50 @@ def test_container_drift_and_image_changes():
     ctx = checks.Context(kind="linux", facts={"containers": clean}, previous={"containers": prev})
     res = {r.check_id: r for r in checks._container_integrity(ctx, clean["containers"], clean["containers"])}
     assert res["CTR-015"].status == "pass" and "CTR-017" not in res and "CTR-016" not in res
+
+
+
+def test_smb1_probe_and_samba():
+    import socket
+    import threading
+    import time
+
+    from novashield.scanner.external import smb1_enabled
+
+    def server(kind, ready):
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        s.settimeout(5)
+        ready.append(s.getsockname()[1])
+        c, _ = s.accept()
+        c.settimeout(5)
+        c.recv(1024)
+        if kind in ("smb1", "none"):
+            hdr = b"\xffSMB\x72" + b"\x00" * 4 + b"\x98" + b"\x01\xc0" + b"\x00" * 20
+            body = b"\x11" + (0 if kind == "smb1" else 0xFFFF).to_bytes(2, "little") + b"\x00" * 40
+            msg = hdr + body
+            c.sendall(b"\x00" + len(msg).to_bytes(3, "big") + msg)
+        c.close()
+        s.close()
+
+    for kind, want in (("smb1", True), ("none", False), ("close", False)):
+        ready: list = []
+        t = threading.Thread(target=server, args=(kind, ready), daemon=True)
+        t.start()
+        while not ready:
+            time.sleep(0.01)
+        assert smb1_enabled("127.0.0.1", ready[0], 3) is want, kind
+        t.join(6)
+    ctx = checks.Context(kind="endpoint", facts={}, external={"address": "192.0.2.9", "open_ports": [445], "smb1": True})
+    res = {r.check_id: r for r in checks.run_checks(ctx)}
+    assert res["EXP-011"].severity == "critical" and res["EXP-011"].status == "fail"
+
+    def samba(ver, mp=""):
+        ctx = checks.Context(kind="linux", facts={"websites": {"samba": ver, "samba_min_protocol": mp}})
+        return checks.samba_smb1(ctx)[0].status
+
+    assert samba("Version 4.9.5-Debian") == "fail"  # SMB1 allowed by default before 4.11
+    assert samba("Version 4.19.5-Ubuntu") == "pass"
+    assert samba("Version 4.19.5-Ubuntu", "samba_min_protocol=server min protocol = NT1") == "fail"

@@ -55,6 +55,10 @@ DEFAULTS: dict[str, Any] = {
     "health_crit_sustain_minutes": 2,  # critical CPU/memory/swap/load alarms after this long (servers that stream metrics)
     # one WAF policy for every server: mode, paranoia, threshold, application exclusions, rule exclusions
     "waf_policy": {"mode": "detect", "paranoia": 1, "threshold": 5, "exclusions": "", "rules": []},
+    # UI and API only from these networks (empty = any). Agents, the gate installer, the public status page and
+    # signed action links stay reachable; loopback always works (recovery: NOVASHIELD_ADMIN_NETWORKS_DISABLE=1)
+    "admin_networks": [],
+    "admin_networks_allow_action_links": True,
     "health_disk_forecast_days": 7,  # warn when a disk will be full within this many days (0 = off)
     # Uptime status page & weekly report
     "status_page_enabled": False,  # public page at /status (no login) with monitors marked public

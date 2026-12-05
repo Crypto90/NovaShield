@@ -1122,6 +1122,26 @@ def _waf_policy_drift(ctx: Context, w: dict[str, Any]) -> list[Result]:
                    playbook="waf_modsecurity")]
 
 
+@check(kind="linux")
+def samba_smb1(ctx: Context) -> list[Result]:
+    w = ctx.facts.get("websites") or {}
+    ver = w.get("samba") or ""
+    if not ver:
+        return []
+    mp = (w.get("samba_min_protocol") or "").split("=")[-1].strip().upper()
+    m = re.search(r"(\d+)\.(\d+)", ver)
+    old_default = bool(m) and (int(m.group(1)), int(m.group(2))) < (4, 11)
+    smb1 = mp in ("NT1", "CORE", "COREPLUS", "LANMAN1", "LANMAN2") or (not mp and old_default)
+    if smb1:
+        return [Result("SMB-001", "network", "Samba allows SMBv1", "critical", "fail",
+                       "SMBv1 is insecure by design (no encryption, weak signing, the protocol of EternalBlue-class attacks). "
+                       + ("Samba before 4.11 allows it by default." if not mp else f"smb.conf sets the minimum to {mp}."),
+                       evidence=f"{ver.strip()}; server min protocol = {mp or 'default'}",
+                       remediation="In /etc/samba/smb.conf [global]: server min protocol = SMB2_10 (or SMB3), then restart smbd. "
+                                   "Update Samba if it is older than 4.11.")]
+    return [_pass("SMB-001", "network", "Samba allows SMBv1", "critical", f"{ver.strip()}: minimum protocol {mp or 'SMB2 (default)'}.")]
+
+
 # =========================================================================== certificates on the server
 
 
@@ -1224,6 +1244,16 @@ def exposure(ctx: Context) -> list[Result]:
     else:
         out.append(_pass("EXP-001", "exposure", "Dangerous services reachable from the network", "high",
                          f"Reachable ports: {', '.join(map(str, open_ports)) or 'none'}"))
+    if ext.get("smb1") is True:
+        out.append(Result("EXP-011", "exposure", "SMBv1 enabled", "critical", "fail",
+                          "This system accepts the SMBv1 protocol - insecure by design: no encryption, weak integrity protection, "
+                          "and the protocol behind EternalBlue, WannaCry and NotPetya. Nothing current needs it.",
+                          evidence=f"{ext.get('address')}:445 accepted the SMB1 dialect 'NT LM 0.12'",
+                          remediation="Windows: Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol. Samba: "
+                                      "'server min protocol = SMB2_10' in smb.conf. NAS/routers (e.g. FRITZ!Box: Home Network → "
+                                      "USB/Storage → disable 'SMB1'): switch SMBv1 off in the device settings."))
+    elif ext.get("smb1") is False:
+        out.append(_pass("EXP-011", "exposure", "SMBv1 enabled", "critical", "Port 445 refuses the SMB1 dialect."))
     expected = set(ext.get("expected_ports") or [])
     if expected:
         unexpected = sorted(set(open_ports) - expected)

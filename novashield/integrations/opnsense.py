@@ -11,7 +11,9 @@ from .base import ApiError, ApiTarget, section_kv, section_table
 
 LABEL = "OPNsense (firewall)"
 DEFAULTS = {"port": 443, "scheme": "https", "verify_tls": False}
-FIELDS = {"username": "API key", "secret": "API secret", "help": "Create an API key for a user with firmware and diagnostics privileges."}
+FIELDS = {"username": "API key", "secret": "API secret",
+          "help": "NovaShield only reads. Create a dedicated user whose group has only the privileges 'System: Firmware' and "
+                  "'Diagnostics' (no 'All pages', no 'Firewall: Rules'), then an API key for that user."}
 
 
 async def collect(api: ApiTarget) -> dict:

@@ -97,6 +97,7 @@ def portainer_handler(request: httpx.Request) -> httpx.Response:
     assert request.headers.get("X-API-Key") == "s"
     data = {
         "/api/status": {"Version": "2.21.4"},
+        "/api/users/me": {"Id": 1, "Username": "admin", "Role": 1},
         "/api/endpoints": [{"Id": 1, "Name": "local", "Type": 1, "Status": 1, "URL": "unix:///var/run/docker.sock",
                             "Snapshots": [{"DockerVersion": "27.3.1", "RunningContainerCount": 2, "StoppedContainerCount": 1}]},
                            {"Id": 2, "Name": "nas", "Type": 2, "Status": 2, "URL": "tcp://192.168.178.10:9001"}],
@@ -131,6 +132,7 @@ def test_portainer():
     assert stacks["rows"][0][6] == 5 and stacks["actions"][0]["action"] == "redeploy_stack"
     assert by_id(res, "CTR-015")[0].status == "fail" and "xmrig" in by_id(res, "CTR-015")[0].evidence  # runtime drift
     assert by_id(res, "CTR-016")[0].status == "warn" and "watchtower" in by_id(res, "CTR-016")[0].evidence
+    assert by_id(res, "PTN-004")[0].status == "warn"  # admin token although NovaShield only reads
 
 
 def test_portainer_redeploy_action():
@@ -178,7 +180,9 @@ def test_mikrotik():
             "/rest/system/package/update/check-for-updates": [{"status": "New version is available", "installed-version": "7.14.3", "latest-version": "7.16.1"}],
             "/rest/ip/service": [{"name": "telnet", "port": "23", "disabled": "false"}, {"name": "winbox", "port": "8291", "disabled": "false", "address": ""},
                                  {"name": "www-ssl", "port": "443", "disabled": "false", "address": "192.168.88.0/24"}],
-            "/rest/user": [{"name": "admin"}], "/rest/ip/dns": {"allow-remote-requests": "true"},
+            "/rest/user": [{"name": "admin", "group": "full"}, {"name": "u", "group": "full"}], "/rest/ip/dns": {"allow-remote-requests": "true"},
+            "/rest/user/group": [{"name": "full", "policy": "local,telnet,ssh,reboot,read,write,policy,test,winbox,password,web,sniff,sensitive,api,rest-api"},
+                                 {"name": "read", "policy": "local,telnet,ssh,read,test,winbox,web,api,rest-api,!write,!policy,!sensitive"}],
             "/rest/ip/firewall/filter": [{"chain": "input", "action": "accept", "disabled": "false"}],
             "/rest/ip/upnp": {"enabled": "false"}, "/rest/ip/socks": {"enabled": "true"}, "/rest/ip/proxy": {"enabled": "false"},
             "/rest/snmp": {"enabled": "true"}, "/rest/snmp/community": [{"name": "public", "disabled": "false"}],
@@ -190,6 +194,7 @@ def test_mikrotik():
     for cid in ("MKT-001", "MKT-002", "MKT-004", "MKT-005", "MKT-006", "MKT-007", "MKT-010"):
         assert by_id(res, cid)[0].status == "fail", cid
     assert by_id(res, "MKT-003")[0].evidence == "winbox"
+    assert by_id(res, "MKT-011")[0].status == "warn" and facts["mikrotik"]["account_group"] == "full"
 
 
 def test_opnsense():

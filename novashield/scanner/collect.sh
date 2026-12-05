@@ -369,6 +369,11 @@ grep -hsE '^[[:space:]]*SecRuleEngine' /etc/nginx/novashield-waf/main.conf /etc/
 grep -hs '^# NovaShield WAF policy ' /etc/nginx/novashield-waf/main.conf /etc/modsecurity/novashield-waf.conf /etc/httpd/modsecurity.d/novashield-waf.conf \
   2>/dev/null | head -1 | awk '{print "waf_policy="$5}'
 
+if has smbd || [ -f /etc/samba/smb.conf ]; then
+  echo "samba=$(smbd -V 2>/dev/null | head -1)"
+  testparm -s 2>/dev/null | grep -iE '^[[:space:]]*(server min protocol|min protocol)[[:space:]]*=' | head -1 | sed 's/^[[:space:]]*/samba_min_protocol=/'
+fi
+
 # ------------------------------------------------------------------ certificates on disk (web server / Let's Encrypt)
 sec certs
 if has openssl; then

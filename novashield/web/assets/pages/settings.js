@@ -3,7 +3,7 @@
 import { html, raw, get, post, put, patch, del, ago, dt, toast, formData, csv, confirmDialog, modal, closeModal, copyText, passkeysSupported, passkeyCreate } from "../lib.js";
 import { state, reload } from "../app.js";
 
-const TABS = [["general", "General"], ["shield", "Shield & honeypot"], ["intel", "Threat intelligence"], ["backup", "Backups & updates"], ["health", "Health thresholds"], ["notifications", "Notifications"],
+const TABS = [["general", "General"], ["security", "NovaShield security"], ["shield", "Shield & honeypot"], ["intel", "Threat intelligence"], ["backup", "Backups & updates"], ["health", "Health thresholds"], ["notifications", "Notifications"],
   ["users", "Users"], ["credentials", "SSH credentials"], ["tokens", "API tokens"], ["account", "My account & 2FA"], ["risks", "Accepted risks"]];
 
 const FIELD_LABELS = {
@@ -36,6 +36,7 @@ export default {
     if (tab === "intel" && admin) out.intel = await get("/intel");
     if (tab === "account") out.passkeys = await get("/auth/passkeys");
     if (tab === "backup" && admin) out.backup = await get("/backup");
+    if (tab === "security" && admin) out.posture = await get("/system/posture");
     if (tab === "users" && admin) out.sso = await get("/sso");
     return out;
   },
@@ -84,6 +85,11 @@ export default {
     },
   },
   forms: {
+    async adminNets(form) {
+      const d = formData(form);
+      await put("/settings", { admin_networks: csv(d.admin_networks), admin_networks_allow_action_links: d.admin_networks_allow_action_links });
+      toast("Saved - applies within seconds", "ok"); reload();
+    },
     async backupCreate(form) {
       const d = formData(form);
       const r = await fetch("/api/backup/create", { method: "POST", credentials: "same-origin",
@@ -207,7 +213,36 @@ const num = (label, name, v, help = "") => html`<div class="field"><label>${labe
 const chk = (label, name, v) => html`<label class="check"><input type="checkbox" name="${name}" ${v ? "checked" : ""}> ${label}</label>`;
 const admin = () => state.me.role === "admin";
 
+const POSTURE_ICON = { pass: html`<span class="st-pass">✓</span>`, warn: html`<span class="st-warn">!</span>`, fail: html`<span class="st-fail">✗</span>`, info: html`<span class="faint">i</span>` };
+
 const VIEWS = {
+  security(d) {
+    if (!d.posture) return html`<div class="empty">Only administrators see this page.</div>`;
+    const s = d.settings.values;
+    return html`<div class="grid g2" style="align-items:start">
+      <div class="card"><h3>NovaShield's own security</h3>
+        <p class="small muted">NovaShield holds access to every system it watches - it is the most valuable target in your network. These checks decide how likely a compromise of NovaShield is and how much it would cost you.</p>
+        ${d.posture.items.map((i) => html`<div style="padding:9px 0;border-bottom:1px solid rgba(150,165,255,.07)">
+          <div class="row" style="gap:8px">${POSTURE_ICON[i.status] || ""}<b class="grow">${i.title}</b>${i.link ? html`<a class="small" href="${i.link}">open</a>` : ""}</div>
+          <div class="small muted" style="margin:3px 0 0 22px">${i.detail}</div>
+          ${i.fix && i.status !== "pass" ? html`<div class="small" style="margin:3px 0 0 22px">→ ${i.fix}</div>` : ""}</div>`)}</div>
+      <div>
+        <form class="card" data-form="adminNets"><h3>Who can reach NovaShield</h3>
+          <div class="field"><label>Admin networks (UI and API only from these - empty = any address)</label>
+            <input name="admin_networks" value="${(s.admin_networks || []).join(", ")}" placeholder="192.168.178.0/24, 10.8.0.0/24 (VPN)">
+            <div class="help">Your current address: <span class="mono">${d.posture.your_ip}</span> - it must be inside, otherwise saving is refused. NovaShield's own machine (localhost) always works.
+              Agents, the gate installer and the public status page stay reachable; locked out anyway? Start NovaShield once with <span class="mono">NOVASHIELD_ADMIN_NETWORKS_DISABLE=1</span>.</div></div>
+          <label class="check"><input type="checkbox" name="admin_networks_allow_action_links" ${s.admin_networks_allow_action_links !== false ? "checked" : ""}> Signed action links in notifications work from anywhere (single-use, expire)</label>
+          <button class="btn primary" style="margin-top:10px">Save</button></form>
+        <div class="card" style="margin-top:16px"><h3>Recommended setup</h3>
+          <ul class="small" style="margin:0 0 0 18px;padding:0;line-height:1.7">
+            <li>Run NovaShield inside your LAN or reach it through a VPN (WireGuard, Tailscale). <b>No port forwarding, no DMZ / exposed host.</b></li>
+            <li>Servers: the <b>gate</b> with the lowest tier that does the job, or the <b>push agent</b> where NovaShield should have no access at all.</li>
+            <li>Read-only accounts for routers, firewalls, Portainer and AWS - write rights only where you use NovaShield's buttons.</li>
+            <li>Passkeys or TOTP for every user; the master key in <span class="mono">NOVASHIELD_SECRET_KEY</span>, not on the data volume.</li>
+            <li>Update NovaShield deliberately (pinned version) - never with an auto-updater.</li></ul></div>
+      </div></div>`;
+  },
   general(d) {
     const s = d.settings.values;
     return html`<div class="card about-card" style="margin-bottom:16px"><div class="row" style="gap:14px;align-items:center">

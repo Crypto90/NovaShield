@@ -14,7 +14,9 @@ from .base import ApiError, ApiTarget, section_kv, section_table
 LABEL = "Portainer (all Docker environments)"
 DEFAULTS = {"port": 443, "scheme": "https", "verify_tls": True}
 FIELDS = {"username": "", "secret": "Portainer access token (My account > Access tokens)",
-          "help": "NovaShield reads environments, stacks and containers. Updating stacks needs an admin token."}
+          "help": "NovaShield reads environments, stacks and containers. Use the token of a standard (non-admin) user with "
+                  "read access - only the 'pull & redeploy' button needs an admin token, and an admin token lets whoever "
+                  "holds it run containers on every Docker host."}
 DOCKER_TYPES = {1, 2, 4}  # local docker, agent, edge agent
 DRIFT_RE = re.compile(r"^/((usr/)?(local/)?(s?bin|lib(32|64)?)/|etc/(passwd|shadow|group|sudoers|ld\.so\.preload|crontab|cron\.|profile\.d/|rc\.local)|"
                       r"root/\.(ssh|bashrc|profile)|(tmp|dev/shm|var/tmp)/\.[^/]+$)")
@@ -55,6 +57,10 @@ async def collect(api: ApiTarget) -> dict:
     drift_budget = MAX_DRIFT_CHECKS
     async with api.client(timeout=30) as c:
         status = await _get(c, api, "/api/status")
+        try:
+            me = await _get(c, api, "/api/users/me")
+        except (ApiError, httpx.HTTPError):
+            me = {}
         envs = await _get(c, api, "/api/endpoints")
         stacks = await _get(c, api, "/api/stacks")
         env_names = {e.get("Id"): e.get("Name", "") for e in envs}
@@ -127,7 +133,8 @@ async def collect(api: ApiTarget) -> dict:
     facts = {
         "os": {"id": "portainer", "pretty": f"Portainer {version}", "version_id": version},
         "meta": {"hostname": api.address},
-        "portainer": {"version": version, "latest_release": latest, "environments": envs_out, "stacks": stacks_out},
+        "portainer": {"version": version, "latest_release": latest, "environments": envs_out, "stacks": stacks_out,
+                      "token_admin": (me or {}).get("Role") == 1 if isinstance(me, dict) and me.get("Role") else None},
         "containers": {"runtimes": {"portainer": version}, "containers": containers, "sock": "", "daemon": {}, "trivy": {}, "kubernetes": []},
     }
     facts["inventory"] = {"sections": [

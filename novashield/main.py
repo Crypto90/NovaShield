@@ -65,6 +65,56 @@ async def lifespan(app: FastAPI):
     await ssh_honeypot.reconfigure(0)
 
 
+ALWAYS_PUBLIC = ("/api/agent/v1/", "/api/gate/install.sh", "/api/public/", "/status", "/assets/", "/sw.js", "/favicon",
+                 "/healthz", "/manifest")
+ACTION_PATHS = ("/act/", "/api/act/")
+
+
+def ip_allowed(ip: str, nets: list) -> bool:
+    import ipaddress
+
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True  # local recovery always works
+    if getattr(addr, "ipv4_mapped", None):
+        addr = addr.ipv4_mapped
+    return any(addr.version == n.version and addr in n for n in nets)
+
+
+def admin_nets() -> list:
+    """Admin networks from the settings (cached for 10 s)."""
+    import ipaddress
+    import os
+    import time as _t
+
+    if os.environ.get("NOVASHIELD_ADMIN_NETWORKS_DISABLE") == "1":
+        return []
+    c = admin_nets.__dict__
+    if _t.time() - c.get("t", 0) > 10:
+        from .db import session_scope
+        from .settings_store import all_settings
+
+        try:
+            with session_scope() as db:
+                st = all_settings(db)
+            nets = []
+            for x in st.get("admin_networks") or []:
+                try:
+                    nets.append(ipaddress.ip_network(str(x), strict=False))
+                except ValueError:
+                    continue
+            c.update(t=_t.time(), nets=nets, allow_act=bool(st.get("admin_networks_allow_action_links", True)))
+        except Exception:  # noqa: BLE001 - database not ready: do not lock anyone out
+            return []
+    return c.get("nets", [])
+
+
+admin_nets.allow_act = True
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -72,6 +122,19 @@ def create_app() -> FastAPI:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     app = FastAPI(title="NovaShield", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None,
                   openapi_url="/api/openapi.json")
+
+    @app.middleware("http")
+    async def admin_networks(request: Request, call_next):
+        """Only trusted networks reach the UI and API (Settings -> NovaShield security)."""
+        nets = admin_nets()
+        path = request.url.path
+        if nets and not path.startswith(ALWAYS_PUBLIC) and not (admin_nets.allow_act and path.startswith(ACTION_PATHS)):
+            ip = request.client.host if request.client else ""
+            if not ip_allowed(ip, nets):
+                from fastapi.responses import JSONResponse
+
+                return JSONResponse({"detail": "NovaShield is only reachable from its admin networks"}, status_code=403)
+        return await call_next(request)
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):

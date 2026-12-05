@@ -98,6 +98,14 @@ def portainer(ctx: Context) -> list[Result]:
                           remediation="Pull portainer/portainer-ce:latest (or -ee) and recreate the Portainer container."))
     elif latest:
         out.append(_pass("PTN-003", "updates", "Portainer is outdated", "medium", f"Portainer {p.get('version')} is current."))
+    if p.get("token_admin") is True:
+        out.append(Result("PTN-004", "access", "NovaShield's Portainer token has administrator rights", "low", "warn",
+                          "With this token whoever takes over NovaShield can deploy containers on every Docker host Portainer "
+                          "manages. NovaShield only needs to read - unless you use its 'pull & redeploy' button.",
+                          remediation="Create a standard (non-admin) Portainer user with read access to the environments and use "
+                                      "its access token in NovaShield."))
+    elif p.get("token_admin") is False:
+        out.append(_pass("PTN-004", "access", "NovaShield's Portainer token has administrator rights", "low", "Standard user token."))
     return out
 
 
@@ -164,6 +172,15 @@ def mikrotik(ctx: Context) -> list[Result]:
                                        ("upnp", "MKT-009", "UPnP enabled", "medium", "Devices can open ports to the internet themselves."),
                                        ("snmp_public", "MKT-010", "SNMP with community 'public'", "medium", "Leaks configuration details.")):
         out.append(Result(cid, "network", title, sev, "fail" if m.get(flag) else "pass", why if m.get(flag) else ""))
+    if m.get("account_can_write") is True:
+        out.append(Result("MKT-011", "access", "NovaShield's RouterOS account can change the router", "medium", "warn",
+                          f"The account is in group '{m.get('account_group')}' with write rights. NovaShield only reads - with a "
+                          "write-capable account, whoever takes over NovaShield can reconfigure the router.",
+                          remediation="/user group add name=novashield-ro policy=read,api,rest-api,!write,!policy,!sensitive,"
+                                      "!reboot,!password ; /user set <user> group=novashield-ro"))
+    elif m.get("account_can_write") is False:
+        out.append(_pass("MKT-011", "access", "NovaShield's RouterOS account can change the router", "medium",
+                         f"Read-only group '{m.get('account_group')}'."))
     return out
 
 
@@ -200,9 +217,11 @@ def windows(ctx: Context) -> list[Result]:
                           "RDP requires NLA." if rdp.get("nla") else "RDP accepts connections before authentication (BlueKeep-class attack surface, brute force).",
                           evidence=f"RDP on port {rdp.get('port')}", remediation="Enable NLA; expose RDP only via VPN or RD Gateway."))
     smb = w.get("smb") or {}
-    out.append(Result("WIN-005", "network", "SMBv1 enabled", "high", "fail" if smb.get("v1") else "pass",
-                      "SMBv1 is obsolete and exploited by worms (WannaCry/EternalBlue)." if smb.get("v1") else "",
-                      remediation="Set-SmbServerConfiguration -EnableSMB1Protocol $false"))
+    out.append(Result("WIN-005", "network", "SMBv1 enabled", "critical", "fail" if smb.get("v1") else "pass",
+                      "SMBv1 is insecure by design (no encryption, the protocol of EternalBlue/WannaCry) and nothing current "
+                      "needs it." if smb.get("v1") else "",
+                      remediation="Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force; "
+                                  "Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -NoRestart"))
     out.append(Result("WIN-006", "hardening", "User Account Control", "high", "pass" if (w.get("uac") or {}).get("enabled") else "fail",
                       "" if (w.get("uac") or {}).get("enabled") else "UAC is disabled - every program runs with full admin rights."))
     sysd = (w.get("systemDrive") or "C:").upper()

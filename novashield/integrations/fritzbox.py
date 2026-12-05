@@ -15,7 +15,9 @@ from .base import ApiError, ApiTarget, section_kv, section_table
 LABEL = "AVM FRITZ!Box (router)"
 DEFAULTS = {"port": 49443, "scheme": "https", "verify_tls": False, "address": "fritz.box"}
 FIELDS = {"username": "FRITZ!Box user (with 'FRITZ!Box settings' permission)", "secret": "Password",
-          "help": "TR-064 must be enabled: Home Network > Network > Network settings > 'Allow access for applications'."}
+          "help": "NovaShield only reads. TR-064 must be enabled: Home Network > Network > Network settings > 'Allow access for "
+                  "applications'. Use a separate user for NovaShield without 'Access from the internet' - and never make the "
+                  "FRITZ!Box or NovaShield reachable from the internet (no port sharing, no exposed host / DMZ for them)."}
 RISKY_FORWARD_PORTS = {22: "SSH", 23: "Telnet", 21: "FTP", 445: "SMB", 139: "NetBIOS", 3389: "RDP", 5900: "VNC",
                        3306: "MySQL", 5432: "PostgreSQL", 6379: "Redis", 27017: "MongoDB", 8080: "HTTP admin",
                        2375: "Docker API", 9000: "Portainer", 9443: "Portainer", 8006: "Proxmox", 8123: "Home Assistant"}

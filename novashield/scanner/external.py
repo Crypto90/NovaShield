@@ -265,6 +265,43 @@ async def probe_sensitive(client: httpx.AsyncClient, base: str) -> list[dict[str
     return found
 
 
+def _smb1_negotiate() -> bytes:
+    dialects = b"\x02NT LM 0.12\x00"  # SMB1 only - an SMB2/3-only server refuses or closes
+    header = (b"\xffSMB" + b"\x72" + b"\x00" * 4 + b"\x18" + b"\x01\xc0" + b"\x00" * 2 + b"\x00" * 8 + b"\x00" * 2
+              + b"\xff\xff" + b"\xfe\xff" + b"\x00\x00" + b"\x00\x00")
+    body = b"\x00" + len(dialects).to_bytes(2, "little") + dialects
+    msg = header + body
+    return b"\x00" + len(msg).to_bytes(3, "big") + msg
+
+
+def smb1_enabled(host: str, port: int = 445, timeout: float = 5) -> bool | None:
+    """True if the server accepts the SMB1 dialect (insecure by design: no encryption, EternalBlue/WannaCry class).
+    False if it refuses SMB1, None if it could not be determined."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(_smb1_negotiate())
+            data = b""
+            while len(data) < 39:
+                chunk = sock.recv(512)
+                if not chunk:
+                    break
+                data += chunk
+    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+        return False  # Windows with SMB1 disabled resets the connection
+    except OSError:
+        return None  # unreachable, refused or timed out: unknown
+    if len(data) < 8:
+        return False if data == b"" else None  # closed without an answer = SMB1 refused
+    if data[4:8] == b"\xfeSMB":
+        return False
+    if data[4:8] != b"\xffSMB" or data[8] != 0x72 or len(data) < 39:
+        return None
+    status = int.from_bytes(data[9:13], "little")
+    dialect = int.from_bytes(data[37:39], "little")
+    return status == 0 and data[36] >= 1 and dialect != 0xFFFF
+
+
 async def external_scan(address: str, extra_ports: list[int], expected_ports: list[int],
                         web_targets: list[str], probe_files: bool = True) -> dict[str, Any]:
     """web_targets: hostnames/URLs to check over HTTP(S) in addition to the address."""
@@ -272,6 +309,8 @@ async def external_scan(address: str, extra_ports: list[int], expected_ports: li
     open_ports = await scan_ports(address, SCAN_PORTS + list(extra_ports) + list(expected_ports))
     result: dict[str, Any] = {"address": address, "open_ports": open_ports, "expected_ports": expected_ports,
                               "tls": [], "http": [], "sensitive_files": [], "sensitive_probed": 0}
+    if 445 in open_ports:
+        result["smb1"] = await loop.run_in_executor(None, smb1_enabled, address, 445, 6)
     bases: list[str] = []
     for t in web_targets:
         t = t.strip()

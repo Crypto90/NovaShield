@@ -614,10 +614,31 @@ def get_settings_api(p: Principal = Depends(current_principal), db: Session = De
             "honeypot_ports": honeypot.status(), "ssh_honeypot": ssh_honeypot.status()}
 
 
+@router.get("/system/posture")
+def system_posture(request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    """NovaShield's own security: who can reach it, how users sign in, where the key is, how much access it holds."""
+    from .. import posture
+
+    items = posture.evaluate(db, request.url.scheme, p.ip or "")
+    worst = "fail" if any(i["status"] == "fail" for i in items) else "warn" if any(i["status"] == "warn" for i in items) else "pass"
+    return {"items": items, "status": worst, "your_ip": p.ip}
+
+
 @router.put("/settings")
 async def put_settings(values: dict[str, Any], p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
     if values.get("shield_mode") not in (None, "off", "monitor", "protect"):
         raise HTTPException(400, "shield_mode must be off, monitor or protect")
+    if "admin_networks" in values:
+        from ..main import admin_nets, ip_allowed
+
+        try:
+            nets = [ipaddress.ip_network(str(x).strip(), strict=False) for x in values["admin_networks"] or [] if str(x).strip()]
+        except ValueError as exc:
+            raise HTTPException(400, f"invalid admin network: {exc}") from exc
+        if nets and not ip_allowed(p.ip or "", nets):
+            raise HTTPException(400, f"your current address {p.ip} is not in these networks - saving would lock you out")
+        values["admin_networks"] = [str(n) for n in nets]
+        admin_nets.__dict__["t"] = 0  # apply at once
     if "waf_policy" in values:
         from ..remediation import playbooks as pbs
 
