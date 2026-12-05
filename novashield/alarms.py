@@ -72,6 +72,21 @@ def disk_forecast(samples: list[HealthSample], now: datetime) -> float | None:
     return max(0.0, (100.0 - pts[-1][1]) / slope)
 
 
+MAX_MOUNTS = 50
+
+
+def _top(items: Any) -> list[dict]:
+    """The fullest file systems only - a server cannot create unlimited alarms with made-up mounts."""
+    rows = [d for d in (items or []) if isinstance(d, dict)][:1000]
+
+    def pct(d: dict) -> float:
+        try:
+            return float(d.get("pct") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    return sorted(rows, key=pct, reverse=True)[:MAX_MOUNTS]
+
+
 def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str, Any], now: datetime | None = None,
              samples: list | None = None, parts: tuple[str, ...] = ALL_PARTS) -> list[dict[str, Any]]:
     """Update host.alarm_state from the latest measurements and notify level changes. Returns the active alarms.
@@ -91,11 +106,11 @@ def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str,
     found: dict[str, tuple[str, str, float | None, str]] = {}  # key -> (level, title, value, unit text)
     dw, dc = float(s.get("health_disk_warn", 85)), float(s.get("health_disk_crit", 95))
     if "disk" in parts:
-        for d in facts.get("disks", []) or []:
+        for d in _top(facts.get("disks")):
             if d.get("mount"):
                 found[f"disk:{d['mount']}"] = (_level(float(d.get("pct") or 0), dw, dc), f"Disk {d['mount']}", d.get("pct"), "% used")
     if "inode" in parts:
-        for d in facts.get("inodes", []) or []:
+        for d in _top(facts.get("inodes")):
             if d.get("mount") and d.get("size"):
                 found[f"inode:{d['mount']}"] = (_level(float(d.get("pct") or 0), dw, dc), f"Inodes {d['mount']}", d.get("pct"), "% used")
     recent = [x for x in samples if x.ts >= now - timedelta(minutes=max(minutes, 1) * 2)]

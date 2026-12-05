@@ -61,10 +61,13 @@ def test_rendered_rules_load_in_nftables(tmp_path):
 
 
 def test_shield_data_splits_networks_broader_than_the_gate_accepts():
-    data = gate.shield_data({"allow4": [], "allow6": [], "block4": ["10.0.0.0/7", "bogus"], "block6": ["2001::/12"]}, [22], False, False)
+    data = gate.shield_data({"allow4": [], "allow6": [], "block4": ["10.0.0.0/7", "bogus"], "block6": ["2001::/12"]}, [22], False, False,
+                            cover=[1, 1])
     assert "block4 10.0.0.0/8\nblock4 11.0.0.0/8\n" in data
     assert data.count("block6 ") == 16
-    assert _render(data).returncode == 0
+    assert _render(data).returncode != 0  # the server's own coverage limit still applies (default: a /14 of IPv6)
+    sets = {"allow4": [], "allow6": [], "block4": ["10.0.0.0/7"], "block6": ["2001::/12"]}
+    assert _render(gate.shield_data(sets, [22], False, False)).returncode == 0  # NovaShield fits the data to that limit
 
 
 def test_installer_and_commands():

@@ -138,17 +138,32 @@ def agent_shield(host_id: int) -> tuple[str, str]:
     """(hash, data) of the Active Shield a push agent should load - ("off", "") when it should have none."""
     with session_scope() as db:
         host = db.get(Host, host_id)
-        if host is None or not host.shield_enabled:
+        # the agent's gate enforces the tier as well - NovaShield does not even offer rules the server did not allow
+        if host is None or not host.shield_enabled or not gate.allows(access_of(host), "shield"):
             return "off", ""
         settings = all_settings(db)
         sets = shield.desired_sets(db, settings)
         ssh_ports = sorted(set((host.facts or {}).get("ssh_ports") or []) | {host.port or 22})
         pg = list(host.port_guard or [])
         observe = bool((host.options or {}).get("shield_observe"))
-        data = gate.shield_data(sets, ssh_ports, host.shield_ssh_ratelimit, host.shield_drop_invalid, pg, observe)
+        cover, name = access_of(host).get("cover"), host.name
+        data = gate.shield_data(sets, ssh_ports, host.shield_ssh_ratelimit, host.shield_drop_invalid, pg, observe, cover)
+    _cover_note(host_id, name, sets, cover)  # never inside a database session
     import hashlib
 
     return hashlib.sha256(data.encode()).hexdigest()[:24], data
+
+
+def _cover_note(host_id: int, name: str, sets: dict[str, list[str]], cover: Any) -> None:
+    dropped = gate.cover_dropped(sets, cover)
+    if dropped:
+        c = list(cover or gate.DEFAULT_COVER)
+        notify("shield", "medium", f"Blocklist too broad for {name}: {dropped} networks left out",
+               f"All blocked networks together may cover at most a /{c[0]} of IPv4 and a /{c[1]} of IPv6 on this server "
+               "(a limit set on the server, so a compromised NovaShield cannot cut it off the internet). The broadest feed "
+               "or country entries were left out; single attacker addresses always stay. Check your feeds and network "
+               f"blocks, or raise the limit on the server as root: novashield-gate set-cover {max(1, c[0] - 1)} {max(1, c[1] - 2)}",
+               host=name, dedup_key=f"cover:{host_id}:{dropped // 50}", link_path=f"/#/hosts/{host_id}")
 
 
 def _store_access(host_id: int, record: dict[str, Any]) -> dict[str, Any]:
@@ -411,7 +426,9 @@ async def sync_shield(conn: Connection, host_id: int, force: bool = False, table
         h = shield.sets_hash(sets, opts)
         if not force and h == host.shield_hash and table_present is not False:
             return "unchanged"
-        data = gate.shield_data(sets, ssh_ports, host.shield_ssh_ratelimit, host.shield_drop_invalid, pg, observe)
+        data = gate.shield_data(sets, ssh_ports, host.shield_ssh_ratelimit, host.shield_drop_invalid, pg, observe,
+                                access.get("cover"))
+    _cover_note(host_id, name, sets, access.get("cover"))
     res = await gate_call(conn, access, "shield-sync", data=data, timeout=180)
     return await _confirm_shield(host_id, name, access, res, h)
 
@@ -1024,9 +1041,11 @@ async def restrict_access(host_id: int, tier: str, from_: str = "", actor: str =
                     async with c2:
                         r2 = await c2.run(gate.cmd("version"), timeout=30)
                     info = gate.parse_version(r2.stdout + "\n" + r2.stderr)
-                    ok = bool(info and info["forced"] and info["root_ok"] and info["tier"] == tier)
+                    ok = bool(info and info["forced"] and info["root_ok"] and info["tier"] == tier and not info["sudo_full"])
                     if not ok:
                         err = (r2.stdout + r2.stderr).strip()[-300:]
+                        if info and info["sudo_full"]:
+                            err = f"another sudo rule still gives {user} full root - remove it first (sudo -l -U {user})"
                 except SSHError as exc:
                     ok, err = False, str(exc)
             else:

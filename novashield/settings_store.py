@@ -30,6 +30,7 @@ DEFAULTS: dict[str, Any] = {
     "shield_score_decay_hours": 24,
     "shield_block_ai_crawlers": True,
     "shield_web_flood_requests": 1500,  # requests per IP within 5 minutes
+    "shield_single_host_block_limit": 200,  # blocks per hour that one server's logs alone may justify (0 = no limit)
     "realtime_enabled": True,  # stream logs from servers for instant detection/blocking
     "honeypot_ports": [],  # decoy TCP ports opened on the NovaShield machine, e.g. [23, 2323, 3389, 5900]
     "honeypot_ssh_port": 0,  # SSH honeypot port on the NovaShield machine (0 = off), e.g. 2222 or 22

@@ -416,6 +416,9 @@ def _apply(db: Session, h: Host, data: dict[str, Any], actor: str, role: str = "
         h.credential_id = c.id
     if data.get("sudo_password"):
         h.sudo_password_enc = vault.encrypt(data["sudo_password"], "sudo")
+    if data.get("shield_enabled") and not h.shield_enabled and not gate.allows(engine.access_of(h), "shield"):
+        raise HTTPException(409, f"this server grants NovaShield '{engine.access_of(h).get('tier', 'monitor')}' access - the "
+                                 "Active Shield needs 'protect' (on the server, as root: novashield-gate set-tier protect)")
     for f in ("name", "kind", "port", "username", "sudo_mode", "notes", "enabled", "auto_security_updates",
               "auto_harden", "auto_reboot", "shield_enabled", "shield_ssh_ratelimit", "shield_drop_invalid"):
         if f in data and data[f] is not None:
@@ -497,10 +500,11 @@ async def create_host(body: HostIn, request: Request, p: Principal = Depends(req
     dev = db.query(DiscoveredDevice).filter(DiscoveredDevice.ip == h.address).first()
     if dev:
         dev.status, dev.host_id = "managed", h.id
+    setup = agent_setup(request, db, body.agent_tier, token) if agent else ""  # refuses before anything is stored
     out = host_out(db, h)
     db.commit()
     if agent:
-        out["agent_setup"] = agent_setup(request, db, body.agent_tier, token)
+        out["agent_setup"] = setup
         return out
     spawn(engine.scan_host(h.id, trigger="added"))
     return out
@@ -510,18 +514,29 @@ def agent_setup(request: Request, db: Session, tier: str, token: str) -> str:
     from ..settings_store import get_setting
 
     public = (get_setting(db, "public_url") or "").rstrip("/")
-    base = public or str(request.base_url).rstrip("/")
     pin = ""
-    if not public and request.url.scheme == "https":  # NovaShield's own (often self-signed) certificate: pin its key
+    if public:
+        base = public
+    elif request.url.scheme == "https" and not request.headers.get("x-forwarded-proto"):
+        # NovaShield serves TLS itself (often a self-signed certificate): the agent trusts exactly its key
         import os
 
+        base = str(request.base_url).rstrip("/")
         cert = os.environ.get("NOVASHIELD_TLS_CERT") or str(get_settings().data_dir / "tls.crt")
         try:
             with open(cert, "rb") as f:
                 pin = gate.tls_pin(f.read())
         except (OSError, ValueError):
             pin = ""
-    return gate.agent_setup_command(base + "/api/gate/install.sh", base, tier, token, pin)
+    else:
+        raise HTTPException(400, "Push agents only talk to NovaShield over https. Set NovaShield's public https:// address "
+                                 "in Settings -> General (public URL) first.")
+    if not base.startswith("https://"):
+        raise HTTPException(400, "The public URL must start with https:// - push agents send their token with every request.")
+    try:
+        return gate.agent_setup_command(base + "/api/gate/install.sh", base, tier, token, pin)
+    except gate.GateError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.post("/hosts/{hid}/agent-token")
@@ -533,9 +548,11 @@ def agent_token(hid: int, request: Request, p: Principal = Depends(require("admi
     if not h or engine.access_of(h).get("mode") != "agent":
         raise HTTPException(400, "this server does not use the push agent")
     tier = engine.access_of(h).get("tier", "protect")
+    tier = tier if tier in gate.TIERS else "protect"
+    agent_setup(request, db, tier, "A" * 43)  # refuses (no https address) before the old token is replaced
     db.commit()
     tok = regenerate(hid, p.username)
-    return {"agent_setup": agent_setup(request, db, tier if tier in gate.TIERS else "protect", tok)}
+    return {"agent_setup": agent_setup(request, db, tier, tok)}
 
 
 @router.get("/hosts/{hid}")
@@ -627,8 +644,12 @@ async def bulk(body: BulkIn, p: Principal = Depends(require("operator")), db: Se
             if h.status != "hostkey_mismatch" and not engine.is_scanning(hid):
                 spawn(engine.scan_host(hid, trigger=f"manual:{p.username}"))
         elif body.action in ("shield_on", "shield_off"):
-            if h.kind == "linux":
-                h.shield_enabled = body.action == "shield_on"
+            if h.kind != "linux":
+                continue
+            if body.action == "shield_on" and not gate.allows(engine.access_of(h), "shield"):
+                results[hid] = f"skipped: tier '{engine.access_of(h).get('tier', 'monitor')}' does not allow the Active Shield"
+                continue
+            h.shield_enabled = body.action == "shield_on"
         elif body.action in ("pause", "resume"):
             h.enabled = body.action == "resume"
         elif body.action in ("auto_patch_on", "auto_patch_off"):

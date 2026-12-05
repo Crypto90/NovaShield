@@ -126,6 +126,13 @@ def novashield_access(ctx: Context) -> list[Result]:
         out.append(_pass("NSA-001", "access", "NovaShield has no access to this server (push agent)", "medium",
                          f"The server reports to NovaShield and pulls the blocklist as data; NovaShield never logs in. "
                          f"Tier '{tier}' applies to what the agent accepts.", evidence=f"gate {a.get('version', '?')}"))
+    elif a.get("sudo_full"):
+        out.append(Result("NSA-001", "access", "NovaShield's gate account still has full sudo", "high", "fail",
+                          f"The key can only start the gate, but another sudo rule gives the account {a.get('user', '?')} full "
+                          "root. The tier on the server limits nothing while that rule exists.",
+                          evidence="sudo -l of the gate account lists (ALL) ALL",
+                          remediation=f"On the server: sudo -l -U {a.get('user', '<account>')} shows the rule - remove it (or take the "
+                                      "account out of the sudo/wheel group). The account needs nothing but the gate rule."))
     else:
         out.append(_pass("NSA-001", "access", "NovaShield access is restricted by the gate", "medium",
                          f"Tier '{tier}': {gate.TIER_TEXT.get(tier, '')}", evidence=f"gate {a.get('version', '?')}, account {a.get('user', '?')}"))

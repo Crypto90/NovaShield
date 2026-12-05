@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Regression tests for the findings of the external security review (0.4.0)."""
 import asyncio
+import os
+import subprocess
 import time
 from datetime import datetime
 
@@ -12,7 +14,7 @@ from novashield import gate, netutil, realtime, shield
 from novashield.crypto import get_vault, hash_password
 from novashield.db import session_scope
 from novashield.main import create_app
-from novashield.models import Credential, Host, User, utcnow
+from novashield.models import Credential, Host, ThreatIP, User, utcnow
 from novashield.remediation import playbooks as pbs
 from novashield.scanner.parse import split_sections
 
@@ -143,3 +145,155 @@ def test_ai_cannot_block_scoped_addresses():
     with session_scope() as db:
         for v in SCOPED:
             assert ai._guard_block(db, v, {}) is not None
+
+
+# --------------------------------------------------------------------------- gate and push agent
+
+GATE_SH = str(gate.HERE / "gate.sh")
+
+
+def _gate(*args: str, data: str = "", env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["sh", GATE_SH, *args], input=data, capture_output=True, text=True,
+                          env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **(env or {})})
+
+
+def test_blocks_come_after_conntrack_and_answers_pass():
+    out = _gate("render", data="mode drop\nblock4 203.0.113.5\n", env={"NS_CLIENT": "198.51.100.10"}).stdout
+    pre = out.split("chain prerouting {", 1)[1].split("}", 1)[0]
+    assert "priority -190;" in pre and pre.index("ct direction reply accept") < pre.index("@block4")
+    assert "set rt4 { type ipv4_addr; size 65536; flags timeout; }" in out
+
+
+def test_gate_limits_what_all_blocks_together_cover():
+    eighth = "".join(f"block4 {i}.0.0.0/8\n" for i in range(1, 33))  # 32 x /8 = a /3
+    assert _gate("render", data="mode drop\n" + eighth).returncode == 0
+    r = _gate("render", data="mode drop\n" + eighth + "block4 100.0.0.0/8\n")
+    assert r.returncode != 0 and "add up to more than a /3" in r.stderr
+    r = _gate("render", data="mode drop\n" + "".join(f"block6 2a{i:02x}::/16\n" for i in range(5)))
+    assert r.returncode != 0 and "/14" in r.stderr
+    # NovaShield leaves the broadest networks out and keeps single attacker addresses
+    nets = [f"{i}.0.0.0/8" for i in range(1, 60)] + ["203.0.113.7/32"]
+    kept, dropped = gate.fit_cover(nets, 4, 3)
+    assert "203.0.113.7/32" in kept and dropped == 59 - 31
+    sets = {"allow4": [], "allow6": [], "block4": nets, "block6": ["2a00::/12"]}
+    assert gate.cover_dropped(sets) > 0
+    assert _gate("render", data=gate.shield_data(sets, [22], False, False)).returncode == 0
+    assert gate.parse_version("NOVASHIELD-GATE version=x tier=protect forced=1 user=u from=- files=y cover=2,12\nroot=ok\nsudo=full")[
+        "cover"] == [2, 12]
+
+
+@pytest.mark.skipif(os.geteuid() != 0 or os.path.exists("/etc/novashield/gate.conf"), reason="needs root and no installed gate")
+def test_the_agent_entry_applies_the_tier():
+    r = _gate("__agent", "198.51.100.10", "shield-sync", data="mode drop\n")
+    assert r.returncode == 77 and "needs access tier 'protect'" in r.stderr
+    for verb in ("run", "uninstall", "render", "set-tier"):
+        r = _gate("__agent", "198.51.100.10", verb)
+        assert r.returncode == 126 and "may not use" in r.stderr
+    assert "root=ok" in _gate("__agent", "198.51.100.10", "version").stdout
+
+
+def test_agent_and_ssh_callers_cannot_reach_the_agent_entry():
+    agent = (gate.HERE / "agent.sh").read_text()
+    assert '"$LIB/gate" __agent' in agent and "--proto =https" in agent and "NS_CLIENT" not in agent
+    src = (gate.HERE / "gate.sh").read_text()
+    stage1 = src.split("# Stage 2: root", 1)[0]
+    assert "__agent" not in stage1.split("need() {", 1)[1].split("}", 1)[0]  # never a verb NovaShield's key can send
+
+
+def test_installer_and_uninstall_do_not_write_through_links():
+    inst = gate.installer()
+    assert "/tmp/novashield-gate" not in gate.update_command("https://ns.example/api/gate/install.sh")
+    assert 'F=$(mktemp)' in gate.setup_command("https://ns.example/x", "novashield", "monitor", "", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK x")
+    assert "is a symbolic link - not touching it" in inst and 'asuser \'umask 077; cat > "$1"\'' in inst
+    assert "chown -h 0:0" in inst and '"$AK.novashield"' not in inst
+    assert "another sudo rule still gives $U full root" in inst and "WARNING: other sudo rules" not in inst
+    assert "NoNewPrivileges=yes" in inst and "https://*) ;;" in inst
+    src = (gate.HERE / "gate.sh").read_text()
+    uninstall = src.split("cmd_uninstall() {", 1)[1].split("\n}\n", 1)[0]
+    assert "/home/*" not in uninstall and 'su -s /bin/sh -c "$AK_EDIT"' in uninstall and ".ns-tmp" not in src
+    with pytest.raises(gate.GateError):
+        gate.installer(agent_url="http://ns.example", agent_token="A" * 40)
+    for script in (inst, gate.rollback_script("novashield")):
+        assert subprocess.run(["sh", "-n"], input=script, text=True).returncode == 0
+
+
+def test_gate_account_with_full_sudo_is_reported():
+    from novashield.scanner import checks as checks_mod
+    from novashield.scanner.checks import Context
+
+    info = gate.parse_version("NOVASHIELD-GATE version=x tier=monitor forced=1 user=ns from=- files=y\nroot=ok tier=monitor\nsudo=full\n")
+    assert info["sudo_full"]
+    rec = gate.access_record(info, "now")
+    res = checks_mod.novashield_access(Context(kind="linux", facts={"access": rec}, connect_user="ns"))
+    assert any(r.check_id == "NSA-001" and r.status == "fail" for r in res)
+
+
+def test_panel_offers_no_shield_beyond_the_tier():
+    from novashield import engine
+
+    with session_scope() as db:
+        h = Host(name=f"agent-{time.time_ns()}", address="192.0.2.80", kind="linux", shield_enabled=True,
+                 options={"access": {"mode": "agent", "tier": "monitor"}})
+        g = Host(name=f"gate-{time.time_ns()}", address="192.0.2.81", kind="linux", shield_enabled=False,
+                 options={"access": {"mode": "gate", "tier": "monitor"}})
+        db.add_all([h, g])
+        db.flush()
+        hid, gid = h.id, g.id
+    assert engine.agent_shield(hid) == ("off", "")
+    with TestClient(create_app(), base_url="https://testserver") as app_client:
+        admin = _login(app_client, "admin")
+        r = admin.patch(f"/api/hosts/{gid}", headers=H, json={"shield_enabled": True})
+        assert r.status_code == 409 and "protect" in r.json()["detail"]
+        r = admin.post("/api/hosts/bulk", headers=H, json={"ids": [gid], "action": "shield_on"})
+        assert r.status_code == 200 and "skipped" in r.json()["results"][str(gid)]
+
+
+def test_one_servers_logs_cannot_block_without_limit(monkeypatch):
+    monkeypatch.setattr(shield, "notify", lambda *a, **k: None)
+    with session_scope() as db:
+        h = Host(name=f"loud-{time.time_ns()}", address="192.0.2.90", kind="linux")
+        db.add(h)
+        db.flush()
+        base = time.time_ns() % 200
+        ips = [f"203.0.{(base + i) % 250}.{i + 1}" for i in range(6)]
+        for ip in ips:
+            db.query(ThreatIP).filter(ThreatIP.ip == ip).delete()
+            db.add(ThreatIP(ip=ip, score=100.0, first_seen=utcnow(), last_seen=utcnow(), kinds={"ssh_failed": 50},
+                            host_ids=[h.id], status="observed"))
+        db.flush()
+        settings = {"shield_mode": "protect", "shield_threshold": 20, "shield_single_host_block_limit": 4,
+                    "shield_allowlist": [], "shield_protect_private": True, "shield_allowlist_admin_ips": False}
+        newly = shield.evaluate(db, settings, ips)
+        assert len(newly) == 4
+        held = db.query(ThreatIP).filter(ThreatIP.ip.in_(ips), ThreatIP.status == "observed").all()
+        assert len(held) == 2 and all(t.note == "held" for t in held)
+
+
+def test_agent_requests_are_bounded():
+    from fastapi import HTTPException
+
+    from novashield import alarms
+    from novashield.api import agent_routes
+
+    with agent_routes._One(7, "stream"):
+        with pytest.raises(HTTPException) as e:
+            with agent_routes._One(7, "stream"):
+                pass
+        assert e.value.status_code == 429
+    with agent_routes._One(7, "stream"):  # released again
+        pass
+    disks = [{"mount": f"/m{i}", "pct": i % 100} for i in range(5000)]
+    top = alarms._top(disks)
+    assert len(top) == alarms.MAX_MOUNTS and top[0]["pct"] == 99
+    sample = realtime.parse_metrics("M 1 0.1 1 1 1 1" + "".join(f"|/dev/x{i} 5% /m{i}" for i in range(1000)))
+    assert sample is None or len(sample.disks) <= 200
+
+
+def test_feeds_cannot_cover_the_internet():
+    many_8 = "".join(f"{i}.0.0.0/8\n" for i in range(1, 224))
+    assert shield.parse_feed(many_8 + "203.0.113.0/24\n2a00::/16\n2a01::/32\n") == ["203.0.113.0/24", "2a01::/32"]
+    big = [f"{a}.{b}.0.0/16" for a in range(1, 30) for b in range(0, 256, 2)][:1100]  # ~72M addresses
+    assert "more than NovaShield accepts" in shield.check_feed(big, [])
+    assert shield.check_feed(["203.0.113.0/24"] * 3, []) == ""
+    assert "grew from" in shield.check_feed([f"{a}.0.0.0/16" for a in range(1, 40)], ["203.0.113.0/24"])
+    assert shield.check_feed(["203.0.113.0/24", "198.51.100.0/24"], ["203.0.113.0/24"]) == ""

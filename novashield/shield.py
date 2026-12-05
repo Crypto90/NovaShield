@@ -8,7 +8,8 @@ import ipaddress
 import json
 import logging
 import re
-from collections import defaultdict
+import time
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
@@ -527,6 +528,23 @@ def _handle_logins(db: Session, host: Host, res: IngestResult, now: datetime) ->
     host.log_cursors = cursors
 
 
+_single_host_blocks: dict[int, deque] = defaultdict(deque)  # host -> times of blocks only its logs justified
+
+
+def _single_host_budget(host_id: int, limit: int, now_ts: float) -> bool:
+    """One server's logs alone may block at most `limit` addresses an hour fleet-wide.
+
+    Whoever has root on one server can write any log line; this keeps such a server from blocking half
+    the internet for every other server. Evidence from two or more servers is not limited."""
+    dq = _single_host_blocks[host_id]
+    while dq and now_ts - dq[0] > 3600:
+        dq.popleft()
+    if len(dq) >= limit:
+        return False
+    dq.append(now_ts)
+    return True
+
+
 def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = None,
              now: datetime | None = None) -> list[ThreatIP]:
     """Apply block decisions. Returns newly blocked entries."""
@@ -552,6 +570,10 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
     if not candidates:
         return []
     nets = protected_networks(db, settings)
+    try:
+        limit = max(0, int(float(settings.get("shield_single_host_block_limit", 200) or 0)))
+    except (TypeError, ValueError):
+        limit = 200
     newly = []
     for t in candidates:
         kinds = ", ".join(f"{KIND_LABEL.get(k, k)} x{v}" for k, v in sorted((t.kinds or {}).items(), key=lambda kv: -kv[1])[:4])
@@ -559,6 +581,18 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
         if is_protected(t.ip, nets):
             if t.note != "protected":
                 t.note = "protected"
+            continue
+        if mode == "protect" and limit and hosts == 1 and not _single_host_budget(t.host_ids[0], limit, time.time()):
+            if t.note != "held":
+                t.note = "held"
+                host = db.get(Host, t.host_ids[0])
+                hname = host.name if host else f"#{t.host_ids[0]}"
+                notify("attack_detected", "high", f"{hname} reports unusually many attackers - blocks held",
+                       f"The logs of {hname} alone justified {limit} blocks within an hour. Further blocks based only on "
+                       "this server's logs wait until the hour is over, so one server cannot block large parts of the "
+                       "internet for all others. If this is a real attack, raise 'blocks per server and hour' in the "
+                       "Active Shield settings; if not, its logs may be forged - check who has root there.",
+                       host=hname, dedup_key=f"held:{t.host_ids[0]}", link_path="/#/shield")
             continue
         if mode == "protect":
             hours = bans[min(t.block_count or 0, len(bans) - 1)]
@@ -640,6 +674,42 @@ def sets_hash(sets: dict[str, list[str]], opts: dict[str, Any]) -> str:
 # =========================================================================== feeds
 
 
+# A subscribed feed is someone else's server: its entries may be no broader than these prefixes, one feed may
+# cover at most this many addresses, and a feed that suddenly grows a lot is not applied (NovaShield keeps the
+# previous list and reports it). Country and ASN blocks are the admin's own choice and not limited here; the
+# gate's coverage limit on each server applies to everything together.
+FEED_MIN_PREFIX = {4: 12, 6: 24}
+FEED_MAX_COVER = {4: 2 ** 26, 6: 2 ** 104}  # a /6 of IPv4, a /24 of IPv6
+
+
+def coverage(entries: Iterable[str]) -> dict[int, int]:
+    total = {4: 0, 6: 0}
+    for n in _collapse_nets(_nets(entries)):
+        total[n.version] += n.num_addresses
+    return total
+
+
+def _collapse_nets(nets: list[IPNet]) -> list[IPNet]:
+    out: list[IPNet] = []
+    for v in (4, 6):
+        out += list(ipaddress.collapse_addresses([n for n in nets if n.version == v]))
+    return out
+
+
+def check_feed(new: list[str], old: list[str] | None) -> str:
+    """Why a downloaded feed must not be applied ("" = fine)."""
+    cur, prev = coverage(new), coverage(old or [])
+    for v in (4, 6):
+        if cur[v] > FEED_MAX_COVER[v]:
+            return (f"the feed covers {cur[v]:,} IPv{v} addresses - more than NovaShield accepts from one feed "
+                    f"({FEED_MAX_COVER[v]:,}); the previous list stays")
+        unit = 2 ** 20 if v == 4 else 2 ** 84
+        if old and cur[v] > 4 * prev[v] + unit:
+            return (f"the feed grew from {prev[v]:,} to {cur[v]:,} IPv{v} addresses at once - not applied, the previous "
+                    "list stays. If the feed really grew, remove it and add it again.")
+    return ""
+
+
 def parse_feed(text: str, limit: int = 50000) -> list[str]:
     out = []
     for raw in text.splitlines():
@@ -657,8 +727,8 @@ def parse_feed(text: str, limit: int = 50000) -> list[str]:
             continue
         if any(net.version == p.version and net.overlaps(p) for p in PRIVATE):
             continue  # never import private/reserved ranges (some feeds include bogons)
-        if net.prefixlen < (8 if net.version == 4 else 19):
-            continue  # absurdly large ranges are almost certainly mistakes
+        if net.prefixlen < FEED_MIN_PREFIX[net.version]:
+            continue  # huge ranges in a blocklist are a mistake or an attack
         out.append(str(net))
         if len(out) >= limit:
             break

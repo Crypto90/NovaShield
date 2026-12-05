@@ -27,6 +27,8 @@ router = APIRouter(prefix="/api/agent/v1", include_in_schema=False)
 MAX_REPORT = 32 * 1024 * 1024
 MAX_STREAM = 8 * 1024 * 1024
 _tasks: set[asyncio.Task] = set()
+_busy: set[tuple[int, str]] = set()  # (host, endpoint) requests in progress - one at a time per server
+_pushed: dict[int, asyncio.Task] = {}  # the collector report being evaluated for each server
 
 
 def new_token() -> tuple[str, str]:
@@ -56,22 +58,39 @@ def agent_host(request: Request) -> int:
 
 
 async def _body(request: Request, limit: int) -> str:
-    data = b""
+    chunks, size = [], 0
     async for chunk in request.stream():
-        data += chunk
-        if len(data) > limit:
+        size += len(chunk)
+        if size > limit:
             raise HTTPException(413, "too large")
-    return data.decode("utf-8", "replace")
+        chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
+class _One:
+    """One request per server and endpoint at a time - a token holder cannot pile up work."""
+
+    def __init__(self, hid: int, what: str):
+        self.key = (hid, what)
+
+    def __enter__(self):
+        if self.key in _busy:
+            raise HTTPException(429, "busy - try again")
+        _busy.add(self.key)
+
+    def __exit__(self, *exc):
+        _busy.discard(self.key)
 
 
 def _kv(d: dict) -> PlainTextResponse:
     return PlainTextResponse("".join(f"{k}={v}\n" for k, v in d.items()))
 
 
-def _spawn(coro) -> None:
+def _spawn(coro) -> asyncio.Task:
     t = asyncio.get_running_loop().create_task(coro)
     _tasks.add(t)
     t.add_done_callback(_tasks.discard)
+    return t
 
 
 @router.post("/hello")
@@ -89,23 +108,28 @@ async def hello(request: Request, hid: int = Depends(agent_host)):
 
 @router.post("/stream")
 async def stream(request: Request, hid: int = Depends(agent_host)):
-    text = await _body(request, MAX_STREAM)
-    return _kv(realtime.agent_push(hid, text))
+    with _One(hid, "stream"):
+        text = await _body(request, MAX_STREAM)
+        realtime.agent_watcher(hid)  # created (and an old SSH stream stopped) on the event loop
+        return _kv(await asyncio.to_thread(realtime.agent_push, hid, text))  # parsing and scoring off the loop
 
 
 @router.post("/report")
 async def report(request: Request, mode: str = "probe", hid: int = Depends(agent_host)):
     if mode not in ("scan", "probe"):
         raise HTTPException(400, "mode")
-    text = await _body(request, MAX_REPORT)
     from ..scanner.parse import has_meta
 
-    if not has_meta(text):
-        raise HTTPException(400, "not collector output")
-    if mode == "scan":
-        _spawn(engine.scan_host(hid, trigger="agent", pushed=text))
-    else:
-        _spawn(engine.probe_host(hid, pushed=text))
+    with _One(hid, "report"):
+        running = _pushed.get(hid)
+        if running is not None and not running.done():
+            raise HTTPException(429, "the previous report is still being evaluated")
+        text = await _body(request, MAX_REPORT)
+        if not has_meta(text):
+            raise HTTPException(400, "not collector output")
+        task = _spawn(engine.scan_host(hid, trigger="agent", pushed=text) if mode == "scan" else
+                      engine.probe_host(hid, pushed=text))
+        _pushed[hid] = task
     with session_scope() as db:
         cur = dict(db.get(Host, hid).log_cursors or {})
     return _kv({"cursors": f"{int(float(cur.get('ssh', 0) or 0))} {int(float(cur.get('web', 0) or 0))}"})
@@ -120,6 +144,7 @@ async def shield_data(hid: int = Depends(agent_host)):
 @router.post("/shield")
 async def shield_applied(request: Request, hash: str = "", status: str = "", hid: int = Depends(agent_host)):
     out = (await _body(request, 256 * 1024)).strip()
+    hash = "".join(c for c in hash if c.isalnum())
     with session_scope() as db:
         h = db.get(Host, hid)
         h.shield_last_sync = utcnow()

@@ -45,8 +45,10 @@ TOKEN_RE = re.compile(r"token=([a-z0-9]{6,40})")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 KEY_RE = re.compile(r"^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp\d+|sk-[a-z0-9@.-]+) [A-Za-z0-9+/=]+( [^'\"\\\n]*)?$")
 MIN_PREFIX = {4: 8, 6: 16}  # the gate refuses to block anything broader
+DEFAULT_COVER = (3, 14)  # all blocked networks together: at most a /3 of IPv4, a /14 of IPv6 (gate.conf COVER4/COVER6)
 SOURCES = ("gate", "collect.sh", "watch.sh", "agent.sh")
 URL_RE = re.compile(r"^https?://[A-Za-z0-9.:\[\]-]+(:\d+)?(/[A-Za-z0-9._~/-]*)?$")
+AGENT_URL_RE = re.compile(r"^https://[A-Za-z0-9.:\[\]-]+(:\d+)?(/[A-Za-z0-9._~/-]*)?$")  # agents talk TLS only
 AGENT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 PIN_RE = re.compile(r"^sha256//[A-Za-z0-9+/]{43}=$")
 EOF_MARK = "NOVASHIELD_FILE_EOF"
@@ -114,8 +116,8 @@ def installer(user: str = "", tier: str = "", from_: str = "", key: str = "", pr
         raise GateError("invalid public key")
     if protect and not FROM_RE.match(protect):
         raise GateError("invalid protected networks")
-    if agent_url and not URL_RE.match(agent_url):
-        raise GateError("invalid NovaShield URL for the agent")
+    if agent_url and not AGENT_URL_RE.match(agent_url):
+        raise GateError("the agent needs NovaShield's https:// address (Settings -> public URL)")
     if agent_token and not AGENT_TOKEN_RE.match(agent_token):
         raise GateError("invalid agent token")
     if agent_pin and not PIN_RE.match(agent_pin):
@@ -167,23 +169,51 @@ if [ -n "$NS_KEY" ]; then
   printf 'Defaults:%s !requiretty\n%s ALL=(root) NOPASSWD: %s/gate\n' "$U" "$U" "$L" > "$E/.sudoers.new"
   visudo -cf "$E/.sudoers.new" >/dev/null || { rm -f "$E/.sudoers.new"; echo "NovaShield: sudoers check failed"; exit 1; }
   cat "$E/.sudoers.new" > "$S"; rm -f "$E/.sudoers.new"; chmod 440 "$S"
-  # the key may start the gate and nothing else (no shell, no forwarding, no pty)
+  # the gate is only a boundary if nothing else gives the account root
+  X=$(sudo -l -U "$U" 2>/dev/null | grep -E '\) *([A-Z_]+: *)*ALL *$' || true)
+  if [ -n "$X" ]; then
+    echo "NovaShield: another sudo rule still gives $U full root ($X)."
+    echo "NovaShield: remove it (or take $U out of the sudo/wheel group) and run this again - no key was installed."
+    exit 1
+  fi
+  # the key may start the gate and nothing else (no shell, no forwarding, no pty). The account owns its home:
+  # root writes there only where root owns every directory on the way, anywhere else the account writes
+  # its own file - a link it planted cannot redirect a write by root.
   H=$(awk -F: -v u="$U" '$1==u{print $6}' /etc/passwd)
   [ -n "$H" ] && [ "$H" != / ] || { echo "NovaShield: $U has no home directory"; exit 1; }
-  mkdir -p "$H/.ssh"
   AK=$H/.ssh/authorized_keys
-  [ "$NS_BACKUP" = 1 ] && { [ -f "$AK" ] && cp -p "$AK" "$E/backup.authorized_keys" || : > "$E/backup.authorized_keys.none"; }
+  for p in "$H" "$H/.ssh" "$AK"; do [ ! -L "$p" ] || { echo "NovaShield: $p is a symbolic link - not touching it"; exit 1; }; done
+  rootdir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -n "$(find "$1" -maxdepth 0 -user 0 ! -perm -0020 ! -perm -0002 2>/dev/null)" ]; }
+  asuser() { (cd / && su -s /bin/sh -c "$1" "$U" sh "$AK"); }
+  [ -d "$H" ] || { mkdir -p "$H"; chown 0:0 "$H"; chmod 755 "$H"; }
+  if rootdir "$H"; then mkdir -p "$H/.ssh"; else asuser 'mkdir -p "${1%/*}"' </dev/null; fi
+  T=$(mktemp "$E/.keys.XXXXXX")
+  if rootdir "$H" && rootdir "$H/.ssh"; then
+    ROOTOWNED=1
+    { [ -f "$AK" ] && [ ! -L "$AK" ] && cat "$AK"; } > "$T" 2>/dev/null || true
+  else
+    ROOTOWNED=0
+    asuser '[ -f "$1" ] && cat "$1"' </dev/null > "$T" 2>/dev/null || true
+  fi
+  [ "$NS_BACKUP" = 1 ] && { [ -s "$T" ] && cp "$T" "$E/backup.authorized_keys" || : > "$E/backup.authorized_keys.none"; }
   B=$(printf '%s\n' "$NS_KEY" | awk '{print $2}')
   O="restrict,command=\"$L/gate\""
   [ -n "$NS_FROM" ] && O="$O,from=\"$NS_FROM\""
-  { if [ -f "$AK" ]; then grep -vF "$B" "$AK" || true; fi; printf '%s %s\n' "$O" "$NS_KEY"; } > "$AK.novashield"
-  OTHER=$(grep -vF "$B" "$AK.novashield" | grep -cv '^[[:space:]]*\(#\|$\)' || true)
-  cat "$AK.novashield" > "$AK"; rm -f "$AK.novashield"
+  { grep -vF "$B" "$T" || true; printf '%s %s\n' "$O" "$NS_KEY"; } > "$T.new"
+  OTHER=$(grep -vF "$B" "$T.new" | grep -cv '^[[:space:]]*\(#\|$\)' || true)
+  if [ "$ROOTOWNED" = 1 ]; then cat "$T.new" > "$AK"; else asuser 'umask 077; cat > "$1"' < "$T.new"; fi
+  rm -f "$T" "$T.new"
   if [ "${OTHER:-0}" = 0 ]; then
-    # only NovaShield logs in here: root owns home, .ssh and the key file, so the account can't lift its restrictions
-    chown 0:0 "$H" "$H/.ssh" "$AK"; chmod 755 "$H" "$H/.ssh"; chmod 644 "$AK"
+    # only NovaShield logs in here: root owns home, .ssh and the key file, so the account can't lift its
+    # restrictions. Ownership moves outside-in, so the account cannot swap what root takes over next.
+    chown -h 0:0 "$H"; chmod 755 "$H"
+    [ -d "$H/.ssh" ] && [ ! -L "$H/.ssh" ] || { echo "NovaShield: $H/.ssh is a symbolic link - not touching it"; exit 1; }
+    chown -h 0:0 "$H/.ssh"; chmod 755 "$H/.ssh"
+    [ -f "$AK" ] && [ ! -L "$AK" ] && [ -n "$(find "$AK" -maxdepth 0 -links 1 2>/dev/null)" ] || \
+      { echo "NovaShield: $AK is a link - not touching it"; exit 1; }
+    chown -h 0:0 "$AK"; chmod 644 "$AK"
   else
-    chown "$U:$(id -gn "$U")" "$H/.ssh" "$AK"; chmod 700 "$H/.ssh"; chmod 600 "$AK"
+    [ "$ROOTOWNED" = 1 ] || asuser 'chmod 700 "${1%/*}"; chmod 600 "$1"' </dev/null
     echo "NOTE: $U has other SSH keys too - a dedicated account for NovaShield is safer"
   fi
   command -v restorecon >/dev/null 2>&1 && restorecon -R "$H/.ssh" || true
@@ -194,8 +224,6 @@ if [ -n "$NS_KEY" ]; then
   fi
   A=$(sshd -T 2>/dev/null | grep -iE '^(allowusers|allowgroups) ' || true)
   [ -z "$A" ] || echo "NOTE: sshd only allows some users ($A) - add $U there"
-  X=$(sudo -l -U "$U" 2>/dev/null | grep -E '\) *(NOPASSWD: *)?ALL *$' || true)
-  [ -z "$X" ] || echo "WARNING: other sudo rules still give $U full root ($X) - remove them"
   R=$(cd / && su -s /bin/sh "$U" -c "SSH_ORIGINAL_COMMAND='novashield-gate version' SSH_CLIENT='127.0.0.1 1 22' HOME='$H' $L/gate" 2>&1 || true)
   echo "$R"
   case "$R" in *root=ok*) echo "gate self-test ok" ;; *) echo "NovaShield: gate self-test FAILED"; exit 1 ;; esac
@@ -203,7 +231,7 @@ if [ -n "$NS_KEY" ]; then
 fi
 if [ -n "$NS_AGENT_URL" ]; then
   # push agent: the server reports to NovaShield, NovaShield never logs in here
-  case "$NS_AGENT_URL" in http://*|https://*) ;; *) echo "NovaShield: invalid NS_AGENT_URL"; exit 1 ;; esac
+  case "$NS_AGENT_URL" in https://*) ;; *) echo "NovaShield: NS_AGENT_URL must be NovaShield's https:// address"; exit 1 ;; esac
   case "$NS_AGENT_URL$NS_AGENT_PIN" in *[!A-Za-z0-9_.:/+=~\[\]-]*) echo "NovaShield: invalid NS_AGENT_URL/PIN"; exit 1 ;; esac
   case "$NS_AGENT_TOKEN" in ''|*[!A-Za-z0-9_-]*) echo "NovaShield: invalid NS_AGENT_TOKEN"; exit 1 ;; esac
   command -v curl >/dev/null 2>&1 || apt-get install -y curl || dnf install -y curl || yum install -y curl || apk add curl
@@ -223,6 +251,17 @@ Wants=network-online.target
 ExecStart=$L/gate agent
 Restart=always
 RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -245,7 +284,7 @@ def setup_command(url: str, user: str, tier: str, from_: str, key: str) -> str:
     """Copy-paste block for a root shell: download the installer, verify its checksum, install."""
     installer(user, tier, from_, key)  # validates the values
     q = shlex.quote
-    return (f"sh -es <<'NOVASHIELD'\nF=/tmp/novashield-gate.$$\n"
+    return (f"sh -es <<'NOVASHIELD'\nF=$(mktemp)\n"
             f"{{ curl -fsSk {q(url)} 2>/dev/null || wget -qO- --no-check-certificate {q(url)}; }} > \"$F\"\n"
             f"[ \"$(sha256sum \"$F\" | cut -c1-64)\" = {installer_sha256()} ] || "
             "{ echo \"NovaShield: checksum mismatch - not installing\"; rm -f \"$F\"; exit 1; }\n"
@@ -256,7 +295,7 @@ def agent_setup_command(url: str, base_url: str, tier: str, token: str, pin: str
     """Copy-paste block for a root shell: install the gate files and the push agent (no account, no key)."""
     installer(tier=tier, agent_url=base_url, agent_token=token, agent_pin=pin)  # validates
     q = shlex.quote
-    return (f"sh -es <<'NOVASHIELD'\nF=/tmp/novashield-gate.$$\n"
+    return (f"sh -es <<'NOVASHIELD'\nF=$(mktemp)\n"
             f"{{ curl -fsSk {q(url)} 2>/dev/null || wget -qO- --no-check-certificate {q(url)}; }} > \"$F\"\n"
             f"[ \"$(sha256sum \"$F\" | cut -c1-64)\" = {installer_sha256()} ] || "
             "{ echo \"NovaShield: checksum mismatch - not installing\"; rm -f \"$F\"; exit 1; }\n"
@@ -276,7 +315,7 @@ def tls_pin(cert_pem: bytes) -> str:
 
 
 def update_command(url: str) -> str:
-    return (f"sh -es <<'NOVASHIELD'\nF=/tmp/novashield-gate.$$\n"
+    return (f"sh -es <<'NOVASHIELD'\nF=$(mktemp)\n"
             f"{{ curl -fsSk {shlex.quote(url)} 2>/dev/null || wget -qO- --no-check-certificate {shlex.quote(url)}; }} > \"$F\"\n"
             f"[ \"$(sha256sum \"$F\" | cut -c1-64)\" = {installer_sha256()} ] || "
             "{ echo \"NovaShield: checksum mismatch - not installing\"; rm -f \"$F\"; exit 1; }\nsh \"$F\"\nrm -f \"$F\"\nNOVASHIELD")
@@ -288,8 +327,16 @@ def rollback_script(user: str) -> str:
         raise GateError("invalid user")
     return f"""E=/etc/novashield; U={user}
 H=$(awk -F: -v u="$U" '$1==u{{print $6}}' /etc/passwd)
+AK=$H/.ssh/authorized_keys
 if [ -f "$E/backup.sudoers" ]; then cat "$E/backup.sudoers" > /etc/sudoers.d/$U; chmod 440 /etc/sudoers.d/$U; elif [ -f "$E/backup.sudoers.none" ]; then rm -f /etc/sudoers.d/$U; fi
-if [ -f "$E/backup.authorized_keys" ]; then cat "$E/backup.authorized_keys" > "$H/.ssh/authorized_keys"; elif [ -f "$E/backup.authorized_keys.none" ]; then rm -f "$H/.ssh/authorized_keys"; fi
+# root writes in the account's home only where root owns the directories; elsewhere the account does it itself
+rootdir() {{ [ -d "$1" ] && [ ! -L "$1" ] && [ -n "$(find "$1" -maxdepth 0 -user 0 ! -perm -0020 ! -perm -0002 2>/dev/null)" ]; }}
+if [ -n "$H" ] && rootdir "$H" && rootdir "$H/.ssh"; then
+  if [ -f "$E/backup.authorized_keys" ]; then [ ! -L "$AK" ] && cat "$E/backup.authorized_keys" > "$AK"; elif [ -f "$E/backup.authorized_keys.none" ]; then rm -f "$AK"; fi
+elif [ -n "$H" ]; then
+  if [ -f "$E/backup.authorized_keys" ]; then (cd / && su -s /bin/sh -c 'cat > "$1"' "$U" sh "$AK" < "$E/backup.authorized_keys")
+  elif [ -f "$E/backup.authorized_keys.none" ]; then (cd / && su -s /bin/sh -c 'rm -f "$1"' "$U" sh "$AK" </dev/null); fi
+fi
 rm -f "$E"/backup.*
 echo "restored the previous access"
 """
@@ -339,14 +386,49 @@ def _fit(nets: list[str], version_: int) -> list[str]:
     return out
 
 
+def fit_cover(nets: list[str], version_: int, cover: int) -> tuple[list[str], int]:
+    """Keep the blocked networks within the gate's coverage limit: the broadest ones go first.
+
+    Returns (networks to send, number left out). Single addresses (threat IPs) are kept before networks."""
+    bits = 32 if version_ == 4 else 128
+    limit = 2 ** (bits - cover)
+    parsed = []
+    for n in nets:
+        try:
+            parsed.append(ipaddress.ip_network(n, strict=False))
+        except ValueError:
+            continue
+    keep, total, dropped = [], 0, 0
+    for net in sorted(parsed, key=lambda x: -x.prefixlen):  # narrowest first
+        if total + net.num_addresses > limit:
+            dropped += 1
+            continue
+        total += net.num_addresses
+        keep.append(net)
+    keep.sort()
+    return [str(n) for n in keep], dropped
+
+
+def cover_dropped(sets: dict[str, list[str]], cover: list[int] | tuple[int, int] | None = None) -> int:
+    """How many blocked networks the server's coverage limit leaves out."""
+    cover = list(cover or DEFAULT_COVER)
+    return sum(fit_cover(_fit(sets.get(f"block{v}") or [], v), v, cover[0 if v == 4 else 1])[1] for v in (4, 6))
+
+
 def shield_data(sets: dict[str, list[str]], ssh_ports: list[int], ratelimit: bool, drop_invalid: bool,
-                port_guard: list[dict[str, Any]] | None = None, observe: bool = False) -> str:
+                port_guard: list[dict[str, Any]] | None = None, observe: bool = False,
+                cover: list[int] | tuple[int, int] | None = None) -> str:
     """The Active Shield as data for `novashield-gate shield-sync` (the server renders the nftables rules)."""
+    cover = list(cover or DEFAULT_COVER)
     lines = [f"mode {'observe' if observe else 'drop'}", f"ratelimit {int(bool(ratelimit))}",
              f"invalid {int(bool(drop_invalid))}",
              "ssh_ports " + ",".join(str(int(p)) for p in sorted(set(ssh_ports or [22])) if 0 < int(p) < 65536)]
     for name in ("allow4", "allow6", "block4", "block6"):
-        lines += [f"{name} {n}" for n in _fit(sets.get(name) or [], 6 if name.endswith("6") else 4)]
+        v = 6 if name.endswith("6") else 4
+        nets = _fit(sets.get(name) or [], v)
+        if name.startswith("block"):
+            nets = fit_cover(nets, v, cover[0 if v == 4 else 1])[0]
+        lines += [f"{name} {n}" for n in nets]
     for r in port_guard or []:
         ports = ",".join(str(int(p)) for p in str(r.get("ports", "")).split(",") if p.strip())
         if not ports:
@@ -370,7 +452,17 @@ def parse_version(text: str) -> dict[str, Any] | None:
     return {"version": kv.get("version", ""), "tier": kv.get("tier", "monitor"), "forced": kv.get("forced") == "1",
             "user": kv.get("user", ""), "from": "" if kv.get("from") in (None, "-") else kv["from"],
             "files": kv.get("files", ""), "root_ok": "root=ok" in text,
-            "shield_disabled": "shield=disabled-on-host" in text}
+            "shield_disabled": "shield=disabled-on-host" in text, "sudo_full": "sudo=full" in text.split(),
+            "cover": _cover(kv.get("cover", ""))}
+
+
+def _cover(value: str) -> list[int]:
+    """The gate's limit for all blocked networks together, as prefix lengths [IPv4, IPv6]."""
+    try:
+        c4, c6 = (int(x) for x in value.split(","))
+    except ValueError:
+        return list(DEFAULT_COVER)
+    return [c4 if 1 <= c4 <= 32 else DEFAULT_COVER[0], c6 if 1 <= c6 <= 128 else DEFAULT_COVER[1]]
 
 
 def state_of(info: dict[str, Any] | None) -> str:
@@ -388,7 +480,8 @@ def access_record(info: dict[str, Any] | None, checked: str) -> dict[str, Any]:
     if info and info.get("forced"):
         return {"mode": "gate", "tier": info["tier"] if info["tier"] in TIERS else "monitor", "version": info["version"],
                 "state": state_of(info), "from": info.get("from", ""), "user": info.get("user", ""),
-                "shield_disabled": info.get("shield_disabled", False), "checked": checked}
+                "shield_disabled": info.get("shield_disabled", False), "sudo_full": info.get("sudo_full", False),
+                "cover": info.get("cover") or list(DEFAULT_COVER), "checked": checked}
     return {"mode": "legacy", "gate_installed": bool(info), "checked": checked}
 
 

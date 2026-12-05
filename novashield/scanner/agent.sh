@@ -8,7 +8,7 @@
 #   * every 3 s: attack-relevant log lines and the health metrics (every 10 s) from watch.sh
 #   * every probe / scan interval: the output of the read-only collector
 #   * receives DATA only - the blocklist - and applies it through the gate's validating renderer when the
-#     access tier in /etc/novashield/gate.conf allows it (protect or manage). New firewall rules are kept only
+#     access tier in /etc/novashield/gate.conf allows it (protect or manage; the gate checks it). New firewall rules are kept only
 #     if NovaShield is still reachable through them; otherwise the gate restores the previous rules.
 # NovaShield cannot send commands or scripts to this agent.
 set -u
@@ -22,7 +22,7 @@ umask 077
 conf() { sed -n "s/^$1=\([A-Za-z0-9_.:\/+=-]*\)\$/\1/p" "$ETC/agent.conf" 2>/dev/null | tail -1; }
 URL=$(conf URL)
 PIN=$(conf PIN)
-[ -n "$URL" ] || { echo "novashield-agent: URL missing in $ETC/agent.conf"; exit 2; }
+case "$URL" in https://*) ;; *) echo "novashield-agent: URL in $ETC/agent.conf must start with https://"; exit 2 ;; esac
 [ -s "$ETC/agent.header" ] || { echo "novashield-agent: $ETC/agent.header (token) missing"; exit 2; }
 command -v curl >/dev/null 2>&1 || { echo "novashield-agent: curl is required"; exit 2; }
 H=${URL#*://}
@@ -36,13 +36,14 @@ call() {  # METHOD PATH [FILE] -> response body
   [ -n "$PIN" ] && T="-k --pinnedpubkey $PIN"  # NovaShield's own certificate: trust exactly this key
   if [ -n "${3:-}" ]; then
     # shellcheck disable=SC2086
-    curl -fsS --max-time 300 $T -H "@$ETC/agent.header" -H "Content-Type: text/plain" -X "$1" --data-binary "@$3" "$URL$2"
+    curl -fsS --proto =https --max-time 300 $T -H "@$ETC/agent.header" -H "Content-Type: text/plain" -X "$1" --data-binary "@$3" "$URL$2"
   else
     # shellcheck disable=SC2086
-    curl -fsS --max-time 60 $T -H "@$ETC/agent.header" -X "$1" "$URL$2"
+    curl -fsS --proto =https --max-time 60 $T -H "@$ETC/agent.header" -X "$1" "$URL$2"
   fi
 }
-gate() { NS_CLIENT="$NSIP" "$LIB/gate" "$@"; }
+# the gate's agent entry: the access tier in gate.conf applies to everything the agent does for NovaShield
+gate() { "$LIB/gate" __agent "${NSIP:--}" "$@"; }
 kv() { printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -1; }
 
 hello() { gate version > "$SPOOL/hello" 2>&1; call POST /api/agent/v1/hello "$SPOOL/hello" >/dev/null; }

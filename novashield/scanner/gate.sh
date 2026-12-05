@@ -14,7 +14,8 @@
 #             here, loaded with a dead-man rollback; NovaShield's own address is always allowed
 #   manage    + playbooks: scripts run as root, every one logged with its SHA-256 (syslog tag novashield-gate)
 #
-# As root on this server:  novashield-gate status | set-tier <tier> | shield-off | shield-on | uninstall | agent
+# As root on this server:  novashield-gate status | set-tier <tier> | set-cover <v4> <v6> | shield-off | shield-on
+#                          | uninstall | agent
 # Preview the firewall rules for shield data:  novashield-gate render < data
 set -u
 umask 022
@@ -35,6 +36,13 @@ CONFIRM_S=$(conf CONFIRM_SECONDS)
 case "$CONFIRM_S" in ''|*[!0-9]*) CONFIRM_S=90 ;; esac
 MIN4=8                           # broadest networks the shield may block: IPv4 /8, IPv6 /16
 MIN6=16
+# All blocked networks together may cover at most as many addresses as one IPv4 /COVER4 and one IPv6 /COVER6
+# network (default: an eighth of all IPv4 addresses, a quarter of a regional registry's IPv6 block). Raise it
+# only here, as root: novashield-gate set-cover 2 12
+COVER4=$(conf COVER4)
+case "$COVER4" in [1-9]|[12][0-9]|3[0-2]) ;; *) COVER4=3 ;; esac
+COVER6=$(conf COVER6)
+case "$COVER6" in [1-9]|[1-9][0-9]|1[01][0-9]|12[0-8]) ;; *) COVER6=14 ;; esac
 CLIENT=""
 LOCAL=0
 
@@ -68,8 +76,12 @@ cmd_version() {
   fr=""
   [ -r "${HOME:-/nonexistent}/.ssh/authorized_keys" ] && \
     fr=$(grep -F "command=\"$LIB/gate\"" "$HOME/.ssh/authorized_keys" 2>/dev/null | sed -n 's/.*from="\([^"]*\)".*/\1/p' | head -1)
-  say "NOVASHIELD-GATE version=$GATE_VERSION tier=$TIER forced=$forced user=$(id -un 2>/dev/null) from=${fr:--} files=$(files_hash)"
-  if [ "$(id -u)" = 0 ]; then say "root=ok"; else sudo -n "$LIB/gate" __root - ping 2>&1 | head -3; fi
+  say "NOVASHIELD-GATE version=$GATE_VERSION tier=$TIER forced=$forced user=$(id -un 2>/dev/null) from=${fr:--} files=$(files_hash) cover=$COVER4,$COVER6"
+  if [ "$(id -u)" = 0 ]; then say "root=ok"; else
+    sudo -n "$LIB/gate" __root - ping 2>&1 | head -3
+    # any other sudo rule that gives this account full root makes the gate pointless - NovaShield reports it
+    sudo -n -l 2>/dev/null | grep -qE '\) *([A-Z_]+: *)*ALL *$' && say "sudo=full"
+  fi
   [ -f "$ETC/shield.disabled" ] && say "shield=disabled-on-host"
   return 0
 }
@@ -105,7 +117,7 @@ cmd_watch() {
 #   allow4|block4 <IPv4 or CIDR>    allow6|block6 <IPv6 or CIDR>
 #   pg tcp <ports> <new connections/s> <max connections>      pg udp <ports> <packets/s>
 render() {
-  awk -v client="$CLIENT" -v protect="$PROTECT" -v min4="$MIN4" -v min6="$MIN6" '
+  awk -v client="$CLIENT" -v protect="$PROTECT" -v min4="$MIN4" -v min6="$MIN6" -v cover4="$COVER4" -v cover6="$COVER6" '
   function fail(m) { if (!bad) printf "NOVASHIELD-GATE: refused line %d: %s\n", NR, m > "/dev/stderr"; bad = 1; exit 1 }
   function v4(s,   a, o, n, i) {
     if (s !~ /^[0-9.]+(\/[0-9]+)?$/) return 0
@@ -128,6 +140,7 @@ render() {
   }
   function num(s, lo, hi) { return s ~ /^[0-9]+$/ && length(s) <= 7 && s + 0 >= lo && s + 0 <= hi }
   function add(set, v) { if (cnt[set] >= 500000) fail("too many entries"); el[set] = el[set] (cnt[set]++ ? ", " : "") v }
+  function size(v, bits,   a) { return split(v, a, "/") == 2 ? 2 ^ (bits - a[2]) : 1 }
   function elements(set) { return cnt[set] ? " elements = { " el[set] " };" : "" }
   BEGIN { mode = "drop"; rl = 0; inv = 0; sshp = "22"; npg = 0 }
   /^[ \t]*$/ { next }
@@ -136,8 +149,10 @@ render() {
   $1 == "ratelimit" { if ($2 != "0" && $2 != "1") fail("ratelimit"); rl = $2 + 0; next }
   $1 == "invalid" { if ($2 != "0" && $2 != "1") fail("invalid"); inv = $2 + 0; next }
   $1 == "ssh_ports" { if (!ports($2)) fail("ports"); sshp = $2; next }
-  $1 == "allow4" || $1 == "block4" { if (NF != 2 || !v4($2)) fail("not an IPv4 address/network, or broader than /" min4); add($1, $2); next }
-  $1 == "allow6" || $1 == "block6" { if (NF != 2 || !v6($2)) fail("not an IPv6 address/network, or broader than /" min6); add($1, $2); next }
+  $1 == "allow4" || $1 == "block4" { if (NF != 2 || !v4($2)) fail("not an IPv4 address/network, or broader than /" min4); add($1, $2)
+    if ($1 == "block4" && (c4 += size($2, 32)) > 2 ^ (32 - cover4)) fail("the blocked IPv4 networks add up to more than a /" cover4 " (novashield-gate set-cover)"); next }
+  $1 == "allow6" || $1 == "block6" { if (NF != 2 || !v6($2)) fail("not an IPv6 address/network, or broader than /" min6); add($1, $2)
+    if ($1 == "block6" && (c6 += size($2, 128)) > 2 ^ (128 - cover6)) fail("the blocked IPv6 networks add up to more than a /" cover6 " (novashield-gate set-cover)"); next }
   $1 == "pg" && $2 == "tcp" { if (NF != 5 || !ports($3) || !num($4, 1, 100000) || !num($5, 0, 100000)) fail("port guard"); if (npg >= 20) fail("too many port guard rules"); pg[npg++] = $0; next }
   $1 == "pg" && $2 == "udp" { if (NF != 4 || !ports($3) || !num($4, 1, 10000000)) fail("port guard"); if (npg >= 20) fail("too many port guard rules"); pg[npg++] = $0; next }
   { fail("unknown item") }
@@ -155,8 +170,8 @@ render() {
     print "  set allow6 { type ipv6_addr; flags interval; auto-merge;" elements("allow6") " }"
     print "  set block4 { type ipv4_addr; flags interval; auto-merge;" elements("block4") " }"
     print "  set block6 { type ipv6_addr; flags interval; auto-merge;" elements("block6") " }"
-    print "  set rt4 { type ipv4_addr; flags timeout; }"
-    print "  set rt6 { type ipv6_addr; flags timeout; }"
+    print "  set rt4 { type ipv4_addr; size 65536; flags timeout; }"
+    print "  set rt6 { type ipv6_addr; size 65536; flags timeout; }"
     if (rl) {
       print "  set sshm4 { type ipv4_addr; flags dynamic,timeout; timeout 2m; }"
       print "  set sshm6 { type ipv6_addr; flags dynamic,timeout; timeout 2m; }"
@@ -168,11 +183,13 @@ render() {
         if (r[5] + 0 > 0) printf "  set pg%dc4 { type ipv4_addr; flags dynamic; }\n  set pg%dc6 { type ipv6_addr; flags dynamic; }\n", i, i
       } else printf "  set pg%du4 { type ipv4_addr; flags dynamic,timeout; timeout 1m; }\n  set pg%du6 { type ipv6_addr; flags dynamic,timeout; timeout 1m; }\n", i, i
     }
+    # after conntrack (-200): answers to connections this server opened itself (DNS, updates, ACME) always pass
     print "  chain prerouting {"
-    print "    type filter hook prerouting priority -300; policy accept;"
+    print "    type filter hook prerouting priority -190; policy accept;"
     print "    iif \"lo\" accept"
     print "    ip saddr @allow4 accept"
     print "    ip6 saddr @allow6 accept"
+    print "    ct direction reply accept"
     print "    ip saddr @block4 counter" D
     print "    ip6 saddr @block6 counter" D
     print "    ip saddr @rt4 counter" D
@@ -322,6 +339,18 @@ cmd_run() {  # script on stdin, runs as root
 }
 
 # ------------------------------------------------------------------------------------------ removal
+# a directory root may write in: root owns it, it is no link and neither group nor others may change it
+rootdir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -n "$(find "$1" -maxdepth 0 -user 0 ! -perm -0020 ! -perm -0002 2>/dev/null)" ]; }
+# removes lines from a key file (FILE MATCH [KEY]); prints "removed" when it changed and "other=<lines left>"
+AK_EDIT='f=$1; m=$2; b=${3:-}
+[ -f "$f" ] && [ ! -L "$f" ] || { echo other=0; exit 0; }
+if grep -qF "$m" "$f" || { [ -n "$b" ] && grep -qF "$b" "$f"; }; then
+  t=$(mktemp "${f%/*}/.novashield.XXXXXX") || exit 1
+  grep -vF "$m" "$f" | { if [ -n "$b" ]; then grep -vF "$b"; else cat; fi; } > "$t"
+  cat "$t" > "$f" || { rm -f "$t"; exit 1; }
+  rm -f "$t"; echo removed
+fi
+echo "other=$(grep -cv "^[[:space:]]*\(#\|\$\)" "$f")"'
 cmd_uninstall() {  # [ACCOUNT] [KEY] - remove everything NovaShield put on this server; the account itself stays
   U=${1:-}
   B=${2:-}
@@ -336,24 +365,40 @@ cmd_uninstall() {  # [ACCOUNT] [KEY] - remove everything NovaShield put on this 
     systemctl daemon-reload >/dev/null 2>&1
     say "removed the NovaShield agent service"
   fi
-  # NovaShield's key: lines bound to the gate, and (legacy setups) the line with NovaShield's public key
+  # NovaShield's key: lines bound to the gate, and (legacy setups) the line with NovaShield's public key.
+  # Accounts own their ~/.ssh: root edits a key file only where root owns every directory on the way, and
+  # anywhere else the account edits its own file with its own rights - a link planted there cannot
+  # redirect a write by root.
   OTHER=""
   OURS=0
   UH=""
   [ -n "$U" ] && UH=$(awk -F: -v u="$U" '$1==u{print $6}' /etc/passwd)
-  for h in /root /home/* $UH; do
+  M="command=\"$LIB/gate\""
+  SEEN=" "
+  while IFS=: read -r name h; do
+    case "$h" in ''|/) continue ;; esac
+    case "$SEEN" in *" $h "*) continue ;; esac
+    SEEN="$SEEN$h "
+    [ -d "$h" ] || continue
     for a in "$h/.ssh/authorized_keys" "$h/.ssh/authorized_keys2"; do
-      [ -f "$a" ] || continue
-      if grep -qF "command=\"$LIB/gate\"" "$a" || { [ -n "$B" ] && grep -qF "$B" "$a"; }; then
-        { grep -vF "command=\"$LIB/gate\"" "$a" | { if [ -n "$B" ]; then grep -vF "$B"; else cat; fi; } || true; } > "$a.ns-tmp"
-        cat "$a.ns-tmp" > "$a"
-        rm -f "$a.ns-tmp"
-        say "removed NovaShield's key from $a"
-        [ "$h" = "$UH" ] && OURS=1
+      [ -e "$a" ] || [ -L "$a" ] || continue
+      if rootdir "$h" && rootdir "$h/.ssh"; then
+        R=$(sh -c "$AK_EDIT" sh "$a" "$M" "$B" </dev/null 2>/dev/null)
+      elif [ "$name" != root ]; then
+        R=$(cd / && su -s /bin/sh -c "$AK_EDIT" "$name" sh "$a" "$M" "$B" </dev/null 2>/dev/null)
+      else
+        R=""
       fi
-      [ "$h" = "$UH" ] && OTHER="$OTHER$(grep -cv '^[[:space:]]*\(#\|$\)' "$a" 2>/dev/null)"
+      case "$R" in
+        *other=*) ;;
+        *) grep -qF "$M" "$a" 2>/dev/null && say "could not edit $a - remove the line with $LIB/gate yourself"; continue ;;
+      esac
+      case "$R" in *removed*) say "removed NovaShield's key from $a"; [ "$h" = "$UH" ] && OURS=1 ;; esac
+      [ "$h" = "$UH" ] && OTHER="$OTHER${R##*other=}"
     done
-  done
+  done <<PASSWD
+$(awk -F: '{print $1 ":" $6}' /etc/passwd)
+PASSWD
   # sudo rules: the gate-only rule, and the full-sudo rule of a legacy account that only NovaShield used:
   # NovaShield's key was in it, no other SSH key is left and it has no usable password. Personal admin
   # accounts keep their sudo rights.
@@ -394,6 +439,11 @@ local_cmd() {
     set-tier)
       case "${2:-}" in monitor|protect|manage) set_conf TIER "$2"; log "tier set to $2 by root"; say "NovaShield access tier: $2" ;;
         *) die "usage: novashield-gate set-tier monitor|protect|manage" 2 ;; esac ;;
+    set-cover)  # COVER4 COVER6: how many addresses all blocked networks together may cover
+      case "${2:-}" in [1-9]|[12][0-9]|3[0-2]) ;; *) die "usage: novashield-gate set-cover <IPv4 prefix 1-32> <IPv6 prefix 1-128>" 2 ;; esac
+      case "${3:-}" in [1-9]|[1-9][0-9]|1[01][0-9]|12[0-8]) ;; *) die "usage: novashield-gate set-cover <IPv4 prefix 1-32> <IPv6 prefix 1-128>" 2 ;; esac
+      set_conf COVER4 "$2"; set_conf COVER6 "$3"; log "shield coverage limit set to /$2 and /$3 by root"
+      say "The Active Shield may block at most a /$2 worth of IPv4 and a /$3 worth of IPv6 addresses" ;;
     shield-off) mkdir -p "$ETC"; touch "$ETC/shield.disabled"; cmd_shield_remove; log "shield switched off by root"
       say "Active Shield switched off on this server. NovaShield cannot load it again until: novashield-gate shield-on" ;;
     shield-on) rm -f "$ETC/shield.disabled"; say "Active Shield allowed again - NovaShield loads it at its next sync" ;;
@@ -464,9 +514,17 @@ case "$0" in
   *) [ "${NS_GATE_COPY:-}" = 1 ] && COPY=1 ;;
 esac
 if [ "${1:-}" = __root ]; then
+  [ $# -ge 2 ] || die "usage"
   CLIENT=${2:-}
   isip "$CLIENT" || CLIENT=""
   shift 2
+elif [ "${1:-}" = __agent ]; then
+  # the push agent acts for NovaShield: the access tier applies, and only what the agent needs
+  [ $# -ge 3 ] || die "usage"
+  CLIENT=$2
+  isip "$CLIENT" || CLIENT=""
+  shift 2
+  case "$1" in version|collect|shield-sync|shield-confirm|shield-remove) ;; *) die "the agent may not use '$1'" ;; esac
 elif [ "$COPY" = 0 ] && [ -n "${SUDO_UID:-}" ] && [ "$SUDO_UID" != 0 ] && \
      ! sudo -l -U "${SUDO_USER:-nobody}" 2>/dev/null | grep -qE '\) *([A-Z_]+: *)*ALL *$'; then
   # called through sudo by an account that may run nothing but the gate (NovaShield's account): the tier applies.

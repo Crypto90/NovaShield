@@ -223,6 +223,13 @@ class Watcher:
 
     def _rate(self, info: dict, flood: int) -> list[shield.LogEvent]:
         ip, ts = info["ip"], time.time()
+        if len(self.req) > 50000 or len(self.r404) > 50000:  # bounded memory, whatever a server sends
+            for d in (self.req, self.r404):
+                for k in [k for k, q in d.items() if not q or ts - q[-1] > 300]:
+                    del d[k]
+                if len(d) > 50000:
+                    d.clear()
+            self.flood_flagged = {k: v for k, v in self.flood_flagged.items() if ts - v < 300}
         out = []
         dq = self.req[ip]
         dq.append(ts)
@@ -317,7 +324,7 @@ def parse_metrics(line: str):
     except ValueError:
         return None
     df = []
-    for item in rest.split("|") if rest else []:
+    for item in (rest.split("|", 200)[:200] if rest else []):
         bits = item.split(" ", 2)
         if len(bits) == 3:
             df.append(f"{bits[0]} 0 0 0 {bits[1]} {bits[2]}")
@@ -344,7 +351,7 @@ _shield_gen = 0  # bumped on every block/unblock so agents fetch the new list wi
 _shield_cache: dict[int, tuple[float, int, str]] = {}  # host -> (time, generation, hash)
 
 
-def _agent_watcher(host_id: int) -> Watcher:
+def agent_watcher(host_id: int) -> Watcher:
     w = _watchers.get(host_id)
     if w is None or not w.push:
         if w is not None:
@@ -360,7 +367,7 @@ def agent_push(host_id: int, text: str) -> dict:
     """Lines a push agent sent (log lines, 10-second metrics). Returns what the agent should do next."""
     from . import engine
 
-    w = _agent_watcher(host_id)
+    w = agent_watcher(host_id)
     first = time.time() - w.last_push > 120
     w.last_push = time.time()
     batch = []
@@ -396,7 +403,7 @@ def agent_push(host_id: int, text: str) -> dict:
 
 
 def request_scan(host_id: int) -> None:
-    _agent_watcher(host_id).scan_requested = True
+    agent_watcher(host_id).scan_requested = True
 
 
 def agent_alive(host_id: int, seconds: float = 120) -> bool:
@@ -413,8 +420,21 @@ def broadcast_block(ips: list[str], seconds: int = 3600) -> None:
         return
     with session_scope() as db:
         shielded = {h.id for h in db.query(Host).filter(Host.shield_enabled.is_(True), Host.shield_status == "active").all()}
-    loop = asyncio.get_running_loop()
-    for hid, w in _watchers.items():
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # a worker thread (push agent lines): hand the pushes to the event loop
+        from . import notify as notify_mod
+
+        main = notify_mod._loop
+        if main is not None and not main.is_closed():
+            main.call_soon_threadsafe(_start_pushes, shielded, list(ips), seconds)
+        return
+    _start_pushes(shielded, list(ips), seconds, loop)
+
+
+def _start_pushes(shielded: set[int], ips: list[str], seconds: int, loop: asyncio.AbstractEventLoop | None = None) -> None:
+    loop = loop or asyncio.get_running_loop()
+    for hid, w in list(_watchers.items()):
         if hid in shielded and w.conn is not None and gate.allows(w.access, "block"):
             loop.create_task(_push(w, ips, seconds))
 

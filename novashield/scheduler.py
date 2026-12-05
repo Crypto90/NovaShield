@@ -239,6 +239,11 @@ async def refresh_feeds(network_only: bool = False) -> None:
                 f = db.get(BlockFeed, fid)
                 if f is None:
                     continue
+                if entries is not None and url.startswith("https://"):
+                    err = shield.check_feed(entries, list(f.entries or []))
+                    if err:
+                        entries = None
+                        log.warning("block feed %s not applied: %s", url, err)
                 f.last_fetch, f.last_error = utcnow(), err
                 if entries is not None:
                     f.entries = entries
