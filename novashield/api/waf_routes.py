@@ -8,6 +8,7 @@ positive into a fleet-wide exclusion with one click and rolls the policy out whe
 """
 from __future__ import annotations
 
+import asyncio
 import re
 from collections import defaultdict
 from datetime import timedelta
@@ -20,8 +21,8 @@ from sqlalchemy.orm import Session
 from .. import engine, gate
 from ..audit import audit
 from ..auth import Principal, require
-from ..db import get_db
-from ..models import Host, Scan, ThreatEvent, utcnow
+from ..db import get_db, session_scope
+from ..models import Host, Job, Scan, ThreatEvent, utcnow
 from ..remediation import playbooks as pbs
 from ..remediation import runner
 from ..settings_store import get_setting, set_settings
@@ -127,8 +128,9 @@ class RolloutIn(BaseModel):
 
 
 @router.post("/rollout")
-def rollout(body: RolloutIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
-    """Apply the policy to every server with a WAF (or the chosen ones). Servers that do not let NovaShield run
+async def rollout(body: RolloutIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    """Apply the policy to every server with a WAF (or the chosen ones), staged: one server first (canary); the
+    others follow only when it succeeded and its web server still answers. Servers that do not let NovaShield run
     scripts are listed with the reason - the playbook preview there shows the script to run by hand."""
     want = pbs.waf_policy_hash(get_setting(db, "waf_policy") or {})
     servers = _servers(db, want)
@@ -137,15 +139,59 @@ def rollout(body: RolloutIn, p: Principal = Depends(require("admin")), db: Sessi
     elif not body.install:
         servers = [s for s in servers if s["waf"]]
     db.commit()
-    started, manual = [], []
+    runnable, manual = [], []
     for s in servers:
         if not s["can_run"]:
             manual.append({"host_id": s["host_id"], "name": s["name"],
                            "reason": "push agent" if s["access"] == "agent" else f"tier '{s['tier']}'"})
-            continue
+        else:
+            runnable.append(s)
+    started, queued = [], []
+    while runnable and not started:  # the canary: the first server whose job can start
+        s = runnable.pop(0)
         try:
-            jid = runner.start_job(s["host_id"], "waf_modsecurity", {"action": "install", "use_policy": True, "server": "auto"}, p.username)
-            started.append({"host_id": s["host_id"], "name": s["name"], "job_id": jid})
+            started.append({"host_id": s["host_id"], "name": s["name"], "job_id": _start(s, p.username)})
         except pbs.PlaybookError as exc:
             manual.append({"host_id": s["host_id"], "name": s["name"], "reason": str(exc)[:200]})
-    return {"hash": want, "started": started, "manual": manual}
+    if started and runnable:
+        queued = [{"host_id": s["host_id"], "name": s["name"]} for s in runnable]
+        t = asyncio.get_running_loop().create_task(_after_canary(started[0], runnable, p.username))
+        _tasks.add(t)
+        t.add_done_callback(_tasks.discard)
+    audit(db, p.username, "waf.rollout", want, f"canary {started[0]['name'] if started else '-'}, then {len(queued)} more")
+    return {"hash": want, "started": started, "queued": queued, "manual": manual}
+
+
+_tasks: set[asyncio.Task] = set()
+
+
+def _start(s: dict, actor: str) -> int:
+    return runner.start_job(s["host_id"], "waf_modsecurity", {"action": "install", "use_policy": True, "server": "auto"}, actor)
+
+
+async def _after_canary(canary: dict, rest: list[dict], actor: str, batch: int = 5) -> None:
+    """Wait for the canary job; continue in small batches only if every job so far succeeded."""
+    from ..notify import notify
+
+    pending = [canary["job_id"]]
+    while rest or pending:
+        for _ in range(240):  # up to 20 minutes per batch
+            with session_scope() as db:
+                states = {j: (db.get(Job, j).status if db.get(Job, j) else "failed") for j in pending}
+            if all(st not in ("queued", "running") for st in states.values()):
+                break
+            await asyncio.sleep(5)
+        bad = [j for j, st in states.items() if st not in ("success", "not_applicable")]
+        if bad:
+            notify("job", "high", "WAF roll-out stopped",
+                   f"Job(s) {', '.join('#' + str(j) for j in bad)} did not succeed, so the WAF policy was not rolled out to "
+                   f"{len(rest)} more server(s). Check the job output, fix the policy, then roll out again.",
+                   dedup_key=f"waf-rollout:{bad[0]}", link_path=f"/#/jobs/{bad[0]}")
+            return
+        pending = []
+        while rest and len(pending) < batch:
+            s = rest.pop(0)
+            try:
+                pending.append(_start(s, actor))
+            except pbs.PlaybookError:
+                continue

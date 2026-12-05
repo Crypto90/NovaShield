@@ -137,6 +137,9 @@ async def automation(settings: dict[str, Any]) -> None:
 
     day = 20 * 3600
     jobs: list[tuple[int, str]] = []
+    from .remediation import runner as job_runner
+
+    job_runner.abort_stale_jobs(older_than_hours=6)  # a hung job must not stop the automation on its server for good
     with session_scope() as db:
         for h in db.query(Host).filter(Host.enabled.is_(True), Host.kind == "linux", Host.status == "online").all():
             if not (h.auto_security_updates or h.auto_harden or h.auto_reboot):
@@ -224,7 +227,14 @@ async def refresh_feeds(network_only: bool = False) -> None:
         feeds = [(i, u) for i, u in feeds if not u.startswith("https://")]
     if not feeds:
         return
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True, headers={"User-Agent": "NovaShield"}) as c:
+    async def https_only(request: httpx.Request) -> None:  # a redirect must not downgrade a feed to plain http
+        if request.url.scheme != "https":
+            raise httpx.RequestError(f"feed redirect to {request.url.scheme}:// refused", request=request)
+
+    from .netutil import guard_request
+
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True, headers={"User-Agent": "NovaShield"},
+                                 event_hooks={"request": [https_only, guard_request]}) as c:
         for fid, url in feeds:
             try:
                 if url.startswith("https://"):

@@ -99,13 +99,24 @@ def portainer(ctx: Context) -> list[Result]:
     elif latest:
         out.append(_pass("PTN-003", "updates", "Portainer is outdated", "medium", f"Portainer {p.get('version')} is current."))
     if p.get("token_admin") is True:
-        out.append(Result("PTN-004", "access", "NovaShield's Portainer token has administrator rights", "low", "warn",
+        out.append(Result("PTN-004", "access", "NovaShield's Portainer token has administrator rights", "medium", "warn",
                           "With this token whoever takes over NovaShield can deploy containers on every Docker host Portainer "
                           "manages. NovaShield only needs to read - unless you use its 'pull & redeploy' button.",
                           remediation="Create a standard (non-admin) Portainer user with read access to the environments and use "
                                       "its access token in NovaShield."))
+    elif p.get("token_admin") is False and p.get("token_can_deploy"):
+        out.append(Result("PTN-004", "access", "NovaShield's Portainer token can start containers", "low", "warn",
+                          "The token belongs to a standard user, but that user has access to Docker environments - in Portainer "
+                          "CE standard users with environment access can create and start containers.",
+                          evidence=f"environments: {p.get('token_can_deploy')}",
+                          remediation="Give NovaShield's user the read-only role (Portainer Business) or remove its environment "
+                                      "access where NovaShield does not need to see containers."))
     elif p.get("token_admin") is False:
         out.append(_pass("PTN-004", "access", "NovaShield's Portainer token has administrator rights", "low", "Standard user token."))
+    else:
+        out.append(Result("PTN-004", "access", "Rights of NovaShield's Portainer token", "low", "unknown",
+                          "Portainer did not say which user the token belongs to (/api/users/me failed), so its rights are unknown.",
+                          remediation="Check the token's user in Portainer > Users."))
     return out
 
 
@@ -217,9 +228,12 @@ def windows(ctx: Context) -> list[Result]:
                           "RDP requires NLA." if rdp.get("nla") else "RDP accepts connections before authentication (BlueKeep-class attack surface, brute force).",
                           evidence=f"RDP on port {rdp.get('port')}", remediation="Enable NLA; expose RDP only via VPN or RD Gateway."))
     smb = w.get("smb") or {}
-    out.append(Result("WIN-005", "network", "SMBv1 enabled", "critical", "fail" if smb.get("v1") else "pass",
+    known = isinstance(w.get("smb"), dict) and smb.get("v1") is not None
+    out.append(Result("WIN-005", "network", "SMBv1 enabled", "critical",
+                      "fail" if smb.get("v1") else "pass" if known else "unknown",
                       "SMBv1 is insecure by design (no encryption, the protocol of EternalBlue/WannaCry) and nothing current "
-                      "needs it." if smb.get("v1") else "",
+                      "needs it." if smb.get("v1") else "" if known else
+                      "The SMB server settings could not be read (no data from Get-SmbServerConfiguration) - SMBv1 is not proven off.",
                       remediation="Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force; "
                                   "Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -NoRestart"))
     out.append(Result("WIN-006", "hardening", "User Account Control", "high", "pass" if (w.get("uac") or {}).get("enabled") else "fail",

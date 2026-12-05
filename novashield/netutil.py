@@ -76,3 +76,47 @@ def single_host_net(value: Any) -> IPNet | None:
     if addr is None:
         return None
     return ipaddress.ip_network(addr)
+
+
+# --------------------------------------------------------------------------- outbound requests
+
+METADATA = (ipaddress.ip_network("169.254.0.0/16"), ipaddress.ip_network("fe80::/10"), ipaddress.ip_network("fd00:ec2::254/128"),
+            ipaddress.ip_network("100.100.100.200/32"))  # cloud metadata services (AWS, GCP, Azure, Alibaba) and link-local
+
+
+async def resolve(host: str) -> list[IPAddr]:
+    import asyncio
+    import socket
+
+    addr = ip_obj(host)
+    if addr is not None:
+        return [addr]
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(host.strip("[]"), None, type=socket.SOCK_STREAM)
+    except OSError:
+        return []
+    out = []
+    for info in infos:
+        a = ip_obj(str(info[4][0]).split("%", 1)[0])
+        if a is not None and a not in out:
+            out.append(a)
+    return out
+
+
+def refused_target(addrs: list[IPAddr]) -> str | None:
+    """Why NovaShield must not send a request there: cloud metadata, link-local, unspecified, multicast."""
+    for a in addrs:
+        if any(a.version == n.version and a in n for n in METADATA):
+            return f"{a} is a link-local / cloud metadata address"
+        if a.is_unspecified or a.is_multicast:
+            return f"{a} is not a destination"
+    return None
+
+
+async def guard_request(request) -> None:
+    """httpx event hook: checked for the first request and for every redirect (after DNS resolution)."""
+    import httpx
+
+    why = refused_target(await resolve(request.url.host or ""))
+    if why:
+        raise httpx.RequestError(f"NovaShield does not send requests to {request.url.host}: {why}", request=request)

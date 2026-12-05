@@ -184,7 +184,9 @@ export async function hostFormView(h, prefill = {}) {
         <div class="field" id="api-user-field" ${(m.fields || {}).username === "" ? "hidden" : ""}><label id="api-user-label">${(m.fields || {}).username || "User"}</label><input name="api_user" value="${API_KINDS.includes(kind) ? h.username || "" : ""}" autocomplete="off"></div>
         <div class="field"><label id="api-secret-label">${(m.fields || {}).secret || "Password / token"}</label><input name="api_secret" type="password" autocomplete="new-password" placeholder="${h.id ? "•••••• (unchanged)" : ""}"></div>
       </div>
-      <label class="check"><input type="checkbox" name="verify_tls" ${verify ? "checked" : ""}> Verify the TLS certificate (turn off for devices with self-signed certificates in your LAN)</label>
+      <label class="check"><input type="checkbox" name="verify_tls" ${verify ? "checked" : ""}> Verify the TLS certificate against public CAs (off: for devices with their own certificate - NovaShield then pins the certificate it sees first and refuses any other)</label>
+      ${(h.options || {}).tls_pin ? html`<div class="small muted">Pinned certificate: <span class="mono">${h.options.tls_pin}</span>
+        <label class="check"><input type="checkbox" name="tls_repin"> The device has a new certificate - trust the one it presents next</label></div>` : ""}
     </div>
     <div class="grid g2" style="margin-top:8px">
       <div class="field"><label>Tags</label><input name="tags" value="${(h.tags || []).join(", ")}" placeholder="production, web, home"></div>
@@ -312,7 +314,8 @@ export async function saveHostForm(form) {
   }
   if (kind === "windows") body.sudo_mode = "none";
   if (API_KINDS.includes(kind)) {
-    Object.assign(body, { port: Number(d.api_port) || 443, username: (d.api_user || "").trim(), options: { verify_tls: d.verify_tls, scheme: "https" } });
+    Object.assign(body, { port: Number(d.api_port) || 443, username: (d.api_user || "").trim(),
+      options: { verify_tls: d.verify_tls, scheme: "https", ...(d.tls_repin ? { tls_pin: "" } : {}) } });
     if (d.api_secret) body.password = d.api_secret;
     else if (!form.dataset.id) throw new Error("Enter the password / token for the API");
   }

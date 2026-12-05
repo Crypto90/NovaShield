@@ -158,15 +158,22 @@ def test_portainer_redeploy_refused_while_containers_show_drift():
         if p == "/api/stacks/5":
             return httpx.Response(200, json={"Id": 5, "Name": "web", "Env": [], "GitConfig": {"ReferenceName": "refs/heads/main"}})
         if p == "/api/endpoints/1/docker/containers/json":
-            assert "com.docker.compose.project=web" in request.url.params["filters"]
-            return httpx.Response(200, json=[{"Id": "abc123", "Names": ["/web-app-1"]}])
+            assert request.url.params["all"] == "1"  # stopped containers count too
+            if "com.docker.compose.project=web" in request.url.params["filters"]:
+                return httpx.Response(200, json=[{"Id": "abc123", "Names": ["/web-app-1"]}])
+            if "com.docker.stack.namespace=web" in request.url.params["filters"]:  # swarm stacks
+                return httpx.Response(200, json=[{"Id": "def456", "Names": ["/web_app.1"]}])
+            return httpx.Response(200, json=[])
         if p == "/api/endpoints/1/docker/containers/abc123/changes":
             return httpx.Response(200, json=[{"Kind": 0, "Path": "/etc/passwd"}, {"Kind": 1, "Path": "/dev/shm/.k"}])
+        if p == "/api/endpoints/1/docker/containers/def456/changes":
+            return httpx.Response(500, json={})  # cannot be checked: counts as modified
         return httpx.Response(200, json={})
 
     api = ApiTarget(address="p.example", port=443, secret="s", transport=httpx.MockTransport(handler))
-    with pytest.raises(ApiError, match="destroy the evidence"):
+    with pytest.raises(ApiError, match="destroy the evidence") as e:
         asyncio.run(integrations.action("portainer", api, "redeploy_stack", {"stack_id": 5, "env_id": 1}))
+    assert "could not check web_app.1" in str(e.value)
     assert not any(m == "PUT" for m, _ in calls)
     msg = asyncio.run(integrations.action("portainer", api, "redeploy_stack", {"stack_id": 5, "env_id": 1, "force": True}))
     assert "redeployed" in msg and ("PUT", "/api/stacks/5/git/redeploy") in calls

@@ -385,3 +385,104 @@ def test_self_audit_sees_disabled_admin_networks(monkeypatch):
         items = {i["id"]: i for i in posture.evaluate(db, proxied_untrusted=True)}
         assert items["NS-01"]["status"] == "warn"
         set_settings(db, {"admin_networks": []})
+
+
+# --------------------------------------------------------------------------- supply chain, WAF, containers, integrations
+
+
+def test_waf_paths_and_core_rules():
+    assert pbs._waf_path_rx("/api") == "^/api(?:/|$)" and pbs._waf_path_rx("/wp-admin/") == "^/wp\\-admin/"
+    for rid in (949110, 959100, 980170, 901200):
+        with pytest.raises(pbs.PlaybookError):
+            pbs.waf_policy_clean({"rules": [{"id": rid}]})
+    first = pbs._waf_base("On", 1, 5, [], [], "abc", first=True)
+    assert "SecRuleEngine DetectionOnly" in first and "# NovaShield first installation" in first
+
+
+def test_jobs_never_hang_and_a_failed_canary_stops_the_rollout(monkeypatch):
+    from novashield.models import Job
+    from novashield.remediation import runner
+
+    with session_scope() as db:
+        h = Host(name=f"stuck-{time.time_ns()}", address="192.0.2.120", kind="linux")
+        db.add(h)
+        db.flush()
+        db.add(Job(host_id=h.id, playbook="updates", params={}, status="queued", triggered_by="t"))
+    assert runner.abort_stale_jobs() >= 1
+    with session_scope() as db:
+        assert db.query(Job).filter(Job.status.in_(["queued", "running"])).count() == 0
+    # outside an event loop start_job refuses before anything is stored (no job that stays "queued" for ever)
+    with session_scope() as db:
+        before = db.query(Job).count()
+    with pytest.raises(Exception):
+        runner.start_job(1, "updates", {}, "t")
+    with session_scope() as db:
+        assert db.query(Job).count() == before
+
+    from novashield.api import waf_routes
+
+    started, notes = [], []
+    monkeypatch.setattr(waf_routes, "_start", lambda s, actor: started.append(s["host_id"]) or 999999)
+    monkeypatch.setattr("novashield.notify.notify", lambda *a, **k: notes.append(a))
+    with session_scope() as db:
+        j = Job(host_id=1, playbook="waf_modsecurity", params={}, status="failed", triggered_by="t")
+        db.add(j)
+        db.flush()
+        jid = j.id
+    asyncio.run(waf_routes._after_canary({"job_id": jid}, [{"host_id": 2}, {"host_id": 3}], "t"))
+    assert started == [] and notes  # the canary failed: nobody else gets the policy
+
+
+def test_restore_checks_every_secret(tmp_path):
+    from novashield import backup
+    from novashield.crypto import Vault
+
+    old, new = Vault("o" * 48), Vault("n" * 48)
+    assert backup.setting_context("intel", "abuseipdb_key_enc") == "intel:abuseipdb_key"
+    assert backup.setting_context("oidc", "client_secret_enc") == "oidc"
+    # a wrong key is found in any table, not only in the first credential
+
+    class Row:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    class Q:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def all(self):
+            return self.rows
+
+    from novashield.models import Credential, Host as H_, NotificationChannel, Setting, User as U_
+
+    data = {Credential: [], H_: [], U_: [Row(username="a", totp_secret_enc=old.encrypt("x", "totp"))], NotificationChannel: [],
+            Setting: [Row(key="intel", value={"abuseipdb_key_enc": old.encrypt("k", "intel:abuseipdb_key")})]}
+
+    class S:
+        def query(self, model):
+            return Q(data[model])
+
+    assert len(backup.verify_secrets(S(), new)) == 2 and backup.verify_secrets(S(), old) == []
+    backup.rekey(S(), old, new)
+    assert backup.verify_secrets(S(), new) == []
+
+
+def test_requests_to_metadata_services_are_refused():
+    import httpx
+
+    from novashield import monitors
+
+    ok, _, _, err = asyncio.run(monitors.check_http("http://169.254.169.254/latest/meta-data/", 3, False, "", ""))
+    assert not ok and "metadata" in err
+
+    def handler(request):  # a harmless-looking URL redirecting to the metadata service
+        if request.url.host == "monitor.example":
+            return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/"})
+        return httpx.Response(200, text="secret")
+
+    monitors.TRANSPORT = httpx.MockTransport(handler)
+    try:
+        ok, _, _, err = asyncio.run(monitors.check_http("http://monitor.example/", 3, False, "", ""))
+    finally:
+        monitors.TRANSPORT = None
+    assert not ok and "169.254.169.254" in err

@@ -5,7 +5,7 @@
     python -m novashield.demo            # seeds a temporary demo database and starts NovaShield in demo mode
     docker run --rm -p 8443:8443 novashield python -m novashield.demo
 
-Login: demo / NovaShield-Demo-2026!  All addresses are documentation ranges (RFC 5737) or private LAN examples.
+Login: demo / the password printed at start.  All addresses are documentation ranges (RFC 5737) or private LAN examples.
 """
 from __future__ import annotations
 
@@ -17,7 +17,11 @@ import sys
 from datetime import date, timedelta
 from pathlib import Path
 
-DEMO_USER, DEMO_PASSWORD = "demo", "NovaShield-Demo-2026!"
+import secrets as _secrets
+
+DEMO_USER = "demo"
+# a fresh password for every demo database (a fixed one would turn every demo reachable from a network into an open admin)
+DEMO_PASSWORD = os.environ.get("NOVASHIELD_DEMO_PASSWORD") or "Demo-" + _secrets.token_urlsafe(9)
 SYSCTL_GOOD = {
     "net.ipv4.tcp_syncookies": "1", "net.ipv4.conf.all.rp_filter": "1", "net.ipv4.conf.default.rp_filter": "1",
     "net.ipv4.conf.all.accept_redirects": "0", "net.ipv4.conf.default.accept_redirects": "0",
@@ -209,7 +213,8 @@ def seed(data_dir: Path) -> None:
     now = utcnow()
     with session_scope() as db:
         if db.query(User).count():
-            print("Demo data already present.")
+            print(f"Demo data already present in {data_dir} - its password was printed when it was created. "
+                  "Delete the folder for a fresh demo (or set NOVASHIELD_DEMO_PASSWORD before the first start).")
             return
         db.add(User(username=DEMO_USER, password_hash=hash_password(DEMO_PASSWORD), role="admin", last_login=now,
                     last_login_ip="192.168.1.5"))
@@ -456,7 +461,8 @@ def seed(data_dir: Path) -> None:
                                                     ("automation", "job.finish", "web-01"), ("demo", "login.success", "demo"),
                                                     ("demo", "host.updated", "game-01"), ("system", "hostkey.pinned", "homelab-pi")]):
             db.add(AuditLog(ts=now - timedelta(minutes=8 * i + 2), actor=actor, action=action, target=target, ip="192.168.1.5" if actor == "demo" else ""))
-    print(f"Demo data created in {data_dir}. Login: {DEMO_USER} / {DEMO_PASSWORD}")
+    print(f"Demo data created in {data_dir}.")
+    print(f"\n  Sign in with:  {DEMO_USER}  /  {DEMO_PASSWORD}\n  (a new password for every new demo database; read-only demo)\n")
 
 
 def main() -> None:
@@ -467,6 +473,8 @@ def main() -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     os.environ["NOVASHIELD_DATA_DIR"] = str(data_dir)
     os.environ["NOVASHIELD_DEMO"] = "1"
+    # only this machine: inside a container the published port decides (README: -p 127.0.0.1:8443:8443)
+    os.environ.setdefault("NOVASHIELD_HOST", "0.0.0.0" if Path("/.dockerenv").exists() else "127.0.0.1")
     seed(data_dir)
     if "--seed-only" in sys.argv:
         return

@@ -130,16 +130,33 @@ def evaluate(db: Session, request_scheme: str = "https", request_ip: str = "", p
                          "Investigate those servers, then reinstall the gate."))
 
     # integrations that can change things
-    writable = []
-    for h in db.query(Host).filter(Host.kind.in_(["portainer", "mikrotik"])).all():
+    writable, unknown, inherent = [], [], []
+    for h in db.query(Host).filter(Host.kind.in_(["portainer", "mikrotik", "fritzbox", "opnsense", "aws"])).all():
         scan = db.query(Scan).filter(Scan.host_id == h.id, Scan.status == "done").order_by(Scan.id.desc()).first()
         f = (scan.facts if scan else {}) or {}
-        if (f.get("portainer") or {}).get("token_admin") or (f.get("mikrotik") or {}).get("account_can_write"):
-            writable.append(h.name)
-    out.append(_item("NS-07", "Integrations use read-only accounts", "warn" if writable else "pass",
-                     f"Accounts with write rights: {', '.join(writable)}." if writable else
-                     "No integration account with write rights detected (Portainer, MikroTik).",
-                     "Give NovaShield read-only accounts unless you use its actions (e.g. Portainer redeploy)." if writable else ""))
+        if h.kind == "portainer":
+            pt = f.get("portainer") or {}
+            if pt.get("token_admin") or pt.get("token_can_deploy"):
+                writable.append(h.name)
+            elif pt.get("token_admin") is None:
+                unknown.append(h.name)
+        elif h.kind == "mikrotik":
+            if (f.get("mikrotik") or {}).get("account_can_write"):
+                writable.append(h.name)
+        else:  # FRITZ!Box ('settings' right), OPNsense ('System: Firmware'), AWS (policy not readable): cannot be proven read-only
+            inherent.append(f"{h.name} ({h.kind})")
+    parts = []
+    if writable:
+        parts.append(f"Accounts with write rights: {', '.join(writable)}.")
+    if unknown:
+        parts.append(f"Rights could not be determined: {', '.join(unknown)}.")
+    if inherent:
+        parts.append(f"Need rights that also allow changes, or cannot be checked: {', '.join(inherent)}.")
+    out.append(_item("NS-07", "Integrations use read-only accounts", "warn" if writable or unknown or inherent else "pass",
+                     " ".join(parts) or "No integration account with write rights detected.",
+                     "Give NovaShield read-only accounts where the device allows it (Portainer read-only role, MikroTik "
+                     "'read' group, AWS ReadOnly policies) - and keep NovaShield itself well protected, it holds these keys."
+                     if parts else ""))
 
     # NovaShield running on a server it manages: root there can read NovaShield's database and vault key
     own = []

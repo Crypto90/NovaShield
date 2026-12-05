@@ -310,6 +310,7 @@ def _latest_scan(db: Session, host_id: int, done_only: bool = True) -> Scan | No
 
 def host_out(db: Session, h: Host, full: bool = False) -> dict[str, Any]:
     d = model_dict(h, HOST_FIELDS)
+    d["options"] = {k: v for k, v in (d.get("options") or {}).items() if k not in ("tls_pin_pem", "agent_token_hash")}
     d["facts"] = h.facts or {}
     d["scanning"] = engine.is_scanning(h.id)
     d["has_sudo_password"] = bool(h.sudo_password_enc)
@@ -339,7 +340,7 @@ def _validate_address(addr: str) -> str:
 SSH_KINDS = ("linux", "windows")
 # fields that decide WHERE NovaShield sends a host's secrets (or which secret): only admins change them
 SECRET_ROUTING = ("address", "port", "username", "sudo_mode", "credential_id", "password", "sudo_password")
-SECRET_OPTIONS = ("scheme", "verify_tls", "host_key_fps")
+SECRET_OPTIONS = ("scheme", "verify_tls", "host_key_fps", "tls_pin")
 
 
 def _check_secret_routing(db: Session, h: Host, data: dict[str, Any], role: str, new: bool) -> None:
@@ -377,6 +378,9 @@ def _check_secret_routing(db: Session, h: Host, data: dict[str, Any], role: str,
         elif k == "verify_tls":
             if bool(opts[k]) != bool(cur.get(k, defaults.get(k, True))):
                 changed.append("options.verify_tls")
+        elif k == "tls_pin":
+            if opts[k] == "" and cur.get("tls_pin_pem"):
+                changed.append("options.tls_pin")
         elif str(opts[k]) != str(cur.get(k) or defaults.get(k) or "https"):
             changed.append(f"options.{k}")
     if changed:
@@ -447,6 +451,15 @@ def _apply(db: Session, h: Host, data: dict[str, Any], actor: str, role: str = "
             if fps != (h.options or {}).get("host_key_fps", []) and h.status == "hostkey_mismatch":
                 h.status, h.status_detail = "unknown", ""  # retry with the corrected fingerprints
             new["host_key_fps"] = fps
+        if o.get("tls_pin") == "" and (h.options or {}).get("tls_pin_pem"):  # trust the device's new certificate at next contact
+            new.pop("tls_pin_pem", None)
+            new.pop("tls_pin", None)
+            audit(db, actor, "tls.pin_reset", h.name, "the next connection pins the certificate the device presents")
+        if "verify_tls" in o and bool(o["verify_tls"]) != bool((h.options or {}).get("verify_tls", True)):
+            new.pop("tls_pin_pem", None)  # another kind of check: pin again when needed
+            new.pop("tls_pin", None)
+        if "refresh_updates" in o and h.kind == "opnsense":  # lets NovaShield ask OPNsense to refresh its update list (a POST)
+            new["refresh_updates"] = bool(o["refresh_updates"])
         if "shield_observe" in o:
             new["shield_observe"] = bool(o["shield_observe"])
             if new["shield_observe"] != bool((h.options or {}).get("shield_observe")):

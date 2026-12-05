@@ -12,8 +12,10 @@ from .base import ApiError, ApiTarget, section_kv, section_table
 LABEL = "OPNsense (firewall)"
 DEFAULTS = {"port": 443, "scheme": "https", "verify_tls": False}
 FIELDS = {"username": "API key", "secret": "API secret",
-          "help": "NovaShield only reads. Create a dedicated user whose group has only the privileges 'System: Firmware' and "
-                  "'Diagnostics' (no 'All pages', no 'Firewall: Rules'), then an API key for that user."}
+          "help": "NovaShield reads the firmware and service status. Create a dedicated user whose group has only the privileges "
+                  "'System: Firmware' and 'Diagnostics' (no 'All pages', no 'Firewall: Rules'), then an API key for that user. "
+                  "Note: 'System: Firmware' also allows starting updates - OPNsense has no read-only variant. NovaShield only "
+                  "asks OPNsense to refresh the update list if you enable 'refresh_updates' in the options."}
 
 
 async def collect(api: ApiTarget) -> dict:
@@ -25,11 +27,12 @@ async def collect(api: ApiTarget) -> dict:
                 raise ApiError("OPNsense rejected the API key/secret")
             r.raise_for_status()
             return r.json()
-        try:
-            await c.post("/api/core/firmware/check", auth=auth)  # refresh update information
-            await asyncio.sleep(float(api.options.get("firmware_wait", 8)))
-        except httpx.HTTPError:
-            pass
+        if api.options.get("refresh_updates"):  # a POST: only when the admin asked for it
+            try:
+                await c.post("/api/core/firmware/check", auth=auth)  # refresh update information
+                await asyncio.sleep(float(api.options.get("firmware_wait", 8)))
+            except httpx.HTTPError:
+                pass
         fw = await get("/api/core/firmware/status")
         try:
             services = (await get("/api/core/service/search")).get("rows", [])

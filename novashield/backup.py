@@ -120,22 +120,45 @@ def rekey(session, old: Vault, new: Vault) -> int:
             val = dict(s.value)
             for k in list(val):
                 if k.endswith("_enc") and isinstance(val[k], str):
-                    val[k] = swap(val[k], s.key)
+                    val[k] = swap(val[k], setting_context(s.key, k))
             s.value = val
     return n
 
 
-def verify_secrets(session, vault: Vault) -> bool:
-    from .models import Credential
+def setting_context(key: str, field: str) -> str:
+    """The encryption context of a secret stored in a settings row - the same one its module encrypts with."""
+    if key == "intel":
+        return f"intel:{field[:-4] if field.endswith('_enc') else field}"
+    return key  # "ai", "oidc", ...
 
-    c = session.query(Credential).first()
-    if c is None:
-        return True
-    try:
-        vault.decrypt(c.secret_enc, "credential")
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+
+def _encrypted(session) -> list[tuple[str, str, str]]:
+    """Every encrypted value of a database: (where, ciphertext, context)."""
+    from .models import Credential, Host, NotificationChannel, Setting, User
+
+    out = []
+    for c in session.query(Credential).all():
+        out += [(f"credential {c.name}", v, "credential") for v in (c.secret_enc, c.passphrase_enc) if v]
+    out += [(f"sudo password of {h.name}", h.sudo_password_enc, "sudo") for h in session.query(Host).all() if h.sudo_password_enc]
+    out += [(f"2FA of {u.username}", u.totp_secret_enc, "totp") for u in session.query(User).all() if u.totp_secret_enc]
+    out += [(f"channel {ch.name}", ch.config_enc, f"notify:{ch.kind}") for ch in session.query(NotificationChannel).all()
+            if ch.config_enc]
+    for st in session.query(Setting).all():
+        if isinstance(st.value, dict):
+            out += [(f"setting {st.key}.{k}", v, setting_context(st.key, k)) for k, v in st.value.items()
+                    if k.endswith("_enc") and isinstance(v, str) and v]
+    return out
+
+
+def verify_secrets(session, vault: Vault) -> list[str]:
+    """Encrypted values this vault key cannot open ([] = all fine)."""
+    bad = []
+    for where, value, ctx in _encrypted(session):
+        try:
+            vault.decrypt(value, ctx)
+        except Exception:  # noqa: BLE001
+            bad.append(where)
+    return bad
 
 
 def stage_restore(blob: bytes, passphrase: str) -> dict:
@@ -153,14 +176,20 @@ def stage_restore(blob: bytes, passphrase: str) -> dict:
     try:
         with Session(eng) as s:
             if key and key != settings.secret_key:
-                count = rekey(s, Vault(key), current)
+                try:
+                    count = rekey(s, Vault(key), current)
+                except Exception as exc:  # noqa: BLE001
+                    raise BackupError(f"the secrets in this backup could not be re-encrypted ({type(exc).__name__}) - "
+                                      "nothing was changed") from exc
                 s.commit()
                 manifest["rekeyed"] = count
-            elif not verify_secrets(s, current):
-                raise BackupError("this backup was encrypted with a different vault key and does not include it - "
-                                  "create the backup with 'include vault key'")
-    except BackupError:
-        pending.unlink(missing_ok=True)
+            bad = verify_secrets(s, current)  # every secret must open with the key NovaShield runs with
+            if bad:
+                raise BackupError(("this backup was encrypted with a different vault key and does not include it - create "
+                                   "the backup with 'include vault key'" if not key else "some secrets of this backup cannot "
+                                   "be decrypted") + f" ({', '.join(bad[:5])}{' ...' if len(bad) > 5 else ''}) - nothing was changed")
+    except BaseException:
+        pending.unlink(missing_ok=True)  # never leave a half-checked database to be activated at the next start
         raise
     finally:
         eng.dispose()
@@ -178,6 +207,9 @@ def activate_pending_restore(data_dir: Path) -> bool:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     if db.exists():
         shutil.move(str(db), str(backups / f"pre-restore-{stamp}.db"))
+        os.chmod(backups / f"pre-restore-{stamp}.db", 0o600)
+        for old in sorted(backups.glob("pre-restore-*.db"))[:-2]:  # keep the two most recent ones
+            old.unlink(missing_ok=True)
     for suffix in ("-wal", "-shm"):
         Path(str(db) + suffix).unlink(missing_ok=True)
     shutil.move(str(pending), str(db))

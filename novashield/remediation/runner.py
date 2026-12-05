@@ -63,15 +63,33 @@ def start_job(host_id: int, playbook: str, params: dict[str, Any], actor: str) -
             raise pbs.PlaybookError(f"{exc} You can also use 'Show script' and run it yourself as root.") from exc
         info = host_info(db, host)
         pbs.render(pb, info, params, "VALIDATE")  # raises PlaybookError on unsafe parameters
+        loop = asyncio.get_running_loop()  # before anything is stored: a job that cannot run must not stay "queued"
         job = Job(host_id=host_id, playbook=playbook, params=params or {}, status="queued", triggered_by=actor)
         db.add(job)
         db.flush()
         job_id = job.id
         audit(db, actor, "job.start", host.name, f"{playbook} #{job_id} params={params}")
-    task = asyncio.get_running_loop().create_task(run_job(job_id))
+    task = loop.create_task(run_job(job_id))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
     return job_id
+
+
+def abort_stale_jobs(older_than_hours: float | None = None) -> int:
+    """Jobs left "queued" or "running" by an earlier NovaShield process (or stuck for hours) are marked aborted -
+    otherwise the scheduler would skip their server for good."""
+    from datetime import timedelta
+
+    n = 0
+    with session_scope() as db:
+        q = db.query(Job).filter(Job.status.in_(["queued", "running"]))
+        if older_than_hours is not None:
+            q = q.filter(Job.started_at < utcnow() - timedelta(hours=older_than_hours))
+        for j in q.all():
+            j.status, j.finished_at = "aborted", utcnow()
+            j.output = (j.output or "") + "\n[novashield] aborted: NovaShield restarted or the job hung\n"
+            n += 1
+    return n
 
 
 async def run_job(job_id: int) -> None:

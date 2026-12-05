@@ -882,6 +882,14 @@ WAF_LOG_DIR = "/var/log/novashield-waf"
 
 
 WAF_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/%@+-]{0,200}$")
+# CRS initialisation (900-901) and the anomaly score evaluation / reporting (949, 959, 980): never excludable
+WAF_CORE_RULES = ((900000, 901999), (949000, 949999), (959000, 959999), (980000, 980999))
+
+
+def _waf_path_rx(path: str) -> str:
+    """A path exclusion matches the path and what lies below it - /api is not /apix."""
+    esc = "".join(c if c.isalnum() or c in "/_" else "\\" + c for c in path)
+    return f"^{esc}" if path.endswith("/") else f"^{esc}(?:/|$)"
 
 
 def waf_policy_clean(policy: dict[str, Any]) -> dict[str, Any]:
@@ -897,6 +905,9 @@ def waf_policy_clean(policy: dict[str, Any]) -> dict[str, Any]:
             raise PlaybookError("rule exclusion: the rule id must be a number") from exc
         if not 1 <= rid <= 99_999_999 or 109000 <= rid <= 109999:
             raise PlaybookError(f"rule exclusion: invalid rule id {rid}")
+        if any(lo <= rid <= hi for lo, hi in WAF_CORE_RULES):
+            raise PlaybookError(f"rule {rid} sets up or evaluates the anomaly score - excluding it would switch off blocking "
+                                "for every request. Exclude the rules that matched (the ids in the WAF hits) instead.")
         path = str(r.get("path") or "").strip()
         if path and not WAF_PATH_RE.match(path):
             raise PlaybookError(f"rule exclusion: invalid path {path!r} (must start with /, no spaces or quotes)")
@@ -930,22 +941,26 @@ def _waf_settings(p: dict[str, Any]) -> tuple[str, int, int, list[str]]:
 
 
 def _waf_base(mode: str, pl: int, threshold: int, excl: list[str], rules: list[dict] | None = None,
-              policy_hash: str = "") -> str:
-    """Engine settings + CRS tuning + rule exclusions. Rule ids 109000-109999 are NovaShield's."""
+              policy_hash: str = "", first: bool = False) -> str:
+    """Engine settings + CRS tuning + rule exclusions. Rule ids 109000-109999 are NovaShield's.
+
+    The header names the policy and the SHA-256 of everything below it, so the collector can tell a hand edit
+    on the server from the policy. `first`: the variant for a first installation (detection only)."""
     setvars = [f"setvar:tx.paranoia_level={pl}", f"setvar:tx.blocking_paranoia_level={pl}",
                f"setvar:tx.inbound_anomaly_score_threshold={threshold}", "setvar:tx.outbound_anomaly_score_threshold=4"]
     setvars += [f"setvar:tx.crs_exclusions_{x}=1" for x in excl]
     excl_lines = []
     for i, r in enumerate(rules or []):
         rid = 109100 + i
-        if r.get("path"):
-            excl_lines.append(f'SecRule REQUEST_FILENAME "@beginsWith {r["path"]}" "id:{rid},phase:1,pass,nolog,t:none,ctl:ruleRemoveById={int(r["id"])}"')
+        if r.get("path"):  # normalised (no ./ or //, no dot-segments) and bounded at a path separator
+            excl_lines.append(f'SecRule REQUEST_FILENAME "@rx {_waf_path_rx(r["path"])}" '
+                              f'"id:{rid},phase:1,pass,nolog,t:none,t:normalizePath,ctl:ruleRemoveById={int(r["id"])}"')
         else:
             excl_lines.append(f'SecAction "id:{rid},phase:1,pass,nolog,t:none,ctl:ruleRemoveById={int(r["id"])}"')
-    return "\n".join([
-        "# Managed by NovaShield (playbook waf_modsecurity) - re-run the playbook to change it",
-        *( [f"# NovaShield WAF policy {policy_hash}"] if policy_hash else []),
-        f"SecRuleEngine {mode}",
+    import hashlib
+
+    body = "\n".join([
+        f"SecRuleEngine {'DetectionOnly' if first else mode}",
         "SecRequestBodyAccess On",
         "SecRequestBodyLimit 13107200",
         "SecRequestBodyNoFilesLimit 131072",
@@ -967,7 +982,12 @@ def _waf_base(mode: str, pl: int, threshold: int, excl: list[str], rules: list[d
         "SecStatusEngine Off",
         f'SecAction "id:109000,phase:1,nolog,pass,t:none,{",".join(setvars)}"',
         *excl_lines,
-    ])
+    ]) + "\n"
+    head = ["# Managed by NovaShield (playbook waf_modsecurity) - re-run the playbook to change it"]
+    if first:
+        head.append("# NovaShield first installation: detection only until the next roll-out")
+    head.append(f"# NovaShield WAF policy {policy_hash or 'none'} {hashlib.sha256(body.encode()).hexdigest()[:16]}")
+    return "\n".join(head) + "\n" + body.rstrip("\n")
 
 
 def build_waf(info, p) -> str:
@@ -994,6 +1014,17 @@ log "NovaShield WAF removed (packages stay installed)"
         rules, phash = pol["rules"], waf_policy_hash(pol)
     mode, pl, threshold, excl = _waf_settings(p)
     base = _waf_base(mode, pl, threshold, excl, rules, phash)
+    # the very first installation only detects (a rule set that blocks the apps must not take every site down);
+    # blocking follows with the next roll-out, after the hits were reviewed
+    first = _waf_base(mode, pl, threshold, excl, rules, phash, first=True) if mode == "On" else base
+    probe = r"""
+probe() {  # does the web server still answer (any HTTP status)?
+  for u in http://127.0.0.1/ https://127.0.0.1/; do
+    if has curl; then c=$(curl -sk -o /dev/null -m 5 -w '%{http_code}' "$u" 2>/dev/null); [ "${c:-000}" != 000 ] && { echo "$u"; return 0; }; fi
+  done
+  return 1
+}
+"""
     nginx = PRELUDE + rf"""
 has nginx || {{ log "nginx is not installed"; exit 10; }}
 [ "$PM" = apt ] || {{ log "ModSecurity for nginx is installed from Debian/Ubuntu packages - on this system use Apache or a reverse proxy with a WAF"; exit 10; }}
@@ -1005,10 +1036,19 @@ RULES=$(ls -d /usr/share/modsecurity-crs/rules 2>/dev/null | head -1)
 U=$(ps -o user= -C nginx 2>/dev/null | grep -v '^root' | head -1); [ -n "$U" ] || U=www-data
 mkdir -p {WAF_LOG_DIR} /etc/nginx/novashield-waf && chown "$U" {WAF_LOG_DIR} && chmod 750 {WAF_LOG_DIR}
 B=/var/backups/novashield/waf-$NS_TOKEN; mkdir -p $B
+{probe}
+FIRST=1; [ -f /etc/nginx/conf.d/zz-novashield-waf.conf ] && FIRST=0
 [ -f /etc/nginx/conf.d/zz-novashield-waf.conf ] && cp -a /etc/nginx/conf.d/zz-novashield-waf.conf /etc/nginx/novashield-waf/main.conf $B/ 2>/dev/null
+UP=$(probe || true)
+if [ $FIRST = 1 ]; then
+cat > /etc/nginx/novashield-waf/main.conf <<'NSEOF'
+{first}
+NSEOF
+else
 cat > /etc/nginx/novashield-waf/main.conf <<'NSEOF'
 {base}
 NSEOF
+fi
 {{ echo "Include $SETUP"
   for f in /etc/modsecurity/crs/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf; do [ -f "$f" ] && echo "Include $f"; done
   echo "Include $RULES/*.conf"
@@ -1026,6 +1066,14 @@ if ! nginx -t; then
   nginx -t; exit 1
 fi
 systemctl reload nginx 2>/dev/null || nginx -s reload
+sleep 2
+if [ -n "$UP" ] && ! probe >/dev/null; then
+  log "nginx no longer answers after the change - restoring the previous state"
+  rm -f /etc/nginx/conf.d/zz-novashield-waf.conf
+  [ -f $B/zz-novashield-waf.conf ] && cp -a $B/zz-novashield-waf.conf /etc/nginx/conf.d/ && cp -a $B/main.conf /etc/nginx/novashield-waf/
+  nginx -t && (systemctl reload nginx 2>/dev/null || nginx -s reload); exit 1
+fi
+[ $FIRST = 1 ] && [ "{mode}" = On ] && log "first installation: detection only - review the WAF hits, then roll out again to block"
 log "ModSecurity + OWASP CRS active on nginx: mode {mode}, paranoia {pl}, anomaly threshold {threshold}"
 """
     apache = PRELUDE + rf"""
@@ -1043,10 +1091,19 @@ else
   mkdir -p /etc/httpd/modsecurity.d; CONF=/etc/httpd/modsecurity.d/novashield-waf.conf
 fi
 B=/var/backups/novashield/waf-$NS_TOKEN; mkdir -p $B
+{probe}
+FIRST=1; [ -f "$CONF" ] && FIRST=0
 [ -f "$CONF" ] && cp -a "$CONF" $B/conf
+UP=$(probe || true)
+if [ $FIRST = 1 ]; then
+cat > "$CONF" <<'NSEOF'
+{first}
+NSEOF
+else
 cat > "$CONF" <<'NSEOF'
 {base}
 NSEOF
+fi
 if ! $APCTL configtest; then
   log "apache configtest failed - restoring the previous state"
   if [ -f $B/conf ]; then cp -a $B/conf "$CONF"; else rm -f "$CONF"; fi
@@ -1054,6 +1111,13 @@ if ! $APCTL configtest; then
   $APCTL configtest; exit 1
 fi
 $APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd
+sleep 2
+if [ -n "$UP" ] && ! probe >/dev/null; then
+  log "Apache no longer answers after the change - restoring the previous state"
+  if [ -f $B/conf ]; then cp -a $B/conf "$CONF"; else rm -f "$CONF"; fi
+  $APCTL configtest && ($APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd); exit 1
+fi
+[ $FIRST = 1 ] && [ "{mode}" = On ] && log "first installation: detection only - review the WAF hits, then roll out again to block"
 log "ModSecurity + OWASP CRS active on Apache: mode {mode}, paranoia {pl}, anomaly threshold {threshold}"
 """
     if server == "nginx":

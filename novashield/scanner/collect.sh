@@ -309,7 +309,7 @@ for rt in docker podman; do
   for n in $($rt ps --format '{{.Names}}' 2>/dev/null | head -40); do
     $TO $rt diff "$n" 2>/dev/null | awk -v rt="$rt" -v n="$n" '
       { t++ }
-      $1 ~ /^[AC]$/ && $2 !~ /__pycache__|\.pyc$/ && ($2 ~ /^\/(usr\/)?(local\/)?(s?bin|lib(32|64)?)\// || $2 ~ /^\/etc\/(passwd|shadow|group|sudoers|ld\.so\.preload|crontab|cron\.|profile\.d\/|rc\.local)/ || $2 ~ /^\/root\/\.(ssh|bashrc|profile)/ || $2 ~ /^\/(tmp|dev\/shm|var\/tmp)\/\.[^\/]+$/) { s++; if (s <= 6) e = e (e == "" ? "" : ",") $1 " " $2 }
+      $1 ~ /^[AC]$/ && $2 !~ /__pycache__|\.pyc$/ && ($2 ~ /^\/(usr\/)?(local\/)?(s?bin|lib(32|64)?)\// || $2 ~ /^\/etc\/(passwd|shadow|group|sudoers|ld\.so\.preload|crontab|cron\.|profile\.d\/|rc\.local)/ || $2 ~ /^\/root\/\.(ssh|bashrc|profile)/ || $2 ~ /^\/(tmp|dev\/shm|var\/tmp)\/\.[^\/]+$/ || ($1 == "A" && $2 ~ /^\/(var\/www|app|srv|opt|home|usr\/share\/nginx)\/.*\.(php[0-9]?|phtml|phar|jspx?|aspx?|cgi|pl|sh|so)$/)) { s++; if (s <= 6) e = e (e == "" ? "" : ",") $1 " " $2 }
       END { print "drift=" rt "|" n "|" t + 0 "|" s + 0 "|" e }'
   done
   if [ "${NS_TRIVY:-0}" = 1 ] && has trivy; then
@@ -371,8 +371,20 @@ if has nginx && $TO nginx -T 2>/dev/null | grep -qE '^[[:space:]]*modsecurity[[:
 if ( apache2ctl -M 2>/dev/null || httpd -M 2>/dev/null ) | grep -q security2_module; then echo "waf=modsecurity-apache"; fi
 grep -hsE '^[[:space:]]*SecRuleEngine' /etc/nginx/novashield-waf/main.conf /etc/modsecurity/novashield-waf.conf /etc/httpd/modsecurity.d/novashield-waf.conf \
   /etc/modsecurity/modsecurity.conf /etc/httpd/conf.d/mod_security.conf 2>/dev/null | head -1 | awk '{print "waf_mode="$2}'
-grep -hs '^# NovaShield WAF policy ' /etc/nginx/novashield-waf/main.conf /etc/modsecurity/novashield-waf.conf /etc/httpd/modsecurity.d/novashield-waf.conf \
-  2>/dev/null | head -1 | awk '{print "waf_policy="$5}'
+# NovaShield's WAF file names the policy and the SHA-256 of what follows: a hand edit on the server shows up
+for f in /etc/nginx/novashield-waf/main.conf /etc/modsecurity/novashield-waf.conf /etc/httpd/modsecurity.d/novashield-waf.conf; do
+  [ -f "$f" ] || continue
+  h=$(grep -m1 '^# NovaShield WAF policy ' "$f" 2>/dev/null)
+  [ -n "$h" ] || continue
+  echo "$h" | awk '{print "waf_policy="$5}'
+  want=$(echo "$h" | awk '{print $6}')
+  if [ -n "$want" ] && has sha256sum; then
+    got=$(sed -n '/^# NovaShield WAF policy /,$p' "$f" | sed '1d' | sed '/^Include /,$d' | sha256sum | cut -c1-16)
+    if [ "$got" = "$want" ]; then echo "waf_edited=0"; else echo "waf_edited=1"; fi
+  fi
+  grep -q '^# NovaShield first installation' "$f" && echo "waf_first=1"
+  break
+done
 
 if has smbd || [ -f /etc/samba/smb.conf ]; then
   echo "samba=$(smbd -V 2>/dev/null | head -1)"

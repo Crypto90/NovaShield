@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -85,7 +86,55 @@ def build_api_target(host: Host) -> integrations.ApiTarget:
         secret = get_vault().decrypt(host.credential.secret_enc, "credential")
     return integrations.ApiTarget(address=host.address, port=host.port or int(opts.get("port", 443)), username=host.username or "",
                                   secret=secret, scheme=opts.get("scheme", "https"), verify_tls=bool(opts.get("verify_tls", True)),
-                                  options=opts)
+                                  options=opts, tls_pin_pem=str(opts.get("tls_pin_pem") or ""))
+
+
+async def pin_on_first_use(host_id: int, api: integrations.ApiTarget) -> None:
+    """Devices with their own certificate (no public CA): on first contact NovaShield pins the certificate it is shown and
+    from then on accepts only that one - a later man in the middle with another certificate is refused."""
+    if not api.pinning or api.tls_pin_pem or api.transport is not None:
+        return
+    from .integrations.base import cert_fingerprint, fetch_certificate
+
+    pem = await fetch_certificate(api.address, api.port)
+    api.tls_pin_pem = pem
+    with session_scope() as db:
+        h = db.get(Host, host_id)
+        if h is not None:
+            h.options = {**(h.options or {}), "tls_pin_pem": pem, "tls_pin": cert_fingerprint(pem)}
+            audit(db, "system", "tls.pinned", h.name, cert_fingerprint(pem))
+
+
+async def _own_domains(address: str, names: list[str]) -> list[str]:
+    """Domain names a server reports about itself are probed only when they point to that server or to a public
+    address - a server cannot make NovaShield probe internal targets of its choice. URLs an operator entered
+    (web_urls) are used as they are."""
+    from .netutil import ip_obj, resolve
+
+    own = {a for a in await resolve(address)}
+    out = []
+    for n in names:
+        if not isinstance(n, str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", n) or ip_obj(n) is not None:
+            continue  # names only - no ports, paths or addresses
+        addrs = await resolve(n)
+        if addrs and all(a in own or a.is_global for a in addrs):
+            out.append(n)
+    return out
+
+
+def cert_pin(api: integrations.ApiTarget) -> str:
+    from .integrations.base import cert_fingerprint
+
+    return f"TLS {cert_fingerprint(api.tls_pin_pem)}" if api.tls_pin_pem else ""
+
+
+def _tls_hint(exc: Exception, api: integrations.ApiTarget | None) -> str:
+    msg = f"{type(exc).__name__}: {exc}"
+    if api is not None and api.pinning and api.tls_pin_pem and "CERTIFICATE_VERIFY_FAILED" in str(exc):
+        return ("the device presented a different TLS certificate than the one NovaShield pinned - if you renewed it, "
+                "confirm the new one in the system settings ('Trust the new certificate'); otherwise someone may be "
+                f"intercepting the connection. ({msg[:200]})")
+    return msg
 
 
 async def open_host(host_id: int, purpose: str = "scan") -> Connection:
@@ -574,6 +623,7 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None) -> int | 
         try:
             with session_scope() as db:
                 api = build_api_target(db.get(Host, host_id))
+            await pin_on_first_use(host_id, api)
             facts = await integrations.collect(kind, api)
             with session_scope() as db:
                 h = db.get(Host, host_id)
@@ -587,7 +637,7 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None) -> int | 
 
                 await discovery.upsert_router_devices(facts.pop("cloud_devices"), source=name)
         except Exception as exc:  # noqa: BLE001 - any API/network/parse error marks the system unreachable
-            return _scan_failed(host_id, scan_id, f"{type(exc).__name__}: {exc}")
+            return _scan_failed(host_id, scan_id, _tls_hint(exc, locals().get("api")))
 
     with session_scope() as db:
         host = db.get(Host, host_id)
@@ -623,7 +673,7 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None) -> int | 
     external = None
     if settings.get("external_scan_enabled", True) and kind != "aws":  # an AWS "address" is a region, not a machine
         extra = [l["port"] for l in facts.get("listening", []) if l.get("exposed") and l["proto"] == "tcp"]
-        targets = web_urls or facts.get("websites", {}).get("domains", [])[:10]
+        targets = web_urls or await _own_domains(address, facts.get("websites", {}).get("domains", [])[:10])
         try:
             external = await external_scan(address, extra, expected, targets)
         except Exception as exc:  # noqa: BLE001
@@ -1150,10 +1200,12 @@ async def test_connection(host_id: int) -> dict[str, Any]:
                 "error": "" if alive else "the agent has not reported in the last 2 minutes - systemctl status novashield-agent"}
     if api is not None:
         try:
+            await pin_on_first_use(host_id, api)
             facts = await integrations.collect(kind, api)
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        return {"ok": True, "uname": facts.get("os", {}).get("pretty", ""), "root": True, "host_key_fp": "n/a (API)"}
+            return {"ok": False, "error": _tls_hint(exc, api)}
+        return {"ok": True, "uname": facts.get("os", {}).get("pretty", ""), "root": True,
+                "host_key_fp": cert_pin(api) or "n/a (API)"}
     if kind == "windows":
         try:
             conn = await open_host(host_id, "test")

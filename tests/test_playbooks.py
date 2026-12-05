@@ -95,7 +95,12 @@ def test_central_waf_policy():
     info = {"os": {"id": "ubuntu"}, "waf_policy": pol}
     script = pbs.render(pbs.get("waf_modsecurity"), info, {"action": "install", "mode": "detect", "server": "nginx"}, "T")
     assert "SecRuleEngine On" in script and f"# NovaShield WAF policy {h}" in script  # the central policy wins
-    assert 'SecRule REQUEST_FILENAME "@beginsWith /api/upload" "id:109100,phase:1,pass,nolog,t:none,ctl:ruleRemoveById=942100"' in script
+    assert ('SecRule REQUEST_FILENAME "@rx ^/api/upload(?:/|$)" "id:109100,phase:1,pass,nolog,t:none,t:normalizePath,'
+            'ctl:ruleRemoveById=942100"') in script
     assert 'SecAction "id:109101,phase:1,pass,nolog,t:none,ctl:ruleRemoveById=920350"' in script
     own = pbs.render(pbs.get("waf_modsecurity"), info, {"action": "install", "use_policy": False, "mode": "detect", "server": "nginx"}, "T")
-    assert "SecRuleEngine DetectionOnly" in own and "NovaShield WAF policy" not in own
+    assert "SecRuleEngine DetectionOnly" in own and "# NovaShield WAF policy none " in own  # per-server values: no policy
+    # scoring rules cannot be excluded (that would switch blocking off everywhere)
+    for rid in (949110, 959100, 980130, 901100):
+        with pytest.raises(pbs.PlaybookError):
+            pbs.waf_policy_clean({"rules": [{"id": rid}]})

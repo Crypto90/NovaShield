@@ -1,7 +1,11 @@
 # NovaShield on a server / VPS (bridge networking).
 #   docker compose up -d
-#   docker compose logs novashield   # shows the one-time setup token on first start
-# Then open https://<server>:8443 (self-signed certificate; put a reverse proxy with a real certificate in front if you like).
+#   docker exec novashield cat /data/setup-token.txt   # the one-time setup token
+# Then open https://<NOVASHIELD_BIND>:8443 (self-signed certificate; put a reverse proxy with a real certificate in front if you like).
+#
+# The port is published on ONE address: NOVASHIELD_BIND (default 127.0.0.1 = only this machine). Set it to the server's
+# LAN or VPN address. Docker's port publishing bypasses ufw/firewalld INPUT rules, so "0.0.0.0 and a firewall rule"
+# does not protect it - filter in the DOCKER-USER chain if you must publish on all addresses.
 services:
   novashield:
     build: .
@@ -9,7 +13,7 @@ services:
     container_name: novashield
     restart: unless-stopped
     ports:
-      - "${NOVASHIELD_PORT:-8443}:8443"
+      - "${NOVASHIELD_BIND:-127.0.0.1}:${NOVASHIELD_PORT:-8443}:8443"
       # Optional honeypot: decoy ports on the host mapped into the container (configure 2323 etc. in Settings > Shield)
       # - "23:2323"
     volumes:

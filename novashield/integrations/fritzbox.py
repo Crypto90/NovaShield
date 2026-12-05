@@ -15,7 +15,8 @@ from .base import ApiError, ApiTarget, section_kv, section_table
 LABEL = "AVM FRITZ!Box (router)"
 DEFAULTS = {"port": 49443, "scheme": "https", "verify_tls": False, "address": "fritz.box"}
 FIELDS = {"username": "FRITZ!Box user (with 'FRITZ!Box settings' permission)", "secret": "Password",
-          "help": "NovaShield only reads. TR-064 must be enabled: Home Network > Network > Network settings > 'Allow access for "
+          "help": "NovaShield only reads - but the FRITZ!Box cannot grant read-only access: the 'FRITZ!Box settings' right it "
+                  "needs also allows changes, so whoever takes over NovaShield could change the box. TR-064 must be enabled: Home Network > Network > Network settings > 'Allow access for "
                   "applications'. Use a separate user for NovaShield without 'Access from the internet' - and never make the "
                   "FRITZ!Box or NovaShield reachable from the internet (no port sharing, no exposed host / DMZ for them)."}
 RISKY_FORWARD_PORTS = {22: "SSH", 23: "Telnet", 21: "FTP", 445: "SMB", 139: "NetBIOS", 3389: "RDP", 5900: "VNC",

@@ -903,9 +903,9 @@ def _container_integrity(ctx: Context, ctrs: list[dict], running: list[dict]) ->
     bad = [c for c in measured if (c["drift"] or {}).get("suspicious")]
     if bad:
         out.append(Result("CTR-015", "containers", "Container files changed at runtime (possible compromise)", "high", "fail",
-                          "Binaries, libraries or account files inside running containers differ from their image. Images are "
-                          "immutable - this happens when an attacker drops tools into a container, or when someone installs "
-                          "packages into a running container.",
+                          "Binaries, libraries, account files or new scripts in web/app folders inside running containers "
+                          "differ from their image. Images are immutable - this happens when an attacker drops tools or a web "
+                          "shell into a container, or when someone installs packages into a running container.",
                           evidence="; ".join(f"{c['name']}: {', '.join(c['drift']['sample'][:4])}" for c in bad[:8]),
                           remediation="Keep the evidence BEFORE restarting or updating: docker diff <name>; docker export <name> > "
                                       "<name>-evidence.tar; docker logs <name>. Then find the entry point, rebuild from a trusted "
@@ -913,7 +913,9 @@ def _container_integrity(ctx: Context, ctrs: list[dict], running: list[dict]) ->
                                       "replaces the container and destroys the evidence."))
     elif measured:
         out.append(_pass("CTR-015", "containers", "Container files changed at runtime (possible compromise)", "high",
-                         f"No binaries, libraries or account files changed in {len(measured)} running containers."))
+                         f"No binaries, libraries, account files or new web scripts changed in {len(measured)} running containers. "
+                         "Not covered: files in volumes and bind mounts (docker diff does not see them) and containers "
+                         "beyond the first 40."))
     upd = sorted({c["name"] for c in ctrs if AUTO_UPDATERS.search(c.get("image", "").split("@")[0].rsplit(":", 1)[0] + ":")})
     if upd:
         out.append(Result("CTR-016", "containers", "Containers are updated automatically (Watchtower & co.)", "medium", "warn",
@@ -1120,6 +1122,19 @@ def _waf_policy_drift(ctx: Context, w: dict[str, Any]) -> list[Result]:
     except PlaybookError:
         return []
     have = w.get("waf_policy") or ""
+    have = "" if have == "none" else have
+    if have == want and w.get("waf_edited"):
+        return [Result("WAF-002", "exposure", "WAF settings were changed on the server", "medium", "warn",
+                       "NovaShield's ModSecurity file names the central policy, but its content was edited by hand on the "
+                       "server (rule exclusions or engine settings may differ).",
+                       remediation="Check who changed it, then roll the policy out again (Active Shield → WAF policy).",
+                       playbook="waf_modsecurity")]
+    if have == want and w.get("waf_first"):
+        return [Result("WAF-002", "exposure", "WAF installed in detection mode (first installation)", "low", "warn",
+                       "The first installation only detects, so a rule set that does not suit the apps cannot take the sites "
+                       "down. The policy says block.",
+                       remediation="Review the WAF hits (Active Shield), add exclusions for false positives, then roll out again.",
+                       playbook="waf_modsecurity")]
     if have == want:
         return [_pass("WAF-002", "exposure", "WAF follows the central policy", "low", f"policy {want}")]
     return [Result("WAF-002", "exposure", "WAF differs from the central policy", "low", "warn",

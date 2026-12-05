@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_call:  # the image workflow runs the same tests before it builds anything
 
 permissions:
   contents: read
@@ -21,7 +22,7 @@ jobs:
           cache: pip
       - name: Install
         run: pip install -r requirements.txt pytest
-      - name: Shell syntax of the collector
-        run: sh -n novashield/scanner/collect.sh
+      - name: Shell syntax of the server-side scripts
+        run: for f in novashield/scanner/*.sh; do sh -n "$f"; done
       - name: Tests
         run: python -m pytest -q

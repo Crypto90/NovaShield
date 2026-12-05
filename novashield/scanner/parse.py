@@ -588,6 +588,7 @@ def parse_websites(lines: list[str]) -> dict[str, Any]:
     domains = sorted({d.lower() for d in m.get("domain", []) if not d.startswith("*") and d not in ("localhost", "_")})
     return {"servers": m.get("server", []), "domains": domains, "ns_protect": bool(m.get("ns_protect")),
             "waf": m.get("waf", []), "waf_mode": (m.get("waf_mode") or [""])[0], "waf_policy": (m.get("waf_policy") or [""])[0],
+            "waf_edited": (m.get("waf_edited") or [""])[0] == "1", "waf_first": (m.get("waf_first") or [""])[0] == "1",
             "samba": (m.get("samba") or [""])[0], "samba_min_protocol": (m.get("samba_min_protocol") or [""])[0]}
 
 

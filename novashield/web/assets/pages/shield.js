@@ -123,9 +123,10 @@ export default {
       const install = el.dataset.install === "1";
       if (!(await confirmDialog(install ? "Install the WAF everywhere?" : "Roll out the WAF policy?",
         (install ? "Installs ModSecurity + OWASP CRS on every web server that has none, with the central policy. " : "Applies the central policy to every server with the NovaShield WAF. ") +
-        "Each server's config is validated before the web server reloads and restored on error.", { ok: install ? "Install" : "Roll out" }))) return;
+        "One server goes first; the others follow in small groups only when it succeeded and its web server still answers. " +
+        "Each server's config is validated before the web server reloads and restored on error. A first installation only detects.", { ok: install ? "Install" : "Roll out" }))) return;
       const r = await post("/waf/rollout", { install });
-      toast(`${r.started.length} server(s) updating${r.manual.length ? `, ${r.manual.length} need you: ${r.manual.map((m) => `${m.name} (${m.reason})`).join(", ")}` : ""}`, r.manual.length ? "" : "ok");
+      toast(`${r.started.length ? `${r.started[0].name} goes first` : "Nothing started"}${(r.queued || []).length ? `, then ${r.queued.length} more` : ""}${r.manual.length ? ` - ${r.manual.length} need you: ${r.manual.map((m) => `${m.name} (${m.reason})`).join(", ")}` : ""}`, r.manual.length ? "" : "ok");
       setTimeout(reload, 1500);
     },
     async unblockNet(el) { await del(`/shield/feeds/${el.dataset.id}`); toast("Network block removed", "ok"); reload(); },

@@ -20,13 +20,16 @@ FIELDS = {"username": "", "secret": "Portainer access token (My account > Access
 DOCKER_TYPES = {1, 2, 4}  # local docker, agent, edge agent
 DRIFT_RE = re.compile(r"^/((usr/)?(local/)?(s?bin|lib(32|64)?)/|etc/(passwd|shadow|group|sudoers|ld\.so\.preload|crontab|cron\.|profile\.d/|rc\.local)|"
                       r"root/\.(ssh|bashrc|profile)|(tmp|dev/shm|var/tmp)/\.[^/]+$)")
+# new scripts in web roots and app folders (web shells) - only added files, apps legitimately rewrite their own
+WEBSHELL_RE = re.compile(r"^/(var/www|app|srv|opt|home|usr/share/nginx)/.*\.(php[0-9]?|phtml|phar|jspx?|aspx?|cgi|pl|sh|so)$")
 MAX_DRIFT_CHECKS = 40
 
 
 def drift_of(changes: list[dict] | None) -> dict:
     """Docker's /changes list (Kind 0 = modified, 1 = added, 2 = deleted) -> drift summary like the collector's."""
     sus = [f"{'C' if ch.get('Kind') == 0 else 'A'} {ch.get('Path', '')}" for ch in changes or []
-           if ch.get("Kind") in (0, 1) and DRIFT_RE.match(ch.get("Path", "")) and "__pycache__" not in ch.get("Path", "")
+           if ((ch.get("Kind") in (0, 1) and DRIFT_RE.match(ch.get("Path", ""))) or
+               (ch.get("Kind") == 1 and WEBSHELL_RE.match(ch.get("Path", "")))) and "__pycache__" not in ch.get("Path", "")
            and not ch.get("Path", "").endswith(".pyc")]
     return {"changes": len(changes or []), "suspicious": len(sus), "sample": sus[:6]}
 
@@ -134,7 +137,10 @@ async def collect(api: ApiTarget) -> dict:
         "os": {"id": "portainer", "pretty": f"Portainer {version}", "version_id": version},
         "meta": {"hostname": api.address},
         "portainer": {"version": version, "latest_release": latest, "environments": envs_out, "stacks": stacks_out,
-                      "token_admin": (me or {}).get("Role") == 1 if isinstance(me, dict) and me.get("Role") else None},
+                      "token_admin": (me or {}).get("Role") == 1 if isinstance(me, dict) and me.get("Role") else None,
+                      # Portainer CE: a standard user with access to a Docker environment may create containers there
+                      "token_can_deploy": len([e for e in envs_out if e.get("type") in DOCKER_TYPES])
+                      if isinstance(me, dict) and me.get("Role") == 2 else 0},
         "containers": {"runtimes": {"portainer": version}, "containers": containers, "sock": "", "daemon": {}, "trivy": {}, "kubernetes": []},
     }
     facts["inventory"] = {"sections": [
@@ -166,27 +172,54 @@ def _age(ts: str) -> Any:
         return ""
 
 
+MAX_GUARD_CONTAINERS = 200
+
+
+async def _stack_containers(c: httpx.AsyncClient, api: ApiTarget, eid: int, stack: dict) -> list[dict]:
+    """Every container of a stack - running or stopped, compose or swarm."""
+    name = str(stack.get("Name", ""))
+    labels = [f"com.docker.compose.project={name}", f"com.docker.compose.project={name.lower()}",
+              f"com.docker.stack.namespace={name}"]
+    seen: dict[str, dict] = {}
+    for label in dict.fromkeys(labels):
+        listing = await _get(c, api, f"/api/endpoints/{eid}/docker/containers/json", all=1, filters='{"label":["' + label + '"]}')
+        for ct in listing if isinstance(listing, list) else []:
+            seen.setdefault(ct.get("Id", ""), ct)
+    return list(seen.values())
+
+
 async def redeploy_stack(api: ApiTarget, params: dict) -> str:
-    """Pull & redeploy a stack - refused while one of its containers shows runtime drift (unless forced)."""
+    """Pull & redeploy a stack - refused while one of its containers shows runtime drift (unless forced). The guard
+    fails closed: a container that cannot be checked counts as modified."""
     sid, eid = int(params["stack_id"]), int(params["env_id"])
     async with api.client(timeout=300) as c:
         stack = await _get(c, api, f"/api/stacks/{sid}")
         env = stack.get("Env") or []
         if not params.get("force"):
-            listing = await _get(c, api, f"/api/endpoints/{eid}/docker/containers/json",
-                                 filters='{"label":["com.docker.compose.project=' + str(stack.get("Name", "")) + '"]}')
-            tampered = []
-            for ct in (listing if isinstance(listing, list) else [])[:50]:
+            try:
+                cts = await _stack_containers(c, api, eid, stack)
+            except (ApiError, httpx.HTTPError) as exc:
+                raise ApiError(f"not redeployed: the stack's containers could not be listed ({exc}) - use 'Redeploy despite "
+                               "drift' only after checking them yourself") from exc
+            if len(cts) > MAX_GUARD_CONTAINERS:
+                raise ApiError(f"not redeployed: {len(cts)} containers are more than NovaShield checks for runtime changes - "
+                               "check them yourself, then use 'Redeploy despite drift'")
+            tampered, unchecked = [], []
+            for ct in cts:
+                nm = (ct.get("Names") or ["?"])[0].lstrip("/")
                 try:
                     d = drift_of(await _get(c, api, f"/api/endpoints/{eid}/docker/containers/{ct['Id']}/changes"))
-                except (ApiError, httpx.HTTPError):
+                except (ApiError, httpx.HTTPError, KeyError):
+                    unchecked.append(nm)
                     continue
                 if d["suspicious"]:
-                    tampered.append(f"{(ct.get('Names') or ['?'])[0].lstrip('/')} ({', '.join(d['sample'][:3])})")
-            if tampered:
-                raise ApiError("not redeployed: containers of this stack were modified at runtime - " + "; ".join(tampered) +
-                               ". A redeploy would replace them and destroy the evidence. Inspect and save them first "
-                               "(docker diff / docker export), then use 'Redeploy despite drift'.")
+                    tampered.append(f"{nm} ({', '.join(d['sample'][:3])})")
+            if tampered or unchecked:
+                raise ApiError("not redeployed: " + (
+                    "containers of this stack were modified at runtime - " + "; ".join(tampered) + ". " if tampered else "") + (
+                    f"could not check {', '.join(unchecked)} for runtime changes. " if unchecked else "") +
+                    "A redeploy would replace them and destroy the evidence. Inspect and save them first "
+                    "(docker diff / docker export), then use 'Redeploy despite drift'.")
         if stack.get("GitConfig"):
             ref = stack["GitConfig"].get("ReferenceName", "")
             r = await c.put(f"/api/stacks/{sid}/git/redeploy", params={"endpointId": eid}, headers=_h(api),
@@ -195,9 +228,16 @@ async def redeploy_stack(api: ApiTarget, params: dict) -> str:
             content = (await _get(c, api, f"/api/stacks/{sid}/file")).get("StackFileContent", "")
             r = await c.put(f"/api/stacks/{sid}", params={"endpointId": eid}, headers=_h(api),
                             json={"stackFileContent": content, "env": env, "prune": False, "pullImage": True})
-    if r.status_code >= 400:
-        raise ApiError(f"redeploy failed (HTTP {r.status_code}): {r.text[:200]}")
-    return f"stack {stack.get('Name', sid)} redeployed with freshly pulled images"
+        if r.status_code >= 400:
+            raise ApiError(f"redeploy failed (HTTP {r.status_code}): {r.text[:200]}")
+        # which images run now: the digests go into the audit log, so a bad pull can be traced
+        try:
+            now = await _stack_containers(c, api, eid, stack)
+            digests = sorted({f"{ct.get('Image', '?')}@{str(ct.get('ImageID', ''))[:19]}" for ct in now})
+        except (ApiError, httpx.HTTPError):
+            digests = []
+    return f"stack {stack.get('Name', sid)} redeployed with freshly pulled images" + (
+        f" - now running: {', '.join(digests[:10])}" if digests else "")
 
 
 async def restart_container(api: ApiTarget, params: dict) -> str:

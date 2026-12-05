@@ -482,7 +482,14 @@ async def discovery_scan(body: DiscoverIn, p: Principal = Depends(require("opera
             raise HTTPException(400, f"invalid network {n[:60]!r}")
         if net.num_addresses > 4096:
             raise HTTPException(400, f"{n} is too large (max /20)")
+        if not net.is_private and not p.has("admin"):  # scanning someone else's network is an admin decision
+            raise HTTPException(403, f"{n} is not a private network - only admins can scan public networks")
         nets.append(str(net))
+    if any(not net_obj(n).is_private for n in nets):
+        from ..db import session_scope as _ss
+
+        with _ss() as db:
+            audit(db, p.username, "discovery.public", ", ".join(nets), ip=p.ip)
     if discovery.is_running():
         return {"status": "already running"}
     spawn(discovery.run_discovery(nets or None))

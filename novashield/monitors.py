@@ -55,8 +55,11 @@ def status_ok(code: int, expect: str) -> bool:
 async def check_http(target: str, timeout: float, verify: bool, expect: str, text: str) -> tuple[bool, int | None, int | None, str]:
     t0 = time.monotonic()
     try:
+        from .netutil import guard_request
+
         async with httpx.AsyncClient(timeout=timeout, verify=verify, follow_redirects=True, transport=TRANSPORT,
-                                     headers={"User-Agent": "NovaShield-Monitor/1.0"}) as c:
+                                     headers={"User-Agent": "NovaShield-Monitor/1.0"},
+                                     event_hooks={"request": [guard_request]}) as c:  # every redirect is checked too
             r = await c.get(target)
             body = r.text[:200000] if text else ""
     except httpx.TimeoutException:

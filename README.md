@@ -140,12 +140,12 @@ Uptime monitors, file integrity, change detection and phone alerts with one-tap 
 
 ```bash
 git clone https://github.com/Crypto90/NovaShield.git && cd NovaShield
-cp .env.example .env            # set NOVASHIELD_SECRET_KEY (openssl rand -base64 48) and TZ
+cp .env.example .env            # set NOVASHIELD_SECRET_KEY (openssl rand -base64 48), TZ and NOVASHIELD_BIND (LAN/VPN address)
 docker compose up -d
 docker exec novashield cat /data/setup-token.txt  # the one-time setup token (never written to the log)
 ```
 
-Open `https://<server>:8443`, enter the setup token and create your admin account. The certificate is self-signed - add your hostname/IP via `NOVASHIELD_TLS_HOSTNAMES`, or run NovaShield behind your reverse proxy with `NOVASHIELD_TLS=off`.
+Open `https://<NOVASHIELD_BIND address>:8443` (only `127.0.0.1` until you set it), enter the setup token and create your admin account. The certificate is self-signed - add your hostname/IP via `NOVASHIELD_TLS_HOSTNAMES`, or run NovaShield behind your reverse proxy with `NOVASHIELD_TLS=off`.
 
 > [!IMPORTANT]
 > NovaShield is the most valuable system in your network. Run it in your LAN or behind a VPN - **no port forwarding, no DMZ** - set *Settings → NovaShield security → admin networks*, enable passkeys/2FA and keep `NOVASHIELD_SECRET_KEY` off the data volume. See the [security model](docs/SECURITY.md).
@@ -174,10 +174,10 @@ Explore NovaShield with realistic sample data - no servers needed:
 
 ```bash
 docker compose build
-docker compose run --rm --service-ports novashield python -m novashield.demo
+docker compose run --rm -p 127.0.0.1:8443:8443 novashield python -m novashield.demo
 ```
 
-Open `https://localhost:8443` and sign in with **`demo` / `NovaShield-Demo-2026!`**. The demo lives in a temporary database; scans, playbooks and SSH connections are disabled.
+Open `https://localhost:8443` and sign in with the user `demo` and the password the demo prints at start. The demo lives in a temporary database; scans, playbooks and SSH connections are disabled.
 
 ## ➕ Adding systems
 

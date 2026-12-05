@@ -2,8 +2,11 @@ name: Container image
 
 # Builds multi-arch images (amd64 + arm64, e.g. Raspberry Pi) and publishes them to
 #   ghcr.io/<owner>/novashield
-# Tags: latest and <app version> (default branch), <branch>, sha-<short>, and <version> for v* tags.
-# Every image carries an SBOM and a build provenance attestation (who built it, from which commit).
+# Only after the test suite passed. Tags: latest (default branch), <branch>, sha-<short>, <version> for v* tags,
+# and <app version> from the default branch - but only the FIRST build of a version: a published version tag
+# is never overwritten, so a stack pinned to it keeps getting the same image.
+# Every image carries an SBOM, BuildKit provenance and a signed GitHub build attestation:
+#   gh attestation verify oci://ghcr.io/<owner>/novashield:<version> --owner <owner>
 # Deployments should pin a version (or digest) and update deliberately - no auto-updaters.
 on:
   push:
@@ -13,11 +16,19 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   image:
+    needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write      # signed build attestation (Sigstore, via GitHub)
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - name: Image name (lowercase) and app version
@@ -31,13 +42,22 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Is this version already published?
+        if: github.ref_type == 'branch'
+        run: |
+          # a version tag is published once and never moved: later commits with the same version only get sha/branch tags
+          if docker buildx imagetools inspect "$IMAGE:$APP_VERSION" >/dev/null 2>&1; then
+            echo "VERSION_TAG=false" >> "$GITHUB_ENV"; echo "$IMAGE:$APP_VERSION exists - not overwritten"
+          else
+            echo "VERSION_TAG=true" >> "$GITHUB_ENV"
+          fi
       - id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{ env.APP_VERSION }},enable={{is_default_branch}}
+            type=raw,value=${{ env.APP_VERSION }},enable=${{ github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && env.VERSION_TAG == 'true' }}
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -46,7 +66,8 @@ jobs:
             org.opencontainers.image.title=NovaShield
             org.opencontainers.image.description=Self-hosted security command center
             org.opencontainers.image.licenses=AGPL-3.0-or-later
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -57,3 +78,9 @@ jobs:
           cache-to: type=gha,mode=max
           provenance: mode=max
           sbom: true
+      - name: Signed build attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

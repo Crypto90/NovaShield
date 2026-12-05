@@ -38,6 +38,11 @@ async def lifespan(app: FastAPI):
 
     dog = Watchdog(limit_from_env())
     dog.start()
+    from .remediation import runner as job_runner
+
+    stale = job_runner.abort_stale_jobs()  # jobs of the previous process can never finish
+    if stale:
+        log.warning("%d job(s) of the previous run marked aborted", stale)
     with session_scope() as db:
         host_routes.ensure_managed_key(db)
         token = auth_routes.ensure_setup_token(db)
@@ -172,6 +177,16 @@ def create_app() -> FastAPI:
         return app.openapi()
 
     app.add_middleware(BodyLimit)
+
+    if settings.demo_mode:
+        @app.middleware("http")
+        async def demo_read_only(request: Request, call_next):
+            """The demo changes nothing and sends nothing anywhere: only signing in and out is allowed."""
+            path = request.url.path
+            if request.method not in ("GET", "HEAD", "OPTIONS") and path.startswith("/api/") and \
+                    not path.startswith(("/api/auth/login", "/api/auth/logout", "/api/auth/passkey/login/")):
+                return JSONResponse({"detail": "demo mode - read only"}, status_code=403)
+            return await call_next(request)
 
     @app.middleware("http")
     async def admin_networks(request: Request, call_next):
