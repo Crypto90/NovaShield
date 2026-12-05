@@ -52,7 +52,9 @@ def status(db: Session = Depends(get_db)):
     from .. import updates
 
     st = get_settings()
-    return {"setup_required": db.query(User).count() == 0, "version": __version__, "name": "NovaShield",
+    from .. import SUPPORT_URL
+
+    return {"setup_required": db.query(User).count() == 0, "version": __version__, "name": "NovaShield", "support_url": SUPPORT_URL,
             "license": "AGPL-3.0-or-later", "source_url": st.source_url, "demo": st.demo_mode,
             "update": {k: updates.state.get(k) for k in ("latest", "available", "url")}, "sso": _sso_status(db)}
 

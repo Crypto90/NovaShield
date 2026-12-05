@@ -41,7 +41,8 @@ function authShell(inner) {
   return html`<div class="auth-wrap"><div class="auth card glow">
     <div class="logo"><img src="/assets/logo.svg" alt=""><div class="name">NovaShield</div>
     <div class="muted small">Security command center</div></div>${inner}
-    <div class="legal" style="text-align:center;margin-top:14px">${state.status ? html`<a href="${state.status.source_url}" target="_blank" rel="noopener noreferrer">Source code</a> · AGPL-3.0` : ""}</div></div></div>`;
+    <div class="legal" style="text-align:center;margin-top:14px">${state.status ? html`<a href="${state.status.source_url}" target="_blank" rel="noopener noreferrer">Source code</a> · AGPL-3.0
+      · <a href="${state.status.support_url}" target="_blank" rel="noopener noreferrer">♥ Support NovaShield</a>` : ""}</div></div></div>`;
 }
 
 function showSetup() {
@@ -109,7 +110,8 @@ function layout() {
         <span class="ico">${ico}</span>${label}${b[k] ? html`<span class="count">${b[k]}</span>` : ""}</a>`)}</nav>
       <div class="spacer"></div>
       <div class="me"><span>${state.me.username} · ${state.me.role}</span><button class="btn ghost sm" data-action="logout">Sign out</button></div>
-      <div class="legal">NovaShield ${state.status.version} · <a href="${state.status.source_url}" target="_blank" rel="noopener noreferrer">Source code</a> · AGPL-3.0</div>
+      <div class="legal">NovaShield ${state.status.version} · <a href="${state.status.source_url}" target="_blank" rel="noopener noreferrer">Source code</a> · AGPL-3.0
+        <a class="support-link" href="${state.status.support_url}" target="_blank" rel="noopener noreferrer" title="NovaShield is free and open source - support its development on Ko-fi">♥ Support the project</a></div>
     </aside>
     <main class="main">${state.status.demo ? html`<div class="notice warn">Demo mode - sample data. Scans, playbooks and SSH connections are disabled.</div>` : ""}
       <div id="main"><div class="empty"><span class="spinner"></span></div></div></main>

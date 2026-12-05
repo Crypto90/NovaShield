@@ -276,3 +276,5 @@ tr.click:hover td, tbody tr:hover td { background: rgba(124,92,255,.06); }
 }
 .login-alt { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
 .login-alt .btn { justify-content: center; width: 100%; }
+.legal .support-link { display: block; margin-top: 6px; color: #ff8fa3; }
+.legal .support-link:hover { color: #ffb3c0; }

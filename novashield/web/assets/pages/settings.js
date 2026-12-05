@@ -170,7 +170,12 @@ const admin = () => state.me.role === "admin";
 const VIEWS = {
   general(d) {
     const s = d.settings.values;
-    return html`<form data-form="general" class="grid g2">
+    return html`<div class="card about-card" style="margin-bottom:16px"><div class="row" style="gap:14px;align-items:center">
+        <img src="/favicon.svg" alt="" width="40" height="40"><div class="grow"><b>NovaShield ${state.status.version}</b>
+        <div class="small muted">Free and open source (AGPL-3.0) by GamerNova.net & Crypto90. If it protects your systems, consider supporting its development.</div></div>
+        <a class="btn" href="${state.status.source_url}" target="_blank" rel="noopener noreferrer">Source code</a>
+        <a class="btn primary" href="${state.status.support_url}" target="_blank" rel="noopener noreferrer">☕ Support on Ko-fi</a></div></div>
+    <form data-form="general" class="grid g2">
       <div class="card"><h3>Scanning</h3>${num("Full scan every (minutes)", "scan_interval_minutes", s.scan_interval_minutes)}
         ${num("Health & attack probe every (minutes)", "probe_interval_minutes", s.probe_interval_minutes, "Lightweight: load, memory, disks, services, attack logs, shield sync.")}
         ${chk("Match installed packages against known CVEs (OSV.dev)", "osv_enabled", s.osv_enabled)}

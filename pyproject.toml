@@ -18,6 +18,11 @@ dependencies = [
   "anthropic>=2.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Crypto90/NovaShield"
+Source = "https://github.com/Crypto90/NovaShield"
+Funding = "https://ko-fi.com/crypto90"
+
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 
@@ -28,7 +33,7 @@ novashield = "novashield.__main__:main"
 include = ["novashield*"]
 
 [tool.setuptools.package-data]
-novashield = ["scanner/*.sh", "web/*.html", "web/assets/*"]
+novashield = ["scanner/*.sh", "scanner/*.ps1", "web/*.html", "web/assets/*", "web/assets/pages/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

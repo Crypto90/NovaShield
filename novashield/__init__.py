@@ -8,3 +8,4 @@ import warnings
 warnings.filterwarnings("ignore", message=".*DSA is deprecated.*")
 
 __version__ = "0.1.0"
+SUPPORT_URL = "https://ko-fi.com/crypto90"  # support the project

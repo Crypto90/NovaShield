@@ -9,6 +9,7 @@
   <img alt="Agentless" src="https://img.shields.io/badge/agentless-SSH-a78bfa?style=for-the-badge">
   <img alt="Self-hosted" src="https://img.shields.io/badge/self--hosted-100%25-a78bfa?style=for-the-badge">
   <img alt="Tests" src="https://img.shields.io/badge/tests-71%20passing-2ee59d?style=for-the-badge">
+  <a href="https://ko-fi.com/crypto90"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/support-Ko--fi-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -24,7 +25,8 @@
   <a href="#-try-the-demo">Live demo</a> ·
   <a href="#-how-it-works">How it works</a> ·
   <a href="#-ai-autopilot">AI Autopilot</a> ·
-  <a href="#-security">Security</a>
+  <a href="#-security">Security</a> ·
+  <a href="#-support-novashield">Support ♥</a>
 </p>
 
 <p align="center">
@@ -256,10 +258,18 @@ NOVASHIELD_TLS=off NOVASHIELD_DATA_DIR=./data python -m novashield   # http://lo
 
 Windows (WinRM / OpenSSH) and macOS audits · router & firewall integrations (OPNsense, pfSense, MikroTik, UniFi) · Kubernetes · optional push agent for hosts behind NAT · container image auto-updates · CrowdSec / AbuseIPDB integration · GeoIP / ASN enrichment · CIS mappings · PDF reports · multi-instance federation
 
+## ☕ Support NovaShield
+
+NovaShield is free, open source and built in our spare time. If it keeps your servers safe, you can support its development - it pays for test servers and keeps new features coming:
+
+<p align="center"><a href="https://ko-fi.com/crypto90"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support NovaShield on Ko-fi"></a></p>
+
+Other ways to help: star the repository, report bugs and false positives, and tell others about it.
+
 ## 📄 License
 
 **NovaShield** - Copyright © 2026 **GamerNova.net** and **Crypto90**.
 
 Licensed under the [GNU Affero General Public License v3.0 or later](LICENSE). In plain words: you may use, self-host, study, modify and share NovaShield freely. If you distribute it - or offer a modified version to others over a network - you must make your source code available under the same license. The web interface links to the source code as the license requires; set `NOVASHIELD_SOURCE_URL` to your fork if you run a modified version.
 
-<p align="center"><img src="novashield/web/assets/logo.svg" width="42" alt=""><br><sub>Built with ✦ by GamerNova.net & Crypto90</sub></p>
+<p align="center"><img src="novashield/web/assets/logo.svg" width="42" alt=""><br><sub>Built with ✦ by GamerNova.net & Crypto90 · <a href="https://ko-fi.com/crypto90">Support on Ko-fi</a></sub></p>
