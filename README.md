@@ -8,7 +8,7 @@
   <img alt="Docker" src="https://img.shields.io/badge/docker-ready-22d3ee?style=for-the-badge&logo=docker&logoColor=white">
   <img alt="Least privilege" src="https://img.shields.io/badge/access-gate%20%7C%20push%20agent-a78bfa?style=for-the-badge">
   <img alt="Self-hosted" src="https://img.shields.io/badge/self--hosted-100%25-a78bfa?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-163%20passing-2ee59d?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-165%20passing-2ee59d?style=for-the-badge">
   <a href="https://ko-fi.com/crypto90"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/support-Ko--fi-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white"></a>
 </p>
 
@@ -150,7 +150,7 @@ Open `https://<server>:8443`, enter the setup token and create your admin accoun
 > [!IMPORTANT]
 > NovaShield is the most valuable system in your network. Run it in your LAN or behind a VPN - **no port forwarding, no DMZ** - set *Settings → NovaShield security → admin networks*, enable passkeys/2FA and keep `NOVASHIELD_SECRET_KEY` off the data volume. See the [security model](docs/SECURITY.md).
 
-**With Portainer** - *Stacks → Add stack → Web editor*, paste [`deploy/portainer-stack.yml`](deploy/portainer-stack.yml) (prebuilt multi-arch image `ghcr.io/crypto90/novashield`, amd64 + arm64, with SBOM and build provenance) and set `NOVASHIELD_SECRET_KEY` and `TZ`. The stack pins a version (`NOVASHIELD_VERSION`, default `0.3.1`).
+**With Portainer** - *Stacks → Add stack → Web editor*, paste [`deploy/portainer-stack.yml`](deploy/portainer-stack.yml) (prebuilt multi-arch image `ghcr.io/crypto90/novashield`, amd64 + arm64, with SBOM and build provenance) and set `NOVASHIELD_SECRET_KEY` and `TZ`. The stack pins a version (`NOVASHIELD_VERSION`, default `0.3.2`).
 
 **At home** (LAN discovery, honeypot ports, local servers)
 
@@ -198,6 +198,8 @@ Open `https://localhost:8443` and sign in with **`demo` / `NovaShield-Demo-2026!
 Change it any time on the server: `novashield-gate set-tier monitor|protect|manage`. NovaShield can lower its own tier, never raise it. Emergency switch for the firewall part: `novashield-gate shield-off`.
 
 **Push agent** - for servers that should accept no connection from NovaShield at all. The command installs the same gate files plus `novashield-agent.service`, which sends logs every 3 s, health every 10 s and the collector output every probe/scan over HTTPS (per-server token, certificate pinned) and pulls the blocklist as data. Playbooks are not available - NovaShield shows the script for you to run.
+
+**Removing NovaShield from a server** - delete the system and choose *Remove NovaShield completely*: NovaShield removes its firewall rules, the gate, its key and its sudo rule (a legacy full-sudo rule only if the account was used by NovaShield alone - personal admin accounts keep their rights; the account itself always stays). On the server you can do the same at any time with `sudo novashield-gate uninstall`; push-agent servers are removed that way. Want more access back instead? `sudo novashield-gate set-tier manage`.
 
 Paste the fingerprint into the form and NovaShield refuses to connect if a different machine ever answers. Servers added before 0.3.0 (root login or `sudo` for everything) get a finding and a **Restrict access** button: NovaShield installs the gate over a root shell that stays open, logs in again through the gate, and restores the previous access if anything fails.
 
@@ -288,7 +290,7 @@ Environment variables are documented in [`.env.example`](.env.example); everythi
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt pytest
-python -m pytest                                                     # 163 tests
+python -m pytest                                                     # 165 tests
 NOVASHIELD_TLS=off NOVASHIELD_DATA_DIR=./data python -m novashield   # http://localhost:8443
 ```
 

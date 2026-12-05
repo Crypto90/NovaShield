@@ -1070,6 +1070,43 @@ async def update_gate(host_id: int, actor: str, url: str = "") -> dict[str, Any]
     return {"ok": True, "version": gate.version(), "state": access.get("state", ""), "output": out[-1500:]}
 
 
+async def remove_from_host(host_id: int) -> str:
+    """Remove everything NovaShield put on a Linux server: Active Shield, isolation, gate, agent, NovaShield's key
+    and its sudo rule (a legacy account's full-sudo rule only when the account was NovaShield's alone). The account
+    itself stays. NovaShield may always give up its access, so this works at every gate tier."""
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if host is None:
+            raise ValueError("host not found")
+        access = access_of(host)
+        user = host.username if host.username and host.username != "root" else "-"
+        pub = host.credential.public_key if host.credential is not None and host.credential.kind == "ssh_key" else ""
+    if access.get("mode") == "agent":
+        return "push agent: NovaShield has no access - run 'sudo novashield-gate uninstall' on the server"
+    blob = pub.split()[1] if pub and len(pub.split()) > 1 else "-"
+    user = user if gate.USER_RE.match(user) else "-"
+    finish = "finish on the server with: sudo novashield-gate uninstall"
+    conn = await asyncio.wait_for(open_host(host_id, "uninstall"), 25)
+    async with conn:
+        access = await detect_access(conn, host_id)
+        r = await gate_call(conn, access, "uninstall", user, blob, timeout=120)
+        out = (r.stdout + r.stderr).strip()
+        if r.exit_status == 127 and "unknown command" in out and access.get("mode") == "gate":
+            # a gate installed before NovaShield could remove itself remotely
+            if gate.allows(access, "run"):
+                r = await run_root(conn, access, gate.local_script(["uninstall", user, blob]), timeout=120, what="Removing NovaShield")
+                out = (r.stdout + r.stderr).strip()
+            elif gate.allows(access, "cleanup"):
+                c = await gate_call(conn, access, "cleanup", timeout=60)
+                return ("firewall rules removed" if c.exit_status == 0 else "firewall rules NOT removed") + \
+                    f"; this server's gate is older and cannot remove itself - {finish}"
+            else:
+                return f"nothing changed (older gate, monitor tier) - {finish}"
+    if r.exit_status != 0:
+        raise SSHError(f"removal failed (exit {r.exit_status}): {out[-300:]}")
+    return "; ".join(l.strip() for l in out.splitlines() if l.strip())[-600:] or "removed"
+
+
 async def test_connection(host_id: int) -> dict[str, Any]:
     if _demo():
         return {"ok": False, "error": "demo mode - no SSH connections"}

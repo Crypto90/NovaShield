@@ -160,14 +160,22 @@ export default {
       const h = state.data.host;
       const m = modal(html`<h2>Delete ${h.name}?</h2><p class="muted">All scans, findings and history of this system are removed from NovaShield.
         Hardening changes made by playbooks stay on the server.</p>
-        ${h.kind === "linux" ? html`<label class="check"><input type="checkbox" id="del-cleanup" ${h.shield_enabled || h.shield_status ? "checked" : ""}> Also remove NovaShield's firewall rules (nftables table, boot service, isolation) from the server</label>` : ""}
+        ${h.kind !== "linux" ? "" : accessOf(h).mode === "agent" ? html`<div class="notice small">NovaShield has no access to this server (push agent). To remove the agent and the gate files, run as root on the server:
+            <pre class="copy" data-action="copy" data-text="sudo novashield-gate uninstall">sudo novashield-gate uninstall</pre></div>` : html`
+          <label class="check"><input type="radio" name="del-mode" value="none"> Only delete it from NovaShield - leave the server as it is</label>
+          <label class="check"><input type="radio" name="del-mode" value="cleanup" ${h.shield_enabled || h.shield_status ? "" : "checked"}> Also remove NovaShield's firewall rules (nftables table, boot service, isolation)</label>
+          <label class="check"><input type="radio" name="del-mode" value="uninstall" ${h.shield_enabled || h.shield_status ? "checked" : ""}> <span><b>Remove NovaShield completely</b> - firewall rules, the gate, NovaShield's key and its sudo rule.
+            The account stays (without access); a full-sudo rule is only removed if the account was NovaShield's alone.</span></label>`}
         <div class="foot"><button class="btn" data-action="close">Cancel</button><button class="btn danger" id="del-go">Delete</button></div>`);
       m.querySelector("#del-go").onclick = async () => {
-        const cb = m.querySelector("#del-cleanup");
+        const mode = (m.querySelector('input[name="del-mode"]:checked') || {}).value || "none";
         m.querySelector("#del-go").disabled = true;
         try {
-          const r = await del(`/hosts/${h.id}?cleanup=${cb && cb.checked ? "true" : "false"}`);
-          closeModal(); toast(`Deleted ${h.name}${r.cleanup ? ` - server cleanup: ${r.cleanup}` : ""}`, "ok"); location.hash = "#/hosts";
+          const r = await del(`/hosts/${h.id}?cleanup=${mode !== "none"}&uninstall=${mode === "uninstall"}`);
+          closeModal(); location.hash = "#/hosts";
+          if (r.cleanup) modal(html`<h2>${h.name} deleted</h2><p class="muted">On the server:</p><pre>${r.cleanup.split("; ").join("\n")}</pre>
+            <div class="foot"><button class="btn primary" data-action="close">OK</button></div>`);
+          else toast(`Deleted ${h.name}`, "ok");
         } catch (e) { toast(e.message, "err"); m.querySelector("#del-go").disabled = false; }
       };
     },

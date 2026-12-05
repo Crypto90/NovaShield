@@ -135,6 +135,16 @@ MikroTik integrations are **read-only** (there are no write actions for them).
   dialect is a **critical** finding (EXP-011).
 * Samba's minimum protocol (SMB-001, critical) and Windows' SMBv1 setting (WIN-005, now critical).
 
+## Removing NovaShield from a server
+
+Giving up access is always allowed, at every tier. *Delete system → Remove NovaShield completely* (or
+`sudo novashield-gate uninstall` on the server) removes the Active Shield table and its boot service,
+an isolation, the gate and the push agent, NovaShield's key from every account, and NovaShield's sudo
+rule. A legacy full-sudo rule is removed only if the account was NovaShield's alone (NovaShield's key
+was there, no other key is left and the account has no password); personal admin accounts keep their
+sudo rights. Accounts are never deleted. Gates installed before 0.3.2 cannot remove themselves remotely:
+NovaShield removes the firewall rules and shows the command to finish on the server.
+
 ## Residual risks
 
 * **`manage` tier and legacy setups** give NovaShield root. Use them only where you need playbooks,

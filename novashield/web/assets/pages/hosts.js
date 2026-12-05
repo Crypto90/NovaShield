@@ -61,13 +61,15 @@ export default {
     },
     async bulkDelete() {
       const m = modal(html`<h2>Delete ${state.sel.size} system(s)?</h2><p class="muted">Their scans, findings and history are removed from NovaShield.</p>
-        <label class="check"><input type="checkbox" id="bulk-cleanup" checked> Also remove NovaShield's firewall rules (nftables table, boot service) from the servers</label>
+        <label class="check"><input type="radio" name="bulk-mode" value="none"> Only delete them from NovaShield</label>
+        <label class="check"><input type="radio" name="bulk-mode" value="cleanup" checked> Also remove NovaShield's firewall rules (nftables table, boot service, isolation) from the servers</label>
+        <label class="check"><input type="radio" name="bulk-mode" value="uninstall"> <span><b>Remove NovaShield completely</b> from the servers - firewall rules, gate, NovaShield's key and its sudo rule (accounts stay)</span></label>
         <div class="foot"><button class="btn" data-action="close">Cancel</button><button class="btn danger" id="bulk-del">Delete</button></div>`);
       m.querySelector("#bulk-del").onclick = async () => {
-        const cleanup = m.querySelector("#bulk-cleanup").checked;
+        const mode = (m.querySelector('input[name="bulk-mode"]:checked') || {}).value || "none";
         m.querySelector("#bulk-del").disabled = true;
         try {
-          const r = await post("/hosts/bulk", { ids: [...state.sel], action: "delete", cleanup });
+          const r = await post("/hosts/bulk", { ids: [...state.sel], action: "delete", cleanup: mode !== "none", uninstall: mode === "uninstall" });
           closeModal(); state.sel = new Set(); toast(`Deleted ${r.count} system(s)`, "ok"); reload();
         } catch (e) { toast(e.message, "err"); m.querySelector("#bulk-del").disabled = false; }
       };

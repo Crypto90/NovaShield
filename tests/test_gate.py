@@ -196,3 +196,83 @@ def test_installed_gate_still_refuses_sudo_callers():
         assert r.returncode == 126 and "only through NovaShield's SSH key" in r.stderr, (path, r.stdout, r.stderr)
     r = _as_root(["sh", str(gate.HERE / "gate.sh"), "render"], SUDO_ENV, stdin="mode drop\n")
     assert r.returncode == 126 and "only through NovaShield's SSH key" in r.stderr
+
+
+def test_removal_commands_and_validation():
+    blob = "AAAAC3NzaC1lZDI1NTE5AAAAIN9EoUMWt4B05Z3dYabaPZ5Xm7sEVCOONBV0bDEgd3pJ"
+    assert gate.cmd("uninstall", "novashield", blob) == f"novashield-gate uninstall novashield {blob}"
+    for bad in ("probe;id", "a b", "$(id)", "x`id`"):
+        with pytest.raises(gate.GateError):
+            gate.cmd("uninstall", bad, blob)
+    script = gate.local_script(["uninstall", "novashield", blob])
+    assert subprocess.run(["sh", "-n"], input=script, text=True).returncode == 0 and f"uninstall novashield {blob}" in script
+    # the server refuses malformed arguments before touching anything
+    for args in (["bad;name", blob], ["novashield", "short"], ["novashield", "key;rm"]):
+        r = _as_root(["sh", str(gate.HERE / "gate.sh"), "uninstall", *args], {})
+        assert r.returncode == 126 and "uninstall: invalid" in r.stderr, (args, r.stderr)
+
+
+def test_remove_from_host_per_access_mode(monkeypatch):
+    import asyncio
+
+    from novashield import engine
+    from novashield.connectors.ssh import RunResult
+    from novashield.models import Credential
+
+    blob = "AAAAC3NzaC1lZDI1NTE5AAAAIN9EoUMWt4B05Z3dYabaPZ5Xm7sEVCOONBV0bDEgd3pJ"
+    calls: list = []
+
+    class Conn:
+        def __init__(self, version_line):
+            self.version_line = version_line
+
+        async def run(self, command, input=None, timeout=120):
+            calls.append(("run", command, input or ""))
+            if command.endswith(" version"):
+                return RunResult(0, self.version_line, "", 0.1) if self.version_line else RunResult(127, "", "not found", 0.1)
+            if " uninstall " in command and "old" in self.version_line:
+                return RunResult(127, "", "NOVASHIELD-GATE: unknown command 'uninstall'", 0.1)
+            return RunResult(0, "NOVASHIELD: shield removed\nremoved /etc/sudoers.d/novashield\n", "", 0.1)
+
+        async def run_script(self, script, privileged=True, timeout=300, env=None):
+            calls.append(("script", "", script))
+            return RunResult(0, "removed NovaShield's key from /home/novashield/.ssh/authorized_keys\n", "", 0.1)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+    def host(access, user="novashield"):
+        with session_scope() as db:
+            cred = Credential(name=f"k-{len(calls)}-{access.get('mode')}-{access.get('version', '')}", kind="ssh_key", secret_enc="x",
+                              public_key=f"ssh-ed25519 {blob} novashield")
+            db.add(cred)
+            db.flush()
+            h = Host(name=f"rm-{cred.name}", address="192.0.2.80", kind="linux", username=user, credential_id=cred.id,
+                     options={"access": access})
+            db.add(h)
+            db.flush()
+            return h.id
+
+    def run(hid, version_line):
+        async def opener(host_id, purpose="scan"):
+            return Conn(version_line)
+
+        monkeypatch.setattr(engine, "open_host", opener)
+        calls.clear()
+        return asyncio.run(engine.remove_from_host(hid))
+
+    line = f"NOVASHIELD-GATE version={gate.version()} tier=protect forced=1 user=novashield from=- files={gate.files_hash()}\nroot=ok"
+    out = run(host({"mode": "gate", "tier": "protect"}), line)
+    assert ("run", f"novashield-gate uninstall novashield {blob}", "") in calls and "removed /etc/sudoers.d/novashield" in out
+    out = run(host({"mode": "legacy"}), "")
+    script = next(c[2] for c in calls if c[0] == "script")
+    assert f"uninstall novashield {blob}" in script and "NS_GATE_COPY=1" in script and "removed NovaShield's key" in out
+    old = line.replace(f"version={gate.version()}", "version=old000000000")
+    out = run(host({"mode": "gate", "tier": "protect", "version": "old"}), old)
+    assert "older" in out and "sudo novashield-gate uninstall" in out and any(c[1] == "novashield-gate cleanup" for c in calls)
+    calls.clear()
+    out = asyncio.run(engine.remove_from_host(host({"mode": "agent", "tier": "protect"})))
+    assert "sudo novashield-gate uninstall" in out and calls == []  # NovaShield has no access to agent servers

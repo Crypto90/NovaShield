@@ -499,10 +499,16 @@ def update_host(hid: int, body: HostPatch, p: Principal = Depends(require("opera
     return host_out(db, h)
 
 
-async def _cleanup_host(hid: int) -> str:
-    """Remove NovaShield's footprint (shield table, boot service, isolation) from a server before deleting it."""
+async def _cleanup_host(hid: int, uninstall: bool = False) -> str:
+    """Before deleting a server: remove NovaShield's firewall rules (shield table, boot service, isolation) - or,
+    with ``uninstall``, everything NovaShield put there (gate, agent, its key and sudo rule)."""
     if get_settings().demo_mode:
         return "skipped (demo mode)"
+    if uninstall:
+        try:
+            return await engine.remove_from_host(hid)
+        except Exception as exc:  # noqa: BLE001
+            return f"not removed: {exc}"
     if engine.access_of_id(hid).get("mode") == "agent":
         return "skipped (push agent: uninstall it on the server with novashield-gate uninstall)"
     try:
@@ -517,27 +523,29 @@ async def _cleanup_host(hid: int) -> str:
         return f"not reachable: {exc}"
 
 
-async def _delete_host(db: Session, hid: int, actor: str, ip: str, cleanup: bool) -> dict[str, Any]:
+async def _delete_host(db: Session, hid: int, actor: str, ip: str, cleanup: bool, uninstall: bool = False) -> dict[str, Any]:
     h = db.get(Host, hid)
     if not h:
         raise HTTPException(404, "not found")
     name, kind = h.name, h.kind
     result = ""
-    if cleanup and kind == "linux":
-        result = await _cleanup_host(hid)
+    if (cleanup or uninstall) and kind == "linux":
+        result = await _cleanup_host(hid, uninstall)
     from ..models import DiscoveredDevice
 
     for dev in db.query(DiscoveredDevice).filter(DiscoveredDevice.host_id == hid).all():
         dev.status, dev.host_id = "known", None
     realtime.forget(hid)
     db.delete(h)
-    audit(db, actor, "host.deleted", name, f"cleanup={result or 'no'}", ip=ip)
+    audit(db, actor, "host.deleted", name, f"{'removal' if uninstall else 'cleanup'}={result or 'no'}", ip=ip)
     return {"ok": True, "name": name, "cleanup": result}
 
 
 @router.delete("/hosts/{hid}")
-async def delete_host(hid: int, cleanup: bool = False, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
-    return await _delete_host(db, hid, p.username, p.ip, cleanup)
+async def delete_host(hid: int, cleanup: bool = False, uninstall: bool = False, p: Principal = Depends(require("admin")),
+                      db: Session = Depends(get_db)):
+    """cleanup: remove NovaShield's firewall rules from the server; uninstall: remove everything NovaShield put there."""
+    return await _delete_host(db, hid, p.username, p.ip, cleanup, uninstall)
 
 
 class BulkIn(BaseModel):
@@ -545,6 +553,7 @@ class BulkIn(BaseModel):
     action: str = Field(pattern="^(scan|shield_on|shield_off|pause|resume|auto_patch_on|auto_patch_off|delete)$")
     tag: str | None = Field(default=None, max_length=32)
     cleanup: bool = False
+    uninstall: bool = False
 
 
 @router.post("/hosts/bulk")
@@ -569,7 +578,7 @@ async def bulk(body: BulkIn, p: Principal = Depends(require("operator")), db: Se
                 h.auto_security_updates = body.action == "auto_patch_on"
         elif body.action == "delete":
             db.commit()  # never keep a write transaction open while the next server is cleaned up over SSH
-            results[hid] = (await _delete_host(db, hid, p.username, p.ip, body.cleanup))["cleanup"]
+            results[hid] = (await _delete_host(db, hid, p.username, p.ip, body.cleanup, body.uninstall))["cleanup"]
             db.commit()
         done += 1
     if body.action.startswith("shield"):

@@ -88,7 +88,7 @@ def files_hash() -> str:
 def cmd(verb: str, *args: Any) -> str:
     words = [GATE_CMD, verb, *(str(a) for a in args)]
     for w in words:
-        if not re.fullmatch(r"[A-Za-z0-9_.:-]+", w):
+        if not re.fullmatch(r"[A-Za-z0-9_.:+/=-]+", w):
             raise GateError(f"invalid gate argument: {w!r}")
     return " ".join(words)
 
@@ -305,7 +305,7 @@ def cleanup_backups_script() -> str:
 def local_script(args: list[str], data: str = "") -> str:
     """Run the gate from a temporary file as root - for servers without the installed gate (legacy access)."""
     for a in args:
-        if not re.fullmatch(r"[A-Za-z0-9_.:-]+", a):
+        if not re.fullmatch(r"[A-Za-z0-9_.:+/=-]+", a):
             raise GateError(f"invalid gate argument: {a!r}")
     if data and not data.endswith("\n"):
         data += "\n"

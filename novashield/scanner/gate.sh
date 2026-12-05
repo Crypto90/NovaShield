@@ -49,7 +49,7 @@ files_hash() { cat "$LIB/gate" "$LIB/collect.sh" "$LIB/watch.sh" "$LIB/agent.sh"
 
 need() {  # command -> lowest tier that allows it
   case "$1" in
-    version|uptime|ping|collect|watch|render|lower) n=monitor ;;
+    version|uptime|ping|collect|watch|render|lower|uninstall) n=monitor ;;  # giving up access is always allowed
     shield-sync|shield-confirm|shield-remove|block|cleanup) n=protect ;;
     run) n=manage ;;
     *) die "unknown command '$1'" 127 ;;
@@ -321,6 +321,65 @@ cmd_run() {  # script on stdin, runs as root
   exit $rc
 }
 
+# ------------------------------------------------------------------------------------------ removal
+cmd_uninstall() {  # [ACCOUNT] [KEY] - remove everything NovaShield put on this server; the account itself stays
+  U=${1:-}
+  B=${2:-}
+  case "$U" in -|root) U="" ;; *[!a-z0-9_-]*) die "uninstall: invalid account name" ;; esac
+  case "$B" in -) B="" ;; *[!A-Za-z0-9+/=]*) die "uninstall: invalid key" ;; esac
+  [ -z "$B" ] || [ ${#B} -ge 40 ] || die "uninstall: invalid key"
+  log "NovaShield removed from this server (requested by ${CLIENT:-root on this server})"
+  cmd_cleanup  # Active Shield table, its boot service, isolation
+  if [ -f /etc/systemd/system/novashield-agent.service ]; then
+    systemctl disable --now novashield-agent.service >/dev/null 2>&1
+    rm -f /etc/systemd/system/novashield-agent.service
+    systemctl daemon-reload >/dev/null 2>&1
+    say "removed the NovaShield agent service"
+  fi
+  # NovaShield's key: lines bound to the gate, and (legacy setups) the line with NovaShield's public key
+  OTHER=""
+  OURS=0
+  UH=""
+  [ -n "$U" ] && UH=$(awk -F: -v u="$U" '$1==u{print $6}' /etc/passwd)
+  for h in /root /home/* $UH; do
+    for a in "$h/.ssh/authorized_keys" "$h/.ssh/authorized_keys2"; do
+      [ -f "$a" ] || continue
+      if grep -qF "command=\"$LIB/gate\"" "$a" || { [ -n "$B" ] && grep -qF "$B" "$a"; }; then
+        { grep -vF "command=\"$LIB/gate\"" "$a" | { if [ -n "$B" ]; then grep -vF "$B"; else cat; fi; } || true; } > "$a.ns-tmp"
+        cat "$a.ns-tmp" > "$a"
+        rm -f "$a.ns-tmp"
+        say "removed NovaShield's key from $a"
+        [ "$h" = "$UH" ] && OURS=1
+      fi
+      [ "$h" = "$UH" ] && OTHER="$OTHER$(grep -cv '^[[:space:]]*\(#\|$\)' "$a" 2>/dev/null)"
+    done
+  done
+  # sudo rules: the gate-only rule, and the full-sudo rule of a legacy account that only NovaShield used:
+  # NovaShield's key was in it, no other SSH key is left and it has no usable password. Personal admin
+  # accounts keep their sudo rights.
+  dedicated=0
+  pw=$(awk -F: -v u="$U" '$1==u{print substr($2,1,1)}' /etc/shadow 2>/dev/null)
+  [ -n "$U" ] && [ "$OURS" = 1 ] && [ "$(printf '%s' "$OTHER" | tr -d '0')" = "" ] && { [ "$pw" = "!" ] || [ "$pw" = "*" ]; } && dedicated=1
+  for f in /etc/sudoers.d/*; do
+    [ -f "$f" ] || continue
+    if grep -qF "$LIB/gate" "$f"; then
+      rm -f "$f" && say "removed $f"
+    elif [ "$dedicated" = 1 ] && ! grep -v '^[[:space:]]*\(#\|$\)' "$f" | grep -qvE "^[[:space:]]*(Defaults:$U[[:space:]]|$U[[:space:]])"; then
+      grep -qE "^[[:space:]]*$U[[:space:]]" "$f" && rm -f "$f" && say "removed $f (sudo rule of $U)"
+    fi
+  done
+  [ "$dedicated" = 0 ] && [ -n "$U" ] && say "kept the sudo rights of $U (it is not an account only NovaShield used: other keys or a password)"
+  rm -f /usr/local/bin/novashield-gate "$ETC/agent.conf" "$ETC/agent.header" "$ETC/gate.conf" "$ETC"/shield.* "$ETC"/backup.*
+  rm -rf "$LIB"
+  rmdir "$ETC" 2>/dev/null
+  if [ "$dedicated" = 1 ]; then
+    say "NovaShield removed from this server - the account $U is left without key and sudo rule (delete it with: userdel -r $U)"
+  else
+    say "NovaShield removed from this server"
+  fi
+  return 0
+}
+
 # ------------------------------------------------------------------------------------------ local admin
 set_conf() {  # KEY VALUE
   mkdir -p "$ETC"
@@ -339,18 +398,7 @@ local_cmd() {
       say "Active Shield switched off on this server. NovaShield cannot load it again until: novashield-gate shield-on" ;;
     shield-on) rm -f "$ETC/shield.disabled"; say "Active Shield allowed again - NovaShield loads it at its next sync" ;;
     agent) [ -f "$LIB/agent.sh" ] || die "agent missing - reinstall the gate" 5; exec sh "$LIB/agent.sh" ;;
-    uninstall)
-      cmd_cleanup
-      for f in /etc/sudoers.d/*; do [ -f "$f" ] && grep -qF "$LIB/gate" "$f" && rm -f "$f" && say "removed $f"; done
-      for h in /root /home/*; do
-        a=$h/.ssh/authorized_keys
-        [ -f "$a" ] && grep -qF "command=\"$LIB/gate\"" "$a" && { grep -vF "command=\"$LIB/gate\"" "$a" > "$a.tmp"; cat "$a.tmp" > "$a"; rm -f "$a.tmp"; say "removed NovaShield's key from $a"; }
-      done
-      if [ -f /etc/systemd/system/novashield-agent.service ]; then
-        systemctl disable --now novashield-agent.service >/dev/null 2>&1; rm -f /etc/systemd/system/novashield-agent.service; systemctl daemon-reload >/dev/null 2>&1
-      fi
-      rm -f /usr/local/bin/novashield-gate "$ETC/agent.conf" "$ETC/agent.header"; rm -rf "$LIB" "$CONF"
-      say "NovaShield gate uninstalled (remove the account with: userdel <user>)" ;;
+    uninstall) cmd_uninstall "${2:-}" "${3:-}" ;;
     *) return 1 ;;
   esac
   return 0
@@ -374,6 +422,7 @@ dispatch() {
     block) cmd_block "$@" ;;
     cleanup) log "cleanup by ${CLIENT:-?}"; cmd_cleanup ;;
     run) cmd_run ;;
+    uninstall) cmd_uninstall "$@" ;;
     lower)  # NovaShield may give up access at any tier - never gain it
       case "${1:-}" in monitor|protect|manage) ;; *) die "lower: tier" ;; esac
       [ "$(rank "$1")" -lt "$(rank "$TIER")" ] || die "lower: '$1' is not below '$TIER'" 77
