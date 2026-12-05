@@ -410,8 +410,11 @@ if [ "${1:-}" = __root ]; then
   CLIENT=${2:-}
   isip "$CLIENT" || CLIENT=""
   shift 2
-elif [ -n "${SUDO_UID:-}" ] && [ "$SUDO_UID" != 0 ]; then
-  die "this program is started by NovaShield's SSH key"
+elif [ -n "${SUDO_UID:-}" ] && [ "$SUDO_UID" != 0 ] && \
+     ! sudo -l -U "${SUDO_USER:-nobody}" 2>/dev/null | grep -qE '\) *([A-Z_]+: *)*ALL *$'; then
+  # called through sudo by an account that may run nothing but the gate (NovaShield's account): the tier applies.
+  # Administrators with full sudo rights (sudo novashield-gate ..., sudo -i) count as root.
+  die "this account may use the gate only through NovaShield's SSH key - administrators: run it as root or with sudo"
 else
   # root on this server: everything is allowed
   LOCAL=1

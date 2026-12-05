@@ -229,6 +229,15 @@ async def run_collect(conn: Connection, mode: str, cursors: dict[str, Any], refr
 # --------------------------------------------------------------------------- host bookkeeping
 
 
+def _older_than(stamp: str | None, seconds: float) -> bool:
+    from datetime import datetime
+
+    try:
+        return (utcnow() - datetime.strptime(stamp or "", "%Y-%m-%dT%H:%M:%SZ")).total_seconds() > seconds
+    except ValueError:
+        return True
+
+
 def _alarm_parts(host_id: int) -> tuple[str, ...]:
     """While a server streams 10-second metrics, CPU/load/memory/swap alarms are judged by the stream."""
     from . import realtime
@@ -747,6 +756,8 @@ async def _probe(host_id: int, pushed: str | None = None) -> None:
                 with session_scope() as db:
                     h0 = db.get(Host, host_id)
                     cursors, access = dict(h0.log_cursors or {}), access_of(h0)
+                if access.get("mode") == "gate" and _older_than(access.get("checked"), 600):
+                    access = await detect_access(conn, host_id)  # notice tier changes made on the server within minutes
                 try:
                     out, warning = await run_collect(conn, "probe", cursors, access=access)
                 except SSHError:
