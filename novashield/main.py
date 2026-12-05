@@ -12,7 +12,7 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -44,8 +44,10 @@ async def lifespan(app: FastAPI):
         app_settings = all_settings(db)
     if token:
         banner = "=" * 72
-        log.warning("\n%s\n  NovaShield first start - open the web UI and use this setup token:\n\n      %s\n\n"
-                    "  (also stored in %s)\n%s", banner, token, settings.data_dir / "setup-token.txt", banner)
+        # the token itself never goes to the log (logs are often shipped elsewhere or readable in Portainer)
+        log.warning("\n%s\n  NovaShield first start - open the web UI and enter the setup token from\n\n      %s\n\n"
+                    "  e.g.  docker exec novashield cat /data/setup-token.txt\n%s", banner,
+                    settings.data_dir / "setup-token.txt", banner)
     task = None
     if settings.demo_mode:
         log.warning("DEMO MODE: sample data only - scans, probes, jobs and SSH connections are disabled")
@@ -75,23 +77,21 @@ ALWAYS_PUBLIC = ("/api/agent/v1/", "/api/gate/install.sh", "/api/public/", "/sta
 ACTION_PATHS = ("/act/", "/api/act/")
 
 
-def ip_allowed(ip: str, nets: list) -> bool:
-    import ipaddress
+def ip_allowed(ip: str, nets: list, local: bool = False) -> bool:
+    """Is a client address inside the admin networks? `local`: a direct connection from this machine (no proxy) -
+    local recovery always works. A loopback address alone proves nothing: a proxy on the same machine has it too."""
+    from .netutil import ip_obj
 
-    try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:
+    if local:
+        return True
+    addr = ip_obj(ip)
+    if addr is None:
         return False
-    if addr.is_loopback:
-        return True  # local recovery always works
-    if getattr(addr, "ipv4_mapped", None):
-        addr = addr.ipv4_mapped
     return any(addr.version == n.version and addr in n for n in nets)
 
 
 def admin_nets() -> list:
     """Admin networks from the settings (cached for 10 s)."""
-    import ipaddress
     import os
     import time as _t
 
@@ -105,19 +105,55 @@ def admin_nets() -> list:
         try:
             with session_scope() as db:
                 st = all_settings(db)
-            nets = []
-            for x in st.get("admin_networks") or []:
-                try:
-                    nets.append(ipaddress.ip_network(str(x), strict=False))
-                except ValueError:
-                    continue
+            from .netutil import net_obj
+
+            nets = [n for n in (net_obj(x) for x in st.get("admin_networks") or []) if n is not None]
             c.update(t=_t.time(), nets=nets, allow_act=bool(st.get("admin_networks_allow_action_links", True)))
-        except Exception:  # noqa: BLE001 - database not ready: do not lock anyone out
-            return []
+        except Exception:  # noqa: BLE001
+            # database busy or not ready: keep the networks known so far (fail closed); before the first read
+            # there are none yet
+            c["t"] = _t.time() - 5  # retry soon
+            return c.get("nets", [])
     return c.get("nets", [])
 
 
 admin_nets.allow_act = True
+
+
+class BodyLimit:
+    """Request bodies are read only up to a limit per path - before anybody is authenticated."""
+
+    MIB = 1024 * 1024
+    LIMITS = (("/api/backup/restore", 512 * MIB + 1), ("/api/agent/v1/report", 33 * MIB), ("/api/agent/v1/stream", 9 * MIB))
+    DEFAULT = 2 * MIB
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        from starlette.exceptions import HTTPException as StarletteHTTPException
+
+        path = scope.get("path", "")
+        limit = next((n for prefix, n in self.LIMITS if path.startswith(prefix)), self.DEFAULT)
+        length = dict(scope.get("headers") or []).get(b"content-length", b"")
+        if length.isdigit() and int(length) > limit:
+            from starlette.responses import PlainTextResponse
+
+            return await PlainTextResponse("request body too large", status_code=413)(scope, receive, send)
+        seen = 0
+
+        async def limited():
+            nonlocal seen
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                seen += len(msg.get("body", b""))
+                if seen > limit:
+                    raise StarletteHTTPException(413, "request body too large")
+            return msg
+
+        return await self.app(scope, limited, send)
 
 
 def create_app() -> FastAPI:
@@ -126,7 +162,16 @@ def create_app() -> FastAPI:
     logging.getLogger("asyncssh").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     app = FastAPI(title="NovaShield", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None,
-                  openapi_url="/api/openapi.json")
+                  openapi_url=None)
+
+    from .auth import current_principal
+
+    @app.get("/api/openapi.json", include_in_schema=False)
+    def openapi_schema(p=Depends(current_principal)):
+        """The API description - for signed-in users and API tokens only."""
+        return app.openapi()
+
+    app.add_middleware(BodyLimit)
 
     @app.middleware("http")
     async def admin_networks(request: Request, call_next):
@@ -134,10 +179,10 @@ def create_app() -> FastAPI:
         nets = admin_nets()
         path = request.url.path
         if nets and not path.startswith(ALWAYS_PUBLIC) and not (admin_nets.allow_act and path.startswith(ACTION_PATHS)):
-            from .auth import client_ip
+            from .auth import client_ip, is_local
 
-            ip = client_ip(request)  # honours X-Forwarded-For only with NOVASHIELD_TRUST_PROXY_HEADERS
-            if not ip_allowed(ip, nets):
+            ip = client_ip(request)  # proxy headers count only from trusted proxies (NOVASHIELD_TRUSTED_PROXIES)
+            if not ip_allowed(ip, nets, local=is_local(request)):
                 from fastapi.responses import JSONResponse
 
                 return JSONResponse({"detail": "NovaShield is only reachable from its admin networks"}, status_code=403)
@@ -153,7 +198,9 @@ def create_app() -> FastAPI:
         h["Referrer-Policy"] = "no-referrer"
         h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), interest-cohort=()"
         h["Cross-Origin-Opener-Policy"] = "same-origin"
-        if request.url.scheme == "https" or settings.cookie_secure:
+        from .auth import request_scheme
+
+        if request_scheme(request) == "https":
             h["Strict-Transport-Security"] = "max-age=31536000"
         if request.url.path.startswith("/api/"):
             h["Cache-Control"] = "no-store"

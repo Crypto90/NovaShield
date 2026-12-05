@@ -9,6 +9,7 @@ import hmac
 import os
 import secrets
 import struct
+import threading
 import time
 from urllib.parse import quote
 
@@ -69,9 +70,14 @@ def reset_vault() -> None:
 _SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**15, 8, 1
 
 
+# scrypt needs 32 MiB per call: at most a few at once, whatever arrives in parallel
+_KDF_SLOTS = threading.BoundedSemaphore(4)
+
+
 def hash_password(password: str) -> str:
     salt = os.urandom(16)
-    dk = hashlib.scrypt(password.encode(), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, maxmem=64 * 1024 * 1024)
+    with _KDF_SLOTS:
+        dk = hashlib.scrypt(password.encode(), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, maxmem=64 * 1024 * 1024)
     b64 = lambda b: base64.b64encode(b).decode()  # noqa: E731
     return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${b64(salt)}${b64(dk)}"
 
@@ -82,10 +88,15 @@ def verify_password(password: str, encoded: str) -> bool:
         if algo != "scrypt":
             return False
         expected = base64.b64decode(dk)
-        got = hashlib.scrypt(
-            password.encode(), salt=base64.b64decode(salt), n=int(n), r=int(r), p=int(p),
-            maxmem=64 * 1024 * 1024, dklen=len(expected),
-        )
+        if len(password) > 1024 or not _KDF_SLOTS.acquire(timeout=30):
+            return False
+        try:
+            got = hashlib.scrypt(
+                password.encode(), salt=base64.b64decode(salt), n=int(n), r=int(r), p=int(p),
+                maxmem=64 * 1024 * 1024, dklen=len(expected),
+            )
+        finally:
+            _KDF_SLOTS.release()
         return hmac.compare_digest(got, expected)
     except Exception:
         return False

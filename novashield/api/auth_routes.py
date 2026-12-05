@@ -12,7 +12,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..audit import audit
-from ..auth import COOKIE_NAME, Principal, client_ip, create_session, current_principal, destroy_session, require, throttle
+from ..auth import (COOKIE_NAME, Principal, client_ip, create_session, current_principal, destroy_session, require,
+                    revoke_access, step_up, throttle)
 from ..config import get_settings
 from ..crypto import (DUMMY_PASSWORD_HASH, get_vault, hash_password, new_token, new_totp_secret, password_problems,
                       token_hash, totp_uri, verify_password, verify_totp)
@@ -43,20 +44,26 @@ def _set_cookie(resp: Response, token: str) -> None:
 
 
 def _user_out(u: User) -> dict:
-    return {"id": u.id, "username": u.username, "role": u.role, "totp_enabled": u.totp_enabled,
+    return {"id": u.id, "username": u.username, "role": u.role, "totp_enabled": u.totp_enabled, "sso": bool(u.oidc_sub),
             "last_login": iso(u.last_login), "last_login_ip": u.last_login_ip, "created_at": iso(u.created_at)}
 
 
 @router.get("/status")
-def status(db: Session = Depends(get_db)):
-    from .. import updates
+def status(request: Request, db: Session = Depends(get_db)):
+    from .. import SUPPORT_URL, updates
 
     st = get_settings()
-    from .. import SUPPORT_URL
+    out = {"setup_required": db.query(User).count() == 0, "name": "NovaShield", "support_url": SUPPORT_URL,
+           "license": "AGPL-3.0-or-later", "source_url": st.source_url, "demo": st.demo_mode, "sso": _sso_status(db)}
+    try:  # the exact version and update state only for signed-in users (it helps to find outdated instances)
+        current_principal(request, db)
+    except HTTPException:
+        return out
+    from ..settings_store import get_setting
 
-    return {"setup_required": db.query(User).count() == 0, "version": __version__, "name": "NovaShield", "support_url": SUPPORT_URL,
-            "license": "AGPL-3.0-or-later", "source_url": st.source_url, "demo": st.demo_mode,
-            "update": {k: updates.state.get(k) for k in ("latest", "available", "url")}, "sso": _sso_status(db)}
+    out.update(version=__version__, update={k: updates.state.get(k) for k in ("latest", "available", "url")},
+               admin_networks_set=bool(get_setting(db, "admin_networks")))
+    return out
 
 
 def _sso_status(db: Session) -> dict:
@@ -70,9 +77,11 @@ def _sso_status(db: Session) -> dict:
 def setup(body: SetupIn, request: Request, response: Response, db: Session = Depends(get_db)):
     if db.query(User).count() > 0:
         raise HTTPException(409, "already set up")
+    if throttle.retry_after(f"setup:{client_ip(request)}") > 0:
+        raise HTTPException(429, "too many wrong setup tokens - wait a moment")
     expected = SETUP_STATE["token"] or ""
     if not expected or not hmac.compare_digest(body.token.strip(), expected):
-        throttle.fail(f"ip:{client_ip(request)}")
+        throttle.fail(f"setup:{client_ip(request)}")
         raise HTTPException(403, "invalid setup token - see the NovaShield container log or data/setup-token.txt")
     problems = password_problems(body.password)
     if problems:
@@ -94,14 +103,13 @@ def setup(body: SetupIn, request: Request, response: Response, db: Session = Dep
 @router.post("/auth/login")
 def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
     ip = client_ip(request)
-    keys = (f"user:{body.username.lower()}", f"ip:{ip}")
-    wait = throttle.retry_after(*keys)
+    user = db.query(User).filter(User.username == body.username).first()
+    known = bool(user and user.last_login_ip and user.last_login_ip == ip)
+    wait, attempt = throttle.begin(body.username.lower()[:64], ip, known)  # counted before the password is checked
     if wait > 0:
         raise HTTPException(429, f"too many failed logins - try again in {int(wait) + 1}s")
-    user = db.query(User).filter(User.username == body.username).first()
     ok = verify_password(body.password, user.password_hash if user else DUMMY_PASSWORD_HASH)
     if not user or not ok:
-        throttle.fail(*keys)
         audit(db, body.username[:64], "login.failed", body.username[:64], ip=ip)
         raise HTTPException(401, "invalid username or password")
     if user.totp_enabled:
@@ -110,11 +118,10 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
         secret = get_vault().decrypt(user.totp_secret_enc, "totp")
         counter = verify_totp(secret, body.totp, user.totp_last_counter)
         if counter is None:
-            throttle.fail(*keys)
             audit(db, user.username, "login.totp_failed", user.username, ip=ip)
             raise HTTPException(401, "invalid 2FA code")
         user.totp_last_counter = counter
-    throttle.reset(*keys)
+    throttle.success(attempt)
     user.last_login, user.last_login_ip = utcnow(), ip
     _set_cookie(response, create_session(db, user, ip, request.headers.get("user-agent", "")))
     audit(db, user.username, "login.success", user.username, ip=ip)
@@ -149,10 +156,8 @@ def change_password(body: PasswordIn, request: Request, p: Principal = Depends(c
     if problems:
         raise HTTPException(400, "password needs " + ", ".join(problems))
     user.password_hash = hash_password(body.new)
-    current = request.cookies.get(COOKIE_NAME)
-    db.query(UserSession).filter(UserSession.user_id == user.id,
-                                 UserSession.token_hash != token_hash(current or "")).delete()
-    audit(db, p.username, "user.password_changed", p.username, ip=p.ip)
+    revoke_access(db, user.id, keep_session=request.cookies.get(COOKIE_NAME) if p.via == "session" else None)
+    audit(db, p.username, "user.password_changed", p.username, "other sessions and all API tokens revoked", ip=p.ip)
     return {"ok": True}
 
 
@@ -168,10 +173,12 @@ def totp_setup(p: Principal = Depends(current_principal), db: Session = Depends(
 
 class CodeIn(BaseModel):
     code: str = Field(max_length=12)
+    password: str | None = Field(default=None, max_length=256)
 
 
 @router.post("/auth/totp/enable")
-def totp_enable(body: CodeIn, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+def totp_enable(body: CodeIn, request: Request, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    step_up(db, request, p, body.password)
     user = db.get(User, p.user_id)
     if not user.totp_secret_enc:
         raise HTTPException(400, "run setup first")
@@ -209,6 +216,7 @@ class UserIn(BaseModel):
 class UserPatch(BaseModel):
     role: str | None = Field(default=None, pattern="^(admin|operator|viewer)$")
     password: str | None = Field(default=None, max_length=256)
+    reset_factors: bool = False  # lost or compromised account: 2FA, passkeys, sessions and API tokens are removed
 
 
 @router.get("/users")
@@ -244,7 +252,10 @@ def update_user(uid: int, body: UserPatch, p: Principal = Depends(require("admin
         if problems:
             raise HTTPException(400, "password needs " + ", ".join(problems))
         u.password_hash = hash_password(body.password)
-        db.query(UserSession).filter(UserSession.user_id == u.id).delete()
+        revoke_access(db, u.id)
+    if body.reset_factors:
+        revoke_access(db, u.id, factors=True)
+        audit(db, p.username, "user.factors_reset", u.username, "2FA, passkeys, sessions and API tokens removed", ip=p.ip)
     audit(db, p.username, "user.updated", u.username, f"role={u.role}", ip=p.ip)
     return _user_out(u)
 
@@ -266,22 +277,29 @@ def delete_user(uid: int, p: Principal = Depends(require("admin")), db: Session 
 
 class TokenIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
+    days: int = Field(default=90, ge=1, le=730)  # tokens always expire
+    read_only: bool = False
+    password: str | None = Field(default=None, max_length=256)
 
 
 @router.get("/tokens")
 def list_tokens(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
-    return [{"id": t.id, "name": t.name, "prefix": t.prefix, "created_at": iso(t.created_at), "last_used": iso(t.last_used)}
+    return [{"id": t.id, "name": t.name, "prefix": t.prefix, "created_at": iso(t.created_at), "last_used": iso(t.last_used),
+             "expires_at": iso(t.expires_at), "read_only": bool(t.read_only)}
             for t in db.query(ApiToken).filter(ApiToken.user_id == p.user_id).all()]
 
 
 @router.post("/tokens")
-def create_token(body: TokenIn, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
-    if p.via == "token":
-        raise HTTPException(403, "API tokens cannot create tokens")
+def create_token(body: TokenIn, request: Request, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    step_up(db, request, p, body.password)  # API tokens cannot create tokens; a borrowed session alone cannot either
+    user = db.get(User, p.user_id)
+    days = min(body.days, 30) if user.oidc_sub else body.days  # SSO accounts: the provider is asked again at least monthly
     raw = "ns_" + new_token(30)
-    db.add(ApiToken(user_id=p.user_id, name=body.name, token_hash=token_hash(raw), prefix=raw[:10]))
-    audit(db, p.username, "token.created", body.name, ip=p.ip)
-    return {"token": raw, "note": "Shown only once. Use as 'Authorization: Bearer <token>'. It has your role's permissions."}
+    db.add(ApiToken(user_id=p.user_id, name=body.name, token_hash=token_hash(raw), prefix=raw[:10],
+                    expires_at=utcnow() + timedelta(days=days), read_only=body.read_only))
+    audit(db, p.username, "token.created", body.name, f"{days} days" + (", read-only" if body.read_only else ""), ip=p.ip)
+    return {"token": raw, "note": f"Shown only once. Use as 'Authorization: Bearer <token>'. Valid for {days} days with "
+                                  + ("read-only (viewer) permissions." if body.read_only else "your role's permissions.")}
 
 
 @router.delete("/tokens/{tid}")

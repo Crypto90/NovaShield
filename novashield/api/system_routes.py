@@ -636,13 +636,16 @@ def system_posture(request: Request, p: Principal = Depends(require("admin")), d
     """NovaShield's own security: who can reach it, how users sign in, where the key is, how much access it holds."""
     from .. import posture
 
-    items = posture.evaluate(db, request.url.scheme, p.ip or "")
+    from ..auth import proxied_untrusted, request_scheme
+
+    items = posture.evaluate(db, request_scheme(request), p.ip or "", proxied_untrusted(request))
     worst = "fail" if any(i["status"] == "fail" for i in items) else "warn" if any(i["status"] == "warn" for i in items) else "pass"
     return {"items": items, "status": worst, "your_ip": p.ip}
 
 
 @router.put("/settings")
-async def put_settings(values: dict[str, Any], p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+async def put_settings(values: dict[str, Any], request: Request, p: Principal = Depends(require("admin")),
+                       db: Session = Depends(get_db)):
     if values.get("shield_mode") not in (None, "off", "monitor", "protect"):
         raise HTTPException(400, "shield_mode must be off, monitor or protect")
     if "admin_networks" in values:
@@ -651,8 +654,12 @@ async def put_settings(values: dict[str, Any], p: Principal = Depends(require("a
         from ..netutil import net_obj
 
         nets = [net_obj(n) for n in _clean_nets(values["admin_networks"], "admin network", 8, 16)]
-        if nets and not ip_allowed(p.ip or "", nets):
-            raise HTTPException(400, f"your current address {p.ip} is not in these networks - saving would lock you out")
+        from ..auth import is_local, proxied_untrusted
+
+        if nets and not ip_allowed(p.ip or "", nets, local=is_local(request)):
+            hint = (" NovaShield sees the address of a proxy whose headers it does not trust - set "
+                    "NOVASHIELD_TRUSTED_PROXIES to the proxy's address." if proxied_untrusted(request) else "")
+            raise HTTPException(400, f"your current address {p.ip} is not in these networks - saving would lock you out.{hint}")
         values["admin_networks"] = [str(n) for n in nets]
         admin_nets.__dict__["t"] = 0  # apply at once
     if "waf_policy" in values:
@@ -719,6 +726,7 @@ def audit_log(limit: int = 300, p: Principal = Depends(require("operator")), db:
 class BackupIn(BaseModel):
     passphrase: str = Field(min_length=12, max_length=512)
     include_key: bool = True
+    password: str | None = Field(default=None, max_length=256)  # the admin's own password (needed with the vault key)
 
 
 @router.get("/backup")
@@ -730,9 +738,14 @@ def backup_info(p: Principal = Depends(require("admin")), db: Session = Depends(
 
 
 @router.post("/backup/create")
-def backup_create(body: BackupIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+def backup_create(body: BackupIn, request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
     from .. import backup as bk
     import time as _t
+
+    from ..auth import step_up
+
+    if body.include_key:  # the vault key decrypts every stored secret: never with just a session or an API token
+        step_up(db, request, p, body.password)
 
     try:
         blob = bk.create_backup(body.passphrase, body.include_key)
@@ -762,6 +775,9 @@ def backup_snapshot(name: str, p: Principal = Depends(require("admin")), db: Ses
 async def backup_restore(request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
     from .. import backup as bk
 
+    from ..auth import step_up
+
+    step_up(db, request, p, request.headers.get("x-novashield-password") or None)  # replaces everything
     passphrase = request.headers.get("x-backup-passphrase", "")
     blob = await request.body()
     if len(blob) > 512 * 1024 * 1024:

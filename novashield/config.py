@@ -68,6 +68,7 @@ class Settings:
     allow_custom_commands: bool
     max_parallel_scans: int
     trust_proxy_headers: bool
+    trusted_proxies: tuple  # networks whose X-Forwarded-For / X-Forwarded-Proto NovaShield believes
     log_level: str
     demo_mode: bool
     source_url: str
@@ -85,17 +86,41 @@ def load_settings() -> Settings:
         data_dir=data_dir,
         database_url=db_url,
         secret_key=_load_secret_key(data_dir),
-        cookie_secure=_bool("NOVASHIELD_COOKIE_SECURE", False),
+        # Secure cookies unless explicitly switched off (plain-HTTP test setups only)
+        cookie_secure=_bool("NOVASHIELD_COOKIE_SECURE", True),
         session_hours=_int("NOVASHIELD_SESSION_HOURS", 12),
         allow_custom_commands=_bool("NOVASHIELD_ALLOW_CUSTOM_COMMANDS", False),
         max_parallel_scans=_int("NOVASHIELD_MAX_PARALLEL_SCANS", 8),
         trust_proxy_headers=_bool("NOVASHIELD_TRUST_PROXY_HEADERS", False),
+        trusted_proxies=_trusted_proxies(),
         log_level=os.environ.get("NOVASHIELD_LOG_LEVEL", "INFO").upper(),
         demo_mode=_bool("NOVASHIELD_DEMO", False),
         # AGPL-3.0 section 13: users interacting over the network must be offered the source.
         # Point this at your fork if you run a modified version.
         source_url=os.environ.get("NOVASHIELD_SOURCE_URL", "https://github.com/Crypto90/NovaShield"),
     )
+
+
+# NOVASHIELD_TRUST_PROXY_HEADERS=true without a list: proxies on this machine or in private networks (a reverse
+# proxy container, a proxy in the LAN). NOVASHIELD_TRUSTED_PROXIES names them exactly and is preferred.
+DEFAULT_TRUSTED_PROXIES = ("127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+
+
+def _trusted_proxies() -> tuple:
+    from .netutil import net_obj
+
+    raw = os.environ.get("NOVASHIELD_TRUSTED_PROXIES", "").replace(";", ",")
+    items = [x.strip() for x in raw.split(",") if x.strip()]
+    if not items and _bool("NOVASHIELD_TRUST_PROXY_HEADERS", False):
+        items = list(DEFAULT_TRUSTED_PROXIES)
+    nets = []
+    for x in items:
+        n = net_obj(x)
+        if n is None:
+            log.warning("NOVASHIELD_TRUSTED_PROXIES: ignoring %r (not an address or network)", x)
+        else:
+            nets.append(n)
+    return tuple(nets)
 
 
 _settings: Settings | None = None

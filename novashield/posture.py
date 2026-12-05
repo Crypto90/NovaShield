@@ -31,7 +31,7 @@ def _item(cid: str, title: str, status: str, detail: str, fix: str = "", link: s
     return {"id": cid, "title": title, "status": status, "detail": detail, "fix": fix, "link": link}
 
 
-def evaluate(db: Session, request_scheme: str = "https", request_ip: str = "") -> list[dict[str, Any]]:
+def evaluate(db: Session, request_scheme: str = "https", request_ip: str = "", proxied_untrusted: bool = False) -> list[dict[str, Any]]:
     from .config import get_settings
 
     s = all_settings(db)
@@ -44,7 +44,25 @@ def evaluate(db: Session, request_scheme: str = "https", request_ip: str = "") -
     users = db.query(User).all()
     public_logins = sorted({u.last_login_ip for u in users if u.last_login and u.last_login > now - timedelta(days=30)
                             and _public(u.last_login_ip)})
-    if nets:
+    from .netutil import net_obj
+
+    parsed = [n for n in (net_obj(x) for x in nets) if n is not None]
+    if nets and os.environ.get("NOVASHIELD_ADMIN_NETWORKS_DISABLE") == "1":
+        out.append(_item("NS-01", "UI and API only from trusted networks", "fail",
+                         "Admin networks are set, but NOVASHIELD_ADMIN_NETWORKS_DISABLE=1 switches the check off.",
+                         "Remove NOVASHIELD_ADMIN_NETWORKS_DISABLE from the environment once you can sign in again.",
+                         "#/settings/security"))
+    elif any(n.prefixlen == 0 or (n.version == 4 and n.prefixlen < 8) or (n.version == 6 and n.prefixlen < 16) for n in parsed):
+        out.append(_item("NS-01", "UI and API only from trusted networks", "fail",
+                         f"Admin networks include the whole internet or huge ranges: {', '.join(nets)}.",
+                         "Limit them to your LAN and VPN networks.", "#/settings/security"))
+    elif nets and proxied_untrusted:
+        out.append(_item("NS-01", "UI and API only from trusted networks", "warn",
+                         f"Admin networks: {', '.join(nets)} - but this request came through a proxy NovaShield does not trust, "
+                         "so it sees the proxy's address for every client.",
+                         "Set NOVASHIELD_TRUSTED_PROXIES to the proxy's address so NovaShield checks the real client address.",
+                         "#/settings/security"))
+    elif nets:
         out.append(_item("NS-01", "UI and API only from trusted networks", "pass", f"Admin networks: {', '.join(nets)}"))
     else:
         out.append(_item("NS-01", "UI and API only from trusted networks", "fail" if public_logins else "warn",
@@ -63,7 +81,12 @@ def evaluate(db: Session, request_scheme: str = "https", request_ip: str = "") -
         "Account (top right) -> Two-factor authentication / Passkeys", "#/settings/account"))
 
     # where the master key lives
-    if os.environ.get("NOVASHIELD_SECRET_KEY") or os.environ.get("NOVASHIELD_SECRET_KEY_FILE"):
+    if (os.environ.get("NOVASHIELD_SECRET_KEY") or os.environ.get("NOVASHIELD_SECRET_KEY_FILE")) and \
+            (cfg.data_dir / "secret.key").exists():
+        out.append(_item("NS-03", "Master key kept apart from the data", "warn",
+                         f"The key comes from the environment, but an old {cfg.data_dir / 'secret.key'} is still in the data volume.",
+                         "Check that it is not the current key (or an older key that encrypted backups), then delete it."))
+    elif os.environ.get("NOVASHIELD_SECRET_KEY") or os.environ.get("NOVASHIELD_SECRET_KEY_FILE"):
         out.append(_item("NS-03", "Master key kept apart from the data", "pass", "The vault key comes from the environment / a secret file."))
     else:
         out.append(_item("NS-03", "Master key kept apart from the data", "warn",
@@ -80,6 +103,7 @@ def evaluate(db: Session, request_scheme: str = "https", request_ip: str = "") -
 
     # how much access NovaShield holds on the servers
     linux = db.query(Host).filter(Host.kind == "linux").all()
+    windows = [h.name for h in db.query(Host).filter(Host.kind == "windows").all()]
     modes: dict[str, list[str]] = {"legacy": [], "manage": [], "protect": [], "monitor": [], "agent": []}
     tampered = []
     for h in linux:
@@ -88,8 +112,12 @@ def evaluate(db: Session, request_scheme: str = "https", request_ip: str = "") -
             tampered.append(h.name)
         key = "agent" if a.get("mode") == "agent" else a.get("tier", "monitor") if a.get("mode") == "gate" else "legacy"
         modes.setdefault(key, []).append(h.name)
-    if linux:
-        summary = ", ".join(f"{len(v)} {k}" for k, v in modes.items() if v)
+    if linux or windows:
+        modes["windows (admin over SSH)"] = windows  # no gate on Windows: NovaShield's account is an administrator
+        modes["legacy"] = modes["legacy"] + windows
+        linux = linux + windows
+        summary = ", ".join(f"{len(v)} {k}" for k, v in modes.items() if v and k != "legacy") + \
+            (f", {len(modes['legacy']) - len(windows)} legacy" if len(modes["legacy"]) > len(windows) else "")
         st = "fail" if modes["legacy"] and len(modes["legacy"]) * 2 >= len(linux) else "warn" if modes["legacy"] else "pass"
         out.append(_item("NS-05", "Least privilege on the servers", st,
                          f"{summary}." + (f" Unrestricted root access on: {', '.join(modes['legacy'][:8])}." if modes["legacy"] else
@@ -112,6 +140,24 @@ def evaluate(db: Session, request_scheme: str = "https", request_ip: str = "") -
                      f"Accounts with write rights: {', '.join(writable)}." if writable else
                      "No integration account with write rights detected (Portainer, MikroTik).",
                      "Give NovaShield read-only accounts unless you use its actions (e.g. Portainer redeploy)." if writable else ""))
+
+    # NovaShield running on a server it manages: root there can read NovaShield's database and vault key
+    own = []
+    for h in db.query(Host).filter(Host.kind == "linux").all():
+        scan = db.query(Scan).filter(Scan.host_id == h.id, Scan.status == "done").order_by(Scan.id.desc()).first()
+        ctrs = (((scan.facts if scan else {}) or {}).get("containers") or {}).get("containers") or []
+        if any("novashield" in str(c.get("image", "")).lower() for c in ctrs if isinstance(c, dict)):
+            own.append(h)
+    if own:
+        risky = [h.name for h in own if ((h.options or {}).get("access") or {}).get("mode") not in ("gate", "agent")
+                 or ((h.options or {}).get("access") or {}).get("tier") == "manage"]
+        out.append(_item("NS-10", "NovaShield's own server", "fail" if risky else "warn",
+                         f"NovaShield runs on {', '.join(h.name for h in own)}. Root on that server can read NovaShield's database "
+                         "and vault key - and with them every stored secret." + (
+                             f" NovaShield itself holds root-level access there ({', '.join(risky)}): a takeover of one would "
+                             "give the other." if risky else ""),
+                         "Keep this server on the 'monitor' tier (or the push agent), protect its root accounts, and keep "
+                         "the vault key outside the data volume (NOVASHIELD_SECRET_KEY)."))
 
     # outward links and tokens
     if s.get("notify_actions", True) and s.get("public_url"):

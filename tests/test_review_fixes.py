@@ -297,3 +297,91 @@ def test_feeds_cannot_cover_the_internet():
     assert shield.check_feed(["203.0.113.0/24"] * 3, []) == ""
     assert "grew from" in shield.check_feed([f"{a}.0.0.0/16" for a in range(1, 40)], ["203.0.113.0/24"])
     assert shield.check_feed(["203.0.113.0/24", "198.51.100.0/24"], ["203.0.113.0/24"]) == ""
+
+
+# --------------------------------------------------------------------------- control plane
+
+
+def _req(peer: str, headers: dict | None = None, scheme: str = "http"):
+    from starlette.requests import Request
+
+    hdrs = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
+    return Request({"type": "http", "method": "GET", "path": "/", "headers": hdrs, "client": (peer, 1234), "scheme": scheme,
+                    "server": ("ns", 443), "query_string": b""})
+
+
+def test_client_address_only_from_trusted_proxies(monkeypatch):
+    import dataclasses
+
+    from novashield import auth, config
+
+    base = config.get_settings()
+    monkeypatch.setattr(auth, "get_settings", lambda: dataclasses.replace(base, trusted_proxies=()))
+    spoof = {"X-Forwarded-For": "10.0.0.5", "X-Forwarded-Proto": "https"}
+    assert auth.client_ip(_req("203.0.113.9", spoof)) == "203.0.113.9"  # nobody trusted: headers ignored
+    assert auth.request_scheme(_req("203.0.113.9", spoof)) == "http" and auth.proxied_untrusted(_req("203.0.113.9", spoof))
+    # a proxy on the same machine: loopback peer, but with forwarding headers it is not a local request
+    assert not auth.is_local(_req("127.0.0.1", spoof)) and auth.is_local(_req("127.0.0.1"))
+    trusted = (netutil.net_obj("127.0.0.1/32"), netutil.net_obj("172.16.0.0/12"))
+    monkeypatch.setattr(auth, "get_settings", lambda: dataclasses.replace(base, trusted_proxies=trusted))
+    # the client put a fake address at the left: the rightmost untrusted hop counts
+    assert auth.client_ip(_req("127.0.0.1", {"X-Forwarded-For": "10.0.0.5, 0.0.0.0/0, 198.51.100.7"})) == "198.51.100.7"
+    assert auth.client_ip(_req("127.0.0.1", {"X-Forwarded-For": "198.51.100.7, 172.17.0.3"})) == "198.51.100.7"
+    assert auth.client_ip(_req("127.0.0.1", {"X-Forwarded-For": "2a00::1%x, 172.17.0.3"})) == "172.17.0.3"
+    assert auth.client_ip(_req("203.0.113.9", {"X-Forwarded-For": "10.0.0.5"})) == "203.0.113.9"  # peer not a proxy
+    assert auth.request_scheme(_req("127.0.0.1", {"X-Forwarded-Proto": "https"})) == "https"
+
+
+def test_login_throttle_is_per_account_and_address():
+    from novashield.auth import LoginThrottle
+
+    t = LoginThrottle()
+    for _ in range(5):
+        wait, _a = t.begin("admin", "203.0.113.9")
+        assert wait == 0
+    assert t.begin("admin", "203.0.113.9")[0] > 0  # the attacker's own address waits
+    wait, attempt = t.begin("admin", "198.51.100.20")  # the admin elsewhere is not locked out
+    assert wait == 0
+    t.success(attempt)
+    for i in range(60):  # spraying the account from many addresses: the known address still works
+        t.begin("admin", f"192.0.2.{i}")
+    assert t.begin("admin", "192.0.2.200")[0] > 0 and t.begin("admin", "198.51.100.20", known_ip=True)[0] == 0
+
+
+def test_public_endpoints_say_little_and_bodies_are_bounded():
+    with TestClient(create_app(), base_url="https://testserver") as c:
+        st = c.get("/api/status").json()
+        assert "version" not in st and "update" not in st and "setup_required" in st
+        assert c.get("/api/openapi.json").status_code == 401
+        r = c.post("/api/auth/login", content=b"x" * (3 * 1024 * 1024), headers={"Content-Type": "application/json"})
+        assert r.status_code == 413
+        admin = _login(c, "admin")
+        assert "version" in admin.get("/api/status").json() and admin.get("/api/openapi.json").status_code == 200
+        hdr = c.get("/api/status").headers
+        assert "strict-transport-security" in hdr  # https request
+
+
+def test_sso_needs_a_verified_address():
+    from novashield import oidc
+
+    cfg = {**oidc.DEFAULT_CONFIG, "allowed_domains": ["example.com"], "default_role": "viewer"}
+    assert oidc.DEFAULT_CONFIG["default_role"] == "none"
+    assert oidc.map_role(cfg, {"email": "a@example.com"}) is None  # email_verified missing
+    assert oidc.map_role(cfg, {"email": "a@example.com", "email_verified": True}) == "viewer"
+    assert oidc.map_role(cfg, {"email": "a@evil.com", "email_verified": True, "hd": "example.com"}) == "viewer"
+    assert oidc.map_role(cfg, {"email": "a@example.com", "email_verified": True, "hd": "other.org"}) is None
+
+
+def test_self_audit_sees_disabled_admin_networks(monkeypatch):
+    from novashield import posture
+    from novashield.settings_store import set_settings
+
+    monkeypatch.setenv("NOVASHIELD_ADMIN_NETWORKS_DISABLE", "1")
+    with session_scope() as db:
+        set_settings(db, {"admin_networks": ["192.168.1.0/24"]})
+        items = {i["id"]: i for i in posture.evaluate(db)}
+        assert items["NS-01"]["status"] == "fail"
+        monkeypatch.delenv("NOVASHIELD_ADMIN_NETWORKS_DISABLE")
+        items = {i["id"]: i for i in posture.evaluate(db, proxied_untrusted=True)}
+        assert items["NS-01"]["status"] == "warn"
+        set_settings(db, {"admin_networks": []})

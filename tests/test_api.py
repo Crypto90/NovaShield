@@ -46,11 +46,29 @@ def test_security_headers_and_host_validation(client):
 
 
 def test_api_token_auth(client):
-    tok = client.post("/api/tokens", headers=H, json={"name": "ci"}).json()["token"]
+    # creating a token needs the password: a borrowed session alone cannot turn into lasting access
+    assert client.post("/api/tokens", headers=H, json={"name": "ci"}).status_code == 400
+    tok = client.post("/api/tokens", headers=H, json={"name": "ci", "password": "Adm1n-Password!"}).json()["token"]
     anon = TestClient(client.app, base_url="https://testserver")
     assert anon.get("/api/hosts").status_code == 401
     assert anon.get("/api/hosts", headers={"Authorization": f"Bearer {tok}"}).status_code == 200
     assert anon.get("/api/hosts", headers={"Authorization": "Bearer ns_invalid"}).status_code == 401
+    bearer = {"Authorization": f"Bearer {tok}"}
+    # tokens cannot do what needs the account owner
+    assert anon.post("/api/tokens", headers=bearer, json={"name": "x", "password": "Adm1n-Password!"}).status_code == 403
+    assert anon.post("/api/backup/create", headers=bearer, json={"passphrase": "x" * 12, "include_key": True,
+                                                                  "password": "Adm1n-Password!"}).status_code == 403
+    # read-only tokens act as viewers, and every token expires
+    ro = client.post("/api/tokens", headers=H, json={"name": "ro", "days": 1, "read_only": True, "password": "Adm1n-Password!"}).json()
+    assert "1 days" in ro["note"] and anon.post("/api/scan-all", headers={"Authorization": f"Bearer {ro['token']}"}).status_code == 403
+    assert all(t["expires_at"] for t in client.get("/api/tokens").json())
+    from novashield.db import session_scope
+    from novashield.models import ApiToken, utcnow
+    from datetime import timedelta
+
+    with session_scope() as db:
+        db.query(ApiToken).filter(ApiToken.name == "ro").update({"expires_at": utcnow() - timedelta(seconds=1)})
+    assert anon.get("/api/hosts", headers={"Authorization": f"Bearer {ro['token']}"}).status_code == 401
 
 
 def test_shield_manual_block_refuses_protected(client):
@@ -196,7 +214,9 @@ def test_admin_networks_and_posture(client):
     assert client.put("/api/settings", headers=H, json={"admin_networks": ["10.0.0.0/8"]}).status_code == 400
     assert client.put("/api/settings", headers=H, json={"admin_networks": ["not-a-net"]}).status_code == 400
     nets = [ipaddress.ip_network("10.0.0.0/8")]
-    assert ip_allowed("10.1.2.3", nets) and not ip_allowed("203.0.113.5", nets) and ip_allowed("127.0.0.1", nets)
+    assert ip_allowed("10.1.2.3", nets) and not ip_allowed("203.0.113.5", nets)
+    # loopback alone proves nothing (a proxy on the same machine has it too) - only a direct local connection
+    assert not ip_allowed("127.0.0.1", nets) and ip_allowed("127.0.0.1", nets, local=True)
     assert ip_allowed("::ffff:10.0.0.7", nets)
     admin_nets.__dict__.update(t=10**12, nets=nets, allow_act=True)  # simulate the setting
     try:

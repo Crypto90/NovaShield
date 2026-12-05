@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import html
+import logging
 import secrets
 from typing import Any
 
@@ -14,7 +15,8 @@ from sqlalchemy.orm import Session
 
 from .. import oidc, webauthn
 from ..audit import audit
-from ..auth import Principal, client_ip, create_session, current_principal, require, throttle
+from ..config import get_settings
+from ..auth import Principal, client_ip, create_session, current_principal, require, step_up, throttle
 from ..crypto import hash_password
 from ..db import get_db
 from ..models import Passkey, User, utcnow
@@ -23,6 +25,8 @@ from .auth_routes import _set_cookie, _user_out
 from .common import iso
 
 router = APIRouter(prefix="/api")
+log = logging.getLogger("novashield.sso")
+OIDC_COOKIE = "ns_oidc"
 
 
 def _origin(request: Request) -> str:
@@ -50,8 +54,14 @@ def list_passkeys(p: Principal = Depends(current_principal), db: Session = Depen
              "last_used": iso(k.last_used)} for k in db.query(Passkey).filter(Passkey.user_id == p.user_id).order_by(Passkey.id)]
 
 
+class ConfirmIn(BaseModel):
+    password: str | None = Field(default=None, max_length=256)
+
+
 @router.post("/auth/passkeys/register/begin")
-def passkey_register_begin(request: Request, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+def passkey_register_begin(request: Request, body: ConfirmIn | None = None, p: Principal = Depends(current_principal),
+                           db: Session = Depends(get_db)):
+    step_up(db, request, p, body.password if body else None)  # a borrowed session cannot add a passkey for later
     try:
         rp_id = webauthn.rp_from_origin(_origin(request))
     except webauthn.WebAuthnError as exc:
@@ -117,7 +127,7 @@ class PasskeyLoginIn(BaseModel):
 @router.post("/auth/passkey/login/finish")
 def passkey_login_finish(body: PasskeyLoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
     ip = client_ip(request)
-    wait = throttle.retry_after(f"ip:{ip}")
+    wait, attempt = throttle.begin("", ip)
     if wait > 0:
         raise HTTPException(429, f"too many failed logins - try again in {int(wait) + 1}s")
     try:
@@ -135,11 +145,10 @@ def passkey_login_finish(body: PasskeyLoginIn, request: Request, response: Respo
         k.sign_count = webauthn.verify_assertion(body.credential, ch["challenge"], ch["origin"], ch["rp_id"], k.public_key, k.sign_count)
         k.last_used = utcnow()
     except webauthn.WebAuthnError as exc:
-        throttle.fail(f"ip:{ip}")
         audit(db, "?", "login.passkey_failed", str(exc)[:100], ip=ip)
         db.commit()
         raise HTTPException(401, f"passkey sign-in failed: {exc}") from exc
-    throttle.reset(f"ip:{ip}")
+    throttle.success(attempt)
     _login(db, user, request, response, f"passkey {k.name}")
     db.commit()
     return _user_out(user)
@@ -165,41 +174,47 @@ async def oidc_start(request: Request, db: Session = Depends(get_db)):
     cfg = oidc.get_config(db)
     if not cfg["enabled"]:
         raise HTTPException(404, "single sign-on is not enabled")
+    browser = secrets.token_urlsafe(24)
     try:
-        url = await oidc.begin(cfg, _redirect_uri(request, db))
+        url = await oidc.begin(cfg, _redirect_uri(request, db), browser)
     except (oidc.OIDCError, Exception) as exc:  # noqa: BLE001
-        return _bounce(f"/?sso_error={html.escape(str(exc))[:200]}")
-    return _bounce(url)
+        log.warning("single sign-on could not start: %s", exc)
+        return _bounce("/?sso_error=start")
+    page = _bounce(url)
+    # the provider sends the browser back with a top-level GET: SameSite=Lax cookies come along, other sites' links don't help
+    page.set_cookie(OIDC_COOKIE, browser, max_age=600, httponly=True, samesite="lax", secure=get_settings().cookie_secure,
+                    path="/api/auth/oidc")
+    return page
 
 
 @router.get("/auth/oidc/callback")
 async def oidc_callback(request: Request, code: str = "", state: str = "", error: str = "", db: Session = Depends(get_db)):
-    from urllib.parse import quote
-
     cfg = oidc.get_config(db)
     ip = client_ip(request)
     if not cfg["enabled"]:
         raise HTTPException(404, "single sign-on is not enabled")
-    if error:
-        return _bounce(f"/?sso_error={quote(error[:100])}")
+    if error:  # only fixed codes reach the login page - never text from the provider or the URL
+        audit(db, "?", "login.sso_failed", f"provider: {error[:100]}", ip=ip)
+        db.commit()
+        return _bounce("/?sso_error=provider")
     try:
-        claims = await oidc.finish(cfg, code, state)
+        claims = await oidc.finish(cfg, code, state, request.cookies.get(OIDC_COOKIE, ""))
     except oidc.OIDCError as exc:
         audit(db, "?", "login.sso_failed", str(exc)[:200], ip=ip)
         db.commit()
-        return _bounce(f"/?sso_error={quote(str(exc)[:150])}")
+        return _bounce("/?sso_error=verify")
     role = oidc.map_role(cfg, claims)
     sub = f"{cfg['issuer']}|{claims.get('sub')}"
     user = db.query(User).filter(User.oidc_sub == sub).first()
     if role is None:
         audit(db, oidc.username_for(claims), "login.sso_denied", "no NovaShield role for this account", ip=ip)
         db.commit()
-        return _bounce("/?sso_error=" + quote("your account has no NovaShield role - ask an admin"))
+        return _bounce("/?sso_error=no_role")
     if user is None:
         if not cfg["auto_create"]:
             audit(db, oidc.username_for(claims), "login.sso_denied", "account not provisioned", ip=ip)
             db.commit()
-            return _bounce("/?sso_error=" + quote("no NovaShield account is linked to you - ask an admin"))
+            return _bounce("/?sso_error=not_linked")
         name = oidc.username_for(claims)
         # never merge into an existing local account with the same name (that would hand it to the provider)
         while db.query(User).filter(User.username == name).first():
@@ -212,6 +227,7 @@ async def oidc_callback(request: Request, code: str = "", state: str = "", error
         audit(db, "sso", "user.role_synced", user.username, f"{user.role} -> {role}", ip=ip)
         user.role = role
     page = _bounce("/")
+    page.delete_cookie(OIDC_COOKIE, path="/api/auth/oidc")
     _login(db, user, request, page, f"SSO {cfg['issuer']}")
     db.commit()  # the session must exist before the browser follows the redirect
     return page

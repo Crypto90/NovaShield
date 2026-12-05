@@ -68,6 +68,8 @@ class ApiToken(Base):
     prefix: Mapped[str] = mapped_column(String(16))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     last_used: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # None: tokens from before 0.4
+    read_only: Mapped[bool] = mapped_column(Boolean, default=False)  # acts as a viewer whatever the user's role
 
 
 class Credential(Base):

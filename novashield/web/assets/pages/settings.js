@@ -51,6 +51,11 @@ export default {
     async delChannel(el) { if (await confirmDialog("Delete channel?", "Alerts will no longer be sent there.", { danger: true, ok: "Delete" })) { await del(`/notifications/${el.dataset.id}`); reload(); } },
     async newChannel(el) { openChannel(el.dataset.kind); },
     async editChannel(el) { const ch = state.data.notify.channels.find((c) => c.id === Number(el.dataset.id)); openChannel(ch.kind, ch); },
+    async resetUser(el) {
+      if (await confirmDialog(`Reset sign-in factors of ${el.dataset.name}?`, "Removes 2FA, passkeys, all sessions and API tokens of this user. They sign in with their password and set up 2FA again.", { danger: true, ok: "Reset" })) {
+        await patch(`/users/${el.dataset.id}`, { reset_factors: true }); toast("Factors reset", "ok"); reload();
+      }
+    },
     async delUser(el) { if (await confirmDialog("Delete user?", el.dataset.name, { danger: true, ok: "Delete" })) { await del(`/users/${el.dataset.id}`); reload(); } },
     async delCred(el) { if (await confirmDialog("Delete credential?", el.dataset.name, { danger: true, ok: "Delete" })) { await del(`/credentials/${el.dataset.id}`); reload(); } },
     async showInstall(el) {
@@ -81,6 +86,7 @@ export default {
         <div class="field"><label>Secret key</label><pre class="copy" data-action="copy" data-text="${r.secret}">${r.secret.match(/.{1,4}/g).join(" ")}</pre></div>
         <details><summary class="small muted">otpauth:// URI</summary><pre class="small">${r.uri}</pre></details>
         <form data-form="totpEnable" style="margin-top:12px"><div class="field"><label>Code from the app</label><input name="code" inputmode="numeric" maxlength="6" required></div>
+        <div class="field"><label>Your password</label><input name="password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
         <div class="foot"><button type="button" class="btn" data-action="close">Cancel</button><button class="btn primary">Verify & enable</button></div></form>`);
     },
   },
@@ -93,7 +99,7 @@ export default {
     async backupCreate(form) {
       const d = formData(form);
       const r = await fetch("/api/backup/create", { method: "POST", credentials: "same-origin",
-        headers: { "Content-Type": "application/json", "X-NovaShield": "1" }, body: JSON.stringify({ passphrase: d.passphrase, include_key: d.include_key }) });
+        headers: { "Content-Type": "application/json", "X-NovaShield": "1" }, body: JSON.stringify({ passphrase: d.passphrase, include_key: d.include_key, password: d.password || null }) });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
       const blob = await r.blob();
       const name = (r.headers.get("content-disposition") || "").match(/filename="([^"]+)"/)?.[1] || "novashield.nsbackup";
@@ -107,7 +113,8 @@ export default {
       if (!file) throw new Error("Choose a backup file");
       if (!(await confirmDialog("Restore this backup?", "All current data is replaced by the backup and NovaShield restarts.", { danger: true, ok: "Restore" }))) return;
       const r = await fetch("/api/backup/restore", { method: "POST", credentials: "same-origin",
-        headers: { "X-NovaShield": "1", "X-Backup-Passphrase": form.elements.passphrase.value, "Content-Type": "application/octet-stream" }, body: file });
+        headers: { "X-NovaShield": "1", "X-Backup-Passphrase": form.elements.passphrase.value, "X-NovaShield-Password": form.elements.password.value,
+          "Content-Type": "application/octet-stream" }, body: file });
       const res = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(res.detail || `HTTP ${r.status}`);
       toast(res.note, "ok");
@@ -122,7 +129,7 @@ export default {
     },
     async passkeyAdd(form) {
       const d = formData(form);
-      const begin = await post("/auth/passkeys/register/begin");
+      const begin = await post("/auth/passkeys/register/begin", { password: d.password || null });
       let credential;
       try { credential = await passkeyCreate(begin.publicKey); } catch (e) { throw new Error(e.name === "NotAllowedError" ? "Cancelled" : e.message); }
       await post("/auth/passkeys/register/finish", { challenge_id: begin.challenge_id, credential, name: d.name || "Passkey" });
@@ -184,13 +191,13 @@ export default {
     async genkey(form) { const d = formData(form); await post("/credentials/generate", d); toast("Key pair generated", "ok"); reload(); },
     async token(form) {
       const d = formData(form);
-      const r = await post("/tokens", d);
+      const r = await post("/tokens", { name: d.name, days: Number(d.days) || 90, read_only: !!d.read_only, password: d.password || null });
       modal(html`<h2>API token created</h2><p class="muted">${r.note}</p><pre class="copy" data-action="copy" data-text="${r.token}">${r.token}</pre>
         <div class="foot"><button class="btn primary" data-action="close">Done</button></div>`);
       reload();
     },
     async password(form) { const d = formData(form); if (d.new !== d.new2) throw new Error("Passwords do not match"); await post("/auth/password", { current: d.current, new: d.new }); form.reset(); toast("Password changed - other sessions were signed out", "ok"); },
-    async totpEnable(form) { const d = formData(form); await post("/auth/totp/enable", d); closeModal(); state.me.totp_enabled = true; toast("2FA enabled ✓", "ok"); reload(); },
+    async totpEnable(form) { const d = formData(form); await post("/auth/totp/enable", { code: d.code, password: d.password || null }); closeModal(); state.me.totp_enabled = true; toast("2FA enabled ✓", "ok"); reload(); },
     async totpDisable(form) { const d = formData(form); await post("/auth/totp/disable", d); state.me.totp_enabled = false; toast("2FA disabled", "ok"); reload(); },
   },
 };
@@ -209,6 +216,8 @@ function openChannel(kind, ch) {
       <div class="foot"><button type="button" class="btn" data-action="close">Cancel</button><button class="btn primary">Save</button></div></form>`, { wide: true });
 }
 
+// single-sign-on accounts confirm with a fresh sign-in instead of a password
+const confirmHint = () => (state.me && state.me.sso ? "SSO account: leave empty right after signing in" : "");
 const num = (label, name, v, help = "") => html`<div class="field"><label>${label}</label><input name="${name}" type="number" step="any" value="${v}">${help ? html`<div class="help">${help}</div>` : ""}</div>`;
 const chk = (label, name, v) => html`<label class="check"><input type="checkbox" name="${name}" ${v ? "checked" : ""}> ${label}</label>`;
 const admin = () => state.me.role === "admin";
@@ -368,7 +377,7 @@ const VIEWS = {
       <button class="btn primary">Save</button></form>` : "";
     return html`<div class="grid g2"><div class="card"><h3>Users</h3><table><thead><tr><th>User</th><th>Role</th><th>2FA</th><th>Last login</th><th></th></tr></thead><tbody>
       ${d.users.map((u) => html`<tr><td><b>${u.username}</b></td><td>${u.role}</td><td>${u.totp_enabled ? html`<span class="pill ok">on</span>` : html`<span class="pill warn">off</span>`}</td>
-        <td class="small muted">${ago(u.last_login)} ${u.last_login_ip || ""}</td><td>${u.id !== state.me.id ? html`<button class="btn sm ghost" data-action="delUser" data-id="${u.id}" data-name="${u.username}">Delete</button>` : ""}</td></tr>`)}</tbody></table></div>
+        <td class="small muted">${ago(u.last_login)} ${u.last_login_ip || ""}</td><td>${u.id !== state.me.id ? html`<button class="btn sm ghost" data-action="resetUser" data-id="${u.id}" data-name="${u.username}" title="Lost phone or compromised account: removes 2FA, passkeys, sessions and API tokens">Reset 2FA</button> <button class="btn sm ghost" data-action="delUser" data-id="${u.id}" data-name="${u.username}">Delete</button>` : ""}</td></tr>`)}</tbody></table></div>
       <form data-form="user" class="card"><h3>Add user</h3><div class="field"><label>Username</label><input name="username" required></div>
         <div class="field"><label>Password</label><input name="password" type="password" required autocomplete="new-password"></div>
         <div class="field"><label>Role</label><select name="role"><option value="viewer">viewer - read only</option><option value="operator">operator - scan, run playbooks, approve AI actions</option><option value="admin">admin - everything</option></select></div>
@@ -388,9 +397,13 @@ const VIEWS = {
   },
   tokens(d) {
     return html`<div class="grid g2"><div class="card"><h3>API tokens</h3><p class="small muted">For scripts, CI/CD and integrations: <code>Authorization: Bearer ns_...</code> against <code>/api/...</code> with your role's permissions.</p>
-      ${d.tokens.length ? html`<table><thead><tr><th>Name</th><th>Prefix</th><th>Created</th><th>Last used</th><th></th></tr></thead><tbody>${d.tokens.map((t) => html`<tr><td>${t.name}</td><td class="mono">${t.prefix}…</td>
-        <td class="small">${dt(t.created_at)}</td><td class="small muted">${ago(t.last_used)}</td><td><button class="btn sm ghost" data-action="delToken" data-id="${t.id}">Revoke</button></td></tr>`)}</tbody></table>` : html`<div class="empty">No tokens</div>`}</div>
-      <form data-form="token" class="card"><h3>New token</h3><div class="field"><label>Name</label><input name="name" required placeholder="ci-pipeline"></div><button class="btn primary">Create token</button></form></div>`;
+      ${d.tokens.length ? html`<table><thead><tr><th>Name</th><th>Prefix</th><th>Created</th><th>Expires</th><th>Last used</th><th></th></tr></thead><tbody>${d.tokens.map((t) => html`<tr><td>${t.name}${t.read_only ? html` <span class="badge">read-only</span>` : ""}</td><td class="mono">${t.prefix}…</td>
+        <td class="small">${dt(t.created_at)}</td><td class="small">${t.expires_at ? dt(t.expires_at) : "never (old token - replace it)"}</td><td class="small muted">${ago(t.last_used)}</td><td><button class="btn sm ghost" data-action="delToken" data-id="${t.id}">Revoke</button></td></tr>`)}</tbody></table>` : html`<div class="empty">No tokens</div>`}</div>
+      <form data-form="token" class="card"><h3>New token</h3><div class="field"><label>Name</label><input name="name" required placeholder="ci-pipeline"></div>
+        <div class="field"><label>Valid for</label><select name="days">${[[30, "30 days"], [90, "90 days"], [180, "180 days"], [365, "1 year"]].map(([v, l]) => html`<option value="${v}" ${v === 90 ? "selected" : ""}>${l}</option>`)}</select></div>
+        <label class="check"><input type="checkbox" name="read_only"> Read-only (viewer permissions, whatever your role)</label>
+        <div class="field"><label>Your password</label><input name="password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
+        <button class="btn primary">Create token</button></form></div>`;
   },
   backup(d) {
     if (!d.backup) return html`<div class="card empty">Admins only.</div>`;
@@ -401,11 +414,13 @@ const VIEWS = {
         <p class="small muted">Everything: systems, history, settings, users, notification channels. Encrypted with your passphrase (scrypt + AES-256-GCM) - keep it somewhere else than this server.</p>
         <div class="field"><label>Passphrase (min. 12 characters)</label><input name="passphrase" type="password" minlength="12" required autocomplete="new-password"></div>
         <label class="check"><input type="checkbox" name="include_key" checked> Include the vault key (needed to restore on a new machine; without it stored passwords and keys cannot be decrypted)</label>
+        <div class="field"><label>Your password (needed with the vault key)</label><input name="password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
         <button class="btn primary">Create & download</button></form>
       <form data-form="backupRestore" class="card"><h3>Restore</h3>
         <p class="small muted">Replaces all current data with the backup. NovaShield restarts and comes back with the restored data (the container restarts automatically).</p>
         <div class="field"><label>Backup file (.nsbackup)</label><input name="file" type="file" accept=".nsbackup" required></div>
         <div class="field"><label>Passphrase</label><input name="passphrase" type="password" required autocomplete="off"></div>
+        <div class="field"><label>Your password</label><input name="password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
         <button class="btn danger">Restore backup</button></form>
       <form data-form="backupAuto" class="card"><h3>Automatic snapshots</h3>
         <label class="check"><input type="checkbox" name="backup_auto" ${b.auto ? "checked" : ""}> Daily database snapshot in the maintenance window (in data/backups, unencrypted - same protection as the data volume)</label>
@@ -428,6 +443,7 @@ const VIEWS = {
           <td>${k.name} ${k.backed_up ? html`<span class="pill cyan" title="synced to your account (e.g. iCloud / Google)">synced</span>` : ""}</td><td class="small mono">${k.rp_id}</td>
           <td class="small">${dt(k.created_at)}</td><td class="small muted">${ago(k.last_used)}</td><td><button class="btn sm ghost" data-action="delPasskey" data-id="${k.id}" data-name="${k.name}">Remove</button></td></tr>`)}</tbody></table>` : ""}
         ${passkeysSupported() ? html`<form data-form="passkeyAdd" class="row" style="align-items:end;margin-top:10px"><div class="field grow"><label>Name</label><input name="name" placeholder="MacBook Touch ID" maxlength="64"></div>
+          <div class="field grow"><label>Your password</label><input name="password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
           <div class="field"><button class="btn primary">Add passkey</button></div></form>` : html`<div class="notice warn small">This browser does not support passkeys.</div>`}</div>
       <form data-form="password" class="card"><h3>Change password</h3>
       <div class="field"><label>Current password</label><input name="current" type="password" required autocomplete="current-password"></div>

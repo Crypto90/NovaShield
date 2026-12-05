@@ -101,14 +101,17 @@ def test_cbor_and_rp_rules():
 def test_passkey_register_and_login(client):
     auth = SoftAuthenticator()
     o = {"Origin": ORIGIN, **H}
-    assert client.post("/api/auth/passkeys/register/begin", headers={"Origin": "https://10.0.0.5", **H}).status_code == 400
-    begin = client.post("/api/auth/passkeys/register/begin", headers=o).json()
+    assert client.post("/api/auth/passkeys/register/begin", headers={"Origin": "https://10.0.0.5", **H},
+                       json={"password": "Adm1n-Password!"}).status_code == 400
+    assert client.post("/api/auth/passkeys/register/begin", headers=o).status_code == 400  # the password confirms it
+    pw = {"password": "Adm1n-Password!"}
+    begin = client.post("/api/auth/passkeys/register/begin", headers=o, json=pw).json()
     assert begin["publicKey"]["rp"]["id"] == RP and begin["publicKey"]["authenticatorSelection"]["userVerification"] == "required"
     # user verification is mandatory
     no_uv = client.post("/api/auth/passkeys/register/finish", headers=o,
                         json={"challenge_id": begin["challenge_id"], "credential": auth.create(begin["publicKey"], flags=0x41)})
     assert no_uv.status_code == 400 and "verification" in no_uv.json()["detail"]
-    begin = client.post("/api/auth/passkeys/register/begin", headers=o).json()
+    begin = client.post("/api/auth/passkeys/register/begin", headers=o, json=pw).json()
     r = client.post("/api/auth/passkeys/register/finish", headers=o,
                     json={"challenge_id": begin["challenge_id"], "credential": auth.create(begin["publicKey"]), "name": "Test key"})
     assert r.status_code == 200, r.text
@@ -140,7 +143,7 @@ def test_passkey_register_and_login(client):
     assert attempt().status_code == 429  # four failures in a row: the login throttle kicks in
     from novashield.auth import throttle
 
-    throttle.reset("ip:testclient")
+    throttle.clear()
     assert attempt().status_code == 200
     kid = keys[0]["id"]
     assert client.delete(f"/api/auth/passkeys/{kid}", headers=H).json()["ok"]
@@ -237,7 +240,22 @@ def test_oidc_login_roles_and_safety(client, monkeypatch):
     assert "sso_error" in resp.text and anon3.get("/api/auth/me").status_code == 401
     idp.tamper = False
     replay = anon3.get(f"/api/auth/oidc/callback?code=abc&state={q['state'][0]}")
-    assert "expired" in unescape(replay.text) and anon3.get("/api/auth/me").status_code == 401
+    assert "sso_error=verify" in unescape(replay.text) and anon3.get("/api/auth/me").status_code == 401
+    # login CSRF: a callback URL started in the attacker's browser does not sign in someone else's browser
+    idp.claims = {"sub": "u-777", "groups": ["ns-admins"]}
+    attacker = TestClient(client.app, base_url="https://testserver")
+    page = attacker.get("/api/auth/oidc/start").text
+    q = parse_qs(urlsplit(unescape(re.search(r'url=([^"]+)"', page).group(1))).query)
+    idp.nonce = q["nonce"][0]
+    victim = TestClient(client.app, base_url="https://testserver")
+    r = victim.get(f"/api/auth/oidc/callback?code=abc&state={q['state'][0]}")
+    assert "sso_error=verify" in r.text and victim.get("/api/auth/me").status_code == 401
+    # provider error text never reaches the login page
+    r = anon3.get("/api/auth/oidc/callback?error=Your+account+was+suspended,+call+%2B1-555")
+    assert "sso_error=provider" in r.text and "555" not in r.text
+    # public providers: either allowed domains or nobody without a role
+    r = client.put("/api/sso", headers=H, json={"issuer": "https://accounts.google.com", "default_role": "viewer"})
+    assert r.status_code == 400
 
 
 def test_jwt_checks():

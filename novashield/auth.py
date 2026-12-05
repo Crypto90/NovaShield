@@ -13,7 +13,7 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from .config import get_settings
-from .crypto import new_token, token_hash
+from .crypto import new_token, token_hash, verify_password
 from .db import get_db, session_scope
 from .models import ApiToken, User, UserSession, utcnow
 
@@ -35,35 +35,139 @@ class Principal:
         return ROLE_LEVEL.get(self.role, 0) >= ROLE_LEVEL[role]
 
 
+FORWARD_HEADERS = ("x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-proto", "x-forwarded-host")
+
+
+def _trusted(ip: str) -> bool:
+    from .netutil import ip_obj
+
+    addr = ip_obj(ip)
+    return addr is not None and any(addr.version == n.version and addr in n for n in get_settings().trusted_proxies)
+
+
+def peer_ip(request: Request) -> str:
+    """The address of the TCP peer - the client itself, or the proxy in front of NovaShield."""
+    from .netutil import clean_ip
+
+    return clean_ip(request.client.host if request.client else "") or ""
+
+
 def client_ip(request: Request) -> str:
-    if get_settings().trust_proxy_headers:
-        fwd = request.headers.get("x-forwarded-for")
-        if fwd:
-            return fwd.split(",")[0].strip()
-        real = request.headers.get("x-real-ip")
-        if real:
-            return real.strip()
-    return request.client.host if request.client else ""
+    """The client's address: one single, canonical address - never a network, never text from an untrusted header.
+
+    Proxy headers count only when the TCP peer is a trusted proxy (NOVASHIELD_TRUSTED_PROXIES); then the
+    X-Forwarded-For chain is read from the right and the first hop that is not a trusted proxy is the client
+    (values a client put at the left of the chain are never used)."""
+    from .netutil import clean_ip
+
+    peer = peer_ip(request)
+    if not peer or not _trusted(peer):
+        return peer
+    fwd = request.headers.get("x-forwarded-for")
+    hops = [h.strip() for h in fwd.split(",")][-32:] if fwd else []
+    if not hops and request.headers.get("x-real-ip"):
+        hops = [request.headers["x-real-ip"].strip()]
+    ip = peer
+    for hop in reversed(hops):
+        c = clean_ip(hop)
+        if c is None:
+            break
+        ip = c
+        if not _trusted(c):
+            break
+    return ip
+
+
+def is_local(request: Request) -> bool:
+    """A request from this machine itself, not relayed by a proxy (local recovery)."""
+    from .netutil import ip_obj
+
+    addr = ip_obj(peer_ip(request))
+    return bool(addr is not None and addr.is_loopback and not any(h in request.headers for h in FORWARD_HEADERS))
+
+
+def request_scheme(request: Request) -> str:
+    """https when the connection is TLS - directly or, from a trusted proxy, X-Forwarded-Proto: https."""
+    if request.url.scheme == "https":
+        return "https"
+    if _trusted(peer_ip(request)) and request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https":
+        return "https"
+    return request.url.scheme
+
+
+def proxied_untrusted(request: Request) -> bool:
+    """Forwarding headers from a peer that is not configured as a trusted proxy (they are ignored)."""
+    return any(h in request.headers for h in FORWARD_HEADERS) and not _trusted(peer_ip(request))
 
 
 # --------------------------------------------------------------------------- throttling
 
 
 class LoginThrottle:
-    """Exponential backoff per username and per source IP (in memory)."""
+    """Failed sign-ins, counted per (account, address) pair, per address and per account (in memory).
+
+    * account + address: exponential backoff after 5 failures - an attacker slows down only their own tries
+    * address: backoff after 30 failures across all accounts (password spraying from one place)
+    * account: after 50 failures from anywhere within an hour only the address the account last signed in
+      from may still try - a soft limit, so nobody can lock the owner out from where they usually work
+    Every attempt is counted before the password is checked, so parallel requests cannot exceed the limits.
+    """
+
+    FREE = {"pair": 5, "ip": 30, "user": 50}
+    MAX_KEYS = 50_000
 
     def __init__(self) -> None:
         self._fails: dict[str, list[float]] = defaultdict(list)
         self._lock = Lock()
 
-    def _key_delay(self, key: str, now: float) -> float:
+    def _key_delay(self, key: str, now: float, free: int = 5) -> float:
         fails = [t for t in self._fails.get(key, []) if now - t < 3600]
-        self._fails[key] = fails
-        if len(fails) < 5:
+        if fails:
+            self._fails[key] = fails
+        else:
+            self._fails.pop(key, None)
+        if len(fails) < free:
             return 0.0
-        delay = min(2 ** (len(fails) - 5) * 30, 3600)
+        delay = min(2 ** (len(fails) - free) * 30, 3600)
         return max(0.0, fails[-1] + delay - now)
 
+    def _prune(self, now: float) -> None:
+        if len(self._fails) > self.MAX_KEYS:
+            for k in [k for k, v in self._fails.items() if not v or now - v[-1] > 3600]:
+                del self._fails[k]
+            if len(self._fails) > self.MAX_KEYS:  # still too many: forget the oldest half
+                for k in sorted(self._fails, key=lambda k: self._fails[k][-1])[: len(self._fails) // 2]:
+                    del self._fails[k]
+
+    def begin(self, user: str, ip: str, known_ip: bool = False) -> tuple[float, tuple]:
+        """Before checking credentials: (seconds to wait, attempt). The attempt is already counted as a failure."""
+        now = time.time()
+        keys = [(f"pair:{user}|{ip}", self.FREE["pair"]), (f"ip:{ip}", self.FREE["ip"])]
+        if user:
+            keys.append((f"user:{user}", self.FREE["user"]))
+        with self._lock:
+            wait = max(self._key_delay(k, now, free) for k, free in keys
+                       if not (k.startswith("user:") and known_ip))
+            if wait > 0:
+                return wait, ()
+            self._prune(now)
+            for k, _ in keys:
+                self._fails[k].append(now)
+        return 0.0, (tuple(k for k, _ in keys), now)
+
+    def success(self, attempt: tuple) -> None:
+        """Credentials were right: the pair starts fresh, the attempt is taken back from the other counters."""
+        if not attempt:
+            return
+        keys, stamp = attempt
+        with self._lock:
+            for k in keys:
+                if k.startswith("pair:"):
+                    self._fails.pop(k, None)
+                elif stamp in self._fails.get(k, []):
+                    self._fails[k].remove(stamp)
+
+    # simple counters (setup token, ...)
     def retry_after(self, *keys: str) -> float:
         now = time.time()
         with self._lock:
@@ -72,6 +176,7 @@ class LoginThrottle:
     def fail(self, *keys: str) -> None:
         now = time.time()
         with self._lock:
+            self._prune(now)
             for k in keys:
                 self._fails[k].append(now)
 
@@ -79,6 +184,10 @@ class LoginThrottle:
         with self._lock:
             for k in keys:
                 self._fails.pop(k, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._fails.clear()
 
 
 throttle = LoginThrottle()
@@ -143,23 +252,26 @@ def _from_session(db: Session, token: str) -> User | None:
     return db.get(User, sess.user_id)
 
 
-def _from_api_token(db: Session, token: str) -> User | None:
+def _from_api_token(db: Session, token: str) -> tuple[User, ApiToken] | None:
     row = db.query(ApiToken).filter(ApiToken.token_hash == token_hash(token)).first()
-    if not row:
+    if not row or (row.expires_at is not None and row.expires_at < utcnow()):
         return None
     user = db.get(User, row.user_id)
+    if user is None:
+        return None
     _touch_token(row.id)
-    return user
+    return user, row
 
 
 def current_principal(request: Request, db: Session = Depends(get_db)) -> Principal:
     ip = client_ip(request)
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
-        user = _from_api_token(db, auth[7:].strip())
-        if not user:
-            raise HTTPException(401, "invalid API token")
-        return Principal(user.id, user.username, user.role, "token", ip)
+        found = _from_api_token(db, auth[7:].strip())
+        if not found:
+            raise HTTPException(401, "invalid or expired API token")
+        user, row = found
+        return Principal(user.id, user.username, "viewer" if row.read_only else user.role, "token", ip)
 
     token = request.cookies.get(COOKIE_NAME)
     if not token:
@@ -172,6 +284,49 @@ def current_principal(request: Request, db: Session = Depends(get_db)) -> Princi
     if request.method not in SAFE_METHODS and request.headers.get(CSRF_HEADER) != "1":
         raise HTTPException(403, "missing CSRF header")
     return Principal(user.id, user.username, user.role, "session", ip)
+
+
+STEP_UP_MINUTES = 10
+
+
+def step_up(db: Session, request: Request, p: Principal, password: str | None) -> None:
+    """Sensitive actions (API tokens, passkeys, 2FA, backups with the vault key, restore) need proof that the
+    account owner is at the keyboard: the password - or, for single-sign-on accounts, a sign-in within the
+    last few minutes. API tokens can never do them."""
+    if p.via != "session":
+        raise HTTPException(403, "API tokens cannot do this - sign in to the web interface")
+    user = db.get(User, p.user_id)
+    if user is None:
+        raise HTTPException(401, "not authenticated")
+    if user.oidc_sub and not password:
+        sess = db.query(UserSession).filter(UserSession.token_hash == token_hash(request.cookies.get(COOKIE_NAME) or "")).first()
+        if sess and sess.created_at and sess.created_at >= utcnow() - timedelta(minutes=STEP_UP_MINUTES):
+            return
+        raise HTTPException(403, "please confirm it is you: sign out and sign in again, then repeat this within "
+                                 f"{STEP_UP_MINUTES} minutes")
+    wait, attempt = throttle.begin(f"confirm:{user.username}", p.ip)
+    if wait > 0:
+        raise HTTPException(429, f"too many wrong passwords - try again in {int(wait) + 1}s")
+    if not password or not verify_password(password, user.password_hash):
+        raise HTTPException(400, "your password is wrong - it is needed to confirm this")
+    throttle.success(attempt)
+
+
+def revoke_access(db: Session, user_id: int, keep_session: str | None = None, factors: bool = False) -> None:
+    """Sessions (except the current one) and API tokens of a user - after a password change or reset. `factors`:
+    also 2FA and passkeys (an admin resetting a lost or compromised account)."""
+    from .models import Passkey
+
+    q = db.query(UserSession).filter(UserSession.user_id == user_id)
+    if keep_session:
+        q = q.filter(UserSession.token_hash != token_hash(keep_session))
+    q.delete()
+    db.query(ApiToken).filter(ApiToken.user_id == user_id).delete()
+    if factors:
+        u = db.get(User, user_id)
+        if u is not None:
+            u.totp_enabled, u.totp_secret_enc = False, None
+        db.query(Passkey).filter(Passkey.user_id == user_id).delete()
 
 
 def require(role: str):

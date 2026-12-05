@@ -142,7 +142,7 @@ Uptime monitors, file integrity, change detection and phone alerts with one-tap 
 git clone https://github.com/Crypto90/NovaShield.git && cd NovaShield
 cp .env.example .env            # set NOVASHIELD_SECRET_KEY (openssl rand -base64 48) and TZ
 docker compose up -d
-docker compose logs novashield  # shows the one-time setup token
+docker exec novashield cat /data/setup-token.txt  # the one-time setup token (never written to the log)
 ```
 
 Open `https://<server>:8443`, enter the setup token and create your admin account. The certificate is self-signed - add your hostname/IP via `NOVASHIELD_TLS_HOSTNAMES`, or run NovaShield behind your reverse proxy with `NOVASHIELD_TLS=off`.

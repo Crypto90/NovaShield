@@ -37,7 +37,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "role_claim": "groups",
     "admin_values": ["novashield-admins"],
     "operator_values": ["novashield-operators"],
-    "default_role": "viewer",  # role for everyone else the provider lets in, or "none" to refuse them
+    "default_role": "none",  # role for everyone else the provider lets in ("none" = refuse them)
     "auto_create": True,
     "allowed_domains": [],  # e-mail domains allowed in (empty = any the provider authenticates)
 }
@@ -103,6 +103,10 @@ def set_config(db: Session, values: dict[str, Any]) -> dict[str, Any]:
             raise KeyError(k)
     if cfg["enabled"] and not (cfg["issuer"] and cfg["client_id"]):
         raise ValueError("issuer and client ID are required")
+    if cfg["enabled"] and cfg["issuer"].startswith(PUBLIC_ISSUERS) and cfg.get("default_role") != "none" \
+            and not cfg.get("allowed_domains"):
+        raise ValueError("with this provider anyone who has an account there could sign in - set allowed e-mail domains, "
+                         "or set the role for everyone else to 'none'")
     row = db.get(Setting, "oidc")
     if row is None:
         db.add(Setting(key="oidc", value=cfg))
@@ -204,23 +208,40 @@ def verify_jwt(token: str, keyset: dict[str, Any], issuer: str, audience: str, n
 
 # ------------------------------------------------------------------ login flow
 
-async def begin(cfg: dict[str, Any], redirect_uri: str) -> str:
+MAX_PENDING = 2000
+PUBLIC_ISSUERS = ("https://accounts.google.com", "https://login.microsoftonline.com/common",
+                  "https://login.microsoftonline.com/consumers", "https://login.microsoftonline.com/organizations",
+                  "https://appleid.apple.com", "https://gitlab.com")
+
+
+def _binding(browser: str) -> str:
+    return hashlib.sha256(("ns-oidc:" + browser).encode()).hexdigest()
+
+
+async def begin(cfg: dict[str, Any], redirect_uri: str, browser: str = "") -> str:
+    """Authorization URL. `browser` is a random value the caller also puts in a cookie of the browser that starts the
+    sign-in: the answer is only accepted from that browser (no login CSRF with someone else's callback URL)."""
     meta = await discovery(cfg["issuer"])
     now = time.time()
     for k in [k for k, v in _pending.items() if v["exp"] < now]:
         _pending.pop(k, None)
+    while len(_pending) >= MAX_PENDING:  # bounded: the oldest unfinished sign-ins go first
+        _pending.pop(next(iter(_pending)))
     state, nonce, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(24), secrets.token_urlsafe(48)
-    _pending[state] = {"nonce": nonce, "verifier": verifier, "redirect_uri": redirect_uri, "exp": now + 600}
+    _pending[state] = {"nonce": nonce, "verifier": verifier, "redirect_uri": redirect_uri, "exp": now + 600,
+                       "browser": _binding(browser)}
     params = {"response_type": "code", "client_id": cfg["client_id"], "redirect_uri": redirect_uri, "scope": cfg["scopes"] or "openid",
               "state": state, "nonce": nonce, "code_challenge_method": "S256",
               "code_challenge": _b64u(hashlib.sha256(verifier.encode()).digest())}
     return meta["authorization_endpoint"] + ("&" if "?" in meta["authorization_endpoint"] else "?") + urlencode(params)
 
 
-async def finish(cfg: dict[str, Any], code: str, state: str) -> dict[str, Any]:
+async def finish(cfg: dict[str, Any], code: str, state: str, browser: str = "") -> dict[str, Any]:
     pend = _pending.pop(state or "", None)
     if pend is None or pend["exp"] < time.time():
         raise OIDCError("login request expired or unknown - start again")
+    if not browser or not secrets.compare_digest(pend.get("browser", ""), _binding(browser)):
+        raise OIDCError("this sign-in was started in another browser - start again")
     meta = await discovery(cfg["issuer"])
     secret = get_vault().decrypt(cfg["client_secret_enc"], "oidc") if cfg.get("client_secret_enc") else ""
     form = {"grant_type": "authorization_code", "code": code, "redirect_uri": pend["redirect_uri"],
@@ -246,9 +267,14 @@ async def finish(cfg: dict[str, Any], code: str, state: str) -> dict[str, Any]:
 def map_role(cfg: dict[str, Any], claims: dict[str, Any]) -> str | None:
     email = str(claims.get("email") or "")
     if cfg.get("allowed_domains"):
-        if not email or claims.get("email_verified") is False:
-            return None
-        if email.rsplit("@", 1)[-1].lower() not in {d.lower().lstrip("@") for d in cfg["allowed_domains"]}:
+        allowed = {d.lower().lstrip("@") for d in cfg["allowed_domains"]}
+        # Google Workspace names the organisation in "hd"; elsewhere the address counts only if the provider verified it
+        domain = str(claims.get("hd") or "").lower() if claims.get("hd") else ""
+        if not domain:
+            if not email or claims.get("email_verified") is not True:
+                return None
+            domain = email.rsplit("@", 1)[-1].lower()
+        if domain not in allowed:
             return None
     raw = claims.get(cfg.get("role_claim") or "groups")
     values = {str(x) for x in (raw if isinstance(raw, list) else [raw] if raw else [])}

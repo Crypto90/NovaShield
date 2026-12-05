@@ -58,6 +58,20 @@ function showSetup() {
     </form>`).s;
 }
 
+// fixed messages only: the URL can be crafted by anyone, the login page must not show their text
+const SSO_ERRORS = {
+  start: "the identity provider could not be reached - try again or ask an admin to check the SSO settings.",
+  provider: "the identity provider refused the sign-in.",
+  verify: "the answer of the identity provider could not be verified - try again.",
+  no_role: "your account has no NovaShield role - ask an admin.",
+  not_linked: "no NovaShield account is linked to you - ask an admin.",
+};
+function ssoError() {
+  const code = new URLSearchParams(location.search).get("sso_error");
+  if (!code || !(state.status && state.status.sso && state.status.sso.enabled)) return "";
+  return SSO_ERRORS[code] || "please try again.";
+}
+
 function showLogin(needTotp = false, prefill = {}) {
   root().innerHTML = authShell(html`
     <form data-form="login">
@@ -69,7 +83,7 @@ function showLogin(needTotp = false, prefill = {}) {
     ${needTotp ? "" : html`<div class="login-alt">
       ${passkeysSupported() ? html`<button type="button" class="btn" data-action="passkeyLogin">🔑 Sign in with a passkey</button>` : ""}
       ${state.status && state.status.sso && state.status.sso.enabled ? html`<a class="btn" href="/api/auth/oidc/start">⇥ ${state.status.sso.label}</a>` : ""}</div>`}
-    ${new URLSearchParams(location.search).get("sso_error") ? html`<div class="notice bad small" style="margin-top:12px">Single sign-on failed: ${new URLSearchParams(location.search).get("sso_error")}</div>` : ""}`).s;
+    ${ssoError() ? html`<div class="notice bad small" style="margin-top:12px">Single sign-on failed: ${ssoError()}</div>` : ""}`).s;
   const f = root().querySelector(needTotp ? "input[name=totp]" : "input[name=username]");
   if (f) f.focus();
 }
@@ -114,6 +128,9 @@ function layout() {
         <a class="support-link" href="${state.status.support_url}" target="_blank" rel="noopener noreferrer" title="NovaShield is free and open source - support its development on Ko-fi">♥ Support the project</a></div>
     </aside>
     <main class="main">${state.status.demo ? html`<div class="notice warn">Demo mode - sample data. Scans, playbooks and SSH connections are disabled.</div>` : ""}
+      ${state.me.role === "admin" && state.status.admin_networks_set === false && !localStorage.getItem("ns-nets-ok") ? html`<div class="notice warn row no-print" style="justify-content:space-between">
+        <span>NovaShield accepts sign-ins from any network. It holds access to all your systems - limit it to your LAN / VPN.</span>
+        <span class="row"><a class="btn sm" href="#/settings/security">Admin networks</a><button class="btn sm ghost" data-action="netsOk">Only reachable via VPN anyway</button></span></div>` : ""}
       ${state.status.update && state.status.update.available && state.me.role === "admin" ? html`<div class="notice row no-print" style="justify-content:space-between">
         <span>✦ <b>NovaShield ${state.status.update.latest}</b> is available (you run ${state.status.version}).</span>
         <span class="row">${state.status.update.url ? html`<a class="btn sm ghost" href="${state.status.update.url}" target="_blank" rel="noopener noreferrer">What's new</a>` : ""}
@@ -222,6 +239,7 @@ document.addEventListener("change", (ev) => {
 
 export const globalActions = {
   async logout() { await post("/auth/logout"); state.me = null; showLogin(); },
+  netsOk() { localStorage.setItem("ns-nets-ok", "1"); root().innerHTML = layout().s; renderPage(); },
   async passkeyLogin() {
     const begin = await post("/auth/passkey/login/begin");
     let credential;
