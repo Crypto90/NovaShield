@@ -1,0 +1,379 @@
+import { html, raw, get, post, patch, del, gauge, lineChart, gradeBadge, sevBadge, statusIcon, healthPill, statusDot, scoreBar,
+  ago, dt, dur, num, pct, bytesMB, toast, modal, closeModal, confirmDialog, formData, csv, KIND_LABEL, CAT_ICON } from "../lib.js";
+import { state, reload } from "../app.js";
+import { hostFormView, hostFormActions, hostFormChanges, saveHostForm, openEditHost } from "./hosts.js";
+
+const TABS = [["overview", "Overview"], ["findings", "Findings"], ["vulns", "Updates & CVEs"], ["network", "Network & Port Guard"],
+  ["containers", "Containers"], ["attacks", "Attacks"], ["jobs", "Jobs"], ["history", "History"]];
+const SEV_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+const ST_ORDER = { fail: 0, warn: 1, info: 2, pass: 3, na: 4 };
+
+function parsePrefill(p) {
+  const q = (p || "").split("?")[1] || "";
+  return Object.fromEntries(new URLSearchParams(q));
+}
+
+export default {
+  title: (d) => (d && d.host ? d.host.name : "Add system"),
+  refresh: (d) => (d && d.host && (d.host.scanning || d.jobsRunning) ? 4000 : d && d.host ? 15000 : 0),
+  async load(params) {
+    if ((params[0] || "").startsWith("new")) return { isNew: true, form: await hostFormView(null, parsePrefill(params[0])) };
+    const id = Number(params[0]);
+    const tab = params[1] || "overview";
+    const host = await get(`/hosts/${id}`);
+    const out = { host, tab };
+    const f = await get(`/hosts/${id}/findings`);
+    out.findings = f.findings; out.scan = f.scan;
+    if (tab === "overview") out.health = await get(`/hosts/${id}/health?hours=24`);
+    if (tab === "vulns") out.vulns = await get(`/hosts/${id}/vulns`);
+    if ((tab === "network" || tab === "containers" || tab === "overview") && f.scan) out.facts = (await get(`/scans/${f.scan.id}`)).facts;
+    if (tab === "network") out.pg = await get(`/hosts/${id}/portguard`);
+    if (tab === "attacks") out.threats = await get(`/hosts/${id}/threats`);
+    if (tab === "jobs" || tab === "overview") { out.jobs = await get(`/jobs?host_id=${id}`); out.jobsRunning = out.jobs.some((j) => ["queued", "running"].includes(j.status)); }
+    if (tab === "history") { out.scans = await get(`/hosts/${id}/scans`); out.health = await get(`/hosts/${id}/health?hours=168`); }
+    return out;
+  },
+  view(d) {
+    if (d.isNew) return html`<div class="pagehead"><div><h1>Add system</h1><div class="sub">Linux servers get the full audit, hardening and live protection. Any other device or website gets network checks.</div></div></div>
+      <div class="card" style="max-width:980px">${d.form}</div>`;
+    const h = d.host;
+    const f = h.facts || {};
+    return html`
+    <div class="pagehead">
+      <div class="row" style="gap:16px">${gradeBadge(h.grade, "lg")}
+        <div><h1 style="margin:0">${h.name} ${statusDot(h.status)}</h1>
+          <div class="sub">${h.address}${h.kind === "linux" ? `:${h.port}` : ""} · ${h.kind === "linux" ? (h.os_name || "Linux") : "network device / website"}
+          ${h.kernel ? ` · kernel ${h.kernel}` : ""}${f.uptime_s ? ` · up ${dur(f.uptime_s)}` : ""} · scanned ${ago(h.last_scan_at)}</div>
+          <div class="row" style="gap:6px;margin-top:6px">${healthPill(h.health_status)}
+            ${h.shield_enabled ? html`<span class="pill ok">⛨ shield ${h.shield_status || ""}</span>` : html`<span class="pill">shield off</span>`}
+            ${h.realtime && h.realtime.connected ? html`<span class="pill cyan">● realtime protection</span>` : ""}
+            ${(h.tags || []).map((t) => html`<span class="pill violet">${t}</span>`)}</div></div></div>
+      <div class="row">
+        ${h.scanning ? html`<span class="pill cyan"><span class="spinner"></span> scanning</span>` : html`<button class="btn primary" data-action="scan">⟳ Scan now</button>`}
+        ${h.kind === "linux" ? html`<button class="btn" data-action="runPlaybook">▶ Run playbook</button><button class="btn" data-action="test">Test connection</button>` : ""}
+        <button class="btn" data-action="aiAnalyze">✦ AI analysis</button>
+        <button class="btn" data-action="edit">Edit</button><button class="btn danger" data-action="remove">Delete</button>
+      </div>
+    </div>
+    ${h.status === "hostkey_mismatch" ? html`<div class="notice bad"><b>SSH host key changed.</b> ${h.status_detail}
+      <div style="margin-top:8px">Only if you reinstalled or re-keyed this server: <button class="btn sm danger" data-action="resetKey">Trust the new key</button></div></div>` : ""}
+    ${h.status === "offline" && h.status_detail ? html`<div class="notice warn">Unreachable: ${h.status_detail}</div>` : ""}
+    ${h.status === "online" && h.status_detail ? html`<div class="notice warn">${h.status_detail}</div>` : ""}
+    ${h.last_scan && h.last_scan.status === "failed" ? html`<div class="notice bad">Last scan failed: ${h.last_scan.error}</div>` : ""}
+    <div class="tabs">${TABS.filter(([k]) => h.kind === "linux" || ["overview", "findings", "network", "attacks", "history"].includes(k)).map(([k, l]) => html`<a href="#/hosts/${h.id}/${k}" class="${d.tab === k ? "active" : ""}">${l}</a>`)}</div>
+    ${TAB_VIEWS[d.tab] ? TAB_VIEWS[d.tab](d) : ""}`;
+  },
+  actions: {
+    ...hostFormActions,
+    async scan() { await post(`/hosts/${state.data.host.id}/scan`); toast("Scan started", "ok"); reload(); },
+    async test() {
+      const r = await post(`/hosts/${state.data.host.id}/test`);
+      if (r.ok) toast(`Connected ✓ ${r.root ? "with root privileges" : "WITHOUT root: " + r.privilege_error}. Host key ${r.host_key_fp}`, r.root ? "ok" : "err");
+      else toast(`Connection failed: ${r.error}`, "err");
+    },
+    async edit() { await openEditHost(state.data.host); },
+    async remove() {
+      const h = state.data.host;
+      if (await confirmDialog(`Delete ${h.name}?`, "All scans, findings and history of this system are removed. Nothing is changed on the server itself.", { danger: true, ok: "Delete" })) {
+        await del(`/hosts/${h.id}`); toast("Deleted", "ok"); location.hash = "#/hosts";
+      }
+    },
+    async resetKey() {
+      if (await confirmDialog("Trust a new host key?", "Only do this if you know the server was reinstalled or its SSH keys were regenerated. Otherwise someone may be intercepting the connection.", { danger: true, ok: "Trust new key" })) {
+        await post(`/hosts/${state.data.host.id}/reset-hostkey`); toast("Pinned key removed - the next connection pins the new key", "ok"); reload();
+      }
+    },
+    async runPlaybook(el) { await openPlaybookDialog(state.data.host, el.dataset.pb || ""); },
+    async fix(el) { await openPlaybookDialog(state.data.host, el.dataset.pb); },
+    async accept(el) {
+      const m = modal(html`<h2>Accept risk</h2><p class="muted">${el.dataset.title} (${el.dataset.check}) will no longer lower the score. It stays visible and is logged.</p>
+        <form data-form="accept" data-check="${el.dataset.check}">
+          <div class="field"><label>Reason (required)</label><input name="reason" required placeholder="e.g. port 3306 is only reachable through the VPN"></div>
+          <div class="grid g2"><div class="field"><label>Scope</label><select name="scope"><option value="host">This system</option><option value="all">All systems</option></select></div>
+          <div class="field"><label>Expires after (days, empty = never)</label><input name="days" type="number" min="1"></div></div>
+          <div class="foot"><button type="button" class="btn" data-action="close">Cancel</button><button class="btn primary">Accept risk</button></div></form>`);
+    },
+    async aiAnalyze() {
+      toast("AI is analyzing this system ...");
+      try {
+        const r = await post(`/ai/analyze/host/${state.data.host.id}`);
+        location.hash = `#/ai/chat/${r.conversation_id}`;
+      } catch (e) { toast(e.message, "err"); }
+    },
+    async pgSuggest() {
+      const pg = state.data.pg;
+      const rules = [...pg.rules];
+      for (const s of pg.suggested) if (!rules.some((r) => r.proto === s.proto && r.ports === s.ports)) rules.push(s);
+      await patch(`/hosts/${state.data.host.id}`, { port_guard: rules });
+      toast(`Port Guard: ${rules.length} rule(s) saved${state.data.host.shield_enabled ? " - syncing" : " - enable Active Shield on this host to enforce"}`, "ok");
+      reload();
+    },
+    async pgRemove(el) {
+      const rules = state.data.pg.rules.filter((_, i) => i !== Number(el.dataset.i));
+      await patch(`/hosts/${state.data.host.id}`, { port_guard: rules }); reload();
+    },
+    async shieldToggle() {
+      const h = state.data.host;
+      await patch(`/hosts/${h.id}`, { shield_enabled: !h.shield_enabled });
+      toast(h.shield_enabled ? "Active Shield disabled for this host" : "Active Shield enabled - syncing ruleset", "ok"); reload();
+    },
+    preview: previewPlaybook,
+    pbChange: () => {},
+  },
+  changes: {
+    ...hostFormChanges,
+    pbSelect(el) { const h = state.data.host; openPlaybookDialog(h, el.value); },
+  },
+  forms: {
+    async saveHost(form) { await saveHostForm(form); if (form.dataset.id) reload(); },
+    async accept(form) {
+      const d = formData(form);
+      await post("/acceptances", { check_id: form.dataset.check, host_id: d.scope === "all" ? null : state.data.host.id, reason: d.reason, days: d.days || null });
+      closeModal(); toast("Risk accepted", "ok"); reload();
+    },
+    async playbook(form) {
+      const body = playbookBody(form);
+      const pb = state.playbooks.find((p) => p.id === body.playbook);
+      if (pb && pb.risk === "high" && !(await confirmDialog(`Run "${pb.title}"?`, "This is a high-risk change. NovaShield validates it and rolls back automatically if it loses SSH access, but review the parameters first.", { ok: "Run now", danger: true }))) return;
+      const r = await post("/jobs", body);
+      closeModal(); toast("Job started", "ok"); location.hash = `#/jobs/${r.id}`;
+    },
+    async pgAdd(form) {
+      const d = formData(form);
+      const rule = { proto: d.proto, ports: d.ports, profile: d.profile, label: d.label };
+      if (d.proto === "tcp") { rule.new_per_sec = d.new_per_sec; rule.max_conns = d.max_conns; } else rule.pps = d.pps;
+      await patch(`/hosts/${state.data.host.id}`, { port_guard: [...state.data.pg.rules, rule] });
+      toast("Port Guard rule added", "ok"); reload();
+    },
+  },
+};
+
+// ------------------------------------------------------------------ tabs
+
+const TAB_VIEWS = {
+  overview(d) {
+    const h = d.host, f = h.facts || {}, cats = (d.scan && d.scan.summary && d.scan.summary.categories) || {};
+    const hn = f.health_now || {};
+    const series = [
+      { name: "CPU %", color: "#7c5cff", points: d.health.filter((s) => s.online).map((s) => [Date.parse(s.ts), s.cpu_pct]) },
+      { name: "Memory %", color: "#22d3ee", points: d.health.filter((s) => s.online).map((s) => [Date.parse(s.ts), s.mem_pct]) },
+      { name: "Disk %", color: "#f472b6", points: d.health.filter((s) => s.online).map((s) => [Date.parse(s.ts), s.disk_pct]) },
+    ];
+    const failing = d.findings.filter((x) => x.status === "fail" && !x.accepted && x.category !== "health")
+      .sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity]).slice(0, 6);
+    return html`
+    <div class="grid" style="grid-template-columns: 300px 1fr; margin-bottom:16px">
+      <div class="card glow"><h4>Security score</h4>${gauge(h.score, h.grade)}
+        <div class="small muted" style="margin-top:8px">Health ${h.health_score ?? "–"} · ${d.scan ? `${(d.scan.summary.counts || {}).critical || 0} critical, ${(d.scan.summary.counts || {}).high || 0} high open` : "not scanned yet"}</div></div>
+      <div class="card"><h4>Category scores</h4>${Object.keys(cats).length ? html`<div class="grid g2" style="gap:10px 24px">${Object.entries(cats).sort((a, b) => a[1].score - b[1].score).map(([c, v]) => html`
+        <a href="#/hosts/${h.id}/findings" style="color:inherit;text-decoration:none"><div class="row" style="gap:8px"><span style="width:22px">${CAT_ICON[c] || "•"}</span><span class="grow">${(h.categories || {})[c] || c}</span>
+        <span class="small ${v.fail ? "st-fail" : v.warn ? "st-warn" : "st-pass"}">${v.fail ? `${v.fail} open` : v.warn ? `${v.warn} warn` : "ok"}</span></div>${scoreBar(v.score)}</a>`)}</div>` : html`<div class="empty">Waiting for the first scan</div>`}</div>
+    </div>
+    <div class="grid g2" style="margin-bottom:16px">
+      <div class="card"><div class="head"><h3>Fix first</h3><a class="small" href="#/hosts/${h.id}/findings">All findings →</a></div>
+        ${failing.length ? failing.map((x) => html`<div class="row" style="padding:7px 0;border-bottom:1px solid rgba(150,165,255,.07)">${sevBadge(x.severity)}<span class="grow">${x.title}</span>
+          ${x.playbook && h.kind === "linux" ? html`<button class="btn sm primary" data-action="fix" data-pb="${x.playbook}">Fix</button>` : ""}</div>`) : html`<div class="empty">Nothing urgent 🎉</div>`}</div>
+      <div class="card"><h3>Health · 24h</h3>${lineChart(series)}
+        <div class="kv" style="margin-top:10px"><div>Load</div><div>${hn.load1 ?? "–"} / ${hn.load5 ?? "–"} / ${hn.load15 ?? "–"} (${hn.nproc || f.nproc || "?"} cores)</div>
+        <div>Memory</div><div>${pct(hn.mem_pct)} of ${f.mem_total_mb ? bytesMB(f.mem_total_mb) : "?"}</div>
+        ${(f.failing_health || []).length ? html`<div>Problems</div><div>${f.failing_health.map((x) => html`<div>${sevBadge(x.severity)} ${x.title}: <span class="muted">${x.evidence || x.detail}</span></div>`)}</div>` : ""}</div></div>
+    </div>
+    <div class="grid g3">
+      <div class="card"><h3>System</h3><div class="kv">
+        <div>OS</div><div>${f.os_pretty || h.os_name || "–"}</div><div>Kernel</div><div>${h.kernel || "–"}</div><div>CPU</div><div>${f.cpu_model || "–"}</div>
+        <div>Virtualization</div><div>${f.virt || "bare metal / unknown"}</div><div>SSH</div><div class="small">${f.ssh_version || "–"}</div>
+        <div>Host key</div><div class="mono small">${h.host_key_fp || "not pinned yet"}</div><div>Packages</div><div>${num(f.package_count)} (${f.pm || "?"})</div>
+        <div>Updates</div><div>${num(f.pending_updates)} pending, <b>${num(f.security_updates)}</b> security</div></div></div>
+      <div class="card"><h3>Services</h3><div class="kv">
+        <div>Firewall</div><div>${f.firewall_active ? html`<span class="pill ok">active</span>` : html`<span class="pill bad">inactive</span>`} ${(f.firewall || []).join(", ")}</div>
+        <div>Containers</div><div>${(f.container_runtimes || []).length ? `${f.containers_running} running / ${f.containers_total} (${f.container_runtimes.join(", ")})` : "none"}</div>
+        <div>Web servers</div><div>${(f.web_servers || []).map((s) => s.split("|")[0]).join(", ") || "none"}</div>
+        <div>Websites</div><div>${(f.websites || []).slice(0, 8).join(", ") || "none detected"}</div>
+        <div>Open ports</div><div class="mono small">${((d.scan && d.scan.summary.open_ports) || []).join(", ") || "–"}</div></div></div>
+      <div class="card"><h3>Automation</h3><div class="kv">
+        <div>Auto security updates</div><div>${onoff(h.auto_security_updates)}</div><div>Auto hardening</div><div>${onoff(h.auto_harden)}</div>
+        <div>Auto reboot</div><div>${onoff(h.auto_reboot)}</div><div>Active Shield</div><div>${onoff(h.shield_enabled)} ${h.shield_last_sync ? html`<span class="faint small">synced ${ago(h.shield_last_sync)}</span>` : ""}</div>
+        <div>Realtime</div><div>${h.realtime && h.realtime.connected ? html`<span class="pill cyan">streaming logs</span>` : html`<span class="pill">${h.realtime && h.realtime.error ? "reconnecting" : "off"}</span>`}</div></div>
+        <div class="row" style="margin-top:10px"><button class="btn sm" data-action="edit">Change</button></div>
+        ${(d.jobs || []).length ? html`<h4 style="margin-top:14px">Recent jobs</h4>${d.jobs.slice(0, 4).map((j) => html`<div class="small"><a href="#/jobs/${j.id}">${j.title}</a> <span class="pill ${jobCls(j.status)}">${j.status}</span> <span class="faint">${ago(j.started_at)}</span></div>`)}` : ""}</div>
+    </div>`;
+  },
+
+  findings(d) {
+    if (!d.scan) return html`<div class="card empty">No completed scan yet.</div>`;
+    const h = d.host;
+    const groups = {};
+    for (const x of d.findings) (groups[x.category] = groups[x.category] || []).push(x);
+    const catOrder = Object.keys(groups).sort((a, b) => worst(groups[a]) - worst(groups[b]));
+    return html`<div class="row" style="margin-bottom:12px"><span class="muted small">Scan finished ${ago(d.scan.finished_at)} · click a finding for evidence and remediation</span>
+      <span class="grow"></span><span class="legend"><span class="st-fail">✕ fail</span><span class="st-warn">! warning</span><span class="st-pass">✓ pass</span><span>– n/a</span></span></div>
+      ${catOrder.map((c) => html`<div class="card" style="margin-bottom:14px"><div class="head"><h3>${CAT_ICON[c] || ""} ${(h.categories || {})[c] || c}</h3>
+        <span class="small muted">${groups[c].filter((x) => x.status === "fail").length} failing · ${groups[c].filter((x) => x.status === "pass").length} passing</span></div>
+        ${groups[c].sort((a, b) => ST_ORDER[a.status] - ST_ORDER[b.status] || SEV_ORDER[a.severity] - SEV_ORDER[b.severity]).map((x) => findingRow(x, h))}</div>`)}`;
+  },
+
+  vulns(d) {
+    const osv = (d.scan && d.scan.summary && d.scan.summary.osv_status) || "";
+    const cves = d.vulns.filter((v) => v.source === "osv").sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity] || (b.cvss || 0) - (a.cvss || 0));
+    const pend = d.vulns.filter((v) => v.source === "pkgmgr").sort((a, b) => Number(b.security_update) - Number(a.security_update));
+    return html`<div class="grid g2" style="margin-bottom:16px">
+      <div class="card kpi"><div class="label">Pending updates</div><div class="value">${pend.length}</div><div class="hint">${pend.filter((p) => p.security_update).length} security updates</div>
+        <div class="row" style="margin-top:10px"><button class="btn sm primary" data-action="fix" data-pb="security_updates">Install security updates</button><button class="btn sm" data-action="fix" data-pb="all_updates">Install all</button></div></div>
+      <div class="card kpi"><div class="label">Known CVEs (OSV.dev)</div><div class="value">${cves.length}</div><div class="hint">${osv === "ok" ? `${cves.filter((c) => c.fixed_version).length} with fixes available` : osv || "not checked"}</div></div></div>
+      ${cves.length ? html`<div class="card" style="margin-bottom:16px"><h3>Vulnerabilities</h3><div class="table-wrap" data-keep-scroll><table><thead><tr><th>Severity</th><th>CVE / advisory</th><th>Package</th><th>Installed</th><th>Fixed in</th><th>CVSS</th><th>Summary</th></tr></thead><tbody>
+        ${cves.slice(0, 500).map((v) => html`<tr><td>${sevBadge(v.severity)}</td><td class="mono small nowrap">${v.vuln_id}</td><td>${v.package}</td><td class="mono small">${v.installed_version}</td>
+        <td class="mono small">${v.fixed_version || html`<span class="faint">no fix yet</span>`}</td><td>${v.cvss ?? "–"}</td><td class="small muted">${(v.summary || "").slice(0, 140)}</td></tr>`)}</tbody></table></div></div>` : ""}
+      <div class="card"><h3>Pending package updates</h3>${pend.length ? html`<div class="table-wrap"><table><thead><tr><th>Package</th><th>Installed</th><th>Available</th><th>Type</th><th>Advisory</th></tr></thead><tbody>
+        ${pend.map((v) => html`<tr><td>${v.package}</td><td class="mono small">${v.installed_version}</td><td class="mono small">${v.fixed_version}</td>
+        <td>${v.security_update ? sevBadge(v.severity === "low" ? "high" : v.severity) : html`<span class="pill">regular</span>`}</td><td class="mono small">${v.vuln_id}</td></tr>`)}</tbody></table></div>` : html`<div class="empty">Up to date ✓</div>`}</div>`;
+  },
+
+  network(d) {
+    const fx = d.facts || {}, ext = fx.external || {}, h = d.host, pg = d.pg;
+    const listening = fx.listening || [];
+    return html`<div class="grid g2" style="margin-bottom:16px">
+      <div class="card"><div class="head"><h3>Active Shield on this host</h3><button class="btn sm ${h.shield_enabled ? "danger" : "primary"}" data-action="shieldToggle">${h.shield_enabled ? "Disable" : "Enable"}</button></div>
+        <p class="muted small">Drops blocked attackers before your firewall and Docker see them, rate-limits SSH and enforces Port Guard. Rules live in a separate nftables table (<code>inet novashield</code>) and survive reboots.</p>
+        <div class="kv"><div>Status</div><div>${h.shield_enabled ? html`<span class="pill ok">${h.shield_status || "pending sync"}</span>` : html`<span class="pill">off</span>`}</div>
+        <div>Last sync</div><div>${ago(h.shield_last_sync)}</div><div>nftables</div><div>${(h.facts || {}).nft ? "available" : html`<span class="st-warn">not found - install nftables</span>`}</div></div>
+        ${(pg.counters || []).length ? html`<h4 style="margin-top:12px">Drop counters</h4><pre>${pg.counters.join("\n")}</pre>` : ""}</div>
+      <div class="card"><div class="head"><h3>Port Guard · flood & DDoS limits</h3>${pg.suggested.length ? html`<button class="btn sm primary" data-action="pgSuggest">Add suggested rules</button>` : ""}</div>
+        ${pg.games.length ? html`<div class="notice">🎮 Game / voice servers detected: ${pg.games.join(", ")}</div>` : ""}
+        ${pg.rules.length ? html`<table><thead><tr><th>Ports</th><th>Profile</th><th>Limit per source IP</th><th></th></tr></thead><tbody>${pg.rules.map((r, i) => html`<tr>
+          <td class="mono">${r.proto}/${r.ports}</td><td>${r.label || (pg.profiles[r.profile] || {}).label || r.profile}</td>
+          <td class="small">${r.proto === "tcp" ? `${r.new_per_sec} new conn/s${r.max_conns ? `, max ${r.max_conns} concurrent` : ""}` : `${r.pps} packets/s`}</td>
+          <td><button class="btn sm ghost" data-action="pgRemove" data-i="${i}">remove</button></td></tr>`)}</tbody></table>` : html`<p class="muted small">No rules. ${pg.suggested.length ? `Suggested for this host: ${pg.suggested.map((s) => `${s.label || s.profile} ${s.proto}/${s.ports}`).join(", ")}` : ""}</p>`}
+        <form data-form="pgAdd" class="grid g4" style="margin-top:10px;align-items:end">
+          <div class="field"><label>Proto</label><select name="proto"><option>tcp</option><option>udp</option></select></div>
+          <div class="field"><label>Ports</label><input name="ports" required placeholder="25565 or 27015-27020"></div>
+          <div class="field"><label>Profile</label><select name="profile">${Object.entries(pg.profiles).map(([k, v]) => html`<option value="${k}">${v.label}</option>`)}</select></div>
+          <div class="field"><label>Label</label><input name="label" placeholder="Minecraft"></div>
+          <div class="field"><label>TCP new conn/s</label><input name="new_per_sec" type="number" value="20"></div>
+          <div class="field"><label>TCP max concurrent</label><input name="max_conns" type="number" value="100"></div>
+          <div class="field"><label>UDP packets/s</label><input name="pps" type="number" value="400"></div>
+          <div class="field"><button class="btn primary">Add rule</button></div></form></div></div>
+    <div class="grid g2" style="margin-bottom:16px">
+      <div class="card"><h3>Listening services (on the host)</h3>${listening.length ? html`<table><thead><tr><th>Proto</th><th>Port</th><th>Bound to</th><th>Process</th><th>Exposure</th></tr></thead><tbody>
+        ${listening.map((l) => html`<tr><td>${l.proto}</td><td class="mono">${l.port}</td><td class="mono small">${l.addr}</td><td>${l.process || "–"}</td>
+        <td>${l.exposed ? (ext.open_ports || []).includes(l.port) ? html`<span class="pill bad">reachable</span>` : html`<span class="pill warn">all interfaces</span>` : html`<span class="pill ok">local only</span>`}</td></tr>`)}</tbody></table>` : html`<div class="empty">${h.kind === "linux" ? "No data" : "Not available for network devices"}</div>`}</div>
+      <div class="card"><h3>Seen from NovaShield (external)</h3><div class="kv"><div>Open TCP ports</div><div class="mono">${(ext.open_ports || []).join(", ") || "none"}</div>
+        ${(ext.expected_ports || []).length ? html`<div>Expected</div><div class="mono">${ext.expected_ports.join(", ")}</div>` : ""}</div>
+        ${(ext.tls || []).map((t) => html`<div class="card" style="margin-top:10px;padding:10px 12px"><b>TLS ${t.host}:${t.port}</b> ${t.valid ? html`<span class="pill ok">valid</span>` : html`<span class="pill bad">${t.verify_error || t.error || "invalid"}</span>`}
+          <div class="small muted">${t.protocol || ""} · expires ${t.not_after || "?"} (${t.days_left ?? "?"} days) · ${t.issuer || ""}</div></div>`)}
+        ${(ext.http || []).filter((x) => !x.error).map((x) => html`<div class="small" style="margin-top:6px"><span class="mono">${x.url}</span> → ${x.status} ${x.headers && x.headers.server ? html`<span class="faint">(${x.headers.server})</span>` : ""}</div>`)}
+        ${(ext.sensitive_files || []).length ? html`<div class="notice bad" style="margin-top:10px">Exposed files: ${ext.sensitive_files.map((s) => s.url).join(", ")}</div>` : ""}</div></div>
+    ${fx.firewall_raw ? html`<div class="card"><div class="head"><h3>Firewall rules</h3><span class="row">${h.kind === "linux" ? html`<button class="btn sm primary" data-action="fix" data-pb="firewall_policy">Apply firewall policy</button>` : ""}</span></div><pre>${fx.firewall_raw}</pre></div>` : ""}`;
+  },
+
+  containers(d) {
+    const c = (d.facts || {}).containers || {};
+    const list = c.containers || [];
+    if (!Object.keys(c.runtimes || {}).length) return html`<div class="card empty">No Docker or Podman found on this host.</div>`;
+    return html`<div class="card"><div class="head"><h3>Containers · ${Object.entries(c.runtimes).map(([k, v]) => `${k} ${v}`).join(", ")}</h3>
+      <button class="btn sm" data-action="fix" data-pb="docker_hardening">Harden Docker daemon</button></div>
+      <div class="table-wrap"><table><thead><tr><th>Name</th><th>Image</th><th>State</th><th>Ports</th><th>Risk flags</th><th>Image age</th></tr></thead><tbody>
+      ${list.map((x) => {
+        const flags = [];
+        if (x.privileged) flags.push(["privileged", "bad"]);
+        if (x.pid === "host") flags.push(["pid=host", "bad"]);
+        if (x.network === "host") flags.push(["host network", "warn"]);
+        if ((x.mounts || []).some((m) => /docker\.sock|podman\.sock/.test(m.src))) flags.push(["docker.sock", "bad"]);
+        if ((x.cap_add || []).length) flags.push([`caps: ${x.cap_add.join(",")}`, "warn"]);
+        if (["", "0", "root"].includes(x.user)) flags.push(["root", ""]);
+        if ((x.ports || []).some((p) => /^(0\.0\.0\.0|::|\[::\])?:/.test(p) || p.startsWith(":"))) flags.push(["public ports", "warn"]);
+        const age = x.image_created ? Math.round((Date.now() - Date.parse(x.image_created)) / 86400000) : null;
+        return html`<tr><td><b>${x.name}</b></td><td class="small mono">${x.image}</td>
+          <td>${x.state === "running" ? html`<span class="pill ${x.health === "unhealthy" ? "bad" : "ok"}">${x.health || "running"}</span>` : html`<span class="pill ${x.exit_code ? "bad" : ""}">${x.state}${x.exit_code ? ` (${x.exit_code})` : ""}</span>`}
+            ${x.restarts ? html`<span class="small st-warn"> ${x.restarts} restarts</span>` : ""}</td>
+          <td class="mono small">${(x.ports || []).join(", ") || "–"}</td><td>${flags.map(([t, c2]) => html`<span class="pill ${c2}" style="margin:1px">${t}</span>`)}</td>
+          <td class="${age > 180 ? "st-warn" : ""}">${age === null ? "–" : `${age} days`}</td></tr>`;
+      })}</tbody></table></div></div>`;
+  },
+
+  attacks(d) {
+    const byIp = {};
+    for (const e of d.threats) { const k = e.ip; byIp[k] = byIp[k] || { ip: k, count: 0, kinds: new Set(), last: e.ts }; byIp[k].count += e.count; byIp[k].kinds.add(e.kind); }
+    const top = Object.values(byIp).sort((a, b) => b.count - a.count).slice(0, 15);
+    return html`<div class="grid g2"><div class="card"><h3>Top attackers · 7 days</h3>${top.length ? html`<table><thead><tr><th>IP</th><th>Events</th><th>Kinds</th></tr></thead><tbody>
+      ${top.map((t) => html`<tr class="click" data-action="go" data-href="/shield/ip/${t.ip}"><td class="mono">${t.ip}</td><td>${t.count}</td><td class="small">${[...t.kinds].map((k) => KIND_LABEL[k] || k).join(", ")}</td></tr>`)}</tbody></table>` : html`<div class="empty">No attacks seen</div>`}</div>
+      <div class="card"><h3>Event log</h3><div class="feed" style="max-height:560px;overflow:auto" data-keep-scroll>${d.threats.slice(0, 300).map((e) => html`<div class="item"><span class="t">${ago(e.ts)}</span>
+        <span><b class="mono">${e.ip}</b> ${KIND_LABEL[e.kind] || e.kind} ×${e.count}<div class="small faint mono">${e.sample}</div></span></div>`)}</div></div></div>`;
+  },
+
+  jobs(d) {
+    return html`<div class="card"><div class="head"><h3>Jobs</h3><button class="btn sm primary" data-action="runPlaybook">▶ Run playbook</button></div>
+      ${d.jobs.length ? html`<table><thead><tr><th>#</th><th>Playbook</th><th>Status</th><th>By</th><th>Started</th></tr></thead><tbody>${d.jobs.map((j) => html`<tr class="click" data-action="go" data-href="/jobs/${j.id}">
+      <td>${j.id}</td><td>${j.title}</td><td><span class="pill ${jobCls(j.status)}">${j.status}</span></td><td>${j.triggered_by}</td><td class="small muted">${dt(j.started_at)}</td></tr>`)}</tbody></table>` : html`<div class="empty">No jobs yet</div>`}</div>`;
+  },
+
+  history(d) {
+    const done = d.scans.filter((s) => s.status === "done").reverse();
+    const series = [{ name: "Security score", color: "#7c5cff", points: done.map((s) => [Date.parse(s.finished_at), s.score]) },
+      { name: "Health score", color: "#2ee59d", points: done.map((s) => [Date.parse(s.finished_at), s.health_score]) }];
+    const avail = d.health.length ? Math.round((d.health.filter((s) => s.online).length / d.health.length) * 1000) / 10 : null;
+    return html`<div class="grid g2" style="margin-bottom:16px"><div class="card"><h3>Score trend</h3>${lineChart(series, { unit: "" })}</div>
+      <div class="card"><h3>Availability · 7 days</h3><div class="kpi"><div class="value">${avail === null ? "–" : avail + "%"}</div><div class="hint">${d.health.length} health probes</div></div>
+      ${lineChart([{ name: "Attacks per probe", color: "#ff8a3d", points: d.health.map((s) => [Date.parse(s.ts), s.attacks || 0]) }], { max: 0, unit: "" })}</div></div>
+      <div class="card"><h3>Scans</h3><table><thead><tr><th>#</th><th>Started</th><th>Trigger</th><th>Status</th><th>Grade</th><th>Score</th><th>Health</th></tr></thead><tbody>
+      ${d.scans.map((s) => html`<tr><td>${s.id}</td><td class="small">${dt(s.started_at)}</td><td class="small muted">${s.trigger}</td>
+      <td>${s.status === "failed" ? html`<span class="pill bad" title="${s.error}">failed</span>` : html`<span class="pill ${s.status === "done" ? "ok" : "cyan"}">${s.status}</span>`}</td>
+      <td>${gradeBadge(s.grade, "sm")}</td><td>${s.score ?? "–"}</td><td>${s.health_score ?? "–"}</td></tr>`)}</tbody></table></div>`;
+  },
+};
+
+function findingRow(x, h) {
+  const open = x.status === "fail" || x.status === "warn";
+  return html`<details class="finding ${x.accepted ? "accepted" : ""}">
+    <summary>${statusIcon(x.status)}${sevBadge(x.severity)}<span>${x.title}${x.accepted ? html` <span class="pill">accepted risk</span>` : ""}
+      ${x.detail && open ? html`<div class="small muted">${x.detail.slice(0, 160)}</div>` : ""}</span>
+      <span class="row" style="gap:6px">${open && x.playbook && h.kind === "linux" ? html`<button class="btn sm primary" data-action="fix" data-pb="${x.playbook}">Fix</button>` : ""}<span class="faint small mono">${x.check_id}</span></span></summary>
+    <div class="body">${x.detail ? html`<div class="kv"><div>Details</div><div>${x.detail}</div></div>` : ""}
+      ${x.evidence ? html`<div class="kv"><div>Evidence</div><div class="mono small">${x.evidence}</div></div>` : ""}
+      ${x.remediation ? html`<div class="kv"><div>Remediation</div><div>${x.remediation}</div></div>` : ""}
+      ${open && !x.accepted ? html`<div class="row" style="margin-top:8px"><button class="btn sm" data-action="accept" data-check="${x.check_id}" data-title="${x.title}">Accept risk ...</button></div>` : ""}
+    </div></details>`;
+}
+
+const worst = (items) => Math.min(...items.map((x) => (x.status === "fail" ? SEV_ORDER[x.severity] : x.status === "warn" ? 5 + SEV_ORDER[x.severity] : 20)));
+const onoff = (v) => (v ? html`<span class="pill ok">on</span>` : html`<span class="pill">off</span>`);
+export const jobCls = (s) => ({ success: "ok", failed: "bad", rolled_back: "bad", refused: "bad", running: "cyan", queued: "cyan", not_applicable: "warn" }[s] || "");
+
+// ------------------------------------------------------------------ playbook dialog
+
+export async function openPlaybookDialog(h, pbId) {
+  state.playbooks = await get(`/playbooks?host_id=${h.id}`);
+  const pb = state.playbooks.find((p) => p.id === pbId) || state.playbooks[0];
+  modal(html`<h2>Run playbook on ${h.name}</h2>
+    <form data-form="playbook" data-host="${h.id}">
+      <div class="field"><label>Playbook</label><select name="playbook" data-change="pbSelect">${state.playbooks.map((p) => html`<option value="${p.id}" ${p.id === pb.id ? "selected" : ""}>${p.title} · ${p.risk} risk</option>`)}</select></div>
+      <div class="notice ${pb.risk === "high" ? "warn" : ""}">${pb.description}
+        ${pb.confirm_reconnect ? html`<div class="small" style="margin-top:6px">🛟 Safety net: rolled back automatically within 2 minutes if NovaShield cannot reconnect afterwards.</div>` : ""}</div>
+      ${pb.params.map((p) => paramField(p))}
+      <details style="margin:10px 0"><summary class="small muted" style="cursor:pointer">Show the exact script that will run</summary><pre id="pb-preview" class="small">Click "Preview" to render it with your parameters.</pre>
+        <button type="button" class="btn sm" data-action="preview" style="margin-top:6px">Preview</button></details>
+      <div class="foot"><button type="button" class="btn" data-action="close">Cancel</button><button class="btn primary">▶ Run</button></div>
+    </form>`, { wide: true });
+}
+
+function paramField(p) {
+  const id = `pb-${p.name}`;
+  if (p.type === "bool") return html`<label class="check"><input type="checkbox" name="p_${p.name}" ${p.default ? "checked" : ""}> ${p.label}</label>${p.help ? html`<div class="help small faint">${p.help}</div>` : ""}`;
+  if (p.type === "choice") return html`<div class="field"><label for="${id}">${p.label}</label><select id="${id}" name="p_${p.name}">${p.choices.map((c) => html`<option ${c === p.default ? "selected" : ""}>${c}</option>`)}</select></div>`;
+  if (p.type === "text") return html`<div class="field"><label>${p.label}</label><textarea name="p_${p.name}">${p.default || ""}</textarea></div>`;
+  return html`<div class="field"><label for="${id}">${p.label}</label><input id="${id}" name="p_${p.name}" ${p.type === "int" ? raw('type="number"') : ""} value="${p.default ?? ""}">${p.help ? html`<div class="help">${p.help}</div>` : ""}</div>`;
+}
+
+function playbookBody(form) {
+  const d = formData(form);
+  const params = {};
+  for (const [k, v] of Object.entries(d)) if (k.startsWith("p_")) params[k.slice(2)] = v;
+  return { host_id: Number(form.dataset.host), playbook: d.playbook, params };
+}
+
+async function previewPlaybook(el) {
+  const form = el.closest("form");
+  try {
+    const r = await post("/playbooks/preview", playbookBody(form));
+    form.querySelector("#pb-preview").textContent = r.script;
+  } catch (e) { form.querySelector("#pb-preview").textContent = "Refused: " + e.message; }
+}

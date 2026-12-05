@@ -1,0 +1,150 @@
+import { html, get, post, patch, gradeBadge, healthPill, statusDot, scoreBar, ago, toast, copyText, csv, formData, modal, closeModal } from "../lib.js";
+import { state } from "../app.js";
+
+export default {
+  title: "Systems",
+  refresh: 15000,
+  async load() { return { hosts: await get("/hosts") }; },
+  view({ hosts }) {
+    const q = (state.hostFilter || "").toLowerCase();
+    const list = hosts.filter((h) => !q || [h.name, h.address, h.os_name, ...(h.tags || [])].join(" ").toLowerCase().includes(q));
+    return html`
+    <div class="pagehead"><div><h1>Systems</h1><div class="sub">Servers, devices and websites under NovaShield protection</div></div>
+      <div class="row"><input placeholder="Filter by name, address, tag, OS ..." value="${state.hostFilter || ""}" data-change="filter" style="width:280px">
+      <button class="btn" data-action="scanAll">⟳ Scan all</button><a class="btn primary" href="#/hosts/new">＋ Add system</a></div></div>
+    <div class="card">${list.length ? html`<div class="table-wrap"><table><thead><tr><th></th><th>System</th><th>Address</th><th>Grade</th><th style="width:16%">Security</th>
+      <th>Health</th><th>Protection</th><th>Attacks 24h</th><th>Last scan</th></tr></thead><tbody>
+      ${list.map((h) => html`<tr class="click" data-action="go" data-href="/hosts/${h.id}">
+        <td>${statusDot(h.status)}</td>
+        <td><b>${h.name}</b><div class="small muted">${h.kind === "linux" ? (h.os_name || "Linux server") : "Network device / website"}${(h.tags || []).map((t) => html` <span class="pill violet">${t}</span>`)}</div></td>
+        <td class="mono small">${h.address}${h.kind === "linux" ? `:${h.port}` : ""}</td>
+        <td>${h.scanning ? html`<span class="spinner"></span>` : gradeBadge(h.grade, "sm")}</td>
+        <td><div class="row" style="gap:8px"><div class="grow">${scoreBar(h.score)}</div><span class="small">${h.score ?? "–"}</span></div></td>
+        <td>${healthPill(h.health_status)}</td>
+        <td>${h.shield_enabled ? html`<span class="pill ok">⛨ shield</span>` : html`<span class="pill">no shield</span>`}
+            ${h.realtime && h.realtime.connected ? html`<span class="pill cyan">● live</span>` : ""}
+            ${h.auto_security_updates ? html`<span class="pill violet">auto-patch</span>` : ""}</td>
+        <td>${h.attacks_24h ? html`<b>${h.attacks_24h}</b>` : html`<span class="faint">0</span>`}</td>
+        <td class="small muted">${h.status === "hostkey_mismatch" ? html`<span class="st-fail">host key changed!</span>` : ago(h.last_scan_at)}</td>
+      </tr>`)}</tbody></table></div>` : html`<div class="empty">${hosts.length ? "No match" : html`No systems yet. <a href="#/hosts/new">Add one</a> or run <a href="#/discovery">network discovery</a>.`}</div>`}
+    </div>`;
+  },
+  changes: {
+    filter(el) { state.hostFilter = el.value; const p = state.page; document.getElementById("main").innerHTML = p.view(state.data).s; },
+  },
+  actions: {
+    async scanAll() { const r = await post("/scan-all"); toast(`Scanning ${r.started} systems`, "ok"); },
+  },
+};
+
+// ------------------------------------------------------------------ shared host form
+
+export async function hostFormView(h, prefill = {}) {
+  const creds = await get("/credentials").catch(() => []);
+  const managed = creds.find((c) => c.managed && c.name === "NovaShield key");
+  const isNew = !h;
+  h = h || { kind: prefill.kind || "linux", name: prefill.name || "", address: prefill.ip || "", port: 22, username: "root",
+             sudo_mode: "nopasswd", tags: [], notes: "", expected_ports: [], web_urls: [], credential_id: managed && managed.id };
+  const credOpts = creds.map((c) => html`<option value="${c.id}" ${h.credential_id === c.id ? "selected" : ""}>${c.name} (${c.kind === "ssh_key" ? "SSH key" : "password"})</option>`);
+  const install = managed ? await get(`/credentials/${managed.id}/install`).catch(() => null) : null;
+  return html`
+  <form data-form="saveHost" data-id="${h.id || ""}">
+    <div class="field"><label>Type</label><div class="seg" data-seg="kind">
+      <button type="button" class="${h.kind === "linux" ? "on" : ""}" data-action="segKind" data-v="linux">Linux / Unix server (SSH)</button>
+      <button type="button" class="${h.kind === "endpoint" ? "on" : ""}" data-action="segKind" data-v="endpoint">Network device / website</button></div>
+      <input type="hidden" name="kind" value="${h.kind}"></div>
+    <div class="grid g2">
+      <div class="field"><label>Name</label><input name="name" value="${h.name}" required placeholder="web-01, Fritz!Box, shop.example.com"></div>
+      <div class="field"><label>Address (IP or hostname)</label><input name="address" value="${h.address}" required placeholder="203.0.113.10"></div>
+    </div>
+    <div data-show="linux" ${h.kind === "linux" ? "" : "hidden"}>
+      <div class="grid g3">
+        <div class="field"><label>SSH port</label><input name="port" type="number" value="${h.port || 22}"></div>
+        <div class="field"><label>SSH user</label><input name="username" value="${h.username || "root"}"></div>
+        <div class="field"><label>Privileges (non-root users)</label><select name="sudo_mode">
+          ${[["nopasswd", "sudo without password"], ["password", "sudo with password"], ["none", "no sudo (limited checks)"]].map(([v, l]) => html`<option value="${v}" ${h.sudo_mode === v ? "selected" : ""}>${l}</option>`)}</select></div>
+      </div>
+      <div class="grid g2">
+        <div class="field"><label>Authentication</label><select name="credential_id" data-change="authSel">
+          ${credOpts}<option value="password" ${h.credential_kind === "password" ? "" : ""}>New password ...</option></select>
+          <div class="help">Recommended: the NovaShield key (Ed25519). Passwords are stored encrypted.</div></div>
+        <div class="field" data-show-auth="password" hidden><label>SSH password</label><input name="password" type="password" autocomplete="new-password"></div>
+        <div class="field"><label>Sudo password (only for "sudo with password")</label><input name="sudo_password" type="password" autocomplete="new-password" placeholder="${h.has_sudo_password ? "•••••• (unchanged)" : ""}"></div>
+      </div>
+      ${install ? html`<div class="notice"><b>Install the NovaShield key</b> on the server (as the SSH user) - paste this once:
+        <pre class="copy" data-action="copy" data-text="${install.command}" title="click to copy">${install.command}</pre>
+        <div class="small muted" style="margin-top:6px">Fingerprint ${managed.fingerprint}. Click the command to copy it.</div></div>` : ""}
+    </div>
+    <div class="grid g2">
+      <div class="field"><label>Tags</label><input name="tags" value="${(h.tags || []).join(", ")}" placeholder="production, web, home"></div>
+      <div class="field"><label>Expected open ports (optional)</label><input name="expected_ports" value="${(h.expected_ports || []).join(", ")}" placeholder="22, 80, 443">
+        <div class="help">Anything else reachable is reported as unexpected.</div></div>
+    </div>
+    <div class="field"><label>Websites to check (optional, one per line)</label><textarea name="web_urls" placeholder="https://shop.example.com">${(h.web_urls || []).join("\n")}</textarea>
+      <div class="help">Linux servers: domains configured in nginx/apache are discovered automatically.</div></div>
+    <div data-show="linux" ${h.kind === "linux" ? "" : "hidden"}>
+      <div class="grid g2">
+        <div class="card"><h4>Automation (maintenance window)</h4>
+          <label class="check"><input type="checkbox" name="auto_security_updates" ${h.auto_security_updates ? "checked" : ""}> Auto-install security updates</label>
+          <label class="check"><input type="checkbox" name="auto_harden" ${h.auto_harden ? "checked" : ""}> Auto-apply low-risk hardening</label>
+          <label class="check"><input type="checkbox" name="auto_reboot" ${h.auto_reboot ? "checked" : ""}> Auto-reboot when required</label></div>
+        <div class="card"><h4>Active Shield</h4>
+          <label class="check"><input type="checkbox" name="shield_enabled" ${h.shield_enabled ? "checked" : ""}> Enforce fleet blocklist (nftables)</label>
+          <label class="check"><input type="checkbox" name="shield_ssh_ratelimit" ${h.shield_ssh_ratelimit !== false ? "checked" : ""}> Rate-limit new SSH connections</label>
+          <label class="check"><input type="checkbox" name="shield_drop_invalid" ${h.shield_drop_invalid !== false ? "checked" : ""}> Drop invalid packets</label></div>
+      </div>
+    </div>
+    <div class="field" style="margin-top:12px"><label>Notes</label><input name="notes" value="${h.notes || ""}"></div>
+    <div class="foot">${isNew ? html`<a class="btn" href="#/hosts">Cancel</a>` : html`<button type="button" class="btn" data-action="close">Cancel</button>`}
+      <button class="btn primary">${isNew ? "Add & scan" : "Save"}</button></div>
+  </form>`;
+}
+
+export const hostFormActions = {
+  segKind(el) {
+    const form = el.closest("form");
+    form.querySelectorAll('[data-seg="kind"] button').forEach((b) => b.classList.toggle("on", b === el));
+    form.elements.kind.value = el.dataset.v;
+    form.querySelectorAll("[data-show]").forEach((d) => { d.hidden = d.dataset.show !== el.dataset.v; });
+  },
+  copy(el) { copyText(el.dataset.text); },
+};
+export const hostFormChanges = {
+  authSel(el) {
+    const form = el.closest("form");
+    form.querySelector('[data-show-auth="password"]').hidden = el.value !== "password";
+  },
+};
+
+export async function saveHostForm(form) {
+  const d = formData(form);
+  const body = {
+    name: d.name.trim(), kind: d.kind, address: d.address.trim(), tags: csv(d.tags), notes: d.notes,
+    expected_ports: csv(d.expected_ports).map(Number).filter((n) => n > 0),
+    web_urls: String(d.web_urls || "").split("\n").map((s) => s.trim()).filter(Boolean),
+  };
+  if (d.kind === "linux") {
+    Object.assign(body, { port: Number(d.port) || 22, username: d.username.trim() || "root", sudo_mode: d.sudo_mode,
+      auto_security_updates: d.auto_security_updates, auto_harden: d.auto_harden, auto_reboot: d.auto_reboot,
+      shield_enabled: d.shield_enabled, shield_ssh_ratelimit: d.shield_ssh_ratelimit, shield_drop_invalid: d.shield_drop_invalid });
+    if (d.credential_id === "password") { if (!d.password) throw new Error("Enter the SSH password"); body.password = d.password; }
+    else if (d.credential_id) body.credential_id = Number(d.credential_id);
+    if (d.sudo_password) body.sudo_password = d.sudo_password;
+  }
+  const id = form.dataset.id;
+  if (id) {
+    await patch(`/hosts/${id}`, body);
+    closeModal();
+    toast("Saved", "ok");
+    return Number(id);
+  }
+  const h = await post("/hosts", body);
+  toast(`${h.name} added - first scan running`, "ok");
+  location.hash = `#/hosts/${h.id}`;
+  return h.id;
+}
+
+export async function openEditHost(h) {
+  const view = await hostFormView(h);
+  modal(html`<h2>Edit ${h.name}</h2>${view}`, { wide: true });
+}

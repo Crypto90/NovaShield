@@ -179,6 +179,7 @@ tr.click:hover td, tbody tr:hover td { background: rgba(124,92,255,.06); }
 .finding { border: 1px solid var(--border); border-radius: 11px; margin-bottom: 8px; background: rgba(8, 12, 32, 0.5); }
 .finding summary { list-style: none; display: grid; grid-template-columns: 22px 92px 1fr auto; gap: 10px; align-items: center; padding: 10px 12px; cursor: pointer; }
 .finding summary::-webkit-details-marker { display: none; }
+.finding summary > .badge { justify-self: start; }
 .finding .body { padding: 2px 14px 14px 46px; color: #cdd3f2; }
 .finding .body .kv { margin: 6px 0; }
 .finding.accepted { opacity: .6; }

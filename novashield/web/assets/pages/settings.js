@@ -1,0 +1,236 @@
+import { html, raw, get, post, put, patch, del, ago, dt, toast, formData, csv, confirmDialog, modal, closeModal, copyText } from "../lib.js";
+import { state, reload } from "../app.js";
+
+const TABS = [["general", "General"], ["shield", "Shield & honeypot"], ["health", "Health thresholds"], ["notifications", "Notifications"],
+  ["users", "Users"], ["credentials", "SSH credentials"], ["tokens", "API tokens"], ["account", "My account & 2FA"], ["risks", "Accepted risks"]];
+
+const FIELD_LABELS = {
+  server: "Server URL", topic: "Topic", token: "Access token", user_key: "User key", app_token: "App token", bot_token: "Bot token",
+  chat_id: "Chat ID", webhook_url: "Webhook URL", url: "URL", secret: "HMAC secret", smtp_host: "SMTP host", smtp_port: "SMTP port",
+  security: "Security (starttls / ssl / none)", username: "Username", password: "Password", from_addr: "From address", to_addrs: "To (comma separated)",
+};
+const KIND_HELP = {
+  ntfy: "Install the free ntfy app (Android/iOS), subscribe to a hard-to-guess topic name, enter the same topic here. Self-host ntfy for full privacy.",
+  gotify: "Self-hosted push server with Android app. Create an application in Gotify and paste its token.",
+  pushover: "Pushover app (iOS/Android/desktop). Use your user key and an application token.",
+  telegram: "Create a bot with @BotFather, send it a message, then get your chat id (e.g. from @userinfobot).",
+  discord: "Server settings > Integrations > Webhooks > New webhook > copy URL.",
+  slack: "Create an incoming webhook in your Slack workspace.",
+  webhook: "JSON POST with event, severity, title, message. Signed with HMAC-SHA256 in X-NovaShield-Signature if a secret is set.",
+  email: "Any SMTP server (your mail provider, Mailgun, SES ...).",
+};
+
+export default {
+  title: "Settings",
+  async load(params) {
+    const tab = params[0] || "general";
+    const out = { tab, settings: await get("/settings") };
+    const admin = state.me.role === "admin";
+    if (tab === "notifications") out.notify = await get("/notifications");
+    if (tab === "users" && admin) out.users = await get("/users");
+    if (tab === "credentials") out.creds = await get("/credentials");
+    if (tab === "tokens") out.tokens = await get("/tokens");
+    if (tab === "risks") out.risks = await get("/acceptances");
+    return out;
+  },
+  view(d) {
+    return html`<div class="pagehead"><div><h1>Settings</h1><div class="sub">NovaShield ${state.status.version}</div></div></div>
+      <div class="tabs">${TABS.filter(([k]) => k !== "users" || state.me.role === "admin").map(([k, l]) => html`<a href="#/settings/${k}" class="${d.tab === k ? "active" : ""}">${l}</a>`)}</div>
+      ${VIEWS[d.tab](d)}`;
+  },
+  actions: {
+    async testChannel(el) { const r = await post(`/notifications/${el.dataset.id}/test`); toast(r.ok ? "Test notification sent ✓" : `Failed: ${r.error}`, r.ok ? "ok" : "err"); reload(); },
+    async toggleChannel(el) { await patch(`/notifications/${el.dataset.id}`, { enabled: el.dataset.on !== "1" }); reload(); },
+    async delChannel(el) { if (await confirmDialog("Delete channel?", "Alerts will no longer be sent there.", { danger: true, ok: "Delete" })) { await del(`/notifications/${el.dataset.id}`); reload(); } },
+    async newChannel(el) { openChannel(el.dataset.kind); },
+    async editChannel(el) { const ch = state.data.notify.channels.find((c) => c.id === Number(el.dataset.id)); openChannel(ch.kind, ch); },
+    async delUser(el) { if (await confirmDialog("Delete user?", el.dataset.name, { danger: true, ok: "Delete" })) { await del(`/users/${el.dataset.id}`); reload(); } },
+    async delCred(el) { if (await confirmDialog("Delete credential?", el.dataset.name, { danger: true, ok: "Delete" })) { await del(`/credentials/${el.dataset.id}`); reload(); } },
+    async showInstall(el) {
+      const r = await get(`/credentials/${el.dataset.id}/install`);
+      modal(html`<h2>Install public key</h2><p class="muted">Run as the SSH user on each server:</p><pre class="copy" data-action="copy" data-text="${r.command}">${r.command}</pre>
+        <div class="foot"><button class="btn" data-action="close">Close</button></div>`);
+    },
+    copy(el) { copyText(el.dataset.text); },
+    async delToken(el) { await del(`/tokens/${el.dataset.id}`); reload(); },
+    async delRisk(el) { await del(`/acceptances/${el.dataset.id}`); toast("Risk acceptance revoked - applies from the next scan", "ok"); reload(); },
+    async totpSetup() {
+      const r = await post("/auth/totp/setup");
+      modal(html`<h2>Enable two-factor authentication</h2>
+        <p class="muted">Add this account to your authenticator app (Aegis, 2FAS, Google/Microsoft Authenticator, 1Password ...) using the secret key, then enter the 6-digit code.</p>
+        <div class="field"><label>Secret key</label><pre class="copy" data-action="copy" data-text="${r.secret}">${r.secret.match(/.{1,4}/g).join(" ")}</pre></div>
+        <details><summary class="small muted">otpauth:// URI</summary><pre class="small">${r.uri}</pre></details>
+        <form data-form="totpEnable" style="margin-top:12px"><div class="field"><label>Code from the app</label><input name="code" inputmode="numeric" maxlength="6" required></div>
+        <div class="foot"><button type="button" class="btn" data-action="close">Cancel</button><button class="btn primary">Verify & enable</button></div></form>`);
+    },
+  },
+  forms: {
+    async general(form) {
+      const d = formData(form);
+      await put("/settings", { scan_interval_minutes: d.scan_interval_minutes, probe_interval_minutes: d.probe_interval_minutes, maintenance_window: d.maintenance_window,
+        osv_enabled: d.osv_enabled, refresh_package_index: d.refresh_package_index, external_scan_enabled: d.external_scan_enabled, container_image_scan: d.container_image_scan,
+        retention_days: d.retention_days, public_url: d.public_url, notify_cooldown_minutes: d.notify_cooldown_minutes,
+        discovery_networks: csv(d.discovery_networks), discovery_interval_minutes: d.discovery_interval_minutes, discovery_notify_new: d.discovery_notify_new });
+      toast("Saved", "ok"); reload();
+    },
+    async shield(form) {
+      const d = formData(form);
+      await put("/settings", { shield_threshold: d.shield_threshold, shield_ban_hours: csv(d.shield_ban_hours).map(Number), shield_allowlist: csv(d.shield_allowlist),
+        shield_protect_private: d.shield_protect_private, shield_allowlist_admin_ips: d.shield_allowlist_admin_ips, shield_block_ai_crawlers: d.shield_block_ai_crawlers,
+        shield_web_flood_requests: d.shield_web_flood_requests, shield_score_decay_hours: d.shield_score_decay_hours, realtime_enabled: d.realtime_enabled,
+        honeypot_ports: csv(d.honeypot_ports).map(Number) });
+      toast("Saved", "ok"); reload();
+    },
+    async health(form) {
+      const d = formData(form);
+      await put("/settings", { health_disk_warn: d.health_disk_warn, health_disk_crit: d.health_disk_crit, health_mem_warn: d.health_mem_warn, health_load_warn: d.health_load_warn, health_swap_warn: d.health_swap_warn });
+      toast("Saved", "ok"); reload();
+    },
+    async channel(form) {
+      const d = formData(form);
+      const config = {};
+      for (const [k, v] of Object.entries(d)) if (k.startsWith("c_")) config[k.slice(2)] = v;
+      const events = [...form.querySelectorAll("input[name^=ev_]")].filter((x) => x.checked).map((x) => x.name.slice(3));
+      const body = { name: d.name, config, min_severity: d.min_severity, events: events.length ? events : ["*"] };
+      if (form.dataset.id) await patch(`/notifications/${form.dataset.id}`, body);
+      else await post("/notifications", { ...body, kind: form.dataset.kind });
+      closeModal(); toast("Channel saved - use 'Test' to check it", "ok"); reload();
+    },
+    async user(form) { const d = formData(form); await post("/users", d); toast("User created", "ok"); reload(); },
+    async cred(form) { const d = formData(form); await post("/credentials", d); toast("Credential stored (encrypted)", "ok"); reload(); },
+    async genkey(form) { const d = formData(form); await post("/credentials/generate", d); toast("Key pair generated", "ok"); reload(); },
+    async token(form) {
+      const d = formData(form);
+      const r = await post("/tokens", d);
+      modal(html`<h2>API token created</h2><p class="muted">${r.note}</p><pre class="copy" data-action="copy" data-text="${r.token}">${r.token}</pre>
+        <div class="foot"><button class="btn primary" data-action="close">Done</button></div>`);
+      reload();
+    },
+    async password(form) { const d = formData(form); if (d.new !== d.new2) throw new Error("Passwords do not match"); await post("/auth/password", { current: d.current, new: d.new }); form.reset(); toast("Password changed - other sessions were signed out", "ok"); },
+    async totpEnable(form) { const d = formData(form); await post("/auth/totp/enable", d); closeModal(); state.me.totp_enabled = true; toast("2FA enabled ✓", "ok"); reload(); },
+    async totpDisable(form) { const d = formData(form); await post("/auth/totp/disable", d); state.me.totp_enabled = false; toast("2FA disabled", "ok"); reload(); },
+  },
+};
+
+function openChannel(kind, ch) {
+  const n = state.data.notify;
+  const spec = n.kinds[kind];
+  const cfg = ch ? ch.config : spec.defaults || {};
+  const evs = ch ? ch.events : ["*"];
+  modal(html`<h2>${ch ? "Edit" : "New"} ${spec.label} channel</h2><div class="notice small">${KIND_HELP[kind]}</div>
+    <form data-form="channel" data-kind="${kind}" data-id="${ch ? ch.id : ""}">
+      <div class="field"><label>Name</label><input name="name" required value="${ch ? ch.name : spec.label.split(" (")[0]}"></div>
+      <div class="grid g2">${spec.fields.map((f) => html`<div class="field"><label>${FIELD_LABELS[f] || f}</label><input name="c_${f}" value="${cfg[f] || ""}" ${["password", "secret", "token", "app_token", "bot_token"].includes(f) ? raw('type="password"') : ""}></div>`)}</div>
+      <div class="field"><label>Minimum severity</label><select name="min_severity">${["info", "low", "medium", "high", "critical"].map((s) => html`<option ${(ch ? ch.min_severity : "medium") === s ? "selected" : ""}>${s}</option>`)}</select></div>
+      <label>Events (none selected = all)</label><div class="grid g2" style="gap:0 16px">${Object.entries(n.events).filter(([k]) => k !== "test").map(([k, l]) => html`<label class="check small"><input type="checkbox" name="ev_${k}" ${evs.includes(k) ? "checked" : ""}> ${l}</label>`)}</div>
+      <div class="foot"><button type="button" class="btn" data-action="close">Cancel</button><button class="btn primary">Save</button></div></form>`, { wide: true });
+}
+
+const num = (label, name, v, help = "") => html`<div class="field"><label>${label}</label><input name="${name}" type="number" step="any" value="${v}">${help ? html`<div class="help">${help}</div>` : ""}</div>`;
+const chk = (label, name, v) => html`<label class="check"><input type="checkbox" name="${name}" ${v ? "checked" : ""}> ${label}</label>`;
+const admin = () => state.me.role === "admin";
+
+const VIEWS = {
+  general(d) {
+    const s = d.settings.values;
+    return html`<form data-form="general" class="grid g2">
+      <div class="card"><h3>Scanning</h3>${num("Full scan every (minutes)", "scan_interval_minutes", s.scan_interval_minutes)}
+        ${num("Health & attack probe every (minutes)", "probe_interval_minutes", s.probe_interval_minutes, "Lightweight: load, memory, disks, services, attack logs, shield sync.")}
+        ${chk("Match installed packages against known CVEs (OSV.dev)", "osv_enabled", s.osv_enabled)}
+        ${chk("Refresh package lists during scans (apt/dnf update)", "refresh_package_index", s.refresh_package_index)}
+        ${chk("External exposure checks (ports, TLS, headers, leaked files)", "external_scan_enabled", s.external_scan_enabled)}
+        ${chk("Scan container images with Trivy where installed", "container_image_scan", s.container_image_scan)}</div>
+      <div class="card"><h3>Automation & retention</h3>
+        <div class="field"><label>Maintenance window (server local time)</label><input name="maintenance_window" value="${s.maintenance_window}" placeholder="02:00-05:00">
+          <div class="help">Auto-patching, auto-hardening and auto-reboots only run inside this window.</div></div>
+        ${num("Keep history (days)", "retention_days", s.retention_days)}
+        ${num("Repeat identical alerts after (minutes)", "notify_cooldown_minutes", s.notify_cooldown_minutes)}
+        <div class="field"><label>Public URL of NovaShield (for links in alerts)</label><input name="public_url" value="${s.public_url}" placeholder="https://novashield.home.lan:8443"></div></div>
+      <div class="card"><h3>Network discovery</h3>
+        <div class="field"><label>Networks (CIDR, empty = auto-detect)</label><input name="discovery_networks" value="${(s.discovery_networks || []).join(", ")}" placeholder="192.168.1.0/24"></div>
+        ${num("Scan automatically every (minutes, 0 = manual)", "discovery_interval_minutes", s.discovery_interval_minutes)}
+        ${chk("Alert when a new device joins the network", "discovery_notify_new", s.discovery_notify_new)}</div>
+      <div class="card"><div class="row"><button class="btn primary" ${admin() ? "" : "disabled"}>Save settings</button>${admin() ? "" : html`<span class="small muted">admin only</span>`}</div></div>
+    </form>`;
+  },
+  shield(d) {
+    const s = d.settings.values;
+    return html`<form data-form="shield" class="grid g2">
+      <div class="card"><h3>Detection & blocking</h3>${num("Block threshold (threat score)", "shield_threshold", s.shield_threshold, "≈20 failed SSH logins, 4 exploit probes, 2 injection attempts or 1 honeypot hit.")}
+        <div class="field"><label>Ban durations in hours (escalating)</label><input name="shield_ban_hours" value="${(s.shield_ban_hours || []).join(", ")}"></div>
+        ${num("Score half-life (hours)", "shield_score_decay_hours", s.shield_score_decay_hours)}
+        ${num("L7 flood: requests per IP in 5 minutes", "shield_web_flood_requests", s.shield_web_flood_requests)}
+        ${chk("Block AI crawlers / scrapers (GPTBot, ClaudeBot, CCBot, Bytespider ...)", "shield_block_ai_crawlers", s.shield_block_ai_crawlers)}
+        ${chk("Realtime protection: stream logs from servers (blocks within seconds)", "realtime_enabled", s.realtime_enabled)}</div>
+      <div class="card"><h3>Never block</h3>
+        <div class="field"><label>Allowlist (IPs / CIDRs)</label><textarea name="shield_allowlist" placeholder="one IP or CIDR per line">${(s.shield_allowlist || []).join("\n")}</textarea></div>
+        ${chk("Private / reserved ranges (LAN, VPN, CGNAT)", "shield_protect_private", s.shield_protect_private)}
+        ${chk("IP addresses admins logged in from (last 30 days)", "shield_allowlist_admin_ips", s.shield_allowlist_admin_ips)}
+        <p class="small faint">Always protected: your managed systems, NovaShield's own address and Cloudflare's edge network.</p>
+        <h3 style="margin-top:14px">Honeypot</h3><div class="field"><label>Decoy TCP ports on the NovaShield machine</label><input name="honeypot_ports" value="${(s.honeypot_ports || []).join(", ")}" placeholder="23, 2323, 3389, 5900">
+          <div class="help">Nothing legitimate connects to these. Any touch = alert (internal devices) and a block (internet scanners). Needs host networking for LAN coverage. Listening now: ${d.settings.honeypot_ports.join(", ") || "none"}.</div></div></div>
+      <div class="card"><button class="btn primary" ${admin() ? "" : "disabled"}>Save</button></div></form>`;
+  },
+  health(d) {
+    const s = d.settings.values;
+    return html`<form data-form="health" class="card" style="max-width:640px"><h3>Health alert thresholds</h3>
+      <div class="grid g2">${num("Disk warning %", "health_disk_warn", s.health_disk_warn)}${num("Disk critical %", "health_disk_crit", s.health_disk_crit)}
+      ${num("Memory warning %", "health_mem_warn", s.health_mem_warn)}${num("Swap warning %", "health_swap_warn", s.health_swap_warn)}
+      ${num("Load per CPU core", "health_load_warn", s.health_load_warn)}</div>
+      <p class="small faint">Also detected automatically: failed services, restart loops, OOM kills, zombie and stuck processes, runaway CPU hogs, kernel errors, read-only root filesystem, unhealthy containers.</p>
+      <button class="btn primary" ${admin() ? "" : "disabled"}>Save</button></form>`;
+  },
+  notifications(d) {
+    const n = d.notify;
+    return html`<div class="card" style="margin-bottom:16px"><h3>Add a channel</h3><p class="muted small">Get alerts on your phone and in chat tools. Identical alerts are throttled so an attack wave doesn't flood you.</p>
+      <div class="row">${Object.entries(n.kinds).map(([k, v]) => html`<button class="btn" data-action="newChannel" data-kind="${k}" ${admin() ? "" : "disabled"}>＋ ${v.label}</button>`)}</div></div>
+      <div class="card"><h3>Channels</h3>${n.channels.length ? html`<table><thead><tr><th>Name</th><th>Type</th><th>Min severity</th><th>Events</th><th>Last delivery</th><th></th></tr></thead><tbody>
+      ${n.channels.map((c) => html`<tr><td><b>${c.name}</b> ${c.enabled ? "" : html`<span class="pill">disabled</span>`}</td><td>${c.kind}</td><td>${c.min_severity}</td><td class="small">${c.events.includes("*") ? "all" : c.events.join(", ")}</td>
+        <td class="small ${String(c.last_status).startsWith("error") ? "st-fail" : "muted"}">${c.last_status || "–"} ${c.last_sent ? ago(c.last_sent) : ""}</td>
+        <td class="nowrap"><button class="btn sm" data-action="testChannel" data-id="${c.id}">Test</button>
+          <button class="btn sm ghost" data-action="editChannel" data-id="${c.id}">Edit</button>
+          <button class="btn sm ghost" data-action="toggleChannel" data-id="${c.id}" data-on="${c.enabled ? "1" : "0"}">${c.enabled ? "Disable" : "Enable"}</button>
+          <button class="btn sm ghost" data-action="delChannel" data-id="${c.id}">Delete</button></td></tr>`)}</tbody></table>` : html`<div class="empty">No channels yet - add ntfy for free phone push in 1 minute.</div>`}</div>`;
+  },
+  users(d) {
+    return html`<div class="grid g2"><div class="card"><h3>Users</h3><table><thead><tr><th>User</th><th>Role</th><th>2FA</th><th>Last login</th><th></th></tr></thead><tbody>
+      ${d.users.map((u) => html`<tr><td><b>${u.username}</b></td><td>${u.role}</td><td>${u.totp_enabled ? html`<span class="pill ok">on</span>` : html`<span class="pill warn">off</span>`}</td>
+        <td class="small muted">${ago(u.last_login)} ${u.last_login_ip || ""}</td><td>${u.id !== state.me.id ? html`<button class="btn sm ghost" data-action="delUser" data-id="${u.id}" data-name="${u.username}">Delete</button>` : ""}</td></tr>`)}</tbody></table></div>
+      <form data-form="user" class="card"><h3>Add user</h3><div class="field"><label>Username</label><input name="username" required></div>
+        <div class="field"><label>Password</label><input name="password" type="password" required autocomplete="new-password"></div>
+        <div class="field"><label>Role</label><select name="role"><option value="viewer">viewer - read only</option><option value="operator">operator - scan, run playbooks, approve AI actions</option><option value="admin">admin - everything</option></select></div>
+        <button class="btn primary">Create user</button></form></div>`;
+  },
+  credentials(d) {
+    return html`<div class="card" style="margin-bottom:16px"><h3>Stored credentials</h3><p class="small muted">Encrypted at rest (AES-256-GCM). Private keys and passwords are never shown again.</p>
+      <table><thead><tr><th>Name</th><th>Type</th><th>Fingerprint</th><th>Used by</th><th></th></tr></thead><tbody>${d.creds.map((c) => html`<tr><td><b>${c.name}</b> ${c.managed ? html`<span class="pill violet">generated</span>` : ""}</td>
+        <td>${c.kind === "ssh_key" ? "SSH key" : "password"}</td><td class="mono small">${c.fingerprint || "–"}</td><td>${c.used_by} systems</td>
+        <td class="nowrap">${c.public_key ? html`<button class="btn sm" data-action="showInstall" data-id="${c.id}">Install command</button>` : ""}
+        ${admin() && c.name !== "NovaShield key" ? html`<button class="btn sm ghost" data-action="delCred" data-id="${c.id}" data-name="${c.name}">Delete</button>` : ""}</td></tr>`)}</tbody></table></div>
+      ${admin() ? html`<div class="grid g2"><form data-form="genkey" class="card"><h3>Generate a new Ed25519 key</h3><div class="field"><label>Name</label><input name="name" required placeholder="production key"></div><button class="btn primary">Generate</button></form>
+      <form data-form="cred" class="card"><h3>Import existing key or password</h3><div class="field"><label>Name</label><input name="name" required></div>
+        <div class="field"><label>Type</label><select name="kind"><option value="ssh_key">SSH private key</option><option value="password">Password</option></select></div>
+        <div class="field"><label>Private key (OpenSSH/PEM) or password</label><textarea name="secret" required></textarea></div>
+        <div class="field"><label>Key passphrase (optional)</label><input name="passphrase" type="password"></div><button class="btn primary">Store encrypted</button></form></div>` : ""}`;
+  },
+  tokens(d) {
+    return html`<div class="grid g2"><div class="card"><h3>API tokens</h3><p class="small muted">For scripts, CI/CD and integrations: <code>Authorization: Bearer ns_...</code> against <code>/api/...</code> with your role's permissions.</p>
+      ${d.tokens.length ? html`<table><thead><tr><th>Name</th><th>Prefix</th><th>Created</th><th>Last used</th><th></th></tr></thead><tbody>${d.tokens.map((t) => html`<tr><td>${t.name}</td><td class="mono">${t.prefix}…</td>
+        <td class="small">${dt(t.created_at)}</td><td class="small muted">${ago(t.last_used)}</td><td><button class="btn sm ghost" data-action="delToken" data-id="${t.id}">Revoke</button></td></tr>`)}</tbody></table>` : html`<div class="empty">No tokens</div>`}</div>
+      <form data-form="token" class="card"><h3>New token</h3><div class="field"><label>Name</label><input name="name" required placeholder="ci-pipeline"></div><button class="btn primary">Create token</button></form></div>`;
+  },
+  account() {
+    return html`<div class="grid g2"><form data-form="password" class="card"><h3>Change password</h3>
+      <div class="field"><label>Current password</label><input name="current" type="password" required autocomplete="current-password"></div>
+      <div class="field"><label>New password</label><input name="new" type="password" required autocomplete="new-password"></div>
+      <div class="field"><label>Repeat new password</label><input name="new2" type="password" required autocomplete="new-password"></div><button class="btn primary">Change password</button></form>
+      <div class="card"><h3>Two-factor authentication</h3>${state.me.totp_enabled ? html`<div class="notice ok">2FA is enabled for your account.</div>
+        <form data-form="totpDisable"><div class="field"><label>Password to disable 2FA</label><input name="password" type="password" required></div><button class="btn danger">Disable 2FA</button></form>`
+        : html`<div class="notice warn">Protect your NovaShield account with an authenticator app - this account controls all your servers.</div><button class="btn primary" data-action="totpSetup">Enable 2FA</button>`}</div></div>`;
+  },
+  risks(d) {
+    return html`<div class="card"><h3>Accepted risks</h3><p class="small muted">Accepted findings stay visible but no longer lower the score.</p>
+      ${d.risks.length ? html`<table><thead><tr><th>Check</th><th>Scope</th><th>Reason</th><th>By</th><th>Expires</th><th></th></tr></thead><tbody>${d.risks.map((r) => html`<tr><td class="mono">${r.check_id}</td><td>${r.host_name}</td>
+        <td>${r.reason}</td><td class="small">${r.created_by} · ${ago(r.created_at)}</td><td class="small">${r.expires_at ? dt(r.expires_at) : "never"}</td><td><button class="btn sm ghost" data-action="delRisk" data-id="${r.id}">Revoke</button></td></tr>`)}</tbody></table>` : html`<div class="empty">No accepted risks</div>`}</div>`;
+  },
+};
