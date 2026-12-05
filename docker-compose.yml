@@ -9,7 +9,7 @@ services:
     container_name: novashield
     restart: unless-stopped
     ports:
-      - "8443:8443"
+      - "${NOVASHIELD_PORT:-8443}:8443"
       # Optional honeypot: decoy ports on the host mapped into the container (configure 2323 etc. in Settings > Shield)
       # - "23:2323"
     volumes:

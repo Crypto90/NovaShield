@@ -13,6 +13,7 @@ services:
       - novashield-data:/data
     environment:
       TZ: ${TZ:-UTC}
+      NOVASHIELD_PORT: ${NOVASHIELD_PORT:-8443}
       NOVASHIELD_SECRET_KEY: ${NOVASHIELD_SECRET_KEY:-}
       NOVASHIELD_TLS_HOSTNAMES: ${NOVASHIELD_TLS_HOSTNAMES:-}
     read_only: true
