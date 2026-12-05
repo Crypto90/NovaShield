@@ -1,3 +1,5 @@
+// NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // NovaShield UI core: escaping templates, API client, formatting, charts, modals, toasts.
 // No third-party code: every value is escaped unless explicitly wrapped with raw().
 

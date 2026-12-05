@@ -1,3 +1,5 @@
+// NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import { html, raw, get, post, patch, del, gauge, lineChart, gradeBadge, sevBadge, statusIcon, healthPill, statusDot, scoreBar,
   ago, dt, dur, num, pct, bytesMB, toast, modal, closeModal, confirmDialog, formData, csv, KIND_LABEL, CAT_ICON } from "../lib.js";
 import { state, reload } from "../app.js";
@@ -44,7 +46,7 @@ export default {
         <div><h1 style="margin:0">${h.name} ${statusDot(h.status)}</h1>
           <div class="sub">${h.address}${h.kind === "linux" ? `:${h.port}` : ""} · ${h.kind === "linux" ? (h.os_name || "Linux") : "network device / website"}
           ${h.kernel ? ` · kernel ${h.kernel}` : ""}${f.uptime_s ? ` · up ${dur(f.uptime_s)}` : ""} · scanned ${ago(h.last_scan_at)}</div>
-          <div class="row" style="gap:6px;margin-top:6px">${healthPill(h.health_status)}
+          <div class="row" style="gap:6px;margin-top:6px">${h.enabled === false ? html`<span class="pill warn">monitoring paused</span>` : ""}${healthPill(h.health_status)}
             ${h.shield_enabled ? html`<span class="pill ok">⛨ shield ${h.shield_status || ""}</span>` : html`<span class="pill">shield off</span>`}
             ${h.realtime && h.realtime.connected ? html`<span class="pill cyan">● realtime protection</span>` : ""}
             ${(h.tags || []).map((t) => html`<span class="pill violet">${t}</span>`)}</div></div></div>
@@ -74,9 +76,18 @@ export default {
     async edit() { await openEditHost(state.data.host); },
     async remove() {
       const h = state.data.host;
-      if (await confirmDialog(`Delete ${h.name}?`, "All scans, findings and history of this system are removed. Nothing is changed on the server itself.", { danger: true, ok: "Delete" })) {
-        await del(`/hosts/${h.id}`); toast("Deleted", "ok"); location.hash = "#/hosts";
-      }
+      const m = modal(html`<h2>Delete ${h.name}?</h2><p class="muted">All scans, findings and history of this system are removed from NovaShield.
+        Hardening changes made by playbooks stay on the server.</p>
+        ${h.kind === "linux" ? html`<label class="check"><input type="checkbox" id="del-cleanup" ${h.shield_enabled || h.shield_status ? "checked" : ""}> Also remove NovaShield's firewall rules (nftables table, boot service, isolation) from the server</label>` : ""}
+        <div class="foot"><button class="btn" data-action="close">Cancel</button><button class="btn danger" id="del-go">Delete</button></div>`);
+      m.querySelector("#del-go").onclick = async () => {
+        const cb = m.querySelector("#del-cleanup");
+        m.querySelector("#del-go").disabled = true;
+        try {
+          const r = await del(`/hosts/${h.id}?cleanup=${cb && cb.checked ? "true" : "false"}`);
+          closeModal(); toast(`Deleted ${h.name}${r.cleanup ? ` - server cleanup: ${r.cleanup}` : ""}`, "ok"); location.hash = "#/hosts";
+        } catch (e) { toast(e.message, "err"); m.querySelector("#del-go").disabled = false; }
+      };
     },
     async resetKey() {
       if (await confirmDialog("Trust a new host key?", "Only do this if you know the server was reinstalled or its SSH keys were regenerated. Otherwise someone may be intercepting the connection.", { danger: true, ok: "Trust new key" })) {

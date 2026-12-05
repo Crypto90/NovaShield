@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 import pytest
 from fastapi.testclient import TestClient
 
@@ -68,3 +70,19 @@ def test_ai_guardrails():
         assert ai._guard_block(db, "203.0.113.77", s) is None
         cfg = {**ai.DEFAULT_CONFIG, "allowed_actions": ["block_ip", "run_safe_playbook"]}
         assert "not available" in ai._guard_playbook(db, 1, "custom_command", cfg, autopilot=True)
+
+
+def test_bulk_actions_and_delete(client):
+    ids = []
+    for n in ("bulk-a", "bulk-b"):
+        r = client.post("/api/hosts", headers=H, json={"name": n, "kind": "endpoint", "address": "192.0.2.50"})
+        ids.append(r.json()["id"])
+    assert client.post("/api/hosts/bulk", headers=H, json={"ids": ids, "action": "pause"}).json()["count"] == 2
+    assert all(client.get(f"/api/hosts/{i}").json()["enabled"] is False for i in ids)
+    assert client.post("/api/hosts/bulk", headers=H, json={"ids": ids, "action": "resume"}).status_code == 200
+    assert client.post("/api/hosts/bulk", headers=H, json={"ids": ids, "action": "format-disks"}).status_code == 422
+    r = client.patch(f"/api/hosts/{ids[0]}", headers=H, json={"name": "bulk-a2", "tags": ["x"], "enabled": False})
+    assert r.status_code == 200 and r.json()["name"] == "bulk-a2" and r.json()["enabled"] is False
+    assert client.delete(f"/api/hosts/{ids[0]}", headers=H).json()["ok"] is True
+    assert client.get(f"/api/hosts/{ids[0]}").status_code == 404
+    assert client.post("/api/hosts/bulk", headers=H, json={"ids": [ids[1]], "action": "delete"}).json()["count"] == 1

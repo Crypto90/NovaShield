@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Remediation playbooks: vetted, idempotent shell scripts with safety nets.
 
 Every script runs as root on the target. Risky changes (firewall, SSH) arm a

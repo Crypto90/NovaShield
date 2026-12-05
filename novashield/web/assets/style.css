@@ -1,3 +1,4 @@
+/* NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90 | SPDX-License-Identifier: AGPL-3.0-or-later */
 /* NovaShield - galaxy theme, professional. All brand colors live in these variables. */
 :root {
   --bg: #060a18;
@@ -72,6 +73,8 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
 .sidebar .spacer { flex: 1; }
 .sidebar .me { padding: 10px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12.5px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .main { padding: 22px 28px 60px; min-width: 0; }
+.legal { font-size: 11px; color: var(--faint); padding: 2px 10px 0; }
+.legal a { color: var(--muted); }
 .pagehead { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }
 .pagehead .sub { color: var(--muted); font-size: 13px; }
 .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }

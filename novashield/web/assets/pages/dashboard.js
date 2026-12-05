@@ -1,3 +1,5 @@
+// NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import { html, get, post, gauge, barChart, gradeBadge, sevBadge, healthPill, statusDot, scoreBar, ago, num, KIND_LABEL, toast } from "../lib.js";
 
 export default {
@@ -45,7 +47,7 @@ export default {
         <div class="legend" style="margin-top:8px">${attacksBy.length ? attacksBy.slice(0, 8).map(([k, v]) => html`<span><b>${num(v)}</b> ${KIND_LABEL[k] || k}</span>`) : html`<span>No attacks recorded</span>`}</div>
       </div>
       <div class="card"><div class="head"><h3>Top risks across the fleet</h3></div>
-        ${d.top_risks.length ? html`<table><tbody>${d.top_risks.map((r) => html`<tr><td>${sevBadge(r.severity)}</td><td>${r.title}</td><td class="muted nowrap">${r.hosts} system${r.hosts > 1 ? "s" : ""}</td></tr>`)}</tbody></table>`
+        ${d.top_risks.length ? html`<table><tbody>${d.top_risks.slice(0, 7).map((r) => html`<tr><td>${sevBadge(r.severity)}</td><td>${r.title}</td><td class="muted nowrap">${r.hosts} system${r.hosts > 1 ? "s" : ""}</td></tr>`)}</tbody></table>`
           : html`<div class="empty">No open risks 🎉</div>`}
       </div>
     </div>

@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Realtime protection: follow server logs over a persistent SSH session.
 
 No agent is installed: NovaShield keeps one SSH session per server running
@@ -240,6 +242,12 @@ def reconcile() -> None:
             w = Watcher(hid)
             _watchers[hid] = w
             w.start()
+
+
+def forget(host_id: int) -> None:
+    w = _watchers.pop(host_id, None)
+    if w:
+        w.stop()
 
 
 def stop_all() -> None:

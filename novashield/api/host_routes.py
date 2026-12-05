@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Hosts, credentials, scans, findings, vulnerabilities, health, playbooks, jobs, accepted risks."""
 from __future__ import annotations
 
@@ -313,14 +315,82 @@ def update_host(hid: int, body: HostPatch, p: Principal = Depends(require("opera
     return host_out(db, h)
 
 
-@router.delete("/hosts/{hid}")
-def delete_host(hid: int, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+async def _cleanup_host(hid: int) -> str:
+    """Remove NovaShield's footprint (shield table, boot service, isolation) from a server before deleting it."""
+    from .. import shield as shield_mod
+    from ..config import get_settings
+
+    if get_settings().demo_mode:
+        return "skipped (demo mode)"
+    script = shield_mod.REMOVE_SCRIPT + "command -v nft >/dev/null 2>&1 && nft delete table inet novashield_isolate 2>/dev/null; exit 0\n"
+    try:
+        conn = await asyncio.wait_for(engine.open_host(hid, "cleanup"), 25)
+        async with conn:
+            r = await conn.run_script(script, privileged=True, timeout=40)
+        return "removed" if r.exit_status == 0 else f"failed: {(r.stdout + r.stderr)[-200:]}"
+    except Exception as exc:  # noqa: BLE001
+        return f"not reachable: {exc}"
+
+
+async def _delete_host(db: Session, hid: int, actor: str, ip: str, cleanup: bool) -> dict[str, Any]:
     h = db.get(Host, hid)
     if not h:
         raise HTTPException(404, "not found")
+    name, kind = h.name, h.kind
+    result = ""
+    if cleanup and kind == "linux":
+        result = await _cleanup_host(hid)
+    from ..models import DiscoveredDevice
+
+    for dev in db.query(DiscoveredDevice).filter(DiscoveredDevice.host_id == hid).all():
+        dev.status, dev.host_id = "known", None
+    realtime.forget(hid)
     db.delete(h)
-    audit(db, p.username, "host.deleted", h.name, ip=p.ip)
-    return {"ok": True}
+    audit(db, actor, "host.deleted", name, f"cleanup={result or 'no'}", ip=ip)
+    return {"ok": True, "name": name, "cleanup": result}
+
+
+@router.delete("/hosts/{hid}")
+async def delete_host(hid: int, cleanup: bool = False, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    return await _delete_host(db, hid, p.username, p.ip, cleanup)
+
+
+class BulkIn(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+    action: str = Field(pattern="^(scan|shield_on|shield_off|pause|resume|auto_patch_on|auto_patch_off|delete)$")
+    tag: str | None = Field(default=None, max_length=32)
+    cleanup: bool = False
+
+
+@router.post("/hosts/bulk")
+async def bulk(body: BulkIn, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    if body.action == "delete" and not p.has("admin"):
+        raise HTTPException(403, "deleting systems requires an admin")
+    done, results = 0, {}
+    for hid in body.ids:
+        h = db.get(Host, hid)
+        if h is None:
+            continue
+        if body.action == "scan":
+            if h.status != "hostkey_mismatch" and not engine.is_scanning(hid):
+                spawn(engine.scan_host(hid, trigger=f"manual:{p.username}"))
+        elif body.action in ("shield_on", "shield_off"):
+            if h.kind == "linux":
+                h.shield_enabled = body.action == "shield_on"
+        elif body.action in ("pause", "resume"):
+            h.enabled = body.action == "resume"
+        elif body.action in ("auto_patch_on", "auto_patch_off"):
+            if h.kind == "linux":
+                h.auto_security_updates = body.action == "auto_patch_on"
+        elif body.action == "delete":
+            results[hid] = (await _delete_host(db, hid, p.username, p.ip, body.cleanup))["cleanup"]
+        done += 1
+    if body.action.startswith("shield"):
+        realtime.broadcast_block([])
+    if body.action in ("pause", "resume"):
+        realtime.reconcile()
+    audit(db, p.username, f"host.bulk_{body.action}", f"{done} systems", str(body.ids)[:500], ip=p.ip)
+    return {"ok": True, "count": done, "results": results}
 
 
 @router.post("/hosts/{hid}/test")

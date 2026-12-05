@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Executes playbooks as jobs with live output, reconnect verification and audit trail."""
 from __future__ import annotations
 
@@ -41,6 +43,10 @@ def preview(host_id: int, playbook: str, params: dict[str, Any]) -> str:
 
 
 def start_job(host_id: int, playbook: str, params: dict[str, Any], actor: str) -> int:
+    from ..config import get_settings
+
+    if get_settings().demo_mode:
+        raise pbs.PlaybookError("demo mode - playbooks are not executed (preview still works)")
     pb = pbs.get(playbook)
     with session_scope() as db:
         host = db.get(Host, host_id)

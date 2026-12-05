@@ -1,5 +1,7 @@
-import { html, get, post, patch, gradeBadge, healthPill, statusDot, scoreBar, ago, toast, copyText, csv, formData, modal, closeModal } from "../lib.js";
-import { state } from "../app.js";
+// NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import { html, get, post, patch, gradeBadge, healthPill, statusDot, scoreBar, ago, toast, copyText, csv, formData, modal, closeModal, confirmDialog } from "../lib.js";
+import { state, reload } from "../app.js";
 
 export default {
   title: "Systems",
@@ -8,15 +10,25 @@ export default {
   view({ hosts }) {
     const q = (state.hostFilter || "").toLowerCase();
     const list = hosts.filter((h) => !q || [h.name, h.address, h.os_name, ...(h.tags || [])].join(" ").toLowerCase().includes(q));
+    state.sel = new Set([...(state.sel || [])].filter((id) => hosts.some((h) => h.id === id)));
+    const sel = state.sel;
+    const admin = state.me.role === "admin";
     return html`
     <div class="pagehead"><div><h1>Systems</h1><div class="sub">Servers, devices and websites under NovaShield protection</div></div>
       <div class="row"><input placeholder="Filter by name, address, tag, OS ..." value="${state.hostFilter || ""}" data-change="filter" style="width:280px">
       <button class="btn" data-action="scanAll">⟳ Scan all</button><a class="btn primary" href="#/hosts/new">＋ Add system</a></div></div>
-    <div class="card">${list.length ? html`<div class="table-wrap"><table><thead><tr><th></th><th>System</th><th>Address</th><th>Grade</th><th style="width:16%">Security</th>
+    ${sel.size ? html`<div class="card glow row" style="margin-bottom:12px;padding:10px 14px"><b>${sel.size} selected</b><span class="grow"></span>
+      <button class="btn sm" data-action="bulk" data-op="scan">⟳ Scan</button>
+      <button class="btn sm" data-action="bulk" data-op="shield_on">⛨ Shield on</button><button class="btn sm" data-action="bulk" data-op="shield_off">Shield off</button>
+      <button class="btn sm" data-action="bulk" data-op="auto_patch_on">Auto-patch on</button><button class="btn sm" data-action="bulk" data-op="auto_patch_off">Auto-patch off</button>
+      <button class="btn sm" data-action="bulk" data-op="pause">Pause</button><button class="btn sm" data-action="bulk" data-op="resume">Resume</button>
+      ${admin ? html`<button class="btn sm danger" data-action="bulkDelete">Delete</button>` : ""}<button class="btn sm ghost" data-action="clearSel">✕</button></div>` : ""}
+    <div class="card">${list.length ? html`<div class="table-wrap"><table><thead><tr><th><input type="checkbox" data-change="selAll" ${list.length && list.every((h) => sel.has(h.id)) ? "checked" : ""} title="select all"></th><th></th><th>System</th><th>Address</th><th>Grade</th><th style="width:16%">Security</th>
       <th>Health</th><th>Protection</th><th>Attacks 24h</th><th>Last scan</th></tr></thead><tbody>
       ${list.map((h) => html`<tr class="click" data-action="go" data-href="/hosts/${h.id}">
+        <td><input type="checkbox" data-change="sel" data-id="${h.id}" ${sel.has(h.id) ? "checked" : ""}></td>
         <td>${statusDot(h.status)}</td>
-        <td><b>${h.name}</b><div class="small muted">${h.kind === "linux" ? (h.os_name || "Linux server") : "Network device / website"}${(h.tags || []).map((t) => html` <span class="pill violet">${t}</span>`)}</div></td>
+        <td><b>${h.name}</b>${h.enabled === false ? html` <span class="pill warn">paused</span>` : ""}<div class="small muted">${h.kind === "linux" ? (h.os_name || "Linux server") : "Network device / website"}${(h.tags || []).map((t) => html` <span class="pill violet">${t}</span>`)}</div></td>
         <td class="mono small">${h.address}${h.kind === "linux" ? `:${h.port}` : ""}</td>
         <td>${h.scanning ? html`<span class="spinner"></span>` : gradeBadge(h.grade, "sm")}</td>
         <td><div class="row" style="gap:8px"><div class="grow">${scoreBar(h.score)}</div><span class="small">${h.score ?? "–"}</span></div></td>
@@ -30,12 +42,40 @@ export default {
     </div>`;
   },
   changes: {
-    filter(el) { state.hostFilter = el.value; const p = state.page; document.getElementById("main").innerHTML = p.view(state.data).s; },
+    filter(el) { state.hostFilter = el.value; rerender(); },
+    sel(el) { const id = Number(el.dataset.id); if (el.checked) state.sel.add(id); else state.sel.delete(id); rerender(); },
+    selAll(el) {
+      const q = (state.hostFilter || "").toLowerCase();
+      for (const h of state.data.hosts) if (!q || [h.name, h.address, h.os_name, ...(h.tags || [])].join(" ").toLowerCase().includes(q)) {
+        if (el.checked) state.sel.add(h.id); else state.sel.delete(h.id);
+      }
+      rerender();
+    },
   },
   actions: {
     async scanAll() { const r = await post("/scan-all"); toast(`Scanning ${r.started} systems`, "ok"); },
+    clearSel() { state.sel = new Set(); rerender(); },
+    async bulk(el) {
+      const r = await post("/hosts/bulk", { ids: [...state.sel], action: el.dataset.op });
+      toast(`${el.textContent.trim()}: ${r.count} system(s)`, "ok"); reload();
+    },
+    async bulkDelete() {
+      const m = modal(html`<h2>Delete ${state.sel.size} system(s)?</h2><p class="muted">Their scans, findings and history are removed from NovaShield.</p>
+        <label class="check"><input type="checkbox" id="bulk-cleanup" checked> Also remove NovaShield's firewall rules (nftables table, boot service) from the servers</label>
+        <div class="foot"><button class="btn" data-action="close">Cancel</button><button class="btn danger" id="bulk-del">Delete</button></div>`);
+      m.querySelector("#bulk-del").onclick = async () => {
+        const cleanup = m.querySelector("#bulk-cleanup").checked;
+        m.querySelector("#bulk-del").disabled = true;
+        try {
+          const r = await post("/hosts/bulk", { ids: [...state.sel], action: "delete", cleanup });
+          closeModal(); state.sel = new Set(); toast(`Deleted ${r.count} system(s)`, "ok"); reload();
+        } catch (e) { toast(e.message, "err"); m.querySelector("#bulk-del").disabled = false; }
+      };
+    },
   },
 };
+
+function rerender() { document.getElementById("main").innerHTML = state.page.view(state.data).s; import("../lib.js").then((l) => l.applyBars(document.getElementById("main"))); }
 
 // ------------------------------------------------------------------ shared host form
 
@@ -95,6 +135,7 @@ export async function hostFormView(h, prefill = {}) {
       </div>
     </div>
     <div class="field" style="margin-top:12px"><label>Notes</label><input name="notes" value="${h.notes || ""}"></div>
+    <label class="check"><input type="checkbox" name="enabled" ${h.enabled !== false ? "checked" : ""}> Monitoring enabled (uncheck to pause scans, probes and realtime protection for this system)</label>
     <div class="foot">${isNew ? html`<a class="btn" href="#/hosts">Cancel</a>` : html`<button type="button" class="btn" data-action="close">Cancel</button>`}
       <button class="btn primary">${isNew ? "Add & scan" : "Save"}</button></div>
   </form>`;
@@ -120,7 +161,7 @@ export async function saveHostForm(form) {
   const d = formData(form);
   const body = {
     name: d.name.trim(), kind: d.kind, address: d.address.trim(), tags: csv(d.tags), notes: d.notes,
-    expected_ports: csv(d.expected_ports).map(Number).filter((n) => n > 0),
+    expected_ports: csv(d.expected_ports).map(Number).filter((n) => n > 0), enabled: d.enabled,
     web_urls: String(d.web_urls || "").split("\n").map((s) => s.trim()).filter(Boolean),
   };
   if (d.kind === "linux") {

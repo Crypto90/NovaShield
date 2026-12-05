@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # NovaShield collector. Read-only: gathers facts for the security audit, health
 # monitoring and attack detection. POSIX sh (works with dash, bash and busybox ash).
 # Inputs (environment): NS_MODE=scan|probe, NS_REFRESH=0|1, NS_SINCE_SSH, NS_SINCE_WEB (epoch seconds)

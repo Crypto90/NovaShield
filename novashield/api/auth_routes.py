@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Setup, login, 2FA, users and API tokens."""
 from __future__ import annotations
 
@@ -47,7 +49,9 @@ def _user_out(u: User) -> dict:
 
 @router.get("/status")
 def status(db: Session = Depends(get_db)):
-    return {"setup_required": db.query(User).count() == 0, "version": __version__, "name": "NovaShield"}
+    st = get_settings()
+    return {"setup_required": db.query(User).count() == 0, "version": __version__, "name": "NovaShield",
+            "license": "AGPL-3.0-or-later", "source_url": st.source_url, "demo": st.demo_mode}
 
 
 @router.post("/setup")

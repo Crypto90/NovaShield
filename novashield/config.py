@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Runtime configuration, read once from environment variables.
 
 All settings use the ``NOVASHIELD_`` prefix. See ``.env.example`` for documentation.
@@ -67,6 +69,8 @@ class Settings:
     max_parallel_scans: int
     trust_proxy_headers: bool
     log_level: str
+    demo_mode: bool
+    source_url: str
 
 
 def load_settings() -> Settings:
@@ -87,6 +91,10 @@ def load_settings() -> Settings:
         max_parallel_scans=_int("NOVASHIELD_MAX_PARALLEL_SCANS", 8),
         trust_proxy_headers=_bool("NOVASHIELD_TRUST_PROXY_HEADERS", False),
         log_level=os.environ.get("NOVASHIELD_LOG_LEVEL", "INFO").upper(),
+        demo_mode=_bool("NOVASHIELD_DEMO", False),
+        # AGPL-3.0 section 13: users interacting over the network must be offered the source.
+        # Point this at your fork if you run a modified version.
+        source_url=os.environ.get("NOVASHIELD_SOURCE_URL", "https://github.com/Crypto90/NovaShield"),
     )
 
 

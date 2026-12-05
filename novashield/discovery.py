@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Local network discovery: find every device, fingerprint it, alert on newcomers.
 
 Works best when NovaShield runs with host networking (docker compose "home"
@@ -246,6 +248,8 @@ async def run_discovery(networks: list[str] | None = None, notify_new: bool = Tr
     global _running
     if _running:
         return {"status": "already running"}
+    if get_settings().demo_mode:
+        return {"status": "demo mode - network scans disabled"}
     _running = True
     try:
         nets = networks or local_networks()

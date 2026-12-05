@@ -1,3 +1,5 @@
+// NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+// SPDX-License-Identifier: AGPL-3.0-or-later
 import { html, raw, get, post, put, patch, del, ago, dt, toast, formData, csv, confirmDialog, modal, closeModal, copyText } from "../lib.js";
 import { state, reload } from "../app.js";
 

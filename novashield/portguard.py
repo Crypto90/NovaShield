@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Port Guard: per-source flood / DDoS limits for any TCP or UDP port.
 
 Rules are enforced in NovaShield's nftables table in the prerouting hook (after

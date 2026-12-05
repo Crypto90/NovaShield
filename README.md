@@ -1,164 +1,265 @@
-<p align="center"><img src="novashield/web/assets/logo.svg" width="96" alt="NovaShield"></p>
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="NovaShield - self-hosted security command center" width="100%">
+</p>
 
-<h1 align="center">NovaShield</h1>
-<p align="center"><b>Self-hosted security command center for all your systems</b><br>
-Audit · harden · patch · monitor · actively protect - servers, websites, containers, game servers and every device on your network.</p>
+<p align="center">
+  <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-7c5cff?style=for-the-badge"></a>
+  <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-22d3ee?style=for-the-badge&logo=python&logoColor=white">
+  <img alt="Docker" src="https://img.shields.io/badge/docker-ready-22d3ee?style=for-the-badge&logo=docker&logoColor=white">
+  <img alt="Agentless" src="https://img.shields.io/badge/agentless-SSH-a78bfa?style=for-the-badge">
+  <img alt="Self-hosted" src="https://img.shields.io/badge/self--hosted-100%25-a78bfa?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-71%20passing-2ee59d?style=for-the-badge">
+</p>
+
+<p align="center">
+  <b>Audit · harden · patch · monitor · actively protect</b><br>
+  servers, websites, containers, game servers and every device on your network -<br>
+  from one self-hosted dashboard with realtime attack blocking, phone alerts and an AI Autopilot.
+</p>
+
+<p align="center">
+  <a href="#-quick-start">Quick start</a> ·
+  <a href="#-screenshots">Screenshots</a> ·
+  <a href="#-features">Features</a> ·
+  <a href="#-try-the-demo">Live demo</a> ·
+  <a href="#-how-it-works">How it works</a> ·
+  <a href="#-ai-autopilot">AI Autopilot</a> ·
+  <a href="#-security">Security</a>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/dashboard.jpg" alt="NovaShield dashboard" width="94%">
+</p>
 
 ---
 
-New vulnerabilities are found daily (faster than ever with AI), bots scan the whole internet within minutes,
-and keeping a handful of servers patched and hardened is a mess. NovaShield gives you **one place** that:
+## ✦ Why NovaShield
 
-1. **Rates** every system with a security score and grade (A+ … F) from 85 checks, plus a health score.
-2. **Fixes** problems with vetted one-click playbooks that have built-in safety nets (validation + automatic rollback).
-3. **Protects** in real time: attacks are detected from logs within seconds and blocked on **all** your systems at once.
-4. **Watches** health, changes, logins and new devices and **notifies your phone**.
-5. **Thinks along**: an optional AI analyst (Claude or a self-hosted model) explains, prioritizes and - as *Autopilot* - responds to incidents when you are not available.
+New vulnerabilities appear every day - found faster than ever with AI - and bots sweep the entire internet for them within minutes. Keeping a handful of VPS, root servers, a home lab and a few websites patched and hardened quickly becomes a mess. NovaShield brings it all into one place:
 
-It is **agentless**: Linux systems are managed over SSH, other devices and websites are checked over the network.
-Runs as a single Docker container at home or on a server.
+<table>
+<tr>
+<td width="50%" valign="top">
 
-## Features
+**🎯 Rate everything**<br>
+85 checks turn each system into a security score and grade (A+ … F) plus a health score. Weakest systems first, biggest risks across the fleet at a glance.
 
-| Area | What NovaShield does |
-|---|---|
-| **Security audit** | SSH config & crypto, firewall state, exposed databases/admin services, brute-force protection, pending security updates, automatic updates, reboot-required, OS end-of-life, UID-0 backdoors, empty passwords, sudo rules, kernel/sysctl hardening (SYN-flood, spoofing), AppArmor/SELinux, time sync, auditd, file permissions, world-writable files, malware/cryptominer processes, executables in /tmp |
-| **CVEs** | Installed packages matched against [OSV.dev](https://osv.dev) (Debian, Ubuntu, Alpine, Rocky, Alma) with CVSS/distro severity and fixed versions |
-| **Kernel** | Running vs. installed kernel, CPU vulnerabilities (Spectre/Meltdown family), taint flags (oops, MCE, lockups), live patching, lockdown, kernel errors |
-| **Containers** | Auto-detects Docker & Podman: privileged / host-PID containers, mounted `docker.sock` (Portainer, Traefik …), management UIs published to the internet, dangerous capabilities, writable host mounts, outdated images, `:latest`, unhealthy/crash-looping containers, log rotation, daemon hardening, Docker-bypasses-UFW, optional Trivy image scans |
-| **Websites** | Auto-discovers domains from nginx/apache, checks TLS certificates (expiry, trust, legacy TLS), security headers, cookie flags, HTTP→HTTPS, version disclosure and **leaked files** (`.env`, `.git`, backups, `phpinfo` …) |
-| **Health** | Load, CPU, memory, swap, disks & inodes, failed services, restart loops, OOM kills, zombie & D-state processes, runaway CPU hogs, read-only root fs, kernel errors - with history charts and a health score |
-| **Change detection** | Alerts on new SSH keys, new login accounts, new listening ports, new cron jobs/autostart services, new SUID binaries, new containers |
-| **Active Shield** | Parses SSH, nginx/apache/Caddy logs: brute force, invalid users, exploit-path probes, SQLi/XSS/traversal/Log4Shell/command injection, vulnerability scanners, AI crawlers, 404 and L7 floods. Fleet-wide IP threat scores with decay, escalating bans (1d → 7d → 30d), allowlists, blocklist feeds, honeypot ports. Enforced with a separate nftables table **before** ufw/firewalld/Docker, persisted across reboots |
-| **Realtime** | Persistent SSH log streams (no agent): attackers blocked within ~2 s and pushed to every protected system; instant alerts for logins (critical after brute force), new users/sudo grants, OOM kills, disk errors, SYN floods |
-| **Port Guard** | Per-IP flood/DDoS limits for any port - web, game servers (Minecraft, CS2/Source, Rust, ARK, Valheim, FiveM, TeamSpeak, Palworld …) and custom - TCP connection rate & concurrency, UDP packet rate. Applies to Docker-published ports too |
-| **Web protection** | WAF-lite playbooks for **nginx** and **Apache**: block scanners, AI crawlers, exploit paths and injection patterns, per-IP rate & connection limits, security headers, hide versions - validated and auto-restored on error |
-| **Playbooks** | Security/all updates, automatic updates, fail2ban, firewall policy (ufw/firewalld), SSH hardening (keys only, modern + post-quantum crypto), sysctl hardening, auditd, time sync, Docker daemon hardening, nginx/Apache protection, reboot, **isolate host**, kill process, optional custom scripts |
-| **Automation** | Scheduled scans and health probes, auto security updates, auto low-risk hardening and auto reboots inside a maintenance window |
-| **Discovery** | Sweeps your LAN, identifies devices (MAC vendor, hostname, open ports, banners, type guess: router, NAS, camera, printer, Proxmox, Home Assistant …), one-click "protect", new-device alerts |
-| **Notifications** | ntfy, Gotify, Pushover, Telegram, Discord, Slack, e-mail, signed webhooks - per channel severity & event filters, flood suppression |
-| **AI** | Analyst chat with live tool access, host analysis, **Autopilot** incident triage & containment, daily briefing. Claude (Anthropic API) or any OpenAI-compatible endpoint (Ollama, vLLM, LM Studio …) |
-| **Platform** | Users & roles (admin/operator/viewer), TOTP 2FA, API tokens, audit log, accepted risks, REST API |
+</td>
+<td width="50%" valign="top">
 
-## Quick start
+**🛠 Fix with one click**<br>
+17 vetted playbooks with safety nets: you see the exact script first, configs are validated, and firewall/SSH changes roll back automatically if NovaShield loses access.
 
-### On a server / VPS
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**🛡 Block attackers everywhere - in seconds**<br>
+Brute force, exploit probes, injections, scanners, AI crawlers and floods are detected from your logs in realtime. An attacker seen on one system is blocked on all of them, in front of ufw and Docker.
+
+</td>
+<td valign="top">
+
+**✦ Stay protected while you sleep**<br>
+Health monitoring, change detection and phone notifications - plus an optional AI Autopilot that investigates incidents, contains them within strict guardrails and sends you a report.
+
+</td>
+</tr>
+</table>
+
+**Agentless** - Linux systems are managed over SSH, everything else (routers, NAS, cameras, websites) over the network. **One Docker container** - at home or on a server.
+
+## 📸 Screenshots
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/host-overview.jpg" alt="System overview"><p align="center"><sub><b>System overview</b> - score, category breakdown, fix-first list, health</sub></p></td>
+<td width="50%"><img src="docs/screenshots/host-findings.jpg" alt="Findings"><p align="center"><sub><b>Findings</b> - evidence, remediation and one-click fixes</sub></p></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/active-shield.jpg" alt="Active Shield"><p align="center"><sub><b>Active Shield</b> - fleet-wide attacker database and automatic blocking</sub></p></td>
+<td><img src="docs/screenshots/ai-incident.jpg" alt="AI Autopilot incident"><p align="center"><sub><b>AI Autopilot</b> - investigates, contains and reports incidents</sub></p></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/port-guard.jpg" alt="Port Guard"><p align="center"><sub><b>Port Guard</b> - flood limits for web and game servers, auto-detected</sub></p></td>
+<td><img src="docs/screenshots/containers.jpg" alt="Containers"><p align="center"><sub><b>Containers</b> - Docker & Podman risks (docker.sock, exposed admin UIs …)</sub></p></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/discovery.jpg" alt="Network discovery"><p align="center"><sub><b>Discovery</b> - every device on your LAN, one click to protect</sub></p></td>
+<td><img src="docs/screenshots/systems.jpg" alt="Systems"><p align="center"><sub><b>Systems</b> - add, edit, pause, bulk actions</sub></p></td>
+</tr>
+</table>
+
+## 🧩 Features
+
+<table>
+<tr><td width="190" valign="top"><b>🔍 Security audit</b></td><td>SSH configuration & crypto · firewall state · exposed databases and admin services · brute-force protection · pending security updates · automatic updates · reboot required · OS end-of-life · UID-0 backdoors, empty passwords, sudo rules · kernel/sysctl hardening (SYN-flood, spoofing) · AppArmor/SELinux · time sync · auditd · file permissions · malware & cryptominer processes</td></tr>
+<tr><td valign="top"><b>🐞 Vulnerabilities</b></td><td>Installed packages matched against <a href="https://osv.dev">OSV.dev</a> (Debian, Ubuntu, Alpine, Rocky, Alma) with CVSS / distro severity and fixed versions</td></tr>
+<tr><td valign="top"><b>🧬 Kernel</b></td><td>Running vs. installed kernel · CPU vulnerabilities (Spectre/Meltdown family) · taint flags (oops, MCE, lockups) · live patching · lockdown · kernel errors</td></tr>
+<tr><td valign="top"><b>📦 Containers</b></td><td>Docker & Podman auto-detected on every host: privileged / host-PID containers · mounted <code>docker.sock</code> (Portainer, Traefik …) · admin UIs published to the internet · dangerous capabilities · writable host mounts · outdated & <code>:latest</code> images · unhealthy / crash-looping containers · log rotation · daemon hardening · Docker bypassing UFW · optional Trivy image scans</td></tr>
+<tr><td valign="top"><b>🌐 Websites</b></td><td>Domains auto-discovered from nginx/Apache · TLS expiry, trust and legacy protocols · security headers · cookie flags · HTTP→HTTPS · version disclosure · <b>leaked files</b> (<code>.env</code>, <code>.git</code>, backups, <code>phpinfo</code> …)</td></tr>
+<tr><td valign="top"><b>❤ Health</b></td><td>Load, CPU, memory, swap, disks & inodes · failed services & restart loops · OOM kills · zombie and stuck processes · runaway CPU hogs · read-only root filesystem · kernel errors - with charts and history</td></tr>
+<tr><td valign="top"><b>🔁 Change detection</b></td><td>Alerts on new SSH keys, new login accounts, new listening ports, new cron jobs / autostart services, new SUID binaries and new containers - the classic signs of a backdoor</td></tr>
+<tr><td valign="top"><b>🛡 Active Shield</b></td><td>Detects SSH brute force, invalid users, exploit-path probes, SQLi/XSS/traversal/Log4Shell/command injection, vulnerability scanners, AI crawlers, 404 and L7 floods from SSH, nginx, Apache and Caddy logs · fleet-wide IP threat scores with decay · escalating bans (1d → 7d → 30d) · allowlists · blocklist feeds · honeypot ports · enforced via its own nftables table <b>before</b> ufw, firewalld and Docker, persistent across reboots</td></tr>
+<tr><td valign="top"><b>⚡ Realtime</b></td><td>Persistent SSH log streams (no agent): attackers blocked within ~2 seconds on every protected system · instant alerts for logins (critical after brute force), new users and sudo grants, OOM kills, disk errors and SYN floods</td></tr>
+<tr><td valign="top"><b>🎮 Port Guard</b></td><td>Per-IP flood/DDoS limits for any TCP or UDP port - web, game servers (Minecraft, CS2/Source, Rust, ARK, Valheim, FiveM, TeamSpeak, Palworld …) and custom services, including Docker-published ports</td></tr>
+<tr><td valign="top"><b>🧱 Web protection</b></td><td>WAF-lite playbooks for <b>nginx</b> and <b>Apache</b>: block scanners, AI crawlers, exploit paths and injection patterns · per-IP rate & connection limits · security headers · hidden versions · validated and auto-restored on error</td></tr>
+<tr><td valign="top"><b>🛠 Playbooks</b></td><td>Security / all updates · automatic updates · fail2ban · firewall policy (ufw/firewalld) · SSH hardening (keys only, modern + post-quantum crypto) · kernel hardening · auditd · time sync · Docker hardening · nginx / Apache protection · reboot · <b>isolate host</b> · kill process · optional custom scripts</td></tr>
+<tr><td valign="top"><b>🤖 Automation</b></td><td>Scheduled scans and health probes · auto security updates, auto low-risk hardening and auto reboots inside your maintenance window</td></tr>
+<tr><td valign="top"><b>📡 Discovery</b></td><td>Sweeps your LAN · MAC vendor, hostname, open ports, banners · device type (router, NAS, camera, printer, Proxmox, Home Assistant …) · one-click "protect" · new-device alerts</td></tr>
+<tr><td valign="top"><b>📱 Notifications</b></td><td>ntfy · Gotify · Pushover · Telegram · Discord · Slack · e-mail · signed webhooks - per-channel severity and event filters, flood suppression</td></tr>
+<tr><td valign="top"><b>✦ AI</b></td><td>Analyst chat with live data · one-click host analysis · <b>Autopilot</b> incident triage and containment · daily briefing · Claude (Anthropic API) or any self-hosted OpenAI-compatible model (Ollama, vLLM, LM Studio …)</td></tr>
+<tr><td valign="top"><b>👥 Platform</b></td><td>Full system management in the web UI (add, edit, pause, bulk actions, delete with server cleanup) · users & roles · TOTP 2FA · API tokens · audit log · accepted risks · REST API</td></tr>
+</table>
+
+## 🚀 Quick start
+
+**On a server / VPS**
 
 ```bash
 git clone https://github.com/Crypto90/NovaShield.git && cd NovaShield
-cp .env.example .env          # set NOVASHIELD_SECRET_KEY (openssl rand -base64 48) and TZ
+cp .env.example .env            # set NOVASHIELD_SECRET_KEY (openssl rand -base64 48) and TZ
 docker compose up -d
-docker compose logs novashield # shows the one-time setup token
+docker compose logs novashield  # shows the one-time setup token
 ```
 
-Open `https://<server>:8443`, enter the setup token and create the admin account.
-The certificate is self-signed (add your hostname/IP via `NOVASHIELD_TLS_HOSTNAMES`, or put NovaShield behind your reverse proxy and set `NOVASHIELD_TLS=off`).
+Open `https://<server>:8443`, enter the setup token and create your admin account. The certificate is self-signed - add your hostname/IP via `NOVASHIELD_TLS_HOSTNAMES`, or run NovaShield behind your reverse proxy with `NOVASHIELD_TLS=off`.
 
-> NovaShield holds the keys to your servers. **Do not expose port 8443 to the whole internet** - restrict it to your IP/VPN, and enable 2FA.
+> [!IMPORTANT]
+> NovaShield holds the keys to your servers. Do not expose port 8443 to the whole internet - restrict it to your IP or VPN, and enable 2FA.
 
-### At home (LAN discovery, honeypot)
+**At home** (LAN discovery, honeypot ports, local servers)
 
 ```bash
 docker compose -f docker-compose.home.yml up -d
 ```
 
-Uses host networking so NovaShield sees every device on your network (Linux hosts; Docker Desktop on macOS/Windows has no host networking). An optional local AI model (Ollama) is included as a commented example.
+Uses host networking so NovaShield sees every device on your network (Linux hosts). An optional fully local AI model (Ollama) is included as a commented example.
 
-## Adding systems
+## 🎬 Try the demo
 
-**Linux / Unix servers (full audit, hardening, live protection)** - *Systems → Add system*. NovaShield generates its own Ed25519 key; paste the shown one-liner on the server to authorize it:
+Explore NovaShield with realistic sample data - no servers needed:
 
 ```bash
-mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo 'ssh-ed25519 AAAA... novashield' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+docker compose build
+docker compose run --rm --service-ports novashield python -m novashield.demo
 ```
 
-Connect as `root`, or (recommended) as a dedicated user with sudo:
+Open `https://localhost:8443` and sign in with **`demo` / `NovaShield-Demo-2026!`**. The demo lives in a temporary database; scans, playbooks and SSH connections are disabled.
+
+## ➕ Adding systems
+
+**Linux / Unix servers** (VPS, root servers, Raspberry Pi, NAS …) get the full audit, hardening and live protection. *Systems → Add system*: NovaShield generates its own Ed25519 key - paste the shown one-liner on the server:
+
+```bash
+mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo 'ssh-ed25519 AAAA… novashield' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+```
+
+Connect as `root`, or (recommended) as a dedicated sudo user:
 
 ```bash
 useradd -m -s /bin/bash novashield && echo 'novashield ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/novashield && chmod 440 /etc/sudoers.d/novashield
 ```
 
-The SSH host key is pinned on first contact. If it ever changes, NovaShield refuses to connect and alerts you (possible man-in-the-middle) instead of sending credentials.
-Password authentication and sudo-with-password are supported too (secrets are encrypted at rest; the sudo password is passed on stdin, never on a command line).
+The SSH host key is pinned on first contact; if it ever changes, NovaShield refuses to connect and alerts you instead of sending credentials. Passwords and sudo-with-password work too (encrypted at rest, never placed on a command line).
 
-**Network devices & websites** (routers, NAS, cameras, IoT, Windows machines, any URL) - add them as *Network device / website* to get port exposure, TLS, header and leaked-file checks plus up/down monitoring.
+**Network devices & websites** (routers, cameras, IoT, Windows machines, any URL): add them as *Network device / website* for port exposure, TLS, header and leaked-file checks plus up/down monitoring - or find them via **Discovery** and click *Protect*.
 
-**Discovery** - *Discovery → Scan network* lists every device; click *Protect* to add it.
+Everything is managed in the web interface: edit any setting, pause monitoring, run bulk actions (scan, shield on/off, auto-patch, pause, delete) and delete systems - optionally removing NovaShield's firewall rules from the server.
 
-## How protection works
+## 🧭 How it works
 
+```mermaid
+flowchart LR
+    subgraph NS["NovaShield · one Docker container"]
+        UI["Web UI · REST API"]
+        CORE["Scanner · 85 checks · scoring · CVEs"]
+        SHIELD["Active Shield · fleet IP intelligence"]
+        AUTO["Scheduler · playbooks · jobs"]
+        AI["AI analyst · Autopilot"]
+        UI --- CORE --- AUTO
+        CORE --- SHIELD --- AI
+    end
+    NS -- "SSH · pinned host keys" --> L["Linux servers · VPS · Pi · NAS"]
+    L -- "realtime auth & web logs" --> SHIELD
+    SHIELD -- "nftables blocklist · Port Guard" --> L
+    NS -- "ports · TLS · HTTP" --> D["Routers · cameras · websites · IoT"]
+    NS -- "alerts" --> P["Phone · chat · e-mail"]
 ```
-                         ┌────────────────────── NovaShield (Docker) ───────────────────────┐
-  you (browser, phone) ──▶ Web UI · REST API · notifications · AI analyst / Autopilot        │
-                         │ scanner ─ checks ─ scoring      Active Shield (fleet IP scores)   │
-                         │ scheduler ─ playbooks ─ jobs    realtime log streams ─ honeypot   │
-                         └─────────┬───────────────────────────────┬────────────────────────┘
-                     SSH (pinned host key)                 network checks (ports, TLS, HTTP)
-               ┌───────────────────┴───────────────┐         ┌──────────┴──────────┐
-               │ Linux servers / VPS / Pi / NAS     │         │ routers, cameras,   │
-               │  collector (read-only sh)          │         │ websites, IoT, …    │
-               │  nftables table "inet novashield"  │         └─────────────────────┘
-               │  (blocklist, SSH rate limit,       │
-               │   Port Guard) – before ufw/Docker  │
-               └────────────────────────────────────┘
-```
 
-* **Scan** (default every 6 h): a read-only POSIX shell collector gathers facts; NovaShield evaluates 85 checks, matches CVEs, scans exposure from the outside and computes scores. Any open critical issue caps the grade at F.
-* **Probe** (every 5 min): health metrics, attack logs, shield sync.
-* **Realtime**: one SSH session per server follows `journalctl`/auth and web logs; attacks are scored instantly. An IP crossing the threshold (≈20 failed SSH logins, 4 exploit probes, 2 injection attempts, 1 honeypot hit …) is blocked on every shielded system. Your systems, admin login IPs, private ranges, Cloudflare's edge and your allowlist are never blocked.
-* **Playbooks** show the exact script before running. Firewall and SSH changes arm a *dead-man's switch*: unless NovaShield can open a **new** SSH connection afterwards and confirm, the host rolls the change back automatically after 2 minutes. nginx/Apache/sshd/Docker changes are validated (`nginx -t`, `apachectl configtest`, `sshd -t`, `dockerd --validate`) and restored on failure.
+* **Scan** (every 6 h by default): a read-only POSIX shell collector gathers facts; NovaShield evaluates 85 checks, matches CVEs, tests exposure from the outside and scores the result. An open critical issue always caps the grade at F.
+* **Probe** (every 5 min): health metrics, attack logs and shield sync.
+* **Realtime**: one SSH session per server follows `journalctl` / auth and web logs. An IP crossing the threshold (≈ 20 failed SSH logins, 4 exploit probes, 2 injection attempts, 1 honeypot hit …) is blocked on every protected system. Your own systems, admin login IPs, private ranges, Cloudflare's edge and your allowlist are never blocked.
+* **Playbooks** show the exact script before running. Firewall and SSH changes arm a *dead-man's switch*: unless NovaShield can open a **new** SSH connection afterwards and confirm, the host rolls the change back after 2 minutes. nginx, Apache, sshd and Docker changes are validated (`nginx -t`, `apachectl configtest`, `sshd -t`, `dockerd --validate`) and restored on failure.
 
-Start the shield in **monitor** mode (alerts only), check the attacker list, then switch to **protect**.
+> [!TIP]
+> Start the shield in **monitor** mode, review the attacker list for a day, then switch to **protect**.
 
-## NovaShield AI and the Autopilot shield
+## ✦ AI Autopilot
 
-*AI Autopilot → AI settings*: choose **Claude** (Anthropic API key; default model `claude-opus-5-5`) or a **self-hosted** OpenAI-compatible model (Ollama, vLLM, LM Studio, llama.cpp …) so no data leaves your network.
+*AI Autopilot → AI settings*: use **Claude** via the Anthropic API (default model `claude-opus-5-5`) or a **self-hosted** OpenAI-compatible model (Ollama, vLLM, LM Studio, llama.cpp …) so no data leaves your network.
 
-* **Assistant** - ask about your fleet; the model looks up live data through read-only tools. Actions it suggests (block an IP, run a playbook) become **approval requests** you confirm with one click.
-* **Autopilot** - for events at or above a chosen severity the AI investigates, decides whether it is a real threat, contains it and sends you a report (`VERDICT / SUMMARY / ACTIONS / NEXT STEPS`).
-  * `advise`: investigates and proposes, executes nothing.
-  * `act`: may execute the action types you enable - block IPs, run low-risk playbooks (patching, sysctl, fail2ban, auto-updates, auditd, time sync), optionally isolate a host (only with hard compromise evidence).
-* **Guardrails are enforced by NovaShield, not by the prompt**: the AI can never unblock, change settings, touch protected/private addresses or run custom commands; hourly action and incident budgets; everything audited. Log data is attacker-controlled - it is fenced as untrusted data, and the guardrails make prompt injection unable to weaken your defences.
-* Claude requests use adaptive thinking with a configurable effort, prompt caching and server-side refusal fallbacks (security content can trigger safety classifiers).
+| | |
+|---|---|
+| **Assistant** | Ask anything about your fleet; the model looks up live data through read-only tools. Actions it suggests (block an IP, run a playbook) become approval requests you confirm with one click. |
+| **Autopilot – advise** | For events at or above your chosen severity, the AI investigates and writes an incident report (`VERDICT · SUMMARY · ACTIONS · NEXT STEPS`) to your phone; actions wait for approval. |
+| **Autopilot – act** | The AI may execute the action types you enable: block attackers, run low-risk playbooks (patching, kernel hardening, fail2ban …), optionally isolate a host - only with hard compromise evidence. |
 
-## Notifications to your phone
+**Guardrails are enforced by NovaShield, not by the prompt:** the AI can never unblock, change settings, touch protected or private addresses or run custom commands; hourly budgets limit actions and incidents; everything is audited. Log data is attacker-controlled, so it is fenced as untrusted input - and the guardrails make prompt injection unable to weaken your defences.
 
-Fastest path: install the free **ntfy** app, subscribe to a long random topic name, then *Settings → Notifications → ntfy* with the same topic → *Test*. Gotify, Pushover, Telegram, Discord, Slack, e-mail and signed webhooks work the same way. Each channel has a minimum severity and event filter; identical alerts are throttled.
+## 📱 Notifications
 
-## Security of NovaShield itself
+Fastest path: install the free **ntfy** app, subscribe to a long random topic, then *Settings → Notifications → ntfy* with the same topic → *Test*. Gotify, Pushover, Telegram, Discord, Slack, e-mail and signed webhooks work the same way. Every channel has its own minimum severity and event filter; repeated alerts are throttled.
 
-* Credentials (SSH keys, passwords, sudo passwords, AI and notification tokens) encrypted with AES-256-GCM, bound to their purpose; master key from `NOVASHIELD_SECRET_KEY` (or a generated key in the data volume).
-* scrypt password hashing, login throttling, TOTP 2FA, server-side sessions (`HttpOnly`, `SameSite=Strict`, `Secure`), CSRF header check, roles, scoped API tokens, full audit log.
-* Strict Content-Security-Policy, no third-party JavaScript, no build toolchain, 7 pinned Python dependencies.
+## 🔐 Security
+
+NovaShield is built to be trusted with the keys to your infrastructure:
+
+* Credentials (SSH keys, passwords, sudo passwords, AI and notification tokens) encrypted with **AES-256-GCM**, bound to their purpose; master key from `NOVASHIELD_SECRET_KEY`.
+* **scrypt** password hashing · login throttling · **TOTP 2FA** · server-side sessions (`HttpOnly`, `SameSite=Strict`, `Secure`) · CSRF protection · roles (admin / operator / viewer) · scoped API tokens · full audit log.
+* Strict Content-Security-Policy, **no third-party JavaScript**, no frontend build chain, only 7 pinned Python dependencies.
 * Container runs as non-root with a read-only root filesystem, all capabilities dropped and `no-new-privileges`.
-* SSH host-key pinning; one-time setup token on first start.
+* SSH host-key pinning · one-time setup token · secrets never shown again after saving.
 
-## Configuration
+Found a vulnerability? Please report it privately to the maintainers instead of opening a public issue.
 
-Environment variables are documented in [`.env.example`](.env.example); everything else is in *Settings*. The REST API is described at `/api/openapi.json` - create a token under *Settings → API tokens* and send `Authorization: Bearer ns_...`.
+## ⚙️ Configuration & API
 
-## Development
+Environment variables are documented in [`.env.example`](.env.example); everything else lives in *Settings*. The REST API is described at `/api/openapi.json` - create a token under *Settings → API tokens* and send `Authorization: Bearer ns_…`.
+
+## 🧪 Development
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt pytest
-python -m pytest              # 70 tests: checks, shield, playbook shell syntax, API security, AI guardrails …
+python -m pytest                                                     # 71 tests
 NOVASHIELD_TLS=off NOVASHIELD_DATA_DIR=./data python -m novashield   # http://localhost:8443
 ```
 
-Layout: `novashield/scanner` (collector, parser, checks, scoring, CVEs, external scan), `shield.py` / `portguard.py` / `realtime.py` / `honeypot.py` (protection), `remediation/` (playbooks, job runner), `ai.py`, `discovery.py`, `scheduler.py`, `api/`, `web/` (UI).
+| Path | Contents |
+|---|---|
+| `novashield/scanner/` | collector, parser, checks, scoring, CVE matching, external scan |
+| `novashield/shield.py` · `portguard.py` · `realtime.py` · `honeypot.py` | Active Shield |
+| `novashield/remediation/` | playbooks and job runner |
+| `novashield/ai.py` | AI assistant and Autopilot |
+| `novashield/api/` · `novashield/web/` | REST API and web UI |
 
-## Limitations (honest notes)
+## ⚠️ Limitations
 
-* Host-based protection cannot stop volumetric DDoS that saturates your uplink - use your provider's/CDN's DDoS protection for that; NovaShield handles connection floods, L7 floods and abusive sources.
-* nftables is required on hosts for enforcement (standard on Debian 10+, Ubuntu 20.04+, RHEL 8+). Older systems still get audits, alerts and fail2ban.
-* Native web protection playbooks exist for nginx and Apache; Caddy/Traefik/others are covered by log detection, network blocking and Port Guard.
-* CVE matching needs outbound access to api.osv.dev; Windows hosts are network-checked only (for now).
+* Host-based protection cannot absorb volumetric DDoS that saturates your uplink - use your provider's or CDN's DDoS protection for that. NovaShield handles connection floods, L7 floods and abusive sources.
+* Enforcement needs nftables on the host (standard on Debian 10+, Ubuntu 20.04+, RHEL 8+); older systems still get audits, alerts and fail2ban.
+* Native web protection playbooks exist for nginx and Apache; Caddy, Traefik and others are covered by log detection, network blocking and Port Guard.
+* CVE matching needs outbound access to api.osv.dev. Windows hosts are checked over the network only (for now).
 
-## Roadmap
+## 🗺 Roadmap
 
-Windows (WinRM/OpenSSH) and macOS audits · router/firewall integrations (OPNsense, pfSense, MikroTik, UniFi) · Kubernetes · optional push agent for hosts behind NAT · container image auto-updates · CrowdSec / AbuseIPDB integration · GeoIP/ASN enrichment · compliance mappings (CIS) · PDF reports · multi-instance federation.
+Windows (WinRM / OpenSSH) and macOS audits · router & firewall integrations (OPNsense, pfSense, MikroTik, UniFi) · Kubernetes · optional push agent for hosts behind NAT · container image auto-updates · CrowdSec / AbuseIPDB integration · GeoIP / ASN enrichment · CIS mappings · PDF reports · multi-instance federation
 
-## License
+## 📄 License
 
-No license has been chosen yet - all rights reserved by the repository owner until one is added.
+**NovaShield** - Copyright © 2026 **GamerNova.net** and **Crypto90**.
+
+Licensed under the [GNU Affero General Public License v3.0 or later](LICENSE). In plain words: you may use, self-host, study, modify and share NovaShield freely. If you distribute it - or offer a modified version to others over a network - you must make your source code available under the same license. The web interface links to the source code as the license requires; set `NOVASHIELD_SOURCE_URL` to your fork if you run a modified version.
+
+<p align="center"><img src="novashield/web/assets/logo.svg" width="42" alt=""><br><sub>Built with ✦ by GamerNova.net & Crypto90</sub></p>

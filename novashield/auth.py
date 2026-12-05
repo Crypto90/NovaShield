@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Authentication: server-side sessions, API tokens, roles, login throttling, CSRF guard."""
 from __future__ import annotations
 

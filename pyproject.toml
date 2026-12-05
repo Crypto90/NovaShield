@@ -3,7 +3,16 @@ name = "novashield"
 version = "0.1.0"
 description = "Self-hosted security command center: audit, harden, monitor and actively protect servers, websites and network devices."
 requires-python = ">=3.11"
-license = { text = "Proprietary - all rights reserved (choose a license before publishing)" }
+license = { text = "AGPL-3.0-or-later" }
+authors = [{ name = "GamerNova.net" }, { name = "Crypto90" }]
+readme = "README.md"
+classifiers = [
+  "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+  "Topic :: System :: Monitoring",
+  "Topic :: System :: Systems Administration",
+]
 dependencies = [
   "fastapi>=0.115", "uvicorn>=0.30", "SQLAlchemy>=2.0", "asyncssh>=2.14", "cryptography>=42", "httpx>=0.27",
   "anthropic>=2.0",

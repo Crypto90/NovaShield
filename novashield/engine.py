@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Scan and probe orchestration."""
 from __future__ import annotations
 
@@ -237,8 +239,14 @@ async def sync_shield(conn: Connection, host_id: int, force: bool = False, table
 # --------------------------------------------------------------------------- full scan
 
 
+def _demo() -> bool:
+    from .config import get_settings
+
+    return get_settings().demo_mode
+
+
 async def scan_host(host_id: int, trigger: str = "manual") -> int | None:
-    if host_id in _running_scans:
+    if host_id in _running_scans or _demo():
         return None
     _running_scans.add(host_id)
     try:
@@ -447,7 +455,7 @@ def _scan_notifications(host_id: int, name: str, findings: list[dict], prev_fail
 
 
 async def probe_host(host_id: int) -> None:
-    if host_id in _running_probes or host_id in _running_scans:
+    if host_id in _running_probes or host_id in _running_scans or _demo():
         return
     _running_probes.add(host_id)
     try:
@@ -517,6 +525,8 @@ async def _probe(host_id: int) -> None:
 
 
 async def test_connection(host_id: int) -> dict[str, Any]:
+    if _demo():
+        return {"ok": False, "error": "demo mode - no SSH connections"}
     try:
         conn = await open_host(host_id, "test")
     except HostKeyMismatch as exc:

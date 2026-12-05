@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """FastAPI application factory."""
 from __future__ import annotations
 
@@ -40,12 +42,17 @@ async def lifespan(app: FastAPI):
         banner = "=" * 72
         log.warning("\n%s\n  NovaShield first start - open the web UI and use this setup token:\n\n      %s\n\n"
                     "  (also stored in %s)\n%s", banner, token, settings.data_dir / "setup-token.txt", banner)
-    task = asyncio.get_running_loop().create_task(scheduler.loop())
-    if app_settings.get("honeypot_ports"):
-        await honeypot.reconfigure(app_settings["honeypot_ports"])
+    task = None
+    if settings.demo_mode:
+        log.warning("DEMO MODE: sample data only - scans, probes, jobs and SSH connections are disabled")
+    else:
+        task = asyncio.get_running_loop().create_task(scheduler.loop())
+        if app_settings.get("honeypot_ports"):
+            await honeypot.reconfigure(app_settings["honeypot_ports"])
     log.info("NovaShield %s started (data: %s)", __version__, settings.data_dir)
     yield
-    task.cancel()
+    if task:
+        task.cancel()
     realtime.stop_all()
     await honeypot.reconfigure([])
 

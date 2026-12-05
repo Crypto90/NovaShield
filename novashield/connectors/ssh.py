@@ -1,3 +1,5 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """SSH transport with host-key pinning (trust on first use) and safe privilege escalation."""
 from __future__ import annotations
 
