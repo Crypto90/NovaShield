@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import shlex
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import asyncssh
 
@@ -21,10 +22,12 @@ class SSHError(Exception):
 
 
 class HostKeyMismatch(SSHError):
-    def __init__(self, expected_fp: str, presented_fp: str):
+    def __init__(self, expected_fp: str, presented_fp: str, verified: bool = False):
         super().__init__(
-            f"SSH host key changed! pinned {expected_fp}, server presented {presented_fp}. "
-            "Possible man-in-the-middle attack or reinstalled server. Connection refused."
+            (f"SSH host key does not match the fingerprint you verified on the server ({expected_fp}); the server presented "
+             f"{presented_fp}. Possible man-in-the-middle attack or a typo in the fingerprint. Connection refused.") if verified else
+            (f"SSH host key changed! pinned {expected_fp}, server presented {presented_fp}. "
+             "Possible man-in-the-middle attack or reinstalled server. Connection refused.")
         )
         self.expected_fp = expected_fp
         self.presented_fp = presented_fp
@@ -41,6 +44,7 @@ class Target:
     pinned_host_key: str | None = None
     sudo_mode: str = "nopasswd"  # none | nopasswd | password
     sudo_password: str | None = None
+    expected_fps: list[str] = field(default_factory=list)  # fingerprints the admin verified on the server (SHA256:...)
 
 
 @dataclass
@@ -65,10 +69,26 @@ def public_from_private(private_key: str, passphrase: str | None = None) -> str:
     return key.export_public_key("openssh").decode().strip()
 
 
-async def fetch_host_key(address: str, port: int, timeout: float = 15) -> str:
-    """Return the server's host key without authenticating."""
+PREFERRED_HOST_KEY_ALGS = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+                           "rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"]
+FP_RE = re.compile(r"SHA256:[A-Za-z0-9+/]{43}=?")
+
+
+def parse_fingerprints(text: str) -> list[str]:
+    """Pull SHA256 fingerprints out of pasted `ssh-keygen -lf` output (any number of lines)."""
+    return list(dict.fromkeys(m.rstrip("=") for m in FP_RE.findall(text or "")))
+
+
+def _algs_for(public_key_openssh: str) -> list[str]:
+    alg = asyncssh.import_public_key(public_key_openssh).algorithm.decode()
+    return ["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"] if alg == "ssh-rsa" else [alg]
+
+
+async def fetch_host_key(address: str, port: int, timeout: float = 15, algs: list[str] | None = None) -> str:
+    """Return the server's host key without authenticating (Ed25519 preferred, or the pinned key's type)."""
     try:
-        key = await asyncio.wait_for(asyncssh.get_server_host_key(address, port), timeout)
+        key = await asyncio.wait_for(asyncssh.get_server_host_key(
+            address, port, server_host_key_algs=algs or PREFERRED_HOST_KEY_ALGS, config=[]), timeout)
     except (OSError, asyncssh.Error, asyncio.TimeoutError) as exc:
         raise SSHError(f"cannot reach {address}:{port}: {exc or type(exc).__name__}") from exc
     if key is None:
@@ -174,11 +194,19 @@ class Connection:
 
 async def connect(target: Target, timeout: float = 20) -> Connection:
     """Connect and authenticate. Pins the host key on first use (caller stores it)."""
-    presented = await fetch_host_key(target.address, target.port, timeout)
-    if target.pinned_host_key:
+    expected = {f.rstrip("=") for f in target.expected_fps}
+    pinned_fp = fingerprint(target.pinned_host_key).rstrip("=") if target.pinned_host_key else None
+    if target.pinned_host_key and (not expected or pinned_fp in expected):
+        presented = await fetch_host_key(target.address, target.port, timeout, _algs_for(target.pinned_host_key))
         pinned = asyncssh.import_public_key(target.pinned_host_key)
         if pinned.export_public_key("openssh").decode().strip() != presented:
             raise HostKeyMismatch(pinned.get_fingerprint("sha256"), fingerprint(presented))
+    else:
+        # nothing pinned yet, or the admin verified other fingerprints (e.g. the Ed25519 key while an older
+        # NovaShield pinned the RSA key): the server must present one of the verified keys, which is then pinned
+        presented = await fetch_host_key(target.address, target.port, timeout)
+        if expected and fingerprint(presented).rstrip("=") not in expected:
+            raise HostKeyMismatch(target.expected_fps[0], fingerprint(presented), verified=True)
     trusted = asyncssh.import_public_key(presented)
 
     kwargs: dict = dict(

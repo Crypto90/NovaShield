@@ -58,6 +58,54 @@ def install_command(public_key: str) -> str:
             "chmod 600 ~/.ssh/authorized_keys")
 
 
+DEDICATED_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+
+def remove_root_key_snippet(public_key: str) -> str:
+    blob = public_key.split()[1]
+    return f"""if [ -f /root/.ssh/authorized_keys ] && grep -qF '{blob}' /root/.ssh/authorized_keys; then
+  grep -vF '{blob}' /root/.ssh/authorized_keys > /root/.ssh/.novashield.tmp || true
+  cat /root/.ssh/.novashield.tmp > /root/.ssh/authorized_keys && rm -f /root/.ssh/.novashield.tmp
+  echo "removed the NovaShield key from root"
+fi
+"""
+
+
+def setup_body(public_key: str, user: str = "novashield", remove_root_key: bool = True) -> str:
+    """POSIX sh run as root: dedicated SSH user with passwordless sudo and the NovaShield key.
+
+    Works on Debian/Ubuntu, RHEL family and Alpine (busybox). Ends by printing the host key fingerprints so the
+    admin can paste them into NovaShield, which then refuses to connect if a different server answers.
+    """
+    if not DEDICATED_USER_RE.match(user) or user == "root":
+        raise ValueError("invalid user name")
+    rk = remove_root_key_snippet(public_key) if remove_root_key else ""
+    return f"""U={user}
+K='{public_key}'
+command -v sudo >/dev/null 2>&1 || apt-get install -y sudo || dnf install -y sudo || yum install -y sudo || apk add sudo
+id "$U" >/dev/null 2>&1 || useradd -m -s /bin/bash "$U" 2>/dev/null || adduser -D -s /bin/sh "$U"
+passwd -l "$U" >/dev/null 2>&1 || true
+if sshd -T 2>/dev/null | grep -qi '^usepam no'; then usermod -p '*' "$U" 2>/dev/null || sed -i "s/^$U:[^:]*:/$U:*:/" /etc/shadow; fi
+mkdir -p /etc/sudoers.d
+printf 'Defaults:%s !requiretty\\n%s ALL=(ALL) NOPASSWD:ALL\\n' "$U" "$U" > /etc/sudoers.d/novashield && chmod 440 /etc/sudoers.d/novashield
+visudo -cf /etc/sudoers.d/novashield >/dev/null || {{ rm -f /etc/sudoers.d/novashield; echo "sudoers check failed"; exit 1; }}
+H=$(awk -F: -v u="$U" '$1==u{{print $6}}' /etc/passwd); G=$(id -gn "$U")
+install -d -m 700 -o "$U" -g "$G" "$H/.ssh"
+grep -qxF "$K" "$H/.ssh/authorized_keys" 2>/dev/null || echo "$K" >> "$H/.ssh/authorized_keys"
+chown "$U:$G" "$H/.ssh/authorized_keys" && chmod 600 "$H/.ssh/authorized_keys"
+command -v restorecon >/dev/null 2>&1 && restorecon -R "$H/.ssh" || true
+{rk}A=$(sshd -T 2>/dev/null | grep -iE '^(allowusers|allowgroups) ' || true)
+[ -z "$A" ] || echo "NOTE: sshd only allows some users ($A) - add $U there"
+sudo -u "$U" sudo -n true && echo "sudo ok"
+for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$f"; done
+"""
+
+
+def setup_script(public_key: str, user: str = "novashield") -> str:
+    """Copy-paste version for a root shell (heredoc, stops at the first error)."""
+    return "sh -es <<'NOVASHIELD'\n" + setup_body(public_key, user) + "NOVASHIELD"
+
+
 @router.get("/credentials")
 def list_credentials(p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
     return [_cred_out(c, db) for c in db.query(Credential).order_by(Credential.managed.desc(), Credential.name).all()]
@@ -103,11 +151,15 @@ def generate_credential(body: GenIn, p: Principal = Depends(require("admin")), d
 
 
 @router.get("/credentials/{cid}/install")
-def credential_install(cid: int, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+def credential_install(cid: int, user: str = "novashield", p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
     c = db.get(Credential, cid)
     if not c or not c.public_key:
         raise HTTPException(404, "no public key")
-    return {"public_key": c.public_key, "command": install_command(c.public_key)}
+    try:
+        setup = setup_script(c.public_key, user)
+    except ValueError as exc:
+        raise HTTPException(400, "user name: lowercase letters, digits, - and _ (not root)") from exc
+    return {"public_key": c.public_key, "command": install_command(c.public_key), "setup": setup, "user": user}
 
 
 @router.delete("/credentials/{cid}")
@@ -264,8 +316,21 @@ def _apply(db: Session, h: Host, data: dict[str, Any], actor: str) -> None:
         realtime.broadcast_block([])  # resync the host's ruleset
     if data.get("options") is not None:
         o = data["options"]
-        h.options = {k: v for k, v in {"scheme": o.get("scheme") if o.get("scheme") in ("http", "https") else None,
-                                       "verify_tls": bool(o["verify_tls"]) if "verify_tls" in o else None}.items() if v is not None}
+        new = dict(h.options or {})
+        if o.get("scheme") in ("http", "https"):
+            new["scheme"] = o["scheme"]
+        if "verify_tls" in o:
+            new["verify_tls"] = bool(o["verify_tls"])
+        if "host_key_fps" in o:
+            raw = o["host_key_fps"]
+            raw = raw if isinstance(raw, str) else " ".join(map(str, raw or []))
+            fps = ssh_mod.parse_fingerprints(raw)
+            if raw.strip() and not fps:
+                raise HTTPException(400, "no SHA256 fingerprint found - paste the output of ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub")
+            if fps != (h.options or {}).get("host_key_fps", []) and h.status == "hostkey_mismatch":
+                h.status, h.status_detail = "unknown", ""  # retry with the corrected fingerprints
+            new["host_key_fps"] = fps
+        h.options = new
     if h.kind in ("linux", "windows") and h.username and not SSH_USER_RE.match(h.username):
         raise HTTPException(400, "invalid SSH user name")
     if data.get("tags") is not None:
@@ -431,6 +496,29 @@ async def scan_all(p: Principal = Depends(require("operator")), db: Session = De
         if not engine.is_scanning(hid):
             spawn(engine.scan_host(hid, trigger=f"manual:{p.username}"))
     return {"started": len(ids)}
+
+
+class SwitchUserIn(BaseModel):
+    user: str = Field(default="novashield", pattern=r"^[a-z_][a-z0-9_-]{0,31}$")
+    remove_root_key: bool = True
+
+
+@router.post("/hosts/{hid}/switch-user")
+async def switch_user(hid: int, body: SwitchUserIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    """Let NovaShield create a dedicated sudo user on a server it reaches as root, then use that instead."""
+    from ..config import get_settings
+
+    if get_settings().demo_mode:
+        raise HTTPException(400, "demo mode - SSH is disabled")
+    if body.user == "root":
+        raise HTTPException(400, "choose a user other than root")
+    db.commit()
+    try:
+        return await engine.switch_to_dedicated_user(hid, body.user, p.username, body.remove_root_key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except ssh_mod.SSHError as exc:
+        raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/hosts/{hid}/reset-hostkey")

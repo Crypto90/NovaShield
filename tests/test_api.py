@@ -151,3 +151,24 @@ def test_geo_map_network_block_and_intel_settings(client, monkeypatch):
     hp = client.get("/api/shield/honeypot").json()
     assert hp["ssh"]["listening"] is False and "top_passwords" in hp
     assert client.put("/api/settings", headers=H, json={"honeypot_ssh_port": 70000}).status_code == 400
+
+
+def test_dedicated_user_setup_script_and_verified_fingerprints(client):
+    from novashield.connectors.ssh import parse_fingerprints
+
+    creds = client.get("/api/credentials").json()
+    managed = next(c for c in creds if c["name"] == "NovaShield key")
+    r = client.get(f"/api/credentials/{managed['id']}/install?user=opsbot").json()
+    blob = r["public_key"].split()[1]
+    assert r["setup"].startswith("sh -es <<'NOVASHIELD'\nU=opsbot\n") and r["setup"].endswith("NOVASHIELD")
+    assert "NOPASSWD:ALL" in r["setup"] and "visudo -cf" in r["setup"] and "ssh-keygen -lf" in r["setup"]
+    assert f"grep -vF '{blob}' /root/.ssh/authorized_keys" in r["setup"]  # NovaShield's key is removed from root
+    assert client.get(f"/api/credentials/{managed['id']}/install?user=root").status_code == 400
+    assert client.get(f"/api/credentials/{managed['id']}/install?user=bad;rm").status_code == 400
+    out = "256 SHA256:/qEkF823rQHQFLC8wE/0/lENyKdlrneCBcj/vpfden0 root@vm (ED25519)\n3072 SHA256:3+RQFc+YeVX7FnaIcUqF313RbEKXd9QlOaRT4c/6EUg root@vm (RSA)"
+    assert parse_fingerprints(out) == ["SHA256:/qEkF823rQHQFLC8wE/0/lENyKdlrneCBcj/vpfden0", "SHA256:3+RQFc+YeVX7FnaIcUqF313RbEKXd9QlOaRT4c/6EUg"]
+    h = client.post("/api/hosts", headers=H, json={"name": "fp-host", "address": "192.0.2.77", "username": "novashield",
+                                                   "options": {"host_key_fps": out}}).json()
+    assert h["options"]["host_key_fps"][0].startswith("SHA256:/qEk") and len(h["options"]["host_key_fps"]) == 2
+    assert client.patch(f"/api/hosts/{h['id']}", headers=H, json={"options": {"host_key_fps": "not a fingerprint"}}).status_code == 400
+    assert client.post(f"/api/hosts/{h['id']}/switch-user", headers=H, json={"user": "root"}).status_code in (400, 422)

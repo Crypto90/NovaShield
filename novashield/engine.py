@@ -55,7 +55,8 @@ def is_scanning(host_id: int) -> bool:
 def build_target(host: Host) -> Target:
     vault = get_vault()
     t = Target(address=host.address, port=host.port or 22, username=host.username or "root",
-               pinned_host_key=host.host_key, sudo_mode=host.sudo_mode or "nopasswd")
+               pinned_host_key=host.host_key, sudo_mode=host.sudo_mode or "nopasswd",
+               expected_fps=list((host.options or {}).get("host_key_fps") or []))
     cred = host.credential
     if cred is not None:
         secret = vault.decrypt(cred.secret_enc, "credential")
@@ -101,13 +102,15 @@ async def open_host(host_id: int, purpose: str = "scan") -> Connection:
             host.status = "hostkey_mismatch"
             host.status_detail = str(exc)
         raise
-    if not target.pinned_host_key:
+    if conn.host_key != (target.pinned_host_key or "").strip():
         with session_scope() as db:
             host = db.get(Host, host_id)
-            if not host.host_key:
+            if host.host_key != conn.host_key:
+                old = host.host_key_fp
                 host.host_key = conn.host_key
                 host.host_key_fp = fingerprint(conn.host_key)
-                audit(db, "system", "hostkey.pinned", name, host.host_key_fp)
+                audit(db, "system", "hostkey.pinned" if not old else "hostkey.repinned",
+                      name, host.host_key_fp + (f" (was {old}; matches the fingerprint verified by an admin)" if old else ""))
     return conn
 
 
@@ -599,6 +602,62 @@ async def _probe(host_id: int) -> None:
         notify("health", "critical" if hstat == "critical" else "medium", f"{name} health is {hstat}",
                "\n".join(f"- {r['title']}: {r['detail'][:120]} {r['evidence'][:100]}" for r in bad[:8]), host=name,
                dedup_key=f"hstate:{host_id}:{hstat}", link_path=f"/#/hosts/{host_id}")
+
+
+async def switch_to_dedicated_user(host_id: int, user: str = "novashield", actor: str = "system",
+                                   remove_root_key: bool = True) -> dict[str, Any]:
+    """Move a host that NovaShield reaches as root to a dedicated sudo user.
+
+    1. as root: create the user, sudoers entry and the NovaShield key (root's key stays for now)
+    2. log in as the new user with the same key and confirm sudo gives root
+    3. only then switch the host record and remove the NovaShield key from root's authorized_keys
+    Any failure before step 3 leaves the host exactly as it was.
+    """
+    import dataclasses
+
+    from .api.host_routes import remove_root_key_snippet, setup_body
+
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if host is None or host.kind != "linux":
+            raise ValueError("only Linux systems can be switched")
+        cred = host.credential
+        if cred is None or cred.kind != "ssh_key" or not cred.public_key:
+            raise ValueError("the system must use an SSH key credential (e.g. the NovaShield key)")
+        if host.username == user:
+            raise ValueError(f"already connecting as {user}")
+        pub, name, target = cred.public_key, host.name, build_target(host)
+    body = setup_body(pub, user, remove_root_key=False)
+    conn = await open_host(host_id, "switch-user")
+    try:
+        res = await conn.run_script("set -e\n" + body, privileged=True, timeout=300)
+    finally:
+        await conn.close()
+    out = (res.stdout + res.stderr).strip()
+    if res.exit_status != 0 or "sudo ok" not in res.stdout:
+        raise SSHError(f"setting up {user} failed (exit {res.exit_status}): {out[-600:]}")
+    new_target = dataclasses.replace(target, username=user, sudo_mode="nopasswd", password=None, sudo_password=None)
+    try:
+        c2 = await connect(new_target)
+    except SSHError as exc:
+        raise SSHError(f"{user} was created but cannot log in yet ({exc}). NovaShield keeps using the current account.") from exc
+    removed = ""
+    try:
+        chk = await c2.run_script("id -u", privileged=True, timeout=60)
+        if chk.stdout.strip() != "0":
+            raise SSHError(f"{user} logs in but sudo does not give root: {chk.stderr.strip()[:200]}")
+        with session_scope() as db:
+            host = db.get(Host, host_id)
+            old = host.username
+            host.username, host.sudo_mode, host.sudo_password_enc = user, "nopasswd", None
+            audit(db, actor, "host.switched_user", name, f"{old} -> {user}")
+        if remove_root_key:
+            r = await c2.run_script(remove_root_key_snippet(pub), privileged=True, timeout=60)
+            removed = "removed" if "removed the NovaShield key" in r.stdout else "not present"
+    finally:
+        await c2.close()
+    fps = [l for l in out.splitlines() if "SHA256:" in l]
+    return {"ok": True, "user": user, "root_key": removed or "kept", "host_keys": fps, "output": out[-1500:]}
 
 
 async def test_connection(host_id: int) -> dict[str, Any]:

@@ -96,7 +96,8 @@ export async function hostFormView(h, prefill = {}) {
   const [creds, meta] = await Promise.all([get("/credentials").catch(() => []), get("/integrations").catch(() => ({}))]);
   const managed = creds.find((c) => c.managed && c.name === "NovaShield key");
   const isNew = !h;
-  h = h || { kind: prefill.kind || "linux", name: prefill.name || "", address: prefill.ip || "", port: 22, username: "root",
+  h = h || { kind: prefill.kind || "linux", name: prefill.name || "", address: prefill.ip || "", port: 22,
+             username: (prefill.kind || "linux") === "linux" ? "novashield" : "root",
              sudo_mode: "nopasswd", tags: [], notes: "", expected_ports: [], web_urls: [], credential_id: managed && managed.id, options: {} };
   const kind = h.kind;
   const sshCreds = creds.filter((c) => c.kind === "ssh_key" || c.name.endsWith(" password"));
@@ -121,7 +122,7 @@ export async function hostFormView(h, prefill = {}) {
     <div data-kinds="linux windows" ${show(SSH_KINDS)}>
       <div class="grid g3">
         <div class="field"><label>SSH port</label><input name="ssh_port" type="number" value="${SSH_KINDS.includes(kind) ? h.port || 22 : 22}"></div>
-        <div class="field"><label>SSH user</label><input name="ssh_user" value="${SSH_KINDS.includes(kind) ? h.username || "root" : "root"}"></div>
+        <div class="field"><label>SSH user</label><input name="ssh_user" data-change="sshUser" value="${SSH_KINDS.includes(kind) ? h.username || "root" : "root"}"></div>
         <div class="field" data-kinds="linux" ${show(["linux"])}><label>Privileges (non-root users)</label><select name="sudo_mode">
           ${[["nopasswd", "sudo without password"], ["password", "sudo with password"], ["none", "no sudo (limited checks)"]].map(([v, l]) => html`<option value="${v}" ${h.sudo_mode === v ? "selected" : ""}>${l}</option>`)}</select></div>
       </div>
@@ -132,9 +133,20 @@ export async function hostFormView(h, prefill = {}) {
         <div class="field" data-show-auth="password" hidden><label>SSH password</label><input name="password" type="password" autocomplete="new-password"></div>
         <div class="field" data-kinds="linux" ${show(["linux"])}><label>Sudo password (only for "sudo with password")</label><input name="sudo_password" type="password" autocomplete="new-password" placeholder="${h.has_sudo_password ? "•••••• (unchanged)" : ""}"></div>
       </div>
-      ${install ? html`<div class="notice" data-kinds="linux" ${show(["linux"])}><b>Install the NovaShield key</b> on the server (as the SSH user) - paste this once:
-        <pre class="copy" data-action="copy" data-text="${install.command}" title="click to copy">${install.command}</pre>
-        <div class="small muted" style="margin-top:6px">Fingerprint ${managed.fingerprint}. Click the command to copy it.</div></div>` : ""}
+      ${install ? html`<div class="notice" data-kinds="linux" ${show(["linux"])} data-cred="${managed.id}">
+        <div id="setup-dedicated" ${(h.username || "root") === "root" ? "hidden" : ""}><b>Prepare the server</b> - paste once into a <b>root</b> shell on the server:
+          <ul class="small" style="margin:6px 0 8px 18px;padding:0"><li>creates the user <b class="mono" id="setup-user">${h.username && h.username !== "root" ? h.username : "novashield"}</b> (password locked, key login only) with sudo without password</li>
+          <li>installs the NovaShield key for it and removes the NovaShield key from root, if it was there</li>
+          <li>checks that sudo works and prints the server's host key fingerprints - paste them below</li></ul>
+          <pre class="copy" id="setup-cmd" data-action="copy" data-text="${install.setup}" title="click to copy">${install.setup}</pre></div>
+        <div id="setup-root" ${(h.username || "root") === "root" ? "" : "hidden"}><b>Install the NovaShield key</b> for root - paste this once on the server:
+          <pre class="copy" data-action="copy" data-text="${install.command}" title="click to copy">${install.command}</pre>
+          <div class="small muted">Better: use a dedicated user (type e.g. <span class="mono">novashield</span> as SSH user above) - NovaShield then never logs in as root.</div></div>
+        <div class="small muted" style="margin-top:6px">NovaShield key ${managed.fingerprint}. Click a command to copy it.</div></div>` : ""}
+      <div class="field" data-kinds="linux windows" ${show(SSH_KINDS)}><label>Server host key fingerprint (optional, recommended)</label>
+        <textarea name="host_key_fps" rows="2" placeholder="256 SHA256:AbC...xyz root@server (ED25519)">${((h.options || {}).host_key_fps || []).join("\n")}</textarea>
+        <div class="help">Output of <span class="mono">ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</span> on the server. NovaShield then refuses to connect
+          if a different machine answers, instead of trusting the first key it sees${h.host_key_fp ? html` (pinned now: <span class="mono">${h.host_key_fp}</span>)` : ""}.</div></div>
       ${winCmd ? html`<div class="notice" data-kinds="windows" ${show(["windows"])}><b>Enable OpenSSH and install the NovaShield key</b> - run once in an <b>administrator</b> PowerShell
         (connect with an administrator account):<pre class="copy" data-action="copy" data-text="${winCmd}" title="click to copy">${winCmd}</pre></div>` : ""}
     </div>
@@ -181,6 +193,9 @@ export const hostFormActions = {
     form.querySelectorAll(".kindcard").forEach((b) => b.classList.toggle("on", b === el));
     form.elements.kind.value = kind;
     form.querySelectorAll("[data-kinds]").forEach((d) => { d.hidden = !d.dataset.kinds.split(" ").includes(kind); });
+    const u = form.elements.ssh_user;
+    if (!form.dataset.id && kind === "windows" && u.value === "novashield") u.value = "Administrator";
+    if (!form.dataset.id && kind === "linux" && u.value === "Administrator") u.value = "novashield";
     if (API_KINDS.includes(kind)) {
       const f = meta.fields || {};
       form.querySelector("#api-help").textContent = f.help || "";
@@ -195,6 +210,24 @@ export const hostFormActions = {
   copy(el) { copyText(el.dataset.text); },
 };
 export const hostFormChanges = {
+  async sshUser(el) {
+    const form = el.closest("form");
+    const box = form.querySelector("[data-cred]");
+    if (!box || form.elements.kind.value !== "linux") return;
+    const user = el.value.trim();
+    const dedicated = user && user !== "root";
+    box.querySelector("#setup-dedicated").hidden = !dedicated;
+    box.querySelector("#setup-root").hidden = dedicated;
+    if (dedicated) {
+      if (form.elements.sudo_mode) form.elements.sudo_mode.value = "nopasswd";
+      try {
+        const r = await get(`/credentials/${box.dataset.cred}/install?user=${encodeURIComponent(user)}`);
+        const pre = box.querySelector("#setup-cmd");
+        pre.textContent = r.setup; pre.dataset.text = r.setup;
+        box.querySelector("#setup-user").textContent = user;
+      } catch (e) { toast(e.message, "err"); }
+    }
+  },
   authSel(el) {
     const form = el.closest("form");
     form.querySelector('[data-show-auth="password"]').hidden = el.value !== "password";
@@ -210,7 +243,7 @@ export async function saveHostForm(form) {
     web_urls: String(d.web_urls || "").split("\n").map((s) => s.trim()).filter(Boolean),
   };
   if (SSH_KINDS.includes(kind)) {
-    Object.assign(body, { port: Number(d.ssh_port) || 22, username: d.ssh_user.trim() || "root" });
+    Object.assign(body, { port: Number(d.ssh_port) || 22, username: d.ssh_user.trim() || "root", options: { host_key_fps: d.host_key_fps || "" } });
     if (d.credential_id === "password") { if (!d.password) throw new Error("Enter the SSH password"); body.password = d.password; }
     else if (d.credential_id) body.credential_id = Number(d.credential_id);
   }

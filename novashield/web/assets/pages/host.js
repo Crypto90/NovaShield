@@ -70,6 +70,9 @@ export default {
     ${h.status === "hostkey_mismatch" ? html`<div class="notice bad"><b>SSH host key changed.</b> ${h.status_detail}
       <div style="margin-top:8px">Only if you reinstalled or re-keyed this server: <button class="btn sm danger" data-action="resetKey">Trust the new key</button></div></div>` : ""}
     ${h.status === "offline" && h.status_detail ? html`<div class="notice warn">Unreachable: ${h.status_detail}</div>` : ""}
+    ${h.kind === "linux" && h.username === "root" && h.status === "online" ? html`<div class="notice row" style="justify-content:space-between">
+      <span>NovaShield logs into this server as <b>root</b>. A dedicated user with sudo is safer and easier to audit.</span>
+      <button class="btn sm primary" data-action="switchUser">Switch to a dedicated user</button></div>` : ""}
     ${h.status === "online" && h.status_detail ? html`<div class="notice warn">${h.status_detail}</div>` : ""}
     ${h.last_scan && h.last_scan.status === "failed" ? html`<div class="notice bad">Last scan failed: ${h.last_scan.error}</div>` : ""}
     <div class="tabs">${TABS.filter(([k]) => tabsFor(h).includes(k)).map(([k, l]) => html`<a href="#/hosts/${h.id}/${k}" class="${d.tab === k ? "active" : ""}">${l}</a>`)}</div>
@@ -85,6 +88,29 @@ export default {
       else toast(`Connection failed: ${r.error}`, "err");
     },
     async edit() { await openEditHost(state.data.host); },
+    async switchUser() {
+      const h = state.data.host;
+      const m = modal(html`<h2>Switch ${h.name} to a dedicated user</h2>
+        <p class="muted">NovaShield will, over its current root connection:</p>
+        <ol class="small" style="margin:0 0 12px 18px;padding:0;line-height:1.7"><li>create the user below (password locked, key login only) with sudo without password</li>
+          <li>install the NovaShield key for that user</li><li>log in as that user and confirm sudo gives root</li>
+          <li>switch this system over - and only then remove the NovaShield key from root's authorized_keys</li></ol>
+        <p class="small muted">If any step before 4 fails, nothing changes for NovaShield's access.</p>
+        <div class="field"><label>User name</label><input id="sw-user" value="novashield"></div>
+        <label class="check"><input type="checkbox" id="sw-rk" checked> Remove the NovaShield key from root afterwards</label>
+        <div id="sw-out"></div>
+        <div class="foot"><button class="btn" data-action="close">Cancel</button><button class="btn primary" id="sw-go">Switch</button></div>`);
+      m.querySelector("#sw-go").onclick = async () => {
+        const go = m.querySelector("#sw-go");
+        go.disabled = true; go.textContent = "Working ...";
+        try {
+          const r = await post(`/hosts/${h.id}/switch-user`, { user: m.querySelector("#sw-user").value.trim(), remove_root_key: m.querySelector("#sw-rk").checked });
+          m.querySelector("#sw-out").innerHTML = html`<div class="notice ok">Done - NovaShield now connects as <b>${r.user}</b>. Root key: ${r.root_key}.
+            ${r.host_keys.length ? html`<div class="small" style="margin-top:6px">Host keys of the server:</div><pre>${r.host_keys.join("\n")}</pre>` : ""}</div>`.toString();
+          go.hidden = true; toast(`${h.name} now uses ${r.user}`, "ok"); reload();
+        } catch (e) { m.querySelector("#sw-out").innerHTML = html`<div class="notice bad">${e.message}</div>`.toString(); go.disabled = false; go.textContent = "Retry"; }
+      };
+    },
     async remove() {
       const h = state.data.host;
       const m = modal(html`<h2>Delete ${h.name}?</h2><p class="muted">All scans, findings and history of this system are removed from NovaShield.
