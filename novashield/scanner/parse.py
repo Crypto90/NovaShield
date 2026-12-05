@@ -563,6 +563,23 @@ def parse_websites(lines: list[str]) -> dict[str, Any]:
     return {"servers": m.get("server", []), "domains": domains, "ns_protect": bool(m.get("ns_protect"))}
 
 
+def parse_certs(lines: list[str]) -> dict[str, Any]:
+    from datetime import datetime, timezone
+
+    certs = []
+    m = kv_multi(lines)
+    for v in m.get("cert", []):
+        path, _, rest = v.partition("|")
+        end, _, subject = rest.partition("|")
+        try:
+            exp = datetime.strptime(" ".join(end.split()), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+            days = (exp - datetime.now(timezone.utc)).days
+        except ValueError:
+            days = None
+        certs.append({"path": path, "not_after": end.strip(), "days_left": days, "subject": subject.strip()[:200]})
+    return {"certs": certs, "letsencrypt": bool(m.get("letsencrypt")), "renew": m.get("renew", []), "acmesh": bool(m.get("acmesh"))}
+
+
 def parse_integrity(lines: list[str]) -> dict[str, Any]:
     """Hashes of critical files/binaries, /etc/ld.so.preload and package verification results.
 
@@ -651,6 +668,8 @@ def parse_all(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
         })
         if "integrity" in s:
             facts["integrity"] = parse_integrity(s["integrity"])
+        if "certs" in s:
+            facts["certs"] = parse_certs(s["certs"])
     raw = {
         "ssh_log": s.get("ssh_log", []),
         "web_log": s.get("web_log", []),

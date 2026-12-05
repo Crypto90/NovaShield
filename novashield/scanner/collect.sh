@@ -346,6 +346,32 @@ for a in apache2 httpd; do
 done
 has caddy && echo "server=caddy|$(caddy version 2>/dev/null | head -1)"
 
+# ------------------------------------------------------------------ certificates on disk (web server / Let's Encrypt)
+sec certs
+if has openssl; then
+  {
+    ls /etc/letsencrypt/live/*/cert.pem 2>/dev/null
+    has nginx && $TO nginx -T 2>/dev/null | awk '$1=="ssl_certificate"{gsub(";","",$2); print $2}'
+    for d in /etc/apache2 /etc/httpd; do
+      [ -d "$d" ] && grep -rhsE '^[[:space:]]*SSLCertificateFile[[:space:]]' "$d" 2>/dev/null | awk '{print $2}'
+    done
+  } | grep -v '\$' | tr -d '"' | sort -u | head -40 | while IFS= read -r f; do
+    [ -r "$f" ] || continue
+    e=$(openssl x509 -enddate -noout -in "$f" 2>/dev/null | cut -d= -f2-) || continue
+    [ -n "$e" ] || continue
+    n=$(openssl x509 -subject -noout -in "$f" 2>/dev/null | sed 's/^subject= *//')
+    echo "cert=$f|$e|$n"
+  done
+fi
+if [ -d /etc/letsencrypt/renewal ] && ls /etc/letsencrypt/renewal/*.conf >/dev/null 2>&1; then
+  echo "letsencrypt=1"
+  if [ "$SYSTEMD" = 1 ]; then
+    for t in certbot.timer snap.certbot.renew.timer; do systemctl is-active -q "$t" 2>/dev/null && echo "renew=$t"; done
+  fi
+  grep -lsE 'certbot|letsencrypt' /etc/cron.d/* /etc/crontab /var/spool/cron/crontabs/* /var/spool/cron/* 2>/dev/null | head -3 | sed 's/^/renew=cron:/'
+fi
+[ -d /root/.acme.sh ] && echo "acmesh=1"
+
 # ------------------------------------------------------------------ file integrity (hashes + package verification)
 sec integrity
 if has sha256sum; then

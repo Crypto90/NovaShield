@@ -95,3 +95,97 @@ def test_internetdb_lookup_and_checks(monkeypatch):
     assert _run({"internet_view": res})["EXP-103"].severity == "critical"
     r = _run({"internet_view": [{**nothing}]})
     assert r["EXP-101"].status == "info" and r["EXP-102"].status == "pass"
+
+
+def test_server_certificates_and_renewal():
+    from novashield.scanner.parse import parse_certs
+
+    c = parse_certs(["cert=/etc/letsencrypt/live/shop.example/cert.pem|Jan  2 03:04:05 2001 GMT|CN = shop.example",
+                     "cert=/etc/ssl/certs/ok.pem|Nov 19 11:45:54 2099 GMT|CN = ok", "letsencrypt=1"])
+    assert c["certs"][0]["days_left"] < 0 and c["certs"][1]["days_left"] > 1000 and c["letsencrypt"] and c["renew"] == []
+    r = _run({"sshd": {}, "certs": c})
+    assert r["CRT-001"].status == "fail" and r["CRT-001"].severity == "critical" and "shop.example" in r["CRT-001"].evidence
+    assert r["CRT-002"].status == "fail"
+    c["certs"] = c["certs"][1:]
+    c["renew"] = ["certbot.timer"]
+    r = _run({"sshd": {}, "certs": c})
+    assert r["CRT-001"].status == "pass" and r["CRT-002"].status == "pass"
+
+
+def _self_signed(tmp_path, bits=2048):
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "mail.example.test")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(1).not_valid_before(now).not_valid_after(now + datetime.timedelta(days=9))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("mail.example.test")]), critical=False)
+            .sign(key, hashes.SHA256()))
+    cp, kp = tmp_path / "c.pem", tmp_path / "k.pem"
+    cp.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    kp.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    return cp, kp
+
+
+def test_starttls_certificate_inspection(tmp_path):
+    import socket
+    import ssl
+    import threading
+
+    from novashield.scanner.external import tls_info
+
+    cp, kp = _self_signed(tmp_path)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cp, kp)
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        srv.settimeout(0.5)
+        while not stop.is_set():
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                continue
+            try:
+                c.settimeout(3)
+                c.sendall(b"220 mail.example.test ESMTP\r\n")
+                c.recv(256)
+                c.sendall(b"250-mail.example.test\r\n250-PIPELINING\r\n250 STARTTLS\r\n")
+                c.recv(256)
+                c.sendall(b"220 2.0.0 Ready to start TLS\r\n")
+                s = ctx.wrap_socket(c, server_side=True)
+                s.recv(1)
+                s.close()
+            except (OSError, ssl.SSLError):
+                pass
+            finally:
+                c.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    try:
+        info = tls_info("127.0.0.1", port, None, timeout=5, starttls="smtp")
+    finally:
+        stop.set()
+        t.join(3)
+        srv.close()
+    assert info["starttls"] == "smtp" and info["valid"] is False and "self" in info["verify_error"].lower()
+    assert info["days_left"] in (8, 9) and info["key"] == "RSA" and info["key_bits"] == 2048 and info["sig_hash"] == "sha256"
+    assert info["sans"] == ["mail.example.test"] and info["self_signed"] is True and info["hostname_checked"] is False
+    ext = {"open_ports": [], "tls": [info, {**info, "key_bits": 1024, "sig_hash": "sha1", "port": 465, "starttls": None}]}
+    ctxc = checks.Context(kind="endpoint", facts={}, settings={}, threat_stats={}, vulns=[], osv_status="", external=ext,
+                          shield_enabled=False, previous=None)
+    res = [r for r in checks.run_checks(ctxc) if r.check_id in ("EXP-002", "EXP-010")]
+    assert any(r.check_id == "EXP-002" and r.status == "fail" and "SMTP STARTTLS" in r.title for r in res)
+    weak = [r for r in res if r.check_id == "EXP-010"]
+    assert len(weak) == 1 and "RSA 1024-bit" in weak[0].detail and "SHA1" in weak[0].detail

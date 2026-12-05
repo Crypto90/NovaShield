@@ -935,6 +935,44 @@ def integrity(ctx: Context) -> list[Result]:
     return out
 
 
+# =========================================================================== certificates on the server
+
+
+@check(kind="linux")
+def server_certs(ctx: Context) -> list[Result]:
+    c = ctx.facts.get("certs")
+    if not c:
+        return []
+    out: list[Result] = []
+    certs = c.get("certs") or []
+    if certs:
+        expired = [x for x in certs if x["days_left"] is not None and x["days_left"] < 0]
+        soon = [x for x in certs if x["days_left"] is not None and 0 <= x["days_left"] < 14]
+        later = [x for x in certs if x["days_left"] is not None and 14 <= x["days_left"] < 30]
+        if expired:
+            sev, st, msg = "critical", "fail", f"{len(expired)} certificate(s) used by the web server have EXPIRED."
+        elif soon:
+            sev, st, msg = "high", "fail", f"{len(soon)} certificate(s) expire within 14 days."
+        elif later:
+            sev, st, msg = "medium", "warn", f"{len(later)} certificate(s) expire within 30 days."
+        else:
+            sev, st = "high", "pass"
+            msg = f"{len(certs)} certificate(s) on disk, the next expires in {min(x['days_left'] for x in certs if x['days_left'] is not None)} days." \
+                if any(x["days_left"] is not None for x in certs) else f"{len(certs)} certificate(s) on disk."
+        bad = expired + soon + later
+        out.append(Result("CRT-001", "exposure", "Certificates used by the web server", sev, st, msg,
+                          evidence="; ".join(f"{x['path']} ({x['days_left']} days, {x['subject']})" for x in (bad or certs)[:8]),
+                          remediation="Renew them (certbot renew / your ACME client) and reload the web server. Certificates "
+                                      "behind a CDN like Cloudflare are only visible here, not from the internet."))
+    if c.get("letsencrypt"):
+        renew = c.get("renew") or []
+        out.append(Result("CRT-002", "exposure", "Let's Encrypt automatic renewal", "high", "pass" if renew else "fail",
+                          f"Renewal runs via {', '.join(renew)}." if renew else
+                          "Let's Encrypt certificates are installed but no certbot timer or cron job renews them - they expire after 90 days.",
+                          remediation="systemctl enable --now certbot.timer (or add 'certbot renew -q' to cron) and test with certbot renew --dry-run."))
+    return out
+
+
 # =========================================================================== internet view (Shodan InternetDB)
 
 
@@ -1006,7 +1044,7 @@ def exposure(ctx: Context) -> list[Result]:
                           "Ports are reachable that are not in this host's expected list." if unexpected else "Only expected ports are reachable.",
                           evidence=", ".join(map(str, unexpected))))
     for t in ext.get("tls", []):
-        label = f"{t['host']}:{t['port']}"
+        label = f"{t['host']}:{t['port']}" + (f" {t['starttls'].upper()} STARTTLS" if t.get("starttls") else "")
         if t.get("error") and not t.get("not_after"):
             out.append(Result("EXP-002", "exposure", f"TLS certificate ({label})", "medium", "warn", f"TLS handshake failed: {t['error']}"))
             continue
@@ -1021,9 +1059,23 @@ def exposure(ctx: Context) -> list[Result]:
             sev, st, msg = "medium", "fail", f"Certificate not trusted: {t.get('verify_error', 'invalid')}"
         else:
             sev, st, msg = "high", "pass", f"Valid, expires in {days} days ({t.get('issuer', '')})."
+        if st == "pass" and not t.get("hostname_checked", True):
+            msg += " Chain trusted; the name could not be checked (address only)."
         out.append(Result("EXP-002", "exposure", f"TLS certificate ({label})", sev, st, msg,
-                          evidence=f"subject={t.get('subject', '')} not_after={t.get('not_after', '')} protocol={t.get('protocol', '')}",
+                          evidence=f"subject={t.get('subject', '')} not_after={t.get('not_after', '')} protocol={t.get('protocol', '')}"
+                                   + (f" names={','.join(t['sans'][:6])}" if t.get("sans") else ""),
                           remediation="Renew automatically (e.g. certbot/ACME) and monitor expiry."))
+        weak = []
+        if t.get("key") == "RSA" and t.get("key_bits") and t["key_bits"] < 2048:
+            weak.append(f"RSA {t['key_bits']}-bit key")
+        if t.get("key") == "DSA":
+            weak.append("DSA key")
+        if (t.get("sig_hash") or "").lower() in ("sha1", "md5"):
+            weak.append(f"{t['sig_hash'].upper()} signature")
+        if weak:
+            out.append(Result("EXP-010", "exposure", f"Weak certificate ({label})", "medium", "fail",
+                              f"The certificate uses {', '.join(weak)} - browsers and clients reject or distrust these.",
+                              remediation="Issue a new certificate with an RSA 2048+/ECDSA key and SHA-256 signature (any ACME client does this)."))
         if t.get("legacy_tls"):
             out.append(Result("EXP-003", "exposure", f"Legacy TLS versions ({label})", "medium", "fail",
                               f"Server accepts {', '.join(t['legacy_tls'])}.", remediation="Allow TLS 1.2+ only."))

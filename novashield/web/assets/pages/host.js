@@ -359,10 +359,15 @@ const TAB_VIEWS = {
         <td>${l.exposed ? (ext.open_ports || []).includes(l.port) ? html`<span class="pill bad">reachable</span>` : html`<span class="pill warn">all interfaces</span>` : html`<span class="pill ok">local only</span>`}</td></tr>`)}</tbody></table>` : html`<div class="empty">${h.kind === "linux" ? "No data" : "Not available for network devices"}</div>`}</div>
       <div class="card"><h3>Seen from NovaShield (external)</h3><div class="kv"><div>Open TCP ports</div><div class="mono">${(ext.open_ports || []).join(", ") || "none"}</div>
         ${(ext.expected_ports || []).length ? html`<div>Expected</div><div class="mono">${ext.expected_ports.join(", ")}</div>` : ""}</div>
-        ${(ext.tls || []).map((t) => html`<div class="card" style="margin-top:10px;padding:10px 12px"><b>TLS ${t.host}:${t.port}</b> ${t.valid ? html`<span class="pill ok">valid</span>` : html`<span class="pill bad">${t.verify_error || t.error || "invalid"}</span>`}
-          <div class="small muted">${t.protocol || ""} · expires ${t.not_after || "?"} (${t.days_left ?? "?"} days) · ${t.issuer || ""}</div></div>`)}
+        ${(ext.tls || []).map((t) => html`<div class="card" style="margin-top:10px;padding:10px 12px"><b>TLS ${t.host}:${t.port}${t.starttls ? ` (${t.starttls.toUpperCase()} STARTTLS)` : ""}</b> ${t.valid ? html`<span class="pill ok">valid</span>` : html`<span class="pill bad">${t.verify_error || t.error || "invalid"}</span>`}
+          <div class="small muted">${t.protocol || ""} · expires ${t.not_after || "?"} (${t.days_left ?? "?"} days) · ${t.key ? `${t.key} ${t.key_bits} · ${t.sig_hash} · ` : ""}${t.issuer || ""}</div>
+          ${(t.sans || []).length ? html`<div class="small faint">names: ${t.sans.slice(0, 8).join(", ")}</div>` : ""}</div>`)}
         ${(ext.http || []).filter((x) => !x.error).map((x) => html`<div class="small" style="margin-top:6px"><span class="mono">${x.url}</span> → ${x.status} ${x.headers && x.headers.server ? html`<span class="faint">(${x.headers.server})</span>` : ""}</div>`)}
         ${(ext.sensitive_files || []).length ? html`<div class="notice bad" style="margin-top:10px">Exposed files: ${ext.sensitive_files.map((s) => s.url).join(", ")}</div>` : ""}</div></div>
+    ${((fx.certs || {}).certs || []).length ? html`<div class="card" style="margin-bottom:16px"><div class="head"><h3>Certificates on this server</h3>
+      <span class="small muted">${fx.certs.letsencrypt ? (fx.certs.renew.length ? `Let's Encrypt renewal: ${fx.certs.renew.join(", ")}` : html`<span class="st-fail">Let's Encrypt without automatic renewal</span>`) : "used by nginx / apache"}</span></div>
+      <table><thead><tr><th>File</th><th>Subject</th><th>Expires</th></tr></thead><tbody>${fx.certs.certs.map((c) => html`<tr><td class="mono small">${c.path}</td><td class="small">${c.subject}</td>
+        <td class="${c.days_left !== null && c.days_left < 14 ? "st-fail" : c.days_left !== null && c.days_left < 30 ? "st-warn" : ""}">${c.days_left === null ? c.not_after : c.days_left < 0 ? `expired ${-c.days_left} days ago` : `in ${c.days_left} days`}</td></tr>`)}</tbody></table></div>` : ""}
     ${fx.firewall_raw ? html`<div class="card"><div class="head"><h3>Firewall rules</h3><span class="row">${h.kind === "linux" ? html`<button class="btn sm primary" data-action="fix" data-pb="firewall_policy">Apply firewall policy</button>` : ""}</span></div><pre>${fx.firewall_raw}</pre></div>` : ""}`;
   },
 

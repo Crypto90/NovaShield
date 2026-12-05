@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import re
 import socket
+import warnings
 import ssl
 from datetime import datetime, timezone
 from typing import Any
@@ -52,33 +53,106 @@ def _cert_name(parts: Any) -> str:
         return ""
 
 
-def _tls_handshake(host: str, port: int, sni: str | None, verify: bool, timeout: float) -> dict[str, Any]:
-    ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()  # noqa: S323
-    with socket.create_connection((host, port), timeout=timeout) as sock:
-        with ctx.wrap_socket(sock, server_hostname=sni if sni else None) as ss:
-            cert = ss.getpeercert(binary_form=not verify)
-            info: dict[str, Any] = {"protocol": ss.version(), "cipher": (ss.cipher() or [""])[0]}
-            if verify:
-                info.update(not_after=cert.get("notAfter"), subject=_cert_name(cert.get("subject", ())),
-                            issuer=_cert_name(cert.get("issuer", ())))
-            else:
-                from cryptography import x509
+# TLS on ports other than HTTPS: implicit TLS, or STARTTLS after a short plaintext dialog
+TLS_PORTS: dict[int, str | None] = {465: None, 636: None, 853: None, 993: None, 995: None, 5986: None, 6443: None,
+                                    8443: None, 9443: None, 25: "smtp", 587: "smtp", 143: "imap", 110: "pop3"}
 
-                c = x509.load_der_x509_certificate(cert)
-                info.update(not_after=c.not_valid_after_utc.strftime("%b %d %H:%M:%S %Y GMT"),
-                            subject=c.subject.rfc4514_string(), issuer=c.issuer.rfc4514_string())
+
+def _readline(sock: socket.socket, limit: int = 4096) -> bytes:
+    buf = b""
+    while not buf.endswith(b"\n") and len(buf) < limit:
+        ch = sock.recv(1)
+        if not ch:
+            break
+        buf += ch
+    return buf
+
+
+def _starttls(sock: socket.socket, proto: str) -> None:
+    """Plaintext preamble that switches a mail connection to TLS. Raises if the server does not offer it."""
+    if proto == "smtp":
+        line = _readline(sock)
+        while line[3:4] == b"-":
+            line = _readline(sock)
+        sock.sendall(b"EHLO novashield.check\r\n")
+        caps = b""
+        while True:
+            line = _readline(sock)
+            caps += line
+            if not line or line[3:4] != b"-":
+                break
+        if b"STARTTLS" not in caps.upper():
+            raise ssl.SSLError("server does not offer STARTTLS")
+        sock.sendall(b"STARTTLS\r\n")
+        if not _readline(sock).startswith(b"220"):
+            raise ssl.SSLError("STARTTLS refused")
+    elif proto == "imap":
+        _readline(sock)
+        sock.sendall(b"a1 STARTTLS\r\n")
+        if b"OK" not in _readline(sock).upper():
+            raise ssl.SSLError("STARTTLS refused")
+    elif proto == "pop3":
+        _readline(sock)
+        sock.sendall(b"STLS\r\n")
+        if not _readline(sock).startswith(b"+OK"):
+            raise ssl.SSLError("STLS refused")
+
+
+def _cert_details(der: bytes) -> dict[str, Any]:
+    from cryptography import x509
+    from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
+
+    c = x509.load_der_x509_certificate(der)
+    key = c.public_key()
+    if isinstance(key, rsa.RSAPublicKey):
+        ktype, bits = "RSA", key.key_size
+    elif isinstance(key, ec.EllipticCurvePublicKey):
+        ktype, bits = f"EC {key.curve.name}", key.key_size
+    elif isinstance(key, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey)):
+        ktype, bits = type(key).__name__.replace("PublicKey", ""), 256
+    elif isinstance(key, dsa.DSAPublicKey):
+        ktype, bits = "DSA", key.key_size
+    else:
+        ktype, bits = type(key).__name__, 0
+    try:
+        sans = c.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+    except x509.ExtensionNotFound:
+        sans = []
+    sig = c.signature_hash_algorithm.name if c.signature_hash_algorithm else ""
+    return {"not_after": c.not_valid_after_utc.strftime("%b %d %H:%M:%S %Y GMT"), "subject": c.subject.rfc4514_string(),
+            "issuer": c.issuer.rfc4514_string(), "key": ktype, "key_bits": bits, "sig_hash": sig, "sans": sans[:20],
+            "self_signed": c.issuer == c.subject}
+
+
+def _tls_handshake(host: str, port: int, sni: str | None, verify: bool, timeout: float,
+                   starttls: str | None = None) -> dict[str, Any]:
+    ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()  # noqa: S323
+    if verify and not sni:
+        ctx.check_hostname = False  # only an IP to talk to: verify the chain, the name cannot be checked
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        if starttls:
+            _starttls(sock, starttls)
+        with ctx.wrap_socket(sock, server_hostname=sni if sni else None) as ss:
+            info: dict[str, Any] = {"protocol": ss.version(), "cipher": (ss.cipher() or [""])[0]}
+            der = ss.getpeercert(binary_form=True)
+            if der:
+                info.update(_cert_details(der))
             return info
 
 
-def _legacy_versions(host: str, port: int, sni: str | None, timeout: float) -> list[str]:
+def _legacy_versions(host: str, port: int, sni: str | None, timeout: float, starttls: str | None = None) -> list[str]:
     accepted = []
     for name, ver in (("TLSv1.0", ssl.TLSVersion.TLSv1), ("TLSv1.1", ssl.TLSVersion.TLSv1_1)):
         try:
             ctx = ssl._create_unverified_context()  # noqa: S323
             ctx.set_ciphers("ALL:@SECLEVEL=0")
-            ctx.minimum_version = ver
-            ctx.maximum_version = ver
+            with warnings.catch_warnings():  # probing deprecated versions on purpose
+                warnings.simplefilter("ignore", DeprecationWarning)
+                ctx.minimum_version = ver
+                ctx.maximum_version = ver
             with socket.create_connection((host, port), timeout=timeout) as sock:
+                if starttls:
+                    _starttls(sock, starttls)
                 with ctx.wrap_socket(sock, server_hostname=sni) as ss:
                     if ss.version() in ("TLSv1", "TLSv1.1"):
                         accepted.append(name)
@@ -87,16 +161,18 @@ def _legacy_versions(host: str, port: int, sni: str | None, timeout: float) -> l
     return accepted
 
 
-def tls_info(host: str, port: int, sni: str | None, timeout: float = 8) -> dict[str, Any]:
-    out: dict[str, Any] = {"host": sni or host, "port": port}
+def tls_info(host: str, port: int, sni: str | None, timeout: float = 8, starttls: str | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"host": sni or host, "port": port, "hostname_checked": bool(sni)}
+    if starttls:
+        out["starttls"] = starttls
     try:
-        out.update(_tls_handshake(host, port, sni, True, timeout))
+        out.update(_tls_handshake(host, port, sni, True, timeout, starttls))
         out["valid"] = True
     except ssl.SSLCertVerificationError as exc:
         out["valid"] = False
         out["verify_error"] = exc.verify_message or str(exc)
         try:
-            out.update(_tls_handshake(host, port, sni, False, timeout))
+            out.update(_tls_handshake(host, port, sni, False, timeout, starttls))
         except Exception as exc2:  # noqa: BLE001
             out["error"] = str(exc2)
     except Exception as exc:  # noqa: BLE001
@@ -109,7 +185,7 @@ def tls_info(host: str, port: int, sni: str | None, timeout: float = 8) -> dict[
             out["days_left"] = (exp - datetime.now(timezone.utc)).days
         except ValueError:
             pass
-    out["legacy_tls"] = _legacy_versions(host, port, sni, timeout)
+    out["legacy_tls"] = _legacy_versions(host, port, sni, timeout, starttls)
     return out
 
 
@@ -221,7 +297,15 @@ async def external_scan(address: str, extra_ports: list[int], expected_ports: li
                 sni = host if not re.match(r"^[\d.:\[\]]+$", host) else None
                 tls_targets.append((address if host == address else host, int(port or 443), sni))
         tls_targets = list(dict.fromkeys(tls_targets))[:12]
-        result["tls"] = list(await asyncio.gather(*(loop.run_in_executor(None, tls_info, h, p, s) for h, p, s in tls_targets)))
+        covered = {p for _, p, _ in tls_targets}
+        names = [t.split("://", 1)[-1].split("/")[0].split(":")[0] for t in web_targets]
+        sni_name = next((n for n in names if n and not re.match(r"^[\d.:\[\]]+$", n)), None)
+        if not re.match(r"^[\d.:\[\]]+$", address):
+            sni_name = address
+        jobs = [(h, p, s, None) for h, p, s in tls_targets]
+        jobs += [(address, p, sni_name, TLS_PORTS[p]) for p in open_ports if p in TLS_PORTS and p not in covered][:8]
+        result["tls"] = [t for t in await asyncio.gather(*(loop.run_in_executor(None, tls_info, h, p, s, 8, st) for h, p, s, st in jobs))
+                         if not (t.get("starttls") and t.get("error") and not t.get("not_after"))]
         if probe_files:
             reachable = [h["url"] for h in result["http"] if not h.get("error") and h.get("status", 500) < 500]
             https_first = [u for u in reachable if u.startswith("https://")] or reachable
