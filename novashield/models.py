@@ -252,6 +252,14 @@ class ThreatIP(Base):
     blocked_until: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     block_count: Mapped[int] = mapped_column(Integer, default=0)
     note: Mapped[str] = mapped_column(Text, default="")
+    # enrichment (GeoIP/ASN dataset, reputation services)
+    asn: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    as_name: Mapped[str] = mapped_column(String(128), default="")
+    country: Mapped[str] = mapped_column(String(2), default="", index=True)
+    rep: Mapped[dict] = mapped_column(JSON, default=dict)
+    rep_verdict: Mapped[str] = mapped_column(String(16), default="")  # malicious | suspicious | clean | unknown
+    rep_checked: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    reported_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
 
 class ThreatEvent(Base):
@@ -370,3 +378,19 @@ class AIPendingAction(Base):
     decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     conversation_id: Mapped[Optional[int]] = mapped_column(ForeignKey("ai_conversations.id", ondelete="SET NULL"), nullable=True)
     incident_id: Mapped[Optional[int]] = mapped_column(ForeignKey("ai_incidents.id", ondelete="SET NULL"), nullable=True)
+
+
+class HoneypotSession(Base):
+    """One connection to the SSH honeypot: every credential tried and, in shell mode, every command typed."""
+
+    __tablename__ = "honeypot_sessions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ip: Mapped[str] = mapped_column(String(64), index=True)
+    port: Mapped[int] = mapped_column(Integer, default=0)
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    client: Mapped[str] = mapped_column(String(255), default="")
+    attempts: Mapped[list] = mapped_column(JSON, default=list)  # [[username, password-or-key-fingerprint], ...]
+    logged_in: Mapped[bool] = mapped_column(Boolean, default=False)
+    commands: Mapped[list] = mapped_column(JSON, default=list)
+    urls: Mapped[list] = mapped_column(JSON, default=list)

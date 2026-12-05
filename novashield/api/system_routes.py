@@ -18,11 +18,11 @@ from sqlalchemy.orm import Session
 from ..audit import audit
 from ..auth import Principal, current_principal, require
 from ..db import get_db
-from ..models import (AuditLog, BlockFeed, DiscoveredDevice, Finding, Host, Job, NotificationChannel, Scan, ThreatEvent,
-                      ThreatIP, utcnow)
+from ..models import (AuditLog, BlockFeed, DiscoveredDevice, Finding, HoneypotSession, Host, Job, NotificationChannel, Scan,
+                      ThreatEvent, ThreatIP, utcnow)
 from ..notify import CHANNEL_KINDS, EVENTS, SECRET_FIELDS, deliver_test, encrypt_config, _decrypt_config
 from ..settings_store import DEFAULTS, all_settings, set_settings
-from .. import discovery, honeypot, realtime, shield
+from .. import discovery, geo, honeypot, intel, realtime, shield, ssh_honeypot
 from .common import iso, model_dict
 from .host_routes import spawn
 
@@ -113,7 +113,8 @@ def build_dashboard(db: Session) -> dict[str, Any]:
 # =========================================================================== Active Shield
 
 THREAT_FIELDS = ["id", "ip", "score", "status", "source", "first_seen", "last_seen", "events_total", "kinds",
-                 "host_ids", "blocked_until", "block_count", "note"]
+                 "host_ids", "blocked_until", "block_count", "note", "asn", "as_name", "country", "rep_verdict", "rep_checked",
+                 "reported_at"]
 
 
 @router.get("/shield/overview")
@@ -151,7 +152,14 @@ def shield_ip(ip: str, p: Principal = Depends(current_principal), db: Session = 
     t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
     names = {h.id: h.name for h in db.query(Host).all()}
     ev = db.query(ThreatEvent).filter(ThreatEvent.ip == ip).order_by(ThreatEvent.ts.desc()).limit(200).all()
-    return {"ip": model_dict(t, THREAT_FIELDS) if t else None,
+    info = model_dict(t, THREAT_FIELDS + ["rep"]) if t else None
+    if info is not None and info.get("asn") is None:
+        g = geo.lookup(ip) or {}
+        info.update(asn=g.get("asn"), as_name=g.get("as_name", ""), country=g.get("country", ""))
+    cfg = intel.get_config(db)
+    return {"ip": info, "geo": geo.lookup(ip), "reputation_configured": intel.configured(cfg),
+            "honeypot": [model_dict(x, ["started_at", "attempts", "logged_in", "commands", "urls", "client"])
+                         for x in db.query(HoneypotSession).filter(HoneypotSession.ip == ip).order_by(HoneypotSession.id.desc()).limit(20)],
             "events": [{**model_dict(e, ["ts", "kind", "count", "sample"]), "host": names.get(e.host_id, "NovaShield")} for e in ev]}
 
 
@@ -265,6 +273,159 @@ def delete_feed(fid: int, p: Principal = Depends(require("admin")), db: Session 
 def shield_sync(p: Principal = Depends(require("operator"))):
     realtime.broadcast_block([])
     return {"ok": True, "note": "all protected hosts will sync within ~20 seconds"}
+
+
+@router.post("/shield/ips/{ip}/reputation")
+async def shield_reputation(ip: str, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    ip = _valid_ip(ip)
+    cfg = intel.get_config(db)
+    if not intel.configured(cfg):
+        raise HTTPException(400, "no reputation service configured (Settings > Threat intelligence)")
+    if not intel.is_public(ip):
+        raise HTTPException(400, "reputation services only know public IP addresses")
+    rep = await intel.lookup(ip, cfg)
+    t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
+    newly = []
+    if t is not None:
+        settings = all_settings(db)
+        if intel.apply(db, t, rep, settings, cfg):
+            db.flush()
+            newly = shield.evaluate(db, settings, [ip])
+        db.commit()
+    if newly:
+        realtime.broadcast_block([ip])
+    return {"rep": rep, "blocked": bool(newly)}
+
+
+@router.get("/shield/geo")
+def shield_geo(hours: int = 24, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    hours = max(1, min(hours, 24 * 30))
+    since = utcnow() - timedelta(hours=hours)
+    threats = {t.ip: t for t in db.query(ThreatIP).filter(ThreatIP.last_seen >= since).all()}
+    per_ip: Counter = Counter()
+    for ip, cnt in db.query(ThreatEvent.ip, ThreatEvent.count).filter(ThreatEvent.ts >= since).all():
+        per_ip[ip] += cnt or 1
+    countries: dict[str, dict[str, Any]] = defaultdict(lambda: {"ips": 0, "events": 0, "blocked": 0, "top": []})
+    asns: dict[int, dict[str, Any]] = {}
+    for ip in set(per_ip) | set(threats):
+        t = threats.get(ip)
+        if t is not None and t.asn is not None:
+            cc, asn, name = t.country, t.asn, t.as_name
+        else:
+            g = geo.lookup(ip) or {}
+            cc, asn, name = g.get("country", ""), g.get("asn", 0), g.get("as_name", "")
+        cc = cc or "??"
+        c = countries[cc]
+        c["ips"] += 1
+        c["events"] += per_ip.get(ip, 0)
+        blocked = bool(t is not None and t.status == "blocked")
+        c["blocked"] += blocked
+        c["top"].append([ip, per_ip.get(ip, 0), "blocked" if blocked else (t.rep_verdict if t is not None else "")])
+        if asn:
+            a = asns.setdefault(asn, {"asn": asn, "name": name, "country": cc, "ips": 0, "events": 0, "blocked": 0})
+            a["ips"] += 1
+            a["events"] += per_ip.get(ip, 0)
+            a["blocked"] += blocked
+    blocked_nets = {f.url: f.id for f in db.query(BlockFeed).all() if not f.url.startswith("https://")}
+    for c in countries.values():
+        c["top"] = sorted(c["top"], key=lambda x: -x[1])[:8]
+    top_asn = sorted(asns.values(), key=lambda a: (-a["events"], -a["ips"]))[:25]
+    for a in top_asn:
+        a["network_block"] = blocked_nets.get(f"asn:{a['asn']}")
+    return {"hours": hours, "geo": geo.status(), "countries": dict(countries), "asns": top_asn,
+            "blocked_countries": {u.split(":", 1)[1]: i for u, i in blocked_nets.items() if u.startswith("country:")}}
+
+
+class NetBlockIn(BaseModel):
+    asn: int | None = Field(default=None, ge=1, le=4294967295)
+    country: str | None = Field(default=None, pattern=r"^[A-Za-z]{2}$")
+
+
+@router.post("/shield/block-network")
+async def block_network(body: NetBlockIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    """Block a whole autonomous system or country on all shielded servers (as a built-in block list)."""
+    from ..scheduler import network_feed_entries
+
+    if bool(body.asn) == bool(body.country):
+        raise HTTPException(400, "give either asn or country")
+    if body.asn:
+        url, name = f"asn:{body.asn}", f"AS{body.asn} {(geo.get().as_name(body.asn) if geo.get() else '')}".strip()
+    else:
+        url, name = f"country:{body.country.upper()}", f"Country {body.country.upper()}"
+    if db.query(BlockFeed).filter(BlockFeed.url == url).first():
+        raise HTTPException(409, "this network is already blocked")
+    try:
+        entries = await asyncio.to_thread(network_feed_entries, url)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, str(exc)) from exc
+    if not entries:
+        raise HTTPException(400, "no address ranges found for this network")
+    db.add(BlockFeed(name=name[:128], url=url, enabled=True, entries=entries, last_fetch=utcnow(), last_error=""))
+    audit(db, p.username, "shield.network_blocked", name, f"{len(entries)} prefixes", ip=p.ip)
+    db.commit()
+    realtime.broadcast_block([])
+    return {"ok": True, "prefixes": len(entries), "name": name}
+
+
+@router.get("/shield/honeypot")
+def shield_honeypot(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    since = utcnow() - timedelta(days=30)
+    rows = db.query(HoneypotSession).filter(HoneypotSession.started_at >= since).order_by(HoneypotSession.id.desc()).limit(2000).all()
+    users: Counter = Counter()
+    passwords: Counter = Counter()
+    pairs: Counter = Counter()
+    commands: Counter = Counter()
+    urls: Counter = Counter()
+    for r in rows:
+        for u, pw in r.attempts or []:
+            users[u] += 1
+            if not pw.startswith("key "):
+                passwords[pw] += 1
+                pairs[f"{u} / {pw}"] += 1
+        for c in r.commands or []:
+            commands[c[:200]] += 1
+        for u in r.urls or []:
+            urls[u] += 1
+    return {"ssh": ssh_honeypot.status(), "tcp_ports": honeypot.status(), "sessions_30d": len(rows),
+            "ips_30d": len({r.ip for r in rows}), "logins_30d": sum(1 for r in rows if r.logged_in),
+            "top_users": users.most_common(15), "top_passwords": passwords.most_common(15), "top_pairs": pairs.most_common(15),
+            "top_commands": commands.most_common(20), "urls": urls.most_common(30),
+            "sessions": [{**model_dict(r, ["id", "ip", "port", "started_at", "ended_at", "client", "attempts", "logged_in", "commands", "urls"]),
+                          "country": (geo.lookup(r.ip) or {}).get("country", "")} for r in rows[:150]]}
+
+
+# =========================================================================== threat intelligence settings
+
+
+@router.get("/intel")
+def intel_get(p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    return {"config": intel.public_config(db), "geo": geo.status()}
+
+
+@router.put("/intel")
+def intel_put(values: dict[str, Any], p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    try:
+        out = intel.set_config(db, values)
+    except KeyError as exc:
+        raise HTTPException(400, f"unknown setting {exc}") from exc
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit(db, p.username, "intel.updated", ", ".join(k for k in values if not k.endswith("_key")) or "keys",
+          ", ".join(f"{k} {'set' if v else 'removed'}" for k, v in values.items() if k.endswith("_key")), ip=p.ip)
+    db.commit()
+    return {"config": out, "geo": geo.status()}
+
+
+@router.post("/intel/geo/refresh")
+async def intel_geo_refresh(p: Principal = Depends(require("admin"))):
+    from ..config import get_settings as _cfg
+
+    if _cfg().demo_mode:
+        raise HTTPException(400, "demo mode")
+    try:
+        return await geo.refresh(force=True)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"download failed: {exc}") from exc
 
 
 # =========================================================================== discovery
@@ -440,7 +601,7 @@ async def test_channel(cid: int, p: Principal = Depends(require("operator")), db
 @router.get("/settings")
 def get_settings_api(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     return {"values": all_settings(db), "defaults": DEFAULTS, "realtime": realtime.status(),
-            "honeypot_ports": honeypot.status()}
+            "honeypot_ports": honeypot.status(), "ssh_honeypot": ssh_honeypot.status()}
 
 
 @router.put("/settings")
@@ -457,6 +618,13 @@ async def put_settings(values: dict[str, Any], p: Principal = Depends(require("a
             values["discovery_networks"] = [str(ipaddress.ip_network(str(x).strip(), strict=False)) for x in values["discovery_networks"] if str(x).strip()]
         except ValueError as exc:
             raise HTTPException(400, f"invalid network: {exc}") from exc
+    if "honeypot_ssh_port" in values:
+        try:
+            values["honeypot_ssh_port"] = int(values["honeypot_ssh_port"] or 0)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "SSH honeypot port must be a number") from exc
+        if not 0 <= values["honeypot_ssh_port"] < 65536:
+            raise HTTPException(400, "SSH honeypot port must be 0-65535")
     if "honeypot_ports" in values:
         try:
             values["honeypot_ports"] = sorted({int(x) for x in values["honeypot_ports"] if 0 < int(x) < 65536})
@@ -479,6 +647,11 @@ async def put_settings(values: dict[str, Any], p: Principal = Depends(require("a
     db.commit()
     if "honeypot_ports" in changed:
         await honeypot.reconfigure(out["honeypot_ports"])
+    if "honeypot_ssh_port" in changed or "honeypot_ssh_shell" in changed:
+        from ..config import get_settings as _cfg
+
+        if not _cfg().demo_mode:
+            await ssh_honeypot.reconfigure(out["honeypot_ssh_port"], out["honeypot_ssh_shell"])
     if "realtime_enabled" in changed:
         realtime.reconcile()
     if any(k.startswith("shield_") for k in changed):

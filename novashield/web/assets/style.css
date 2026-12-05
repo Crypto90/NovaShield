@@ -238,3 +238,10 @@ tr.click:hover td, tbody tr:hover td { background: rgba(124,92,255,.06); }
 .kindcard:hover:not(:disabled) { border-color: var(--primary-2); }
 .kindcard.on { border-color: transparent; background: linear-gradient(135deg, rgba(124,92,255,.35), rgba(34,211,238,.18)); box-shadow: var(--glow); }
 .kindcard:disabled { opacity: .4; cursor: not-allowed; }
+
+.worldmap { width: 100%; height: auto; display: block; }
+.worldmap path { stroke: #0a0e24; stroke-width: 0.5; transition: fill .15s; }
+.worldmap path.has { cursor: pointer; }
+.worldmap path.has:hover { stroke: #e9e6ff; stroke-width: 1; }
+.worldmap path.sel { stroke: #22d3ee; stroke-width: 1.4; }
+.legend .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 5px; vertical-align: -2px; }

@@ -31,6 +31,8 @@ DEFAULTS: dict[str, Any] = {
     "shield_web_flood_requests": 1500,  # requests per IP within 5 minutes
     "realtime_enabled": True,  # stream logs from servers for instant detection/blocking
     "honeypot_ports": [],  # decoy TCP ports opened on the NovaShield machine, e.g. [23, 2323, 3389, 5900]
+    "honeypot_ssh_port": 0,  # SSH honeypot port on the NovaShield machine (0 = off), e.g. 2222 or 22
+    "honeypot_ssh_shell": False,  # let weak passwords "log in" to a fake shell that records commands
     "container_image_scan": False,  # run Trivy on hosts where it is installed
     # Network discovery
     "discovery_networks": [],  # CIDRs; empty = auto-detect local subnets

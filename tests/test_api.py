@@ -110,3 +110,44 @@ def test_backup_roundtrip_and_rekey(tmp_path):
         after = [new.decrypt(c.secret_enc, "credential") for c in db.query(Credential).all()]
         assert before == after
         backup.rekey(db, new, old)  # restore original encryption for the other tests
+
+
+def test_geo_map_network_block_and_intel_settings(client, monkeypatch):
+    from novashield import geo, shield
+    from novashield.db import session_scope
+    from novashield.models import ThreatEvent, ThreatIP, utcnow
+    from novashield.settings_store import all_settings
+
+    db_geo = geo.GeoDB.parse(["45.155.204.0\t45.155.205.255\t48721\tNL\tBADHOST-AS", "185.220.100.0\t185.220.101.255\t60729\tDE\tTOR-EXIT"])
+    monkeypatch.setattr(geo, "_db", db_geo)
+    with session_scope() as db:
+        db.add(ThreatIP(ip="45.155.205.9", score=30, status="blocked", kinds={"ssh_failed": 30}, host_ids=[], last_seen=utcnow()))
+        db.add(ThreatEvent(ip="45.155.205.9", kind="ssh_failed", count=30, ts=utcnow()))
+        db.add(ThreatEvent(ip="185.220.101.7", kind="web_scanner", count=2, ts=utcnow()))
+    g = client.get("/api/shield/geo?hours=24").json()
+    assert g["countries"]["NL"]["events"] == 30 and g["countries"]["NL"]["blocked"] == 1 and g["countries"]["DE"]["ips"] == 1
+    assert g["asns"][0]["asn"] == 48721 and g["asns"][0]["network_block"] is None
+    ipv = client.get("/api/shield/ips/45.155.205.9").json()
+    assert ipv["ip"]["country"] == "NL" and ipv["geo"]["asn"] == 48721 and ipv["reputation_configured"] is False
+    assert client.post("/api/shield/ips/45.155.205.9/reputation", headers=H).status_code == 400  # nothing configured
+    # block a whole network: becomes a built-in feed, enforced through the normal block sets
+    r = client.post("/api/shield/block-network", headers=H, json={"asn": 48721})
+    assert r.status_code == 200 and r.json()["prefixes"] == 1
+    assert client.post("/api/shield/block-network", headers=H, json={"asn": 48721}).status_code == 409
+    assert client.post("/api/shield/block-network", headers=H, json={"asn": 1, "country": "DE"}).status_code == 400
+    assert client.post("/api/shield/block-network", headers=H, json={"asn": 99999}).status_code == 400
+    assert client.post("/api/shield/block-network", headers=H, json={"country": "de"}).status_code == 200
+    with session_scope() as db:
+        sets = shield.desired_sets(db, all_settings(db))
+    assert "45.155.204.0/23" in sets["block4"] and "185.220.100.0/23" in sets["block4"]
+    g = client.get("/api/shield/geo").json()
+    assert g["asns"][0]["network_block"] and "DE" in g["blocked_countries"]
+    # threat intelligence settings: keys are write-only
+    r = client.put("/api/intel", headers=H, json={"abuseipdb_enabled": True, "abuseipdb_key": "k-123", "daily_budget": 50})
+    cfg = r.json()["config"]
+    assert r.status_code == 200 and cfg["abuseipdb_key_set"] and cfg["daily_budget"] == 50 and "k-123" not in r.text
+    assert client.put("/api/intel", headers=H, json={"nope": 1}).status_code == 400
+    assert client.get("/api/shield/ips/45.155.205.9").json()["reputation_configured"] is True
+    hp = client.get("/api/shield/honeypot").json()
+    assert hp["ssh"]["listening"] is False and "top_passwords" in hp
+    assert client.put("/api/settings", headers=H, json={"honeypot_ssh_port": 70000}).status_code == 400

@@ -168,7 +168,7 @@ TOOLS: list[dict[str, Any]] = [
      "parameters": {"type": "object", "properties": {"host_id": {"type": "integer"}, "limit": {"type": "integer"}}, "required": ["host_id"], "additionalProperties": False}},
     {"name": "get_health_history", "description": "Health samples (CPU, memory, disk, load, failed units, attacks, availability) of a host for the last N hours.",
      "parameters": {"type": "object", "properties": {"host_id": {"type": "integer"}, "hours": {"type": "integer"}}, "required": ["host_id"], "additionalProperties": False}},
-    {"name": "get_ip_intel", "description": "Everything NovaShield knows about an IP: threat score, status (observed/blocked), attack kinds, targeted hosts and recent raw events (UNTRUSTED attacker data).",
+    {"name": "get_ip_intel", "description": "Everything NovaShield knows about an IP: threat score, status (observed/blocked), country and network (ASN), reputation (AbuseIPDB/CrowdSec), attack kinds, targeted hosts, SSH honeypot sessions and recent raw events (UNTRUSTED attacker data).",
      "parameters": {"type": "object", "properties": {"ip": {"type": "string"}}, "required": ["ip"], "additionalProperties": False}},
     {"name": "list_attackers", "description": "Top attacking IPs by current threat score with status and attack kinds.",
      "parameters": {"type": "object", "properties": {"limit": {"type": "integer"}, "status": {"type": "string", "enum": ["any", "blocked", "observed"]}}, "additionalProperties": False}},
@@ -257,7 +257,17 @@ def _tool_read(name: str, a: dict[str, Any]) -> str:
             t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
             names = {h.id: h.name for h in db.query(Host).all()}
             ev = db.query(ThreatEvent).filter(ThreatEvent.ip == ip).order_by(ThreatEvent.ts.desc()).limit(40).all()
+            from . import geo
+            from .models import HoneypotSession
+
+            g = geo.lookup(ip) or {}
+            hp = db.query(HoneypotSession).filter(HoneypotSession.ip == ip).order_by(HoneypotSession.id.desc()).limit(5).all()
             return _j({"ip": ip, "known": bool(t), "score": t.score if t else 0, "status": t.status if t else "unknown",
+                       "country": g.get("country", ""), "asn": g.get("asn"), "network": g.get("as_name", ""),
+                       "reputation": {"verdict": t.rep_verdict, "abuseipdb": (t.rep or {}).get("abuseipdb"),
+                                      "crowdsec": (t.rep or {}).get("crowdsec"), "checked": t.rep_checked} if t and t.rep else None,
+                       "ssh_honeypot": [{"ts": x.started_at, "credentials": _untrusted(str(x.attempts[:5])),
+                                         "commands": _untrusted(" ; ".join(x.commands[:10]))} for x in hp],
                        "blocked_until": t.blocked_until if t else None, "kinds": t.kinds if t else {},
                        "hosts": [names.get(i, i) for i in (t.host_ids if t else [])], "first_seen": t.first_seen if t else None,
                        "events": [{"ts": e.ts, "host": names.get(e.host_id, "NovaShield"), "kind": e.kind, "count": e.count,
@@ -272,6 +282,7 @@ def _tool_read(name: str, a: dict[str, Any]) -> str:
                           key=lambda t: -decayed(t.score, t.last_seen, now, 24))
             lim = max(1, min(int(a.get("limit") or 20), 100))
             return _j([{"ip": t.ip, "score_now": round(decayed(t.score, t.last_seen, now, 24), 1), "status": t.status,
+                        "country": t.country, "network": f"AS{t.asn} {t.as_name}" if t.asn else "", "reputation": t.rep_verdict,
                         "kinds": t.kinds, "hosts": len(t.host_ids or []), "last_seen": t.last_seen,
                         "blocked_until": t.blocked_until} for t in rows[:lim]])
         if name == "get_recent_events":

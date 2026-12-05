@@ -19,7 +19,8 @@ from . import discovery, engine, realtime, shield
 log = logging.getLogger("novashield.scheduler")
 
 _tasks: set[asyncio.Task] = set()
-_state: dict[str, float] = {"feeds": 0.0, "retention": 0.0, "discovery": 0.0, "realtime": 0.0, "updates": 0.0, "backup": 0.0}
+_state: dict[str, float] = {"feeds": 0.0, "retention": 0.0, "discovery": 0.0, "realtime": 0.0, "updates": 0.0, "backup": 0.0,
+                           "geo": 0.0, "intel": 0.0}
 _briefing_day = ""
 TICK = 20
 
@@ -71,6 +72,7 @@ async def tick() -> None:
             continue
         if kind == "linux" and (last_probe is None or now - last_probe >= probe_every or (sync_now and shield_on)):
             spawn(engine.probe_host(hid))
+    await intel_tick()
     if time.time() - _state["realtime"] > 60:
         _state["realtime"] = time.time()
         realtime.reconcile()
@@ -155,17 +157,61 @@ async def automation(settings: dict[str, Any]) -> None:
             log.warning("automation job %s on host %s refused: %s", pb, hid, exc)
 
 
-async def refresh_feeds() -> None:
+async def intel_tick() -> None:
+    """GeoIP dataset upkeep, threat enrichment, reputation lookups and community reports."""
+    from . import geo, intel
+
+    with session_scope() as db:
+        cfg = intel.get_config(db)
+    if cfg.get("geoip_enabled", True) and time.time() - _state["geo"] > 6 * 3600:
+        _state["geo"] = time.time()
+        try:
+            before = geo.status()["updated"]
+            st = await geo.refresh()
+            if st["updated"] != before:
+                spawn(refresh_feeds(network_only=True))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("GeoIP/ASN dataset update failed: %s", exc)
+    if geo.get():
+        with session_scope() as db:
+            geo.enrich(db)
+    if time.time() - _state["intel"] > 300:
+        _state["intel"] = time.time()
+        spawn(intel.auto_lookups())
+    spawn(intel.flush_reports())
+
+
+def network_feed_entries(url: str) -> list[str]:
+    """Prefixes for the built-in network blocks: asn:<number> and country:<ISO code>."""
+    from . import geo
+
+    db = geo.get()
+    if db is None:
+        raise RuntimeError("GeoIP/ASN dataset not loaded yet")
+    kind, _, val = url.partition(":")
+    if kind == "asn":
+        return db.prefixes(asn=int(val))
+    if kind == "country":
+        return db.prefixes(country=val)
+    raise ValueError(f"unknown network block {url}")
+
+
+async def refresh_feeds(network_only: bool = False) -> None:
     with session_scope() as db:
         feeds = [(f.id, f.url) for f in db.query(BlockFeed).filter(BlockFeed.enabled.is_(True)).all()]
+    if network_only:
+        feeds = [(i, u) for i, u in feeds if not u.startswith("https://")]
     if not feeds:
         return
     async with httpx.AsyncClient(timeout=60, follow_redirects=True, headers={"User-Agent": "NovaShield"}) as c:
         for fid, url in feeds:
             try:
-                r = await c.get(url)
-                r.raise_for_status()
-                entries, err = shield.parse_feed(r.text), ""
+                if url.startswith("https://"):
+                    r = await c.get(url)
+                    r.raise_for_status()
+                    entries, err = shield.parse_feed(r.text), ""
+                else:
+                    entries, err = await asyncio.to_thread(network_feed_entries, url), ""
             except Exception as exc:  # noqa: BLE001
                 entries, err = None, str(exc)[:500]
             with session_scope() as db:

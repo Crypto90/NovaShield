@@ -16,7 +16,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, honeypot, notify, realtime, scheduler
+from . import __version__, geo, honeypot, notify, realtime, scheduler, ssh_honeypot
 from .api import ai_routes, auth_routes, host_routes, system_routes
 from .config import get_settings
 from .db import init_engine, session_scope
@@ -49,12 +49,16 @@ async def lifespan(app: FastAPI):
         task = asyncio.get_running_loop().create_task(scheduler.loop())
         if app_settings.get("honeypot_ports"):
             await honeypot.reconfigure(app_settings["honeypot_ports"])
+        if app_settings.get("honeypot_ssh_port"):
+            await ssh_honeypot.reconfigure(app_settings["honeypot_ssh_port"], app_settings.get("honeypot_ssh_shell", False))
+        await asyncio.to_thread(geo.load_local)
     log.info("NovaShield %s started (data: %s)", __version__, settings.data_dir)
     yield
     if task:
         task.cancel()
     realtime.stop_all()
     await honeypot.reconfigure([])
+    await ssh_honeypot.reconfigure(0)
 
 
 def create_app() -> FastAPI:

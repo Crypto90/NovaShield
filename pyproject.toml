@@ -32,3 +32,4 @@ novashield = ["scanner/*.sh", "web/*.html", "web/assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+filterwarnings = ["ignore:.*DSA is deprecated.*"]

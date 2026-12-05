@@ -3,7 +3,7 @@
 import { html, raw, get, post, put, patch, del, ago, dt, toast, formData, csv, confirmDialog, modal, closeModal, copyText } from "../lib.js";
 import { state, reload } from "../app.js";
 
-const TABS = [["general", "General"], ["shield", "Shield & honeypot"], ["health", "Health thresholds"], ["notifications", "Notifications"],
+const TABS = [["general", "General"], ["shield", "Shield & honeypot"], ["intel", "Threat intelligence"], ["health", "Health thresholds"], ["notifications", "Notifications"],
   ["users", "Users"], ["credentials", "SSH credentials"], ["tokens", "API tokens"], ["account", "My account & 2FA"], ["risks", "Accepted risks"]];
 
 const FIELD_LABELS = {
@@ -33,6 +33,7 @@ export default {
     if (tab === "credentials") out.creds = await get("/credentials");
     if (tab === "tokens") out.tokens = await get("/tokens");
     if (tab === "risks") out.risks = await get("/acceptances");
+    if (tab === "intel" && admin) out.intel = await get("/intel");
     return out;
   },
   view(d) {
@@ -54,6 +55,11 @@ export default {
         <div class="foot"><button class="btn" data-action="close">Close</button></div>`);
     },
     copy(el) { copyText(el.dataset.text); },
+    async geoRefresh(el) {
+      el.disabled = true; toast("Downloading GeoIP/ASN dataset (~7 MB) ...");
+      try { const r = await post("/intel/geo/refresh"); toast(`Loaded ${r.ranges.toLocaleString()} address ranges`, "ok"); reload(); } catch (e) { toast(e.message, "err"); el.disabled = false; }
+    },
+    async clearKey(el) { await put("/intel", { [el.dataset.k]: "" }); toast("Key removed", "ok"); reload(); },
     async delToken(el) { await del(`/tokens/${el.dataset.id}`); reload(); },
     async delRisk(el) { await del(`/acceptances/${el.dataset.id}`); toast("Risk acceptance revoked - applies from the next scan", "ok"); reload(); },
     async totpSetup() {
@@ -67,6 +73,14 @@ export default {
     },
   },
   forms: {
+    async intel(form) {
+      const d = formData(form);
+      const body = { geoip_enabled: d.geoip_enabled, abuseipdb_enabled: d.abuseipdb_enabled, abuseipdb_report: d.abuseipdb_report, crowdsec_enabled: d.crowdsec_enabled,
+        auto_lookup: d.auto_lookup, daily_budget: Number(d.daily_budget) || 0, boost: Number(d.boost) || 0 };
+      if (d.abuseipdb_key) body.abuseipdb_key = d.abuseipdb_key.trim();
+      if (d.crowdsec_key) body.crowdsec_key = d.crowdsec_key.trim();
+      await put("/intel", body); toast("Saved", "ok"); reload();
+    },
     async general(form) {
       const d = formData(form);
       await put("/settings", { scan_interval_minutes: d.scan_interval_minutes, probe_interval_minutes: d.probe_interval_minutes, maintenance_window: d.maintenance_window,
@@ -80,7 +94,7 @@ export default {
       await put("/settings", { shield_threshold: d.shield_threshold, shield_ban_hours: csv(d.shield_ban_hours).map(Number), shield_allowlist: csv(d.shield_allowlist),
         shield_protect_private: d.shield_protect_private, shield_allowlist_admin_ips: d.shield_allowlist_admin_ips, shield_block_ai_crawlers: d.shield_block_ai_crawlers,
         shield_web_flood_requests: d.shield_web_flood_requests, shield_score_decay_hours: d.shield_score_decay_hours, realtime_enabled: d.realtime_enabled,
-        honeypot_ports: csv(d.honeypot_ports).map(Number) });
+        honeypot_ports: csv(d.honeypot_ports).map(Number), honeypot_ssh_port: Number(d.honeypot_ssh_port) || 0, honeypot_ssh_shell: d.honeypot_ssh_shell });
       toast("Saved", "ok"); reload();
     },
     async health(form) {
@@ -170,8 +184,35 @@ const VIEWS = {
         ${chk("IP addresses admins logged in from (last 30 days)", "shield_allowlist_admin_ips", s.shield_allowlist_admin_ips)}
         <p class="small faint">Always protected: your managed systems, NovaShield's own address and Cloudflare's edge network.</p>
         <h3 style="margin-top:14px">Honeypot</h3><div class="field"><label>Decoy TCP ports on the NovaShield machine</label><input name="honeypot_ports" value="${(s.honeypot_ports || []).join(", ")}" placeholder="23, 2323, 3389, 5900">
-          <div class="help">Nothing legitimate connects to these. Any touch = alert (internal devices) and a block (internet scanners). Needs host networking for LAN coverage. Listening now: ${d.settings.honeypot_ports.join(", ") || "none"}.</div></div></div>
+          <div class="help">Nothing legitimate connects to these. Any touch = alert (internal devices) and a block (internet scanners). Needs host networking for LAN coverage. Listening now: ${d.settings.honeypot_ports.join(", ") || "none"}.</div></div>
+        ${num("SSH honeypot port (0 = off)", "honeypot_ssh_port", s.honeypot_ssh_port, `Looks like an Ubuntu OpenSSH server and records every login attempt. Use 2222, or 22 if this machine's own SSH runs elsewhere (ports below 1024 need the NET_BIND_SERVICE capability). ${d.settings.ssh_honeypot ? (d.settings.ssh_honeypot.listening ? `Listening on ${d.settings.ssh_honeypot.port}.` : d.settings.ssh_honeypot.error ? `Error: ${d.settings.ssh_honeypot.error}` : "Not listening.") : ""}`)}
+        ${chk("Fake shell: weak passwords 'work' and every command is recorded (nothing is executed, downloads are never fetched)", "honeypot_ssh_shell", s.honeypot_ssh_shell)}</div>
       <div class="card"><button class="btn primary" ${admin() ? "" : "disabled"}>Save</button></div></form>`;
+  },
+  intel(d) {
+    if (!d.intel) return html`<div class="card empty">Admins only.</div>`;
+    const c = d.intel.config;
+    const g = d.intel.geo;
+    const key = (name, label, set, help) => html`<div class="field"><label>${label}</label><div class="row"><input class="grow" name="${name}" type="password" autocomplete="new-password" placeholder="${set ? "•••••••• (saved - leave empty to keep)" : "paste API key"}">
+      ${set ? html`<button type="button" class="btn sm ghost" data-action="clearKey" data-k="${name}">remove</button>` : ""}</div><div class="help">${help}</div></div>`;
+    return html`<form data-form="intel" class="grid g2">
+      <div class="card"><h3>GeoIP & networks</h3>
+        ${chk("Download the free GeoIP/ASN dataset (iptoasn.com, public domain, ~7 MB, refreshed weekly)", "geoip_enabled", c.geoip_enabled)}
+        <div class="kv" style="margin:8px 0"><div>Status</div><div>${g.loaded ? html`<span class="pill ok">loaded</span> ${g.ranges.toLocaleString()} ranges` : html`<span class="pill warn">not loaded</span>`}</div>
+          <div>Dataset date</div><div>${g.updated ? ago(g.updated) : "–"}</div></div>
+        <button type="button" class="btn sm" data-action="geoRefresh">Download now</button>
+        <p class="small faint" style="margin-top:10px">Shows the country and network (autonomous system) of every attacker, powers the world map and lets you block whole hosting networks or countries.</p></div>
+      <div class="card"><h3>Reputation lookups</h3>
+        ${chk("Use AbuseIPDB", "abuseipdb_enabled", c.abuseipdb_enabled)}
+        ${key("abuseipdb_key", "AbuseIPDB API key", c.abuseipdb_key_set, "Free account at abuseipdb.com › Account › API (1,000 checks per day).")}
+        ${chk("Report blocked attackers to AbuseIPDB (IP, attack type and a generic comment only - never your server names or addresses)", "abuseipdb_report", c.abuseipdb_report)}
+        ${chk("Use CrowdSec CTI", "crowdsec_enabled", c.crowdsec_enabled)}
+        ${key("crowdsec_key", "CrowdSec CTI API key", c.crowdsec_key_set, "Free key at app.crowdsec.net › Settings › CTI API keys (small daily quota).")}</div>
+      <div class="card"><h3>Automatic lookups</h3>
+        ${chk("Look up active attackers automatically (once they reach 25 % of the block threshold)", "auto_lookup", c.auto_lookup)}
+        ${num("Daily lookup budget", "daily_budget", c.daily_budget, `Used today: ${c.budget_used_today}. Manual checks on an IP page do not count.`)}
+        ${num("Score boost for known-malicious IPs (× block threshold)", "boost", c.boost, "0.5 = known attackers are blocked after half the usual attempts. 1 = on first sight.")}</div>
+      <div class="card"><button class="btn primary">Save</button></div></form>`;
   },
   health(d) {
     const s = d.settings.values;

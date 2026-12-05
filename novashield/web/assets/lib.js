@@ -198,8 +198,25 @@ export const KIND_LABEL = {
   ssh_failed: "SSH password guessing", ssh_invalid_user: "SSH invalid users", ssh_preauth: "SSH pre-auth drops",
   ssh_probe: "SSH probing", web_exploit: "Exploit probes", web_injection: "Injection attempts", web_scanner: "Vuln scanners",
   web_ai_crawler: "AI crawlers", web_404: "404 floods", web_flood: "L7 floods", web_bruteforce: "Web login brute force",
-  honeypot: "Honeypot hits",
+  honeypot: "Honeypot hits", win_logon_failed: "Windows logon failures", ssh_honeypot: "SSH honeypot logins",
+  bad_reputation: "Known malicious (reputation)",
 };
+// Countries: ISO 3166 alpha-2 -> flag emoji / English name (no data files needed)
+let regionNames = null;
+export function countryName(cc) {
+  if (!cc || cc === "??") return "Unknown";
+  try { regionNames = regionNames || new Intl.DisplayNames(["en"], { type: "region" }); return regionNames.of(cc) || cc; } catch { return cc; }
+}
+export function flag(cc) {
+  if (!cc) return "";
+  if (!/^[A-Z]{2}$/.test(cc)) return "🏳";
+  return String.fromCodePoint(...[...cc].map((c) => 0x1f1a5 + c.charCodeAt(0)));
+}
+export function repPill(v) {
+  if (!v) return "";
+  const cls = { malicious: "bad", suspicious: "warn", clean: "ok", unknown: "" }[v] || "";
+  return html`<span class="pill ${cls}" title="reputation services">${v}</span>`;
+}
 export const CAT_ICON = {
   ssh: "🔑", network: "🌐", protection: "🛡", updates: "⬆", vulns: "🐞", accounts: "👤", kernel: "🧬", hardening: "⚙",
   logging: "🕒", filesystem: "📁", containers: "📦", integrity: "🔍", exposure: "📡", health: "❤",

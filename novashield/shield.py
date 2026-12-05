@@ -44,6 +44,7 @@ KIND_LABEL = {
     "web_scanner": "vulnerability scanner", "web_ai_crawler": "AI crawler", "web_404": "404 flood",
     "web_flood": "request flood (L7 DDoS)", "web_bruteforce": "web login brute force", "honeypot": "honeypot",
     "win_logon_failed": "Windows logon failures", "ssh_honeypot": "SSH honeypot login",
+    "bad_reputation": "known malicious (reputation)",
 }
 
 
@@ -462,6 +463,9 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
             t.blocked_until = now + timedelta(hours=float(hours))
             t.block_count = (t.block_count or 0) + 1
             newly.append(t)
+            from . import intel
+
+            intel.queue_report(t.ip, t.kinds or {}, f"{kinds} - automatically blocked")
             notify("attack_blocked", "high" if hosts > 1 or "web_injection" in (t.kinds or {}) else "medium",
                    f"Blocked {t.ip} for {hours}h", f"Score {t.score:.0f} - {kinds}. Seen on {hosts} system(s). "
                    f"Ban #{t.block_count}.", dedup_key=f"block:{t.ip}", link_path="/#/shield")

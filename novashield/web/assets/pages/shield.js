@@ -1,6 +1,6 @@
 // NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { html, get, post, put, del, ago, dt, num, toast, formData, confirmDialog, csv, KIND_LABEL } from "../lib.js";
+import { html, raw, get, post, put, del, ago, dt, num, toast, formData, confirmDialog, csv, KIND_LABEL, flag, countryName, repPill } from "../lib.js";
 import { state, reload } from "../app.js";
 
 const MODES = [
@@ -9,21 +9,40 @@ const MODES = [
   ["protect", "Protect", "Automatically block attackers on every shielded system (escalating bans)."],
 ];
 
+let WORLD = null;
+async function world() {
+  if (!WORLD) WORLD = await fetch("/assets/world.json").then((r) => r.json());
+  return WORLD;
+}
+const SUBTABS = [["", "Overview"], ["map", "World map"], ["honeypot", "Honeypot"]];
+const subtabs = (cur) => html`<div class="tabs">${SUBTABS.map(([k, l]) => html`<a href="#/shield${k ? "/" + k : ""}" class="${cur === k ? "active" : ""}">${l}</a>`)}</div>`;
+const origin = (t) => (t.country || t.as_name ? html`<span title="${countryName(t.country)}${t.asn ? ` · AS${t.asn}` : ""}">${flag(t.country)} ${t.country || ""}</span>
+  <div class="small faint" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${t.as_name || ""}</div>` : html`<span class="faint">–</span>`);
+
 export default {
   title: "Active Shield",
-  refresh: 10000,
+  refresh: (d) => (d && d.mapView ? 30000 : 10000),
   async load(params) {
     if (params[0] === "ip" && params[1]) return { ipView: await get(`/shield/ips/${encodeURIComponent(params[1])}`), ip: params[1] };
+    if (params[0] === "map") {
+      const hours = Number((params[1] || "").split("?")[0]) || 24;
+      const [g, w] = await Promise.all([get(`/shield/geo?hours=${hours}`), world()]);
+      return { mapView: g, world: w, hours, sel: state.data && state.data.mapView ? state.data.sel : null };
+    }
+    if (params[0] === "honeypot") return { hp: await get("/shield/honeypot") };
     const [o, s] = await Promise.all([get("/shield/overview"), get("/settings")]);
     return { o, s: s.values };
   },
   view(d) {
     if (d.ipView) return ipDetail(d);
+    if (d.mapView) return mapView(d);
+    if (d.hp) return honeypotView(d);
     const { o, s } = d;
     const kinds = Object.entries(o.counts.by_kind).sort((a, b) => b[1] - a[1]);
     return html`
     <div class="pagehead"><div><h1>Active Shield</h1><div class="sub">Fleet-wide intrusion prevention: an attacker seen on one system is blocked on all of them.</div></div>
       <button class="btn" data-action="sync">⟳ Sync all systems</button></div>
+    ${subtabs("")}
     <div class="grid" style="grid-template-columns: 1.3fr 1fr; margin-bottom:16px">
       <div class="card glow"><h4>Protection mode</h4><div class="seg" style="margin:6px 0 10px">${MODES.map(([k, l]) => html`<button class="${o.mode === k ? "on" : ""}" data-action="mode" data-v="${k}">${l}</button>`)}</div>
         <p class="muted">${(MODES.find((m) => m[0] === o.mode) || MODES[1])[2]}</p>
@@ -51,8 +70,8 @@ export default {
           <td class="small muted">${ago(h.shield_last_sync)}</td></tr>`)}</tbody></table></div>
     </div>
     <div class="card" style="margin-bottom:16px"><div class="head"><h3>Attacker database</h3><span class="small muted">sorted by current (decaying) threat score</span></div>
-      ${o.top.length ? html`<div class="table-wrap" data-keep-scroll style="max-height:620px;overflow:auto"><table><thead><tr><th>IP</th><th>Score</th><th>Status</th><th>Attack types</th><th>Systems</th><th>Events</th><th>Last seen</th><th></th></tr></thead><tbody>
-      ${o.top.map((t) => html`<tr><td><a class="mono" href="#/shield/ip/${t.ip}">${t.ip}</a></td><td><b>${t.current_score}</b></td>
+      ${o.top.length ? html`<div class="table-wrap" data-keep-scroll style="max-height:620px;overflow:auto"><table><thead><tr><th>IP</th><th>Origin</th><th>Score</th><th>Status</th><th>Attack types</th><th>Systems</th><th>Events</th><th>Last seen</th><th></th></tr></thead><tbody>
+      ${o.top.map((t) => html`<tr><td><a class="mono" href="#/shield/ip/${t.ip}">${t.ip}</a> ${repPill(t.rep_verdict)}</td><td class="small">${origin(t)}</td><td><b>${t.current_score}</b></td>
         <td>${t.status === "blocked" ? html`<span class="pill bad">blocked ${t.blocked_until ? "· " + ago(t.blocked_until).replace("in ", "") + " left" : ""}</span>` : t.protected ? html`<span class="pill violet">protected</span>` : html`<span class="pill">watching</span>`}</td>
         <td class="small">${Object.entries(t.kinds || {}).map(([k, v]) => `${KIND_LABEL[k] || k} ×${v}`).join(", ")}</td><td>${(t.host_ids || []).length}</td><td>${num(t.events_total)}</td>
         <td class="small muted">${ago(t.last_seen)}</td>
@@ -60,7 +79,7 @@ export default {
       </tbody></table></div>` : html`<div class="empty">No attackers recorded yet. Enable the shield on your systems - attacks show up here within seconds.</div>`}
     </div>
     <div class="card"><div class="head"><h3>Blocklist feeds</h3><span class="small muted">public IP reputation lists, refreshed every 12h; private ranges are always filtered out</span></div>
-      ${o.feeds.length ? html`<table><thead><tr><th>Name</th><th>URL</th><th>Entries</th><th>Last fetch</th><th></th></tr></thead><tbody>${o.feeds.map((f) => html`<tr><td>${f.name}</td><td class="small mono">${f.url}</td>
+      ${o.feeds.length ? html`<table><thead><tr><th>Name</th><th>Source</th><th>Entries</th><th>Last fetch</th><th></th></tr></thead><tbody>${o.feeds.map((f) => html`<tr><td>${f.name}</td><td class="small mono">${f.url.startsWith("https://") ? f.url : f.url.startsWith("asn:") ? "network block (ASN)" : "country block"}</td>
         <td>${num(f.entries)}</td><td class="small ${f.last_error ? "st-fail" : "muted"}">${f.last_error || ago(f.last_fetch)}</td><td><button class="btn sm ghost" data-action="delFeed" data-id="${f.id}">remove</button></td></tr>`)}</tbody></table>` : html`<p class="muted small">No feeds. Example: Spamhaus DROP (hijacked netblocks) or your own list in plain text (one IP/CIDR per line).</p>`}
       <form data-form="feed" class="row" style="align-items:end;margin-top:8px"><div class="field" style="width:200px"><label>Name</label><input name="name" required placeholder="Spamhaus DROP"></div>
         <div class="field grow"><label>HTTPS URL (plain text, one IP/CIDR per line)</label><input name="url" required placeholder="https://..."></div><div class="field"><button class="btn">Add feed</button></div></form>
@@ -75,7 +94,24 @@ export default {
     async sync() { const r = await post("/shield/sync"); toast(r.note, "ok"); },
     async unblock(el) { await post("/shield/unblock", { ip: el.dataset.ip }); toast(`${el.dataset.ip} unblocked`, "ok"); reload(); },
     async quickBlock(el) { await post("/shield/block", { ip: el.dataset.ip, hours: 24, note: "manual" }); toast(`${el.dataset.ip} blocked for 24h`, "ok"); reload(); },
-    async delFeed(el) { await del(`/shield/feeds/${el.dataset.id}`); reload(); },
+    async delFeed(el) { await del(`/shield/feeds/${el.dataset.id}`); toast("Removed - systems sync within seconds", "ok"); reload(); },
+    async country(el) { state.data.sel = el.dataset.cc; reload(); },
+    async hours(el) { location.hash = `#/shield/map/${el.dataset.h}`; },
+    async blockNet(el) {
+      const body = el.dataset.asn ? { asn: Number(el.dataset.asn) } : { country: el.dataset.cc };
+      const what = el.dataset.asn ? `network AS${el.dataset.asn} (${el.dataset.name})` : `all addresses registered in ${countryName(el.dataset.cc)}`;
+      if (!(await confirmDialog(`Block ${what}?`, "Every address range of it is blocked on all shielded systems - including legitimate users, search engines and APIs there. Your allowlist, admin IPs and own systems stay reachable. You can remove the block any time under Blocklist feeds.", { danger: true, ok: "Block" }))) return;
+      const r = await post("/shield/block-network", body);
+      toast(`${r.name}: ${num(r.prefixes)} ranges blocked`, "ok"); reload();
+    },
+    async unblockNet(el) { await del(`/shield/feeds/${el.dataset.id}`); toast("Network block removed", "ok"); reload(); },
+    async reputation(el) {
+      el.disabled = true;
+      try {
+        const r = await post(`/shield/ips/${encodeURIComponent(el.dataset.ip)}/reputation`);
+        toast(`Reputation: ${r.rep.verdict}${r.blocked ? " - blocked" : ""}`, r.rep.verdict === "malicious" ? "err" : "ok"); reload();
+      } catch (e) { toast(e.message, "err"); el.disabled = false; }
+    },
   },
   forms: {
     async block(form) { const d = formData(form); await post("/shield/block", { ip: d.ip.trim(), hours: Number(d.hours) || 24, note: d.note }); toast(`${d.ip} blocked`, "ok"); reload(); },
@@ -84,15 +120,112 @@ export default {
   },
 };
 
+// Sequential single-hue ramp (violet), dim -> bright on the dark surface; log-scaled bins.
+const RAMP = ["#2b2766", "#3e3592", "#5646c2", "#7c5cff", "#b49dff"];
+const NODATA = "#161c3a";
+function bins(max) {
+  if (max <= 0) return [];
+  const edges = [];
+  for (let i = 1; i <= RAMP.length; i++) edges.push(Math.max(1, Math.round(Math.exp((Math.log(max + 1) * i) / RAMP.length) - 1)));
+  return edges.filter((e, i) => i === 0 || e > edges[i - 1]);
+}
+const binOf = (v, edges) => { for (let i = 0; i < edges.length; i++) if (v <= edges[i]) return i; return edges.length - 1; };
+
+function mapView(d) {
+  const g = d.mapView;
+  const w = d.world;
+  const c = g.countries;
+  const max = Math.max(0, ...Object.values(c).map((x) => x.events));
+  const edges = bins(max);
+  const color = (cc) => (c[cc] && c[cc].events > 0 ? RAMP[Math.round((binOf(c[cc].events, edges) * (RAMP.length - 1)) / Math.max(1, edges.length - 1))] : NODATA);
+  const ranked = Object.entries(c).sort((a, b) => b[1].events - a[1].events);
+  const sel = d.sel && c[d.sel] ? d.sel : ranked.length ? ranked[0][0] : null;
+  const blockedCC = g.blocked_countries || {};
+  const legend = edges.map((e, i) => [RAMP[Math.round((i * (RAMP.length - 1)) / Math.max(1, edges.length - 1))], `${i === 0 ? 1 : edges[i - 1] + 1}${e > (i === 0 ? 1 : edges[i - 1] + 1) ? "–" + num(e) : ""}`]);
+  return html`
+  <div class="pagehead"><div><h1>Active Shield</h1><div class="sub">Where attacks come from: country of the attacking network and the networks (autonomous systems) behind them.</div></div>
+    <div class="seg">${[[24, "24 h"], [168, "7 days"], [720, "30 days"]].map(([h, l]) => html`<button class="${d.hours === h ? "on" : ""}" data-action="hours" data-h="${h}">${l}</button>`)}</div></div>
+  ${subtabs("map")}
+  ${!g.geo.loaded && !Object.keys(c).some((k) => k !== "??") ? html`<div class="notice warn">The GeoIP/ASN dataset is not loaded yet (it downloads automatically from iptoasn.com, ~7 MB). Countries appear once it is available - or start it under Settings › Threat intelligence.</div>` : ""}
+  <div class="grid" style="grid-template-columns: 1fr 340px; margin-bottom:16px">
+    <div class="card"><div class="head"><h3>Attack origins · ${d.hours >= 168 ? `${d.hours / 24} days` : `${d.hours} h`}</h3>
+      <div class="legend small">${legend.length ? legend.map(([col, l]) => html`<span><i class="sw" style="background:${col}"></i>${l}</span>`) : html`<span>no attacks in this period</span>`}<span class="faint">events per country</span></div></div>
+      <svg class="worldmap" viewBox="0 0 ${w.w} ${w.h}" role="img" aria-label="World map of attack origins">
+        ${w.countries.map((k) => html`<path d="${k.d}" fill="${color(k.c)}" class="${k.c === sel ? "sel" : ""} ${c[k.c] ? "has" : ""}" ${c[k.c] ? raw('data-action="country"') : ""} data-cc="${k.c}"><title>${k.n}${c[k.c] ? `: ${num(c[k.c].events)} events from ${c[k.c].ips} IPs, ${c[k.c].blocked} blocked` : ": no attacks"}</title></path>`)}
+      </svg>
+      <div class="small faint" style="margin-top:6px">Country = registration country of the attacking network (iptoasn.com, public domain). Map: Natural Earth.</div></div>
+    <div class="card">${sel ? html`<div class="head"><h3>${flag(sel)} ${countryName(sel)}</h3>
+        ${sel === "??" ? "" : blockedCC[sel] ? html`<button class="btn sm" data-action="unblockNet" data-id="${blockedCC[sel]}">Unblock country</button>` : html`<button class="btn sm danger" data-action="blockNet" data-cc="${sel}">Block country</button>`}</div>
+      <div class="kv"><div>Events</div><div><b>${num(c[sel].events)}</b></div><div>Attacking IPs</div><div>${c[sel].ips}</div><div>Blocked</div><div>${c[sel].blocked}</div></div>
+      <h4 style="margin-top:12px">Top attackers</h4>${c[sel].top.map(([ip, ev, st]) => html`<div class="row" style="padding:4px 0"><a class="mono grow" href="#/shield/ip/${ip}">${ip}</a>
+        ${st === "blocked" ? html`<span class="pill bad">blocked</span>` : repPill(st)}<span class="small muted">${num(ev)}</span></div>`)}`
+      : html`<div class="empty">No attacks in this period 🎉</div>`}</div>
+  </div>
+  <div class="grid g2">
+    <div class="card"><h3>Countries</h3>${ranked.length ? html`<div class="table-wrap" style="max-height:420px;overflow:auto"><table><thead><tr><th>Country</th><th>Events</th><th>IPs</th><th>Blocked</th></tr></thead><tbody>
+      ${ranked.map(([cc, x]) => html`<tr class="click" data-action="country" data-cc="${cc}"><td>${flag(cc)} ${countryName(cc)} ${blockedCC[cc] ? html`<span class="pill bad">country blocked</span>` : ""}</td><td>${num(x.events)}</td><td>${x.ips}</td><td>${x.blocked}</td></tr>`)}</tbody></table></div>` : html`<div class="empty">No data</div>`}</div>
+    <div class="card"><h3>Attacking networks</h3>${g.asns.length ? html`<div class="table-wrap" style="max-height:420px;overflow:auto"><table><thead><tr><th>Network</th><th>Events</th><th>IPs</th><th></th></tr></thead><tbody>
+      ${g.asns.map((a) => html`<tr><td><b>AS${a.asn}</b> ${flag(a.country)}<div class="small muted">${a.name}</div></td><td>${num(a.events)}</td><td>${a.ips} ${a.blocked ? html`<span class="small faint">(${a.blocked} blocked)</span>` : ""}</td>
+        <td class="nowrap">${a.network_block ? html`<button class="btn sm" data-action="unblockNet" data-id="${a.network_block}">Unblock</button>` : html`<button class="btn sm danger" data-action="blockNet" data-asn="${a.asn}" data-name="${a.name}">Block network</button>`}</td></tr>`)}</tbody></table></div>`
+      : html`<div class="empty">No data</div>`}
+      <div class="small faint" style="margin-top:8px">Blocking a hosting network (e.g. a bullet-proof hoster your attacks come from) stops future attackers from it before they start. Avoid blocking big cloud or ISP networks your users may use.</div></div>
+  </div>`;
+}
+
+function honeypotView({ hp }) {
+  const ssh = hp.ssh;
+  const list = (rows, mono = true) => (rows.length ? html`<table><tbody>${rows.map(([k, v]) => html`<tr><td class="${mono ? "mono small" : "small"}" style="word-break:break-all">${k}</td><td class="nowrap" style="text-align:right">${num(v)}</td></tr>`)}</tbody></table>` : html`<div class="empty small">nothing yet</div>`);
+  return html`
+  <div class="pagehead"><div><h1>Active Shield</h1><div class="sub">Decoys on the NovaShield machine. Nothing legitimate touches them, so every connection is a scanner, a bot or a compromised device - and gets blocked fleet-wide.</div></div>
+    <a class="btn" href="#/settings/shield">Configure</a></div>
+  ${subtabs("honeypot")}
+  <div class="kpis" style="margin-bottom:16px">
+    <div class="card kpi"><div class="label">SSH honeypot</div><div class="value">${ssh.listening ? `:${ssh.port}` : "off"}</div><div class="hint">${ssh.error ? html`<span class="st-fail">${ssh.error}</span>` : ssh.listening ? (ssh.shell ? "fake shell enabled" : "credential capture") : "Settings › Active Shield"}</div></div>
+    <div class="card kpi"><div class="label">Decoy TCP ports</div><div class="value">${hp.tcp_ports.length || "–"}</div><div class="hint">${hp.tcp_ports.join(", ") || "none"}</div></div>
+    <div class="card kpi"><div class="label">SSH sessions (30d)</div><div class="value">${num(hp.sessions_30d)}</div><div class="hint">from ${num(hp.ips_30d)} IPs</div></div>
+    <div class="card kpi"><div class="label">Fake-shell logins</div><div class="value">${num(hp.logins_30d)}</div><div class="hint">${ssh.shell ? "commands recorded below" : "shell mode off"}</div></div>
+  </div>
+  <div class="grid g3" style="margin-bottom:16px">
+    <div class="card"><h3>Usernames tried</h3>${list(hp.top_users)}</div>
+    <div class="card"><h3>Passwords tried</h3>${list(hp.top_passwords)}<div class="small faint" style="margin-top:6px">If one of these is used anywhere in your network, change it now.</div></div>
+    <div class="card"><h3>Commands run in the fake shell</h3>${list(hp.top_commands)}</div>
+  </div>
+  ${hp.urls.length ? html`<div class="card" style="margin-bottom:16px"><h3>Malware download URLs <span class="small faint">never fetched by NovaShield</span></h3>${list(hp.urls)}</div>` : ""}
+  <div class="card"><h3>Recent sessions</h3>${hp.sessions.length ? html`<div class="table-wrap"><table><thead><tr><th>Time</th><th>Source</th><th>Client</th><th>Credentials</th><th>Commands</th></tr></thead><tbody>
+    ${hp.sessions.map((x) => html`<tr><td class="small nowrap">${ago(x.started_at)}</td><td><a class="mono" href="#/shield/ip/${x.ip}">${x.ip}</a> ${flag(x.country)}</td><td class="small muted">${x.client}</td>
+      <td class="small mono" style="word-break:break-all">${(x.attempts || []).slice(0, 4).map(([u, p]) => `${u} / ${p}`).join(" · ")}${(x.attempts || []).length > 4 ? ` (+${x.attempts.length - 4})` : ""} ${x.logged_in ? html`<span class="pill warn">logged in</span>` : ""}</td>
+      <td class="small mono" style="word-break:break-all">${(x.commands || []).slice(0, 3).join(" ; ")}${(x.commands || []).length > 3 ? ` (+${x.commands.length - 3})` : ""}</td></tr>`)}</tbody></table></div>`
+    : html`<div class="empty">No sessions yet. Enable the SSH honeypot (e.g. port 2222, or 22 if your NovaShield machine runs its own SSH elsewhere) and forward a port from the internet if you want to see internet bots.</div>`}</div>`;
+}
+
 function ipDetail({ ipView, ip }) {
   const t = ipView.ip;
-  return html`<div class="pagehead"><div><h1 class="mono">${ip}</h1><div class="sub"><a href="#/shield">← Active Shield</a></div></div>
-    <div class="row">${t && t.status === "blocked" ? html`<button class="btn" data-action="unblock" data-ip="${ip}">Unblock</button>` : html`<button class="btn danger" data-action="quickBlock" data-ip="${ip}">Block 24h</button>`}</div></div>
+  const g = ipView.geo || (t && t.country ? t : null);
+  const rep = (t && t.rep) || {};
+  const ab = rep.abuseipdb;
+  const cs = rep.crowdsec;
+  return html`<div class="pagehead"><div><h1 class="mono">${ip} ${t ? repPill(t.rep_verdict) : ""}</h1><div class="sub"><a href="#/shield">← Active Shield</a>
+      ${g ? html` · ${flag(g.country)} ${countryName(g.country)} · AS${g.asn} ${g.as_name}` : ""}</div></div>
+    <div class="row">${ipView.reputation_configured ? html`<button class="btn" data-action="reputation" data-ip="${ip}">Check reputation</button>` : ""}
+      ${t && t.status === "blocked" ? html`<button class="btn" data-action="unblock" data-ip="${ip}">Unblock</button>` : html`<button class="btn danger" data-action="quickBlock" data-ip="${ip}">Block 24h</button>`}</div></div>
     ${t ? html`<div class="grid g4" style="margin-bottom:16px">
       <div class="card kpi"><div class="label">Status</div><div class="value">${t.status}</div><div class="hint">${t.blocked_until ? "until " + dt(t.blocked_until) : t.note}</div></div>
-      <div class="card kpi"><div class="label">Score</div><div class="value">${Math.round(t.score)}</div><div class="hint">bans so far: ${t.block_count}</div></div>
+      <div class="card kpi"><div class="label">Score</div><div class="value">${Math.round(t.score)}</div><div class="hint">bans so far: ${t.block_count}${t.reported_at ? ` · reported ${ago(t.reported_at)}` : ""}</div></div>
       <div class="card kpi"><div class="label">Events</div><div class="value">${num(t.events_total)}</div><div class="hint">first seen ${ago(t.first_seen)}</div></div>
       <div class="card kpi"><div class="label">Systems hit</div><div class="value">${(t.host_ids || []).length}</div><div class="hint">last seen ${ago(t.last_seen)}</div></div></div>` : html`<div class="notice">NovaShield has no record of this address.</div>`}
+    ${ab || cs || Object.keys(rep.errors || {}).length ? html`<div class="grid g2" style="margin-bottom:16px">
+      ${ab ? html`<div class="card"><h3>AbuseIPDB</h3><div class="kv"><div>Abuse confidence</div><div><b class="${ab.score >= 75 ? "st-fail" : ab.score >= 25 ? "st-warn" : ""}">${ab.score}%</b></div>
+        <div>Reports (90 days)</div><div>${num(ab.reports)} by ${num(ab.users)} users</div><div>ISP</div><div>${ab.isp}</div><div>Usage</div><div>${ab.usage}${ab.tor ? " · Tor exit node" : ""}</div>
+        <div>Domain</div><div>${ab.domain || "–"}</div></div></div>` : ""}
+      ${cs ? html`<div class="card"><h3>CrowdSec CTI</h3><div class="kv"><div>Reputation</div><div>${repPill(cs.reputation === "malicious" ? "malicious" : cs.reputation === "suspicious" ? "suspicious" : cs.reputation)}</div>
+        <div>Behaviors</div><div class="small">${(cs.behaviors || []).join(", ") || "–"}</div><div>Classification</div><div class="small">${(cs.classifications || []).join(", ") || "–"}</div>
+        <div>Background noise</div><div>${cs.noise}/10</div><div>Network</div><div>${cs.as_name}</div></div></div>` : ""}
+      ${Object.entries(rep.errors || {}).map(([k, v]) => html`<div class="notice warn">${k}: ${v}</div>`)}
+      <div class="small faint">checked ${ago(t.rep_checked)}</div></div>` : ""}
+    ${(ipView.honeypot || []).length ? html`<div class="card" style="margin-bottom:16px"><h3>SSH honeypot sessions</h3>${ipView.honeypot.map((x) => html`<div style="padding:6px 0;border-bottom:1px solid rgba(150,165,255,.07)">
+      <div class="small muted">${ago(x.started_at)} · ${x.client}${x.logged_in ? " · logged into fake shell" : ""}</div>
+      <div class="small mono">${(x.attempts || []).map(([u, p]) => `${u} / ${p}`).join(" · ")}</div>
+      ${(x.commands || []).length ? html`<pre>${x.commands.join("\n")}</pre>` : ""}</div>`)}</div>` : ""}
     <div class="card"><h3>Events</h3><div class="feed">${ipView.events.map((e) => html`<div class="item"><span class="t">${ago(e.ts)}</span><span>${KIND_LABEL[e.kind] || e.kind} ×${e.count} on <b>${e.host}</b>
       <div class="small faint mono">${e.sample}</div></span></div>`)}</div></div>`;
 }

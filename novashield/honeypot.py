@@ -37,31 +37,32 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, po
     record(ip, port, sample.decode(errors="replace").strip()[:200])
 
 
-def record(ip: str, port: int, sample: str) -> None:
+def record(ip: str, port: int, sample: str, kind: str = "honeypot") -> None:
     try:
         internal = ipaddress.ip_address(ip).is_private
     except ValueError:
         internal = False
     with session_scope() as db:
         settings = all_settings(db)
-        db.add(ThreatEvent(ip=ip, host_id=None, kind="honeypot", count=1, ts=utcnow(), sample=f"port {port}: {sample}"))
+        db.add(ThreatEvent(ip=ip, host_id=None, kind=kind, count=1, ts=utcnow(), sample=f"port {port}: {sample}"))
         t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
         if t is None:
             t = ThreatIP(ip=ip, score=0.0, kinds={}, host_ids=[], first_seen=utcnow(), last_seen=utcnow())
             db.add(t)
         now = utcnow()
-        t.score = round(shield.decayed(t.score or 0, t.last_seen, now, float(settings.get("shield_score_decay_hours", 24))) + shield.WEIGHTS["honeypot"], 2)
+        t.score = round(shield.decayed(t.score or 0, t.last_seen, now, float(settings.get("shield_score_decay_hours", 24))) + shield.WEIGHTS[kind], 2)
         kinds = dict(t.kinds or {})
-        kinds["honeypot"] = kinds.get("honeypot", 0) + 1
+        kinds[kind] = kinds.get(kind, 0) + 1
         t.kinds, t.last_seen, t.events_total = kinds, now, (t.events_total or 0) + 1
         db.flush()
         newly = shield.evaluate(db, settings, [ip])
+    what = "the SSH honeypot" if kind == "ssh_honeypot" else f"decoy port {port}"
     if internal:
         notify("honeypot", "high", f"Device {ip} is probing your network",
-               f"It connected to decoy port {port}. Nothing legitimate does this - the device may be compromised. Payload: {sample[:120]}",
+               f"It connected to {what}. Nothing legitimate does this - the device may be compromised. Payload: {sample[:120]}",
                dedup_key=f"hp:{ip}", link_path="/#/shield")
     else:
-        notify("honeypot", "medium", f"Internet scanner {ip} hit decoy port {port}", sample[:150],
+        notify("honeypot", "medium", f"Internet scanner {ip} hit {what}", sample[:150],
                dedup_key=f"hp:{ip}", link_path="/#/shield")
     if newly:
         from . import realtime
