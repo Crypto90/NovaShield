@@ -95,7 +95,7 @@ fi
 
 sec web_log
 n=0; seen=" "
-for f in /var/log/nginx/*access*.log /var/log/apache2/*access*.log /var/log/httpd/*access*log /var/log/caddy/*.log; do
+for f in /var/log/nginx/*access*.log /var/log/apache2/*access*.log /var/log/httpd/*access*log /var/log/caddy/*.log /var/log/novashield-waf/audit.log; do
   [ -r "$f" ] || continue
   case "$seen" in *" $f "*) continue ;; esac
   seen="$seen$f "
@@ -345,6 +345,10 @@ for a in apache2 httpd; do
   ( apache2ctl -S 2>/dev/null || httpd -S 2>/dev/null ) | grep -oE '(namevhost|alias) [A-Za-z0-9.-]+\.[A-Za-z]{2,}' | awk '{print "domain="$2}' | sort -u | head -40
 done
 has caddy && echo "server=caddy|$(caddy version 2>/dev/null | head -1)"
+if has nginx && $TO nginx -T 2>/dev/null | grep -qE '^[[:space:]]*modsecurity[[:space:]]+on'; then echo "waf=modsecurity-nginx"; fi
+if ( apache2ctl -M 2>/dev/null || httpd -M 2>/dev/null ) | grep -q security2_module; then echo "waf=modsecurity-apache"; fi
+grep -hsE '^[[:space:]]*SecRuleEngine' /etc/nginx/novashield-waf/main.conf /etc/modsecurity/novashield-waf.conf /etc/httpd/modsecurity.d/novashield-waf.conf \
+  /etc/modsecurity/modsecurity.conf /etc/httpd/conf.d/mod_security.conf 2>/dev/null | head -1 | awk '{print "waf_mode="$2}'
 
 # ------------------------------------------------------------------ certificates on disk (web server / Let's Encrypt)
 sec certs

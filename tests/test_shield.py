@@ -123,3 +123,41 @@ def test_web_behaviour_detection():
     assert by[("198.51.100.9", "web_auth_fail")].extra["count"] == 8
     assert not any(ip == "198.51.100.10" for ip, _ in by)
     assert by[("198.51.100.11", "web_errors")].extra["count"] == 40
+
+
+def test_modsecurity_audit_log_entries():
+    import json
+    from datetime import datetime
+
+    now = datetime(2026, 12, 5, 12, 0)
+    v3 = {"transaction": {"client_ip": "45.155.205.7", "time_stamp": "Sat Dec  5 13:15:37 2026", "request": {"method": "POST", "uri": "/api/login"},
+                          "response": {"http_code": 403}, "messages": [
+                              {"message": "Host header is a numeric IP address", "details": {"ruleId": "920350"}},
+                              {"message": "SQL Injection Attack Detected via libinjection", "details": {"ruleId": "942100"}},
+                              {"message": "Inbound Anomaly Score Exceeded (Total Score: 8)", "details": {"ruleId": "949110"}}]}}
+    ev, info = shield.parse_web_line(json.dumps(v3), now, "+0100")
+    assert ev.kind == "waf_block" and ev.ip == "45.155.205.7" and "942100" in ev.sample and "numeric" not in ev.sample
+    assert ev.ts == datetime(2026, 12, 5, 12, 15, 37) and info["waf"]  # host time zone respected
+    # a low-score notice for an ordinary visitor is not an attack
+    quiet = {"transaction": {"client_ip": "198.51.100.3", "time_stamp": "Sat Dec  5 13:15:37 2026", "request": {"method": "GET", "uri": "/"},
+                             "response": {"http_code": 200}, "messages": [{"message": "Host header is a numeric IP address",
+                                                                            "details": {"ruleId": "920350"}}]}}
+    ev, info = shield.parse_web_line(json.dumps(quiet), now)
+    assert ev is None and info["ip"] == "198.51.100.3"
+    # detection mode: threshold exceeded but request passed
+    v3["transaction"]["response"]["http_code"] = 200
+    assert shield.parse_web_line(json.dumps(v3), now)[0].kind == "waf_alert"
+    # Apache mod_security2 JSON
+    v2 = {"transaction": {"time": "05/Dec/2026:12:00:01.123456 +0000", "remote_address": "45.155.205.8"},
+          "request": {"request_line": "GET /?q=<script> HTTP/1.1"}, "response": {"status": 403},
+          "audit_data": {"messages": ['Warning. detected XSS using libinjection. [file "x"] [id "941100"] [msg "XSS Attack Detected via libinjection"]',
+                                      'Access denied with code 403. [id "949110"] [msg "Inbound Anomaly Score Exceeded (Total Score: 5)"]']}}
+    ev, _ = shield.parse_web_line(json.dumps(v2), now)
+    assert ev.kind == "waf_block" and ev.ip == "45.155.205.8" and "941100" in ev.sample and ev.ts == datetime(2026, 12, 5, 12, 0, 1)
+    # own cursor: the access log line of the same second does not hide the WAF entry
+    access = '45.155.205.7 - - [05/Dec/2026:12:15:37 +0000] "POST /api/login HTTP/1.1" 403 0 "-" "curl/8"'
+    cur = {}
+    evs, _, web = shield.parse_log_batch([], [access], "+0100", now, 0, 0, cursors=cur)
+    v3["transaction"]["response"]["http_code"] = 403
+    evs, _, _ = shield.parse_log_batch([], [access, json.dumps(v3)], "+0100", now, 0, web, cursors={})
+    assert [e.kind for e in evs] == ["waf_block"]

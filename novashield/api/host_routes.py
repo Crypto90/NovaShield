@@ -87,8 +87,9 @@ id "$U" >/dev/null 2>&1 || useradd -m -s /bin/bash "$U" 2>/dev/null || adduser -
 passwd -l "$U" >/dev/null 2>&1 || true
 if sshd -T 2>/dev/null | grep -qi '^usepam no'; then usermod -p '*' "$U" 2>/dev/null || sed -i "s/^$U:[^:]*:/$U:*:/" /etc/shadow; fi
 mkdir -p /etc/sudoers.d
-printf 'Defaults:%s !requiretty\\n%s ALL=(ALL) NOPASSWD:ALL\\n' "$U" "$U" > /etc/sudoers.d/novashield && chmod 440 /etc/sudoers.d/novashield
-visudo -cf /etc/sudoers.d/novashield >/dev/null || {{ rm -f /etc/sudoers.d/novashield; echo "sudoers check failed"; exit 1; }}
+S=/etc/sudoers.d/$U
+printf 'Defaults:%s !requiretty\\n%s ALL=(ALL) NOPASSWD:ALL\\n' "$U" "$U" > "$S" && chmod 440 "$S"
+visudo -cf "$S" >/dev/null || {{ rm -f "$S"; echo "sudoers check failed"; exit 1; }}
 H=$(awk -F: -v u="$U" '$1==u{{print $6}}' /etc/passwd); G=$(id -gn "$U")
 install -d -m 700 -o "$U" -g "$G" "$H/.ssh"
 grep -qxF "$K" "$H/.ssh/authorized_keys" 2>/dev/null || echo "$K" >> "$H/.ssh/authorized_keys"

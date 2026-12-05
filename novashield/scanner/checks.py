@@ -935,6 +935,33 @@ def integrity(ctx: Context) -> list[Result]:
     return out
 
 
+# =========================================================================== web application firewall
+
+
+@check(kind="linux")
+def waf(ctx: Context) -> list[Result]:
+    w = ctx.facts.get("websites") or {}
+    servers = [x.split("|")[0] for x in w.get("servers", []) if x.split("|")[0] in ("nginx", "apache2", "httpd")]
+    if not servers:
+        return []
+    mode = (w.get("waf_mode") or "").lower()
+    if not w.get("waf"):
+        return [Result("WAF-001", "exposure", "Web application firewall", "medium", "fail",
+                       f"{', '.join(servers)} serves {len(w.get('domains', [])) or 'your'} site(s) without a WAF. Attacks hidden in POST "
+                       "bodies, cookies or headers (SQL injection, XSS, RCE) reach your applications unchecked.",
+                       remediation="Run the 'Web application firewall (ModSecurity + OWASP CRS)' playbook in detection mode, review "
+                                   "the alerts in Active Shield, then switch it to blocking.", playbook="waf_modsecurity")]
+    if mode == "detectiononly":
+        return [Result("WAF-001", "exposure", "Web application firewall", "low", "warn",
+                       "ModSecurity runs in detection mode - attacks are logged but not blocked.",
+                       remediation="When the alerts look right (no false positives for your apps), re-run the playbook with mode=block.",
+                       playbook="waf_modsecurity")]
+    if mode == "off":
+        return [Result("WAF-001", "exposure", "Web application firewall", "medium", "fail", "ModSecurity is installed but its rule engine is off.",
+                       playbook="waf_modsecurity")]
+    return [_pass("WAF-001", "exposure", "Web application firewall", "medium", f"ModSecurity blocking ({', '.join(w['waf'])}).")]
+
+
 # =========================================================================== certificates on the server
 
 

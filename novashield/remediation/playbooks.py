@@ -787,6 +787,149 @@ log "Apache web protection active ($CONF)"
 """
 
 
+# --------------------------------------------------------------------------- real WAF (ModSecurity + OWASP CRS)
+
+WAF_EXCLUSIONS = ["wordpress", "nextcloud", "drupal", "dokuwiki", "phpmyadmin", "phpbb", "xenforo", "cpanel"]
+WAF_LOG_DIR = "/var/log/novashield-waf"
+
+
+def _waf_settings(p: dict[str, Any]) -> tuple[str, int, int, list[str]]:
+    mode = "On" if str(p.get("mode") or "detect") == "block" else "DetectionOnly"
+    try:
+        pl = min(4, max(1, int(p.get("paranoia") or 1)))
+        threshold = min(100, max(2, int(p.get("threshold") or 5)))
+    except (TypeError, ValueError) as exc:
+        raise PlaybookError("paranoia and threshold must be numbers") from exc
+    excl = [x.strip().lower() for x in str(p.get("exclusions") or "").replace(";", ",").split(",") if x.strip()]
+    bad = [x for x in excl if x not in WAF_EXCLUSIONS]
+    if bad:
+        raise PlaybookError(f"unknown application exclusions: {', '.join(bad)} (known: {', '.join(WAF_EXCLUSIONS)})")
+    return mode, pl, threshold, excl
+
+
+def _waf_base(mode: str, pl: int, threshold: int, excl: list[str]) -> str:
+    """Engine settings + CRS tuning. Rule ids 109000-109099 are NovaShield's."""
+    setvars = [f"setvar:tx.paranoia_level={pl}", f"setvar:tx.blocking_paranoia_level={pl}",
+               f"setvar:tx.inbound_anomaly_score_threshold={threshold}", "setvar:tx.outbound_anomaly_score_threshold=4"]
+    setvars += [f"setvar:tx.crs_exclusions_{x}=1" for x in excl]
+    return "\n".join([
+        "# Managed by NovaShield (playbook waf_modsecurity) - re-run the playbook to change it",
+        f"SecRuleEngine {mode}",
+        "SecRequestBodyAccess On",
+        "SecRequestBodyLimit 13107200",
+        "SecRequestBodyNoFilesLimit 131072",
+        "SecRequestBodyLimitAction ProcessPartial",
+        'SecRule REQUEST_HEADERS:Content-Type "^(?:application(?:/soap\\+|/)|text/)xml" '
+        '"id:109001,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=XML"',
+        'SecRule REQUEST_HEADERS:Content-Type "^application/json" "id:109002,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"',
+        "SecResponseBodyAccess Off",
+        "SecTmpDir /tmp/",
+        "SecDataDir /tmp/",
+        "SecAuditEngine RelevantOnly",
+        'SecAuditLogRelevantStatus "^(?:5|4(?!04))"',
+        "SecAuditLogParts ABHZ",
+        "SecAuditLogType Serial",
+        "SecAuditLogFormat JSON",
+        f"SecAuditLog {WAF_LOG_DIR}/audit.log",
+        "SecArgumentSeparator &",
+        "SecCookieFormat 0",
+        "SecStatusEngine Off",
+        f'SecAction "id:109000,phase:1,nolog,pass,t:none,{",".join(setvars)}"',
+    ])
+
+
+def build_waf(info, p) -> str:
+    server = str(p.get("server") or "auto")
+    if str(p.get("action") or "install") == "remove":
+        return PRELUDE + r"""
+removed=0
+if [ -f /etc/nginx/conf.d/zz-novashield-waf.conf ]; then
+  rm -f /etc/nginx/conf.d/zz-novashield-waf.conf; rm -rf /etc/nginx/novashield-waf
+  nginx -t && (systemctl reload nginx 2>/dev/null || nginx -s reload) && removed=1
+fi
+for f in /etc/modsecurity/novashield-waf.conf /etc/httpd/modsecurity.d/novashield-waf.conf; do
+  [ -f "$f" ] && rm -f "$f" && removed=1
+done
+if [ -f /etc/modsecurity/.novashield-enabled-module ] && has a2dismod; then a2dismod -q security2 >/dev/null 2>&1; rm -f /etc/modsecurity/.novashield-enabled-module; fi
+APCTL=$(command -v apache2ctl || command -v apachectl)
+if [ -n "$APCTL" ] && [ $removed = 1 ]; then $APCTL configtest && ($APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd); fi
+log "NovaShield WAF removed (packages stay installed)"
+"""
+    mode, pl, threshold, excl = _waf_settings(p)
+    base = _waf_base(mode, pl, threshold, excl)
+    nginx = PRELUDE + rf"""
+has nginx || {{ log "nginx is not installed"; exit 10; }}
+[ "$PM" = apt ] || {{ log "ModSecurity for nginx is installed from Debian/Ubuntu packages - on this system use Apache or a reverse proxy with a WAF"; exit 10; }}
+log "installing libnginx-mod-http-modsecurity + OWASP Core Rule Set ..."
+pkg_install libnginx-mod-http-modsecurity modsecurity-crs >/dev/null || {{ log "package installation failed"; exit 1; }}
+SETUP=$(ls /etc/modsecurity/crs/crs-setup.conf /usr/share/modsecurity-crs/crs-setup.conf 2>/dev/null | head -1)
+RULES=$(ls -d /usr/share/modsecurity-crs/rules 2>/dev/null | head -1)
+[ -n "$SETUP" ] && [ -n "$RULES" ] || {{ log "OWASP CRS files not found after installation"; exit 1; }}
+U=$(ps -o user= -C nginx 2>/dev/null | grep -v '^root' | head -1); [ -n "$U" ] || U=www-data
+mkdir -p {WAF_LOG_DIR} /etc/nginx/novashield-waf && chown "$U" {WAF_LOG_DIR} && chmod 750 {WAF_LOG_DIR}
+B=/var/backups/novashield/waf-$NS_TOKEN; mkdir -p $B
+[ -f /etc/nginx/conf.d/zz-novashield-waf.conf ] && cp -a /etc/nginx/conf.d/zz-novashield-waf.conf /etc/nginx/novashield-waf/main.conf $B/ 2>/dev/null
+cat > /etc/nginx/novashield-waf/main.conf <<'NSEOF'
+{base}
+NSEOF
+{{ echo "Include $SETUP"
+  for f in /etc/modsecurity/crs/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf; do [ -f "$f" ] && echo "Include $f"; done
+  echo "Include $RULES/*.conf"
+  for f in /etc/modsecurity/crs/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf; do [ -f "$f" ] && echo "Include $f"; done
+}} >> /etc/nginx/novashield-waf/main.conf
+cat > /etc/nginx/conf.d/zz-novashield-waf.conf <<'NSEOF'
+# Managed by NovaShield: ModSecurity + OWASP CRS for every site. Turn it off for one site with "modsecurity off;" in its server block.
+modsecurity on;
+modsecurity_rules_file /etc/nginx/novashield-waf/main.conf;
+NSEOF
+if ! nginx -t; then
+  log "nginx -t failed - restoring the previous state"
+  rm -f /etc/nginx/conf.d/zz-novashield-waf.conf
+  [ -f $B/zz-novashield-waf.conf ] && cp -a $B/zz-novashield-waf.conf /etc/nginx/conf.d/ && cp -a $B/main.conf /etc/nginx/novashield-waf/
+  nginx -t; exit 1
+fi
+systemctl reload nginx 2>/dev/null || nginx -s reload
+log "ModSecurity + OWASP CRS active on nginx: mode {mode}, paranoia {pl}, anomaly threshold {threshold}"
+"""
+    apache = PRELUDE + rf"""
+APCTL=$(command -v apache2ctl || command -v apachectl)
+[ -n "$APCTL" ] || {{ log "Apache is not installed"; exit 10; }}
+mkdir -p {WAF_LOG_DIR} && chmod 750 {WAF_LOG_DIR}
+if [ -d /etc/apache2 ]; then
+  log "installing libapache2-mod-security2 + OWASP Core Rule Set ..."
+  pkg_install libapache2-mod-security2 modsecurity-crs >/dev/null || {{ log "package installation failed"; exit 1; }}
+  $APCTL -M 2>/dev/null | grep -q security2_module || {{ a2enmod -q security2 >/dev/null && touch /etc/modsecurity/.novashield-enabled-module; }}
+  CONF=/etc/modsecurity/novashield-waf.conf
+else
+  log "installing mod_security + CRS ..."
+  pkg_install mod_security mod_security_crs >/dev/null || {{ log "package installation failed"; exit 1; }}
+  mkdir -p /etc/httpd/modsecurity.d; CONF=/etc/httpd/modsecurity.d/novashield-waf.conf
+fi
+B=/var/backups/novashield/waf-$NS_TOKEN; mkdir -p $B
+[ -f "$CONF" ] && cp -a "$CONF" $B/conf
+cat > "$CONF" <<'NSEOF'
+{base}
+NSEOF
+if ! $APCTL configtest; then
+  log "apache configtest failed - restoring the previous state"
+  if [ -f $B/conf ]; then cp -a $B/conf "$CONF"; else rm -f "$CONF"; fi
+  if [ -f /etc/modsecurity/.novashield-enabled-module ]; then a2dismod -q security2 >/dev/null 2>&1; rm -f /etc/modsecurity/.novashield-enabled-module; fi
+  $APCTL configtest; exit 1
+fi
+$APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd
+log "ModSecurity + OWASP CRS active on Apache: mode {mode}, paranoia {pl}, anomaly threshold {threshold}"
+"""
+    if server == "nginx":
+        return nginx
+    if server == "apache":
+        return apache
+    # auto: nginx if present, otherwise Apache
+    return PRELUDE + "\nif command -v nginx >/dev/null 2>&1; then\n" + \
+        "cat > /run/novashield-waf-$NS_TOKEN.sh <<'NSWAF'\n" + nginx + "\nNSWAF\nelse\n" + \
+        "cat > /run/novashield-waf-$NS_TOKEN.sh <<'NSWAF'\n" + apache + "\nNSWAF\nfi\n" + \
+        "NS_TOKEN=$NS_TOKEN sh /run/novashield-waf-$NS_TOKEN.sh; rc=$?; rm -f /run/novashield-waf-$NS_TOKEN.sh; exit $rc\n"
+
+
 # --------------------------------------------------------------------------- incident response
 
 
@@ -935,6 +1078,20 @@ PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
                      Param("hide_version", "Hide nginx version", "bool", True),
                      Param("auto_include", "Add protection to all server blocks", "bool", True)],
              fixes=["EXP-004", "EXP-006", "EXP-008"]),
+    Playbook("waf_modsecurity", "Web application firewall (ModSecurity + OWASP CRS)",
+             "Installs ModSecurity with the OWASP Core Rule Set for every site on nginx or Apache: inspects each request "
+             "including bodies, cookies and headers and blocks SQL injection, XSS, RCE, LFI, scanners and protocol attacks "
+             "before they reach your applications. Start in detection mode, check the alerts in Active Shield, then switch "
+             "to blocking. Blocked requests feed the fleet-wide shield. Validated before reload, restored on error.",
+             "medium", "exposure", build_waf,
+             params=[Param("action", "Action", "choice", "install", ["install", "remove"]),
+                     Param("mode", "Mode", "choice", "detect", ["detect", "block"], "detect = log only; block = return 403"),
+                     Param("paranoia", "Paranoia level (1-4)", "int", 1, help="1 = few false positives; 2+ catches more but needs tuning"),
+                     Param("threshold", "Inbound anomaly score threshold", "int", 5, help="5 = CRS default; raise if legitimate requests get blocked"),
+                     Param("exclusions", "Application rule exclusions", "str", "",
+                           help="comma separated: " + ", ".join(WAF_EXCLUSIONS)),
+                     Param("server", "Web server", "choice", "auto", ["auto", "nginx", "apache"])],
+             timeout=900),
     Playbook("apache_protection", "Web protection for Apache (WAF-lite)",
              "Blocks vulnerability scanners, AI crawlers, exploit paths and injection patterns for all sites, adds "
              "security headers, slowloris timeouts, hides the version and disables TRACE. Rules are AND-merged so they only "

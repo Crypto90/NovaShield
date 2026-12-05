@@ -200,7 +200,7 @@ export const KIND_LABEL = {
   web_ai_crawler: "AI crawlers", web_404: "404 floods", web_flood: "L7 floods", web_bruteforce: "Web login brute force",
   honeypot: "Honeypot hits", win_logon_failed: "Windows logon failures", ssh_honeypot: "SSH honeypot logins",
   bad_reputation: "Known malicious (reputation)", web_probe: "Protocol / proxy probing", web_auth_fail: "Web login failures",
-  web_errors: "Error bursts (400/403/405)",
+  web_errors: "Error bursts (400/403/405)", waf_block: "Blocked by the WAF", waf_alert: "WAF alerts (detection mode)",
 };
 // Countries: ISO 3166 alpha-2 -> flag emoji / English name (no data files needed)
 let regionNames = null;

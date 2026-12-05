@@ -27,7 +27,7 @@ WATCH_SCRIPT = r"""export LC_ALL=C
 has() { command -v "$1" >/dev/null 2>&1; }
 # Line-by-line prefixing in plain sh: awk/mawk would block-buffer piped input.
 pfx() { while IFS= read -r l; do printf '%s %s\n' "$1" "$l" || exit 0; done; }
-WEB=$(ls /var/log/nginx/*access*.log /var/log/apache2/*access*.log /var/log/httpd/*access*log /var/log/caddy/*.log 2>/dev/null | sort -u | head -12)
+WEB=$(ls /var/log/nginx/*access*.log /var/log/apache2/*access*.log /var/log/httpd/*access*log /var/log/caddy/*.log /var/log/novashield-waf/audit.log 2>/dev/null | sort -u | head -13)
 [ -n "$WEB" ] && tail -n0 -q -F $WEB 2>/dev/null | pfx W &
 if has journalctl && [ ! -f /var/log/auth.log ] && [ ! -f /var/log/secure ]; then
   journalctl -f -n0 -q -o short-iso SYSLOG_IDENTIFIER=sshd SYSLOG_IDENTIFIER=sshd-session SYSLOG_IDENTIFIER=sshd-auth \
@@ -161,15 +161,20 @@ class Watcher:
             tz = (host.facts or {}).get("tz", "+0000")
             events = [e for e in (shield.parse_ssh_line(l, tz, now) for l in ssh_lines) if e]
             flood = int(settings.get("shield_web_flood_requests", 1500) or 1500)
-            max_web = 0.0
+            max_web = max_waf = 0.0
             for l in web_lines:
-                ev, info = shield.parse_web_line(l, now)
+                ev, info = shield.parse_web_line(l, now, tz)
                 if not info:
                     continue
-                max_web = max(max_web, info["ts"].replace(tzinfo=timezone.utc).timestamp())
+                stamp = info["ts"].replace(tzinfo=timezone.utc).timestamp()
+                if info.get("waf"):
+                    max_waf = max(max_waf, stamp)
+                else:
+                    max_web = max(max_web, stamp)
                 if ev:
                     events.append(ev)
-                events += self._rate(info, flood)
+                if not info.get("waf"):  # the access log line of the same request already counts for rate limits
+                    events += self._rate(info, flood)
             res = shield.ingest(db, host, events, settings, now)
             cur = dict(host.log_cursors or {})
             ssh_ts = [e.ts for e in events if e.kind.startswith("ssh")]
@@ -177,6 +182,8 @@ class Watcher:
                 cur["ssh"] = max(float(cur.get("ssh", 0) or 0), max(ssh_ts).replace(tzinfo=timezone.utc).timestamp())
             if max_web:
                 cur["web"] = max(float(cur.get("web", 0) or 0), max_web)
+            if max_waf:
+                cur["waf"] = max(float(cur.get("waf", 0) or 0), max_waf)
             host.log_cursors = cur
             newly = shield.evaluate(db, settings, res.touched)
             name = host.name

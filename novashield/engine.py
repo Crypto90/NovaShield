@@ -199,13 +199,15 @@ def _summary_facts(facts: dict[str, Any]) -> dict[str, Any]:
 def _ingest_logs(db, host: Host, facts: dict[str, Any], raw: dict[str, Any], settings: dict[str, Any]) -> shield.IngestResult:
     now = utcnow()
     cursors = dict(host.log_cursors or {})
+    waf = {"waf": float(cursors.get("waf", 0) or 0)}
     events, c_ssh, c_web = shield.parse_log_batch(
         raw.get("ssh_log", []), raw.get("web_log", []), facts.get("meta", {}).get("tz", "+0000"), now,
         float(cursors.get("ssh", 0) or 0), float(cursors.get("web", 0) or 0),
-        int(settings.get("shield_web_flood_requests", 1500) or 1500))
+        int(settings.get("shield_web_flood_requests", 1500) or 1500), cursors=waf)
     res = shield.ingest(db, host, events, settings, now)
     cursors = dict(host.log_cursors or {})  # ingest may have updated login_ips
     cursors["ssh"], cursors["web"] = max(c_ssh, float(cursors.get("ssh", 0) or 0)), max(c_web, float(cursors.get("web", 0) or 0))
+    cursors["waf"] = max(waf["waf"], float(cursors.get("waf", 0) or 0))
     host.log_cursors = cursors
     return res
 

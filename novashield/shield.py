@@ -37,6 +37,7 @@ WEIGHTS = {
     "web_exploit": 5.0, "web_injection": 10.0, "web_scanner": 10.0, "web_ai_crawler": 5.0,
     "web_404": 0.25, "web_flood": 25.0, "web_bruteforce": 1.0, "honeypot": 25.0, "win_logon_failed": 1.0,
     "ssh_honeypot": 25.0, "web_probe": 3.0, "web_auth_fail": 1.0, "web_errors": 0.25,
+    "waf_block": 6.0, "waf_alert": 3.0,
 }
 KIND_LABEL = {
     "ssh_failed": "SSH password guessing", "ssh_invalid_user": "SSH invalid users", "ssh_preauth": "SSH pre-auth drops",
@@ -46,6 +47,7 @@ KIND_LABEL = {
     "win_logon_failed": "Windows logon failures", "ssh_honeypot": "SSH honeypot login",
     "bad_reputation": "known malicious (reputation)", "web_probe": "protocol / proxy / method probing",
     "web_auth_fail": "web login failures (credential stuffing)", "web_errors": "error burst (400/403/405)",
+    "waf_block": "blocked by the WAF (ModSecurity)", "waf_alert": "WAF alert (detection mode)",
 }
 
 
@@ -193,11 +195,65 @@ BAD_METHODS = {"TRACE", "TRACK", "CONNECT", "DEBUG", "PROPPATCH", "SEARCH"}
 COMBINED = re.compile(r'(\S+) \S+ \S+ \[([^\]]+)\] "([^"]*)" (\d{3}) (\S+)(?: "([^"]*)" "([^"]*)")?')
 
 
-def parse_web_line(line: str, now: datetime) -> tuple[LogEvent | None, dict[str, Any] | None]:
+WAF_SCORE_RULES = {"949110", "980130", "980170", "959100"}  # CRS anomaly evaluation / correlation rules
+
+
+def parse_waf_entry(d: dict[str, Any], now: datetime, host_tz: str = "+0000") -> tuple[LogEvent | None, dict[str, Any] | None]:
+    """ModSecurity JSON audit log entry (libmodsecurity 3 and mod_security 2 formats).
+
+    Only transactions the WAF blocked or whose anomaly score crossed the threshold count as attacks - CRS also logs
+    low-score notices (e.g. a numeric Host header) for ordinary visitors.
+    """
+    t = d.get("transaction") or {}
+    if "client_ip" in t:  # libmodsecurity 3 (nginx)
+        ip = valid_ip(str(t.get("client_ip", "")))
+        req = t.get("request") or {}
+        method, uri = str(req.get("method", "")), str(req.get("uri", ""))
+        code = int((t.get("response") or {}).get("http_code") or 0)
+        msgs = [(str((m.get("details") or {}).get("ruleId", "")), str(m.get("message", ""))) for m in t.get("messages") or []]
+        try:
+            ts = datetime.strptime(" ".join(str(t.get("time_stamp", "")).split()), "%a %b %d %H:%M:%S %Y")
+            ts = ts.replace(tzinfo=_tz(host_tz)).astimezone(timezone.utc).replace(tzinfo=None)
+        except ValueError:
+            ts = now
+    else:  # mod_security 2 (Apache)
+        ip = valid_ip(str(t.get("remote_address", "")))
+        rl = str((d.get("request") or {}).get("request_line", "")).split(" ")
+        method, uri = (rl[0] if rl else ""), (rl[1] if len(rl) > 1 else "")
+        code = int((d.get("response") or {}).get("status") or 0)
+        msgs = []
+        for m in (d.get("audit_data") or {}).get("messages") or []:
+            rid = re.search(r'\[id "(\d+)"\]', str(m))
+            txt = re.search(r'\[msg "([^"]*)"\]', str(m))
+            msgs.append((rid.group(1) if rid else "", txt.group(1) if txt else str(m)[:120]))
+        try:
+            ts = datetime.strptime(str(t.get("time", "")).split(".")[0] + " " + str(t.get("time", "")).split(" ")[-1], "%d/%b/%Y:%H:%M:%S %z")
+            ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
+        except ValueError:
+            ts = now
+    if not ip:
+        return None, None
+    info = {"ip": ip, "ts": ts, "status": code, "waf": True}
+    blocked = code == 403 and bool(msgs)
+    exceeded = any(rid in WAF_SCORE_RULES for rid, _ in msgs)
+    if not (blocked or exceeded):
+        return None, info
+    reasons = [m for rid, m in msgs if rid not in WAF_SCORE_RULES | {"920350"} and m][:3]  # 920350: numeric Host header (noise)
+    rules = [rid for rid, _ in msgs if rid and rid not in WAF_SCORE_RULES][:6]
+    sample = f"{method} {uri[:160]} -> {code} [{', '.join(rules)}] {'; '.join(reasons)}"[:400]
+    return LogEvent(ts, ip, "waf_block" if code == 403 else "waf_alert", sample, status=code), info
+
+
+def parse_web_line(line: str, now: datetime, host_tz: str = "+0000") -> tuple[LogEvent | None, dict[str, Any] | None]:
     """Return (attack event or None, request info for rate/404 accounting)."""
     ip = ts = None
     method = path = ua = ""
     status = 0
+    if line.startswith('{"transaction"'):
+        try:
+            return parse_waf_entry(json.loads(line), now, host_tz)
+        except (ValueError, TypeError, AttributeError):
+            return None, None
     if line.startswith("{"):
         try:
             d = json.loads(line)
@@ -252,13 +308,20 @@ def parse_web_line(line: str, now: datetime) -> tuple[LogEvent | None, dict[str,
 
 def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, now: datetime,
                     ssh_cursor: float, web_cursor: float, flood_threshold: int = 1500,
-                    window_s: float = 300) -> tuple[list[LogEvent], float, float]:
-    """Parse collected log tails. Returns (events, new_ssh_cursor, new_web_cursor)."""
+                    window_s: float = 300, cursors: dict[str, float] | None = None) -> tuple[list[LogEvent], float, float]:
+    """Parse collected log tails. Returns (events, new_ssh_cursor, new_web_cursor).
+
+    WAF audit entries have their own cursor (cursors["waf"], read and updated in place): they carry the same
+    timestamps as the access log lines of the same requests, so a shared cursor would skip them.
+    """
     events: list[LogEvent] = []
     floor = now - timedelta(hours=24)
     ssh_after = max(datetime.fromtimestamp(ssh_cursor, timezone.utc).replace(tzinfo=None), floor) if ssh_cursor else floor
     web_after = max(datetime.fromtimestamp(web_cursor, timezone.utc).replace(tzinfo=None), floor) if web_cursor else floor
     max_ssh, max_web = ssh_after, web_after
+    waf_cursor = float((cursors or {}).get("waf", 0) or 0)
+    waf_after = max(datetime.fromtimestamp(waf_cursor, timezone.utc).replace(tzinfo=None), floor) if waf_cursor else floor
+    max_waf = waf_after
     for line in ssh_lines:
         if line.startswith("#"):
             continue
@@ -273,8 +336,16 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
     for line in web_lines:
         if line.startswith("#"):
             continue
-        ev, info = parse_web_line(line, now)
-        if not info or info["ts"] <= web_after:
+        ev, info = parse_web_line(line, now, host_tz)
+        if not info:
+            continue
+        if info.get("waf"):  # own cursor; the access log already counts the same request for 404/error/flood statistics
+            if info["ts"] > waf_after:
+                max_waf = max(max_waf, info["ts"])
+                if ev:
+                    events.append(ev)
+            continue
+        if info["ts"] <= web_after:
             continue
         max_web = max(max_web, info["ts"])
         if ev:
@@ -288,6 +359,8 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
         per_ip_req[info["ip"]].append(info["ts"])
     events += aggregate_web(per_ip_404, per_ip_req, flood_threshold, window_s, per_ip_err, per_ip_auth)
     to_epoch = lambda d: d.replace(tzinfo=timezone.utc).timestamp()  # noqa: E731
+    if cursors is not None:
+        cursors["waf"] = to_epoch(max_waf)
     return events, to_epoch(max_ssh), to_epoch(max_web)
 
 

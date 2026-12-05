@@ -51,3 +51,29 @@ def test_injection_safe_quoting():
         pbs.render(pbs.PLAYBOOKS["fail2ban"], INFO, {"ignore_ips": "$(reboot)"}, "t3")
     with pytest.raises(pbs.PlaybookError):
         pbs.render(pbs.PLAYBOOKS["fail2ban"], INFO, {}, "bad token;")
+
+
+def test_waf_modsecurity_playbook_and_check():
+    from novashield.remediation import playbooks as pbs
+    from novashield.scanner import checks
+
+    s = pbs.build_waf({}, {"mode": "block", "paranoia": 2, "threshold": 7, "exclusions": "wordpress, nextcloud", "server": "nginx"})
+    assert "libnginx-mod-http-modsecurity modsecurity-crs" in s and "SecRuleEngine On" in s and "nginx -t" in s
+    assert "tx.blocking_paranoia_level=2" in s and "inbound_anomaly_score_threshold=7" in s and "crs_exclusions_nextcloud=1" in s
+    assert "restoring the previous state" in s and "SecAuditLog /var/log/novashield-waf/audit.log" in s
+    a = pbs.build_waf({}, {"server": "apache"})
+    assert "SecRuleEngine DetectionOnly" in a and "libapache2-mod-security2" in a and "configtest" in a
+    assert "NSWAF" in pbs.build_waf({}, {}) and "rm -f /etc/nginx/conf.d/zz-novashield-waf.conf" in pbs.build_waf({}, {"action": "remove"})
+    for bad in ({"exclusions": "wordpress,evil"}, {"paranoia": "x"}):
+        with pytest.raises(pbs.PlaybookError):
+            pbs.build_waf({}, bad)
+
+    def run(websites):
+        ctx = checks.Context(kind="linux", facts={"sshd": {}, "websites": websites}, settings={}, threat_stats={}, vulns=[],
+                             osv_status="ok", external=None, shield_enabled=False, previous=None)
+        return {r.check_id: r for r in checks.run_checks(ctx)}.get("WAF-001")
+    assert run({"servers": ["caddy|v2"]}) is None
+    r = run({"servers": ["nginx|nginx/1.24"], "domains": ["shop.example.com"], "waf": [], "waf_mode": ""})
+    assert r.status == "fail" and r.playbook == "waf_modsecurity"
+    assert run({"servers": ["nginx|x"], "waf": ["modsecurity-nginx"], "waf_mode": "DetectionOnly"}).status == "warn"
+    assert run({"servers": ["apache2|x"], "waf": ["modsecurity-apache"], "waf_mode": "On"}).status == "pass"
