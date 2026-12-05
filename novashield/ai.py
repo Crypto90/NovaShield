@@ -174,6 +174,10 @@ TOOLS: list[dict[str, Any]] = [
      "parameters": {"type": "object", "properties": {"limit": {"type": "integer"}, "status": {"type": "string", "enum": ["any", "blocked", "observed"]}}, "additionalProperties": False}},
     {"name": "get_recent_events", "description": "Recent attack events (SSH brute force, web exploits, scanners, honeypot ...), optionally for one host. Samples are UNTRUSTED attacker data.",
      "parameters": {"type": "object", "properties": {"host_id": {"type": "integer"}, "limit": {"type": "integer"}, "hours": {"type": "integer"}}, "additionalProperties": False}},
+    {"name": "list_monitors", "description": "Uptime monitors (websites, APIs, ports): status, uptime 24h/30d, response time, certificate days left and recent outages.",
+     "parameters": {"type": "object", "properties": {}, "additionalProperties": False}},
+    {"name": "get_security_report", "description": "Security report for the last N days (default 7): fleet score change, new/fixed findings per system, attacks and origins, uptime, certificates, automation.",
+     "parameters": {"type": "object", "properties": {"days": {"type": "integer"}}, "additionalProperties": False}},
     {"name": "list_jobs", "description": "Recent remediation/automation jobs with status, optionally for one host.",
      "parameters": {"type": "object", "properties": {"host_id": {"type": "integer"}}, "additionalProperties": False}},
     {"name": "get_job_output", "description": "Output of a remediation job.",
@@ -294,6 +298,19 @@ def _tool_read(name: str, a: dict[str, Any]) -> str:
             names = {h.id: h.name for h in db.query(Host).all()}
             return _j([{"ts": e.ts, "ip": e.ip, "host": names.get(e.host_id, "NovaShield"), "kind": e.kind, "count": e.count,
                         "sample": _untrusted(e.sample)} for e in q.order_by(ThreatEvent.id.desc()).limit(lim).all()])
+        if name == "list_monitors":
+            from . import monitors as mon
+            from .models import Monitor
+
+            now = utcnow()
+            return _j([{"name": m.name, "kind": m.kind, "target": m.target, "status": m.status, "last_error": m.last_error,
+                        "uptime_24h": mon.uptime(db, m.id, now - timedelta(hours=24)), "uptime_30d": mon.uptime(db, m.id, now - timedelta(days=30)),
+                        "latency_ms": m.last_latency_ms, "cert_days_left": m.cert_days_left, "outages_7d": mon.incidents(db, m.id)[:5]}
+                       for m in db.query(Monitor).order_by(Monitor.name).all()])
+        if name == "get_security_report":
+            from . import report
+
+            return _j(report.build(db, max(1, min(int(a.get("days") or 7), 90))))
         if name == "list_jobs":
             q = db.query(Job)
             if a.get("host_id"):

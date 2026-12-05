@@ -203,5 +203,6 @@ def list_backups() -> list[dict]:
     backups = get_settings().data_dir / "backups"
     if not backups.exists():
         return []
-    return [{"name": p.name, "size": p.stat().st_size, "created": datetime.utcfromtimestamp(p.stat().st_mtime).isoformat() + "Z"}
+    return [{"name": p.name, "size": p.stat().st_size,
+             "created": datetime.fromtimestamp(p.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
             for p in sorted(backups.glob("*.db"), reverse=True)]

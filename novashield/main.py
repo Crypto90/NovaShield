@@ -112,6 +112,10 @@ def create_app() -> FastAPI:
     def index():
         return FileResponse(WEB / "index.html")
 
+    @app.get("/sw.js", include_in_schema=False)
+    def service_worker():
+        return FileResponse(WEB / "sw.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+
     @app.get("/act/{token}", include_in_schema=False)
     def act_page(token: str):
         return FileResponse(WEB / "act.html")

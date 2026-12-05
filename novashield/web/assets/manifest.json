@@ -1,0 +1,20 @@
+{
+  "name": "NovaShield",
+  "short_name": "NovaShield",
+  "description": "Self-hosted security command center",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#060816",
+  "theme_color": "#0b1026",
+  "icons": [
+    {"src": "/assets/icons/icon-192.png", "sizes": "192x192", "type": "image/png"},
+    {"src": "/assets/icons/icon-512.png", "sizes": "512x512", "type": "image/png"},
+    {"src": "/assets/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ],
+  "shortcuts": [
+    {"name": "Active Shield", "url": "/#/shield"},
+    {"name": "Uptime", "url": "/#/monitors"},
+    {"name": "AI Autopilot", "url": "/#/ai"}
+  ]
+}

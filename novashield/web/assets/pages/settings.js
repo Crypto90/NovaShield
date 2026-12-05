@@ -3,7 +3,7 @@
 import { html, raw, get, post, put, patch, del, ago, dt, toast, formData, csv, confirmDialog, modal, closeModal, copyText, passkeysSupported, passkeyCreate } from "../lib.js";
 import { state, reload } from "../app.js";
 
-const TABS = [["general", "General"], ["shield", "Shield & honeypot"], ["intel", "Threat intelligence"], ["health", "Health thresholds"], ["notifications", "Notifications"],
+const TABS = [["general", "General"], ["shield", "Shield & honeypot"], ["intel", "Threat intelligence"], ["backup", "Backups & updates"], ["health", "Health thresholds"], ["notifications", "Notifications"],
   ["users", "Users"], ["credentials", "SSH credentials"], ["tokens", "API tokens"], ["account", "My account & 2FA"], ["risks", "Accepted risks"]];
 
 const FIELD_LABELS = {
@@ -35,6 +35,7 @@ export default {
     if (tab === "risks") out.risks = await get("/acceptances");
     if (tab === "intel" && admin) out.intel = await get("/intel");
     if (tab === "account") out.passkeys = await get("/auth/passkeys");
+    if (tab === "backup" && admin) out.backup = await get("/backup");
     if (tab === "users" && admin) out.sso = await get("/sso");
     return out;
   },
@@ -62,6 +63,11 @@ export default {
       try { const r = await post("/intel/geo/refresh"); toast(`Loaded ${r.ranges.toLocaleString()} address ranges`, "ok"); reload(); } catch (e) { toast(e.message, "err"); el.disabled = false; }
     },
     async clearKey(el) { await put("/intel", { [el.dataset.k]: "" }); toast("Key removed", "ok"); reload(); },
+    async checkUpdates() {
+      const r = await post("/updates/check");
+      state.status.update = { latest: r.latest, available: r.available, url: r.url };
+      toast(r.available ? `NovaShield ${r.latest} is available` : r.latest ? "You are up to date" : "Could not reach GitHub", r.available ? "" : "ok"); reload();
+    },
     async delPasskey(el) {
       if (await confirmDialog(`Remove passkey "${el.dataset.name}"?`, "You can no longer sign in with it.", { danger: true, ok: "Remove" })) { await del(`/auth/passkeys/${el.dataset.id}`); reload(); }
     },
@@ -78,6 +84,36 @@ export default {
     },
   },
   forms: {
+    async backupCreate(form) {
+      const d = formData(form);
+      const r = await fetch("/api/backup/create", { method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-NovaShield": "1" }, body: JSON.stringify({ passphrase: d.passphrase, include_key: d.include_key }) });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
+      const blob = await r.blob();
+      const name = (r.headers.get("content-disposition") || "").match(/filename="([^"]+)"/)?.[1] || "novashield.nsbackup";
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      form.reset(); toast(`Backup downloaded (${(blob.size / 1048576).toFixed(1)} MB)`, "ok");
+    },
+    async backupRestore(form) {
+      const file = form.elements.file.files[0];
+      if (!file) throw new Error("Choose a backup file");
+      if (!(await confirmDialog("Restore this backup?", "All current data is replaced by the backup and NovaShield restarts.", { danger: true, ok: "Restore" }))) return;
+      const r = await fetch("/api/backup/restore", { method: "POST", credentials: "same-origin",
+        headers: { "X-NovaShield": "1", "X-Backup-Passphrase": form.elements.passphrase.value, "Content-Type": "application/octet-stream" }, body: file });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(res.detail || `HTTP ${r.status}`);
+      toast(res.note, "ok");
+      for (let i = 0; i < 60; i++) {
+        await new Promise((ok) => setTimeout(ok, 3000));
+        try { if ((await fetch("/api/status")).ok && i > 1) { location.reload(); return; } } catch { /* restarting */ }
+      }
+    },
+    async backupAuto(form) {
+      const d = formData(form);
+      await put("/settings", { backup_auto: d.backup_auto, backup_keep: Number(d.backup_keep) || 7 }); toast("Saved", "ok"); reload();
+    },
     async passkeyAdd(form) {
       const d = formData(form);
       const begin = await post("/auth/passkeys/register/begin");
@@ -308,6 +344,34 @@ const VIEWS = {
       ${d.tokens.length ? html`<table><thead><tr><th>Name</th><th>Prefix</th><th>Created</th><th>Last used</th><th></th></tr></thead><tbody>${d.tokens.map((t) => html`<tr><td>${t.name}</td><td class="mono">${t.prefix}…</td>
         <td class="small">${dt(t.created_at)}</td><td class="small muted">${ago(t.last_used)}</td><td><button class="btn sm ghost" data-action="delToken" data-id="${t.id}">Revoke</button></td></tr>`)}</tbody></table>` : html`<div class="empty">No tokens</div>`}</div>
       <form data-form="token" class="card"><h3>New token</h3><div class="field"><label>Name</label><input name="name" required placeholder="ci-pipeline"></div><button class="btn primary">Create token</button></form></div>`;
+  },
+  backup(d) {
+    if (!d.backup) return html`<div class="card empty">Admins only.</div>`;
+    const b = d.backup;
+    const up = state.status.update || {};
+    return html`<div class="grid g2">
+      <form data-form="backupCreate" class="card"><h3>Download an encrypted backup</h3>
+        <p class="small muted">Everything: systems, history, settings, users, notification channels. Encrypted with your passphrase (scrypt + AES-256-GCM) - keep it somewhere else than this server.</p>
+        <div class="field"><label>Passphrase (min. 12 characters)</label><input name="passphrase" type="password" minlength="12" required autocomplete="new-password"></div>
+        <label class="check"><input type="checkbox" name="include_key" checked> Include the vault key (needed to restore on a new machine; without it stored passwords and keys cannot be decrypted)</label>
+        <button class="btn primary">Create & download</button></form>
+      <form data-form="backupRestore" class="card"><h3>Restore</h3>
+        <p class="small muted">Replaces all current data with the backup. NovaShield restarts and comes back with the restored data (the container restarts automatically).</p>
+        <div class="field"><label>Backup file (.nsbackup)</label><input name="file" type="file" accept=".nsbackup" required></div>
+        <div class="field"><label>Passphrase</label><input name="passphrase" type="password" required autocomplete="off"></div>
+        <button class="btn danger">Restore backup</button></form>
+      <form data-form="backupAuto" class="card"><h3>Automatic snapshots</h3>
+        <label class="check"><input type="checkbox" name="backup_auto" ${b.auto ? "checked" : ""}> Daily database snapshot in the maintenance window (in data/backups, unencrypted - same protection as the data volume)</label>
+        <div class="field"><label>Keep the last</label><input name="backup_keep" type="number" min="1" max="60" value="${b.keep}"></div>
+        <button class="btn">Save</button>
+        ${b.snapshots.length ? html`<table style="margin-top:12px"><thead><tr><th>Snapshot</th><th>Size</th><th>Created</th></tr></thead><tbody>${b.snapshots.map((x) => html`<tr>
+          <td><a class="mono small" href="/api/backup/snapshots/${encodeURIComponent(x.name)}">${x.name}</a></td><td class="small">${(x.size / 1048576).toFixed(1)} MB</td><td class="small muted">${ago(x.created)}</td></tr>`)}</tbody></table>`
+          : html`<p class="small faint" style="margin-top:10px">No snapshots yet.</p>`}</form>
+      <div class="card"><h3>Updates</h3><div class="kv"><div>Installed</div><div>${state.status.version}</div>
+        <div>Latest release</div><div>${up.latest || "not checked yet"} ${up.available ? html`<span class="pill warn">update available</span>` : up.latest ? html`<span class="pill ok">up to date</span>` : ""}</div></div>
+        <div class="row" style="margin-top:10px"><button class="btn" data-action="checkUpdates">Check now</button>${up.url ? html`<a class="btn ghost" href="${up.url}" target="_blank" rel="noopener noreferrer">Release notes</a>` : ""}</div>
+        <p class="small muted" style="margin-top:10px">Update: pull the new image and recreate the container (Portainer: stack › "Pull and redeploy"; Compose: <span class="mono">docker compose pull && docker compose up -d</span>). Your data volume stays; the database is migrated automatically.</p></div>
+    </div>`;
   },
   account(d) {
     return html`<div class="grid g2"><div class="card"><h3>Passkeys</h3>

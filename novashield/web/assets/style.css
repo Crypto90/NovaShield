@@ -278,3 +278,32 @@ tr.click:hover td, tbody tr:hover td { background: rgba(124,92,255,.06); }
 .login-alt .btn { justify-content: center; width: 100%; }
 .legal .support-link { display: block; margin-top: 6px; color: #ff8fa3; }
 .legal .support-link:hover { color: #ffb3c0; }
+
+/* ---- phones: compact sticky top bar with swipeable navigation ---- */
+@media (max-width: 800px) {
+  .shell { display: block; }
+  .sidebar { position: sticky; top: 0; z-index: 30; height: auto; padding: 8px 10px 6px; display: grid; grid-template-columns: 1fr auto;
+             align-items: center; gap: 6px 8px; border-right: 0; border-bottom: 1px solid var(--border); background: rgba(7, 10, 28, .9);
+             backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
+  .brand { padding: 2px 4px; grid-column: 1; grid-row: 1; }
+  .brand img { width: 26px; height: 26px; }
+  .brand .name { font-size: 16px; }
+  .brand .tag, .sidebar .spacer, .sidebar .legal, .sidebar .me span { display: none; }
+  .sidebar .me { grid-column: 2; grid-row: 1; border: 0; padding: 0; }
+  .sidebar .nav { grid-column: 1 / -1; grid-row: 2; display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px;
+                  -webkit-overflow-scrolling: touch; }
+  .sidebar .nav::-webkit-scrollbar { display: none; }
+  .nav a { flex: 0 0 auto; padding: 6px 11px; font-size: 13px; background: rgba(124, 92, 255, .08); }
+  .nav a.active { box-shadow: none; }
+  .nav .count { margin-left: 4px; }
+  .main { padding: 14px 12px 60px; }
+  .pagehead h1 { font-size: 22px; }
+  .pagehead > .row { flex-wrap: wrap; }
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .card { padding: 14px; }
+  table { font-size: 12.5px; }
+  .modal { width: calc(100vw - 20px) !important; max-height: 90vh; overflow: auto; }
+  .tabs { overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
+  .tabs a { flex: 0 0 auto; }
+  .grid[style*="grid-template-columns"] { grid-template-columns: 1fr !important; }  /* fixed-column layouts stack on phones */
+}

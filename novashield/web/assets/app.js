@@ -114,6 +114,10 @@ function layout() {
         <a class="support-link" href="${state.status.support_url}" target="_blank" rel="noopener noreferrer" title="NovaShield is free and open source - support its development on Ko-fi">♥ Support the project</a></div>
     </aside>
     <main class="main">${state.status.demo ? html`<div class="notice warn">Demo mode - sample data. Scans, playbooks and SSH connections are disabled.</div>` : ""}
+      ${state.status.update && state.status.update.available && state.me.role === "admin" ? html`<div class="notice row no-print" style="justify-content:space-between">
+        <span>✦ <b>NovaShield ${state.status.update.latest}</b> is available (you run ${state.status.version}).</span>
+        <span class="row">${state.status.update.url ? html`<a class="btn sm ghost" href="${state.status.update.url}" target="_blank" rel="noopener noreferrer">What's new</a>` : ""}
+          <a class="btn sm" href="#/settings/backup">How to update</a></span></div>` : ""}
       <div id="main"><div class="empty"><span class="spinner"></span></div></div></main>
   </div>`;
 }
@@ -177,6 +181,7 @@ async function boot() {
   await refreshBadges();
   root().innerHTML = layout().s;
   await renderPage();
+  if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
 
 // ------------------------------------------------------------------ events

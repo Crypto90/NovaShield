@@ -33,7 +33,7 @@ novashield = "novashield.__main__:main"
 include = ["novashield*"]
 
 [tool.setuptools.package-data]
-novashield = ["scanner/*.sh", "scanner/*.ps1", "web/*.html", "web/assets/*", "web/assets/pages/*"]
+novashield = ["scanner/*.sh", "scanner/*.ps1", "web/*.html", "web/*.js", "web/assets/*", "web/assets/pages/*", "web/assets/icons/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
