@@ -85,7 +85,7 @@ export default {
       const d = formData(form);
       await put("/settings", { scan_interval_minutes: d.scan_interval_minutes, probe_interval_minutes: d.probe_interval_minutes, maintenance_window: d.maintenance_window,
         osv_enabled: d.osv_enabled, refresh_package_index: d.refresh_package_index, external_scan_enabled: d.external_scan_enabled, container_image_scan: d.container_image_scan,
-        retention_days: d.retention_days, public_url: d.public_url, notify_cooldown_minutes: d.notify_cooldown_minutes,
+        retention_days: d.retention_days, public_url: d.public_url, notify_cooldown_minutes: d.notify_cooldown_minutes, notify_actions: d.notify_actions,
         discovery_networks: csv(d.discovery_networks), discovery_interval_minutes: d.discovery_interval_minutes, discovery_notify_new: d.discovery_notify_new });
       toast("Saved", "ok"); reload();
     },
@@ -161,7 +161,10 @@ const VIEWS = {
           <div class="help">Auto-patching, auto-hardening and auto-reboots only run inside this window.</div></div>
         ${num("Keep history (days)", "retention_days", s.retention_days)}
         ${num("Repeat identical alerts after (minutes)", "notify_cooldown_minutes", s.notify_cooldown_minutes)}
-        <div class="field"><label>Public URL of NovaShield (for links in alerts)</label><input name="public_url" value="${s.public_url}" placeholder="https://novashield.home.lan:8443"></div></div>
+        <div class="field"><label>Public URL of NovaShield (for links in alerts)</label><input name="public_url" value="${s.public_url}" placeholder="https://novashield.home.lan:8443"></div>
+        ${chk("Action buttons in notifications (block attacker, approve AI proposal, isolate server)", "notify_actions", s.notify_actions)}
+        <div class="help" style="margin-top:-4px">Telegram buttons work right away; ntfy, e-mail and chat links need the public URL above (reachable from your phone, e.g. via VPN).
+          Links are single-use and expire after ${s.notify_action_hours} h; isolating a server always needs a signed-in operator.</div></div>
       <div class="card"><h3>Network discovery</h3>
         <div class="field"><label>Networks (CIDR, empty = auto-detect)</label><input name="discovery_networks" value="${(s.discovery_networks || []).join(", ")}" placeholder="192.168.1.0/24"></div>
         ${num("Scan automatically every (minutes, 0 = manual)", "discovery_interval_minutes", s.discovery_interval_minutes)}

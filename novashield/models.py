@@ -446,3 +446,20 @@ class MonitorDaily(Base):
     ok: Mapped[int] = mapped_column(Integer, default=0)
     latency_sum: Mapped[int] = mapped_column(Integer, default=0)
     latency_n: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class ActionToken(Base):
+    """Single-use, expiring action from a notification (only the token hash is stored)."""
+
+    __tablename__ = "action_tokens"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    action: Mapped[str] = mapped_column(String(32))
+    params: Mapped[dict] = mapped_column(JSON, default=dict)
+    label: Mapped[str] = mapped_column(String(64), default="")
+    title: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    used_by: Mapped[str] = mapped_column(String(128), default="")
+    result: Mapped[str] = mapped_column(Text, default="")

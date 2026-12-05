@@ -468,11 +468,14 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
             intel.queue_report(t.ip, t.kinds or {}, f"{kinds} - automatically blocked")
             notify("attack_blocked", "high" if hosts > 1 or "web_injection" in (t.kinds or {}) else "medium",
                    f"Blocked {t.ip} for {hours}h", f"Score {t.score:.0f} - {kinds}. Seen on {hosts} system(s). "
-                   f"Ban #{t.block_count}.", dedup_key=f"block:{t.ip}", link_path="/#/shield")
+                   f"Ban #{t.block_count}.", dedup_key=f"block:{t.ip}", link_path=f"/#/shield/ip/{t.ip}",
+                   actions=[{"action": "unblock_ip", "params": {"ip": t.ip}, "label": "Unblock (false alarm)"}])
         else:
             notify("attack_detected", "medium", f"Attacker {t.ip} crossed the block threshold (monitor mode)",
                    f"Score {t.score:.0f} - {kinds}. Seen on {hosts} system(s). Enable 'protect' mode to block automatically.",
-                   dedup_key=f"detect:{t.ip}", link_path="/#/shield")
+                   dedup_key=f"detect:{t.ip}", link_path=f"/#/shield/ip/{t.ip}",
+                   actions=[{"action": "block_ip", "params": {"ip": t.ip, "hours": 24}, "label": "Block 24h"},
+                            {"action": "block_ip", "params": {"ip": t.ip, "hours": 168}, "label": "Block 7 days"}])
     db.flush()
     return newly
 

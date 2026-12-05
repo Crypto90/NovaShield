@@ -82,7 +82,7 @@ class Notification:
     link: str = ""
     extra: dict = field(default_factory=dict)
 
-    def text(self) -> str:
+    def text(self, with_actions: bool = True) -> str:
         parts = [f"[{self.severity.upper()}] {self.title}"]
         if self.host:
             parts.append(f"Host: {self.host}")
@@ -90,6 +90,9 @@ class Notification:
             parts.append(self.message)
         if self.link:
             parts.append(self.link)
+        acts = [a for a in self.extra.get("actions", []) if a.get("url")]
+        if with_actions and acts:
+            parts.append("Actions (confirm on the page that opens):\n" + "\n".join(f"- {a['label']}: {a['url']}" for a in acts))
         return "\n".join(parts)
 
 
@@ -103,7 +106,8 @@ def set_loop(loop: asyncio.AbstractEventLoop) -> None:
 
 
 def notify(event: str, severity: str, title: str, message: str = "", host: str = "",
-           dedup_key: str | None = None, link_path: str = "", html_body: str = "") -> None:
+           dedup_key: str | None = None, link_path: str = "", html_body: str = "",
+           actions: list[dict[str, Any]] | None = None) -> None:
     """Fire-and-forget alert. Safe to call from sync or async code."""
     if _loop is None or _loop.is_closed():
         log.debug("notify skipped (no running loop): %s", title)
@@ -118,6 +122,8 @@ def notify(event: str, severity: str, title: str, message: str = "", host: str =
     n = Notification(event, severity, title, message, host)
     if html_body:
         n.extra["html"] = html_body
+    if actions:
+        n.extra["action_specs"] = actions
     coro = _deliver(n, dedup_key, link_path)
     try:
         running = asyncio.get_running_loop()
@@ -171,6 +177,14 @@ async def _deliver(n: Notification, dedup_key: str | None, link_path: str) -> No
                 return
         if public_url and link_path:
             n.link = public_url + link_path
+        if n.extra.get("action_specs"):
+            from . import actions as act
+
+            with session_scope() as db:
+                settings = {k: get_setting(db, k) for k in ("notify_actions", "notify_action_hours")}
+                if settings["notify_actions"] is not False:
+                    n.extra["actions"] = act.attach(db, n.extra["action_specs"], n.title, public_url,
+                                                    float(settings["notify_action_hours"] or 24))
         results = await asyncio.gather(*(send(kind, cfg, n) for _, kind, _, cfg in channels), return_exceptions=True)
         with session_scope() as db:
             for (cid, _kind, name, _cfg), res in zip(channels, results):
@@ -204,10 +218,16 @@ async def send(kind: str, cfg: dict, n: Notification) -> None:
         if kind == "ntfy":
             server = (cfg.get("server") or "https://ntfy.sh").rstrip("/")
             headers = {"Authorization": f"Bearer {cfg['token']}"} if cfg.get("token") else {}
-            body = {"topic": cfg["topic"], "title": n.title, "message": n.text(),
+            body = {"topic": cfg["topic"], "title": n.title, "message": n.text(with_actions=False),
                     "priority": _prio5(n.severity), "tags": ["shield", n.severity]}
             if n.link:
                 body["click"] = n.link
+            acts = [a for a in n.extra.get("actions", []) if a.get("url")]
+            if acts:  # one tap for low-risk actions, confirmation page for the rest
+                body["actions"] = [{"action": "http", "label": a["label"], "url": a["post"], "method": "POST",
+                                    "headers": {"X-NovaShield": "1"}, "clear": True}
+                                   if a["risk"] == "low" and not a["login"] else
+                                   {"action": "view", "label": a["label"], "url": a["url"]} for a in acts]
             r = await client.post(server + "/", json=body, headers=headers)
         elif kind == "gotify":
             r = await client.post(cfg["server"].rstrip("/") + "/message",
@@ -220,9 +240,17 @@ async def send(kind: str, cfg: dict, n: Notification) -> None:
                 data["url"] = n.link
             r = await client.post("https://api.pushover.net/1/messages.json", data=data)
         elif kind == "telegram":
-            r = await client.post(f"https://api.telegram.org/bot{cfg['bot_token']}/sendMessage",
-                                  json={"chat_id": cfg["chat_id"], "text": n.text()[:4000],
-                                        "disable_web_page_preview": True})
+            payload: dict[str, Any] = {"chat_id": cfg["chat_id"], "text": n.text(with_actions=False)[:4000],
+                                       "disable_web_page_preview": True}
+            buttons = []
+            for a in n.extra.get("actions", []):
+                if a["risk"] != "high" and not a["login"]:
+                    buttons.append({"text": a["label"], "callback_data": f"ns:{a['token']}"})
+                elif a.get("url"):
+                    buttons.append({"text": f"{a['label']} ↗", "url": a["url"]})
+            if buttons:
+                payload["reply_markup"] = {"inline_keyboard": [buttons]}
+            r = await client.post(f"https://api.telegram.org/bot{cfg['bot_token']}/sendMessage", json=payload)
         elif kind == "discord":
             r = await client.post(cfg["webhook_url"], json={"username": "NovaShield", "content": n.text()[:1990]})
         elif kind == "slack":

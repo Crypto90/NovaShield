@@ -53,6 +53,8 @@ DEFAULTS: dict[str, Any] = {
     "report_hour": 8,  # server local time
     # Notifications
     "notify_cooldown_minutes": 60,
+    "notify_actions": True,  # action buttons in notifications (block, approve, isolate ...) - links need public_url
+    "notify_action_hours": 24,  # how long an action link stays valid
     "public_url": "",
     # Retention & backups
     "retention_days": 90,

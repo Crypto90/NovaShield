@@ -251,4 +251,7 @@ def retention(settings: dict[str, Any]) -> None:
         monitors.retention(db)
         db.query(ThreatIP).filter(ThreatIP.status == "observed", ThreatIP.last_seen < utcnow() - timedelta(days=30)).delete()
         db.query(AuditLog).filter(AuditLog.ts < utcnow() - timedelta(days=max(days, 365))).delete()
+    from . import actions
+
+    actions.cleanup()
     log.info("retention cleanup done (keep %s days)", days)

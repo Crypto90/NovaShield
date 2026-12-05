@@ -16,8 +16,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, geo, honeypot, monitors, notify, realtime, scheduler, ssh_honeypot
-from .api import ai_routes, auth_routes, host_routes, monitor_routes, system_routes
+from . import __version__, geo, honeypot, monitors, notify, realtime, scheduler, ssh_honeypot, telegram_bot
+from .api import act_routes, ai_routes, auth_routes, host_routes, monitor_routes, system_routes
 from .config import get_settings
 from .db import init_engine, session_scope
 from .settings_store import all_settings
@@ -48,6 +48,7 @@ async def lifespan(app: FastAPI):
     else:
         task = asyncio.get_running_loop().create_task(scheduler.loop())
         mon_task = asyncio.get_running_loop().create_task(monitors.loop())
+        tg_task = asyncio.get_running_loop().create_task(telegram_bot.loop())
         if app_settings.get("honeypot_ports"):
             await honeypot.reconfigure(app_settings["honeypot_ports"])
         if app_settings.get("honeypot_ssh_port"):
@@ -58,6 +59,7 @@ async def lifespan(app: FastAPI):
     if task:
         task.cancel()
         mon_task.cancel()
+        tg_task.cancel()
     realtime.stop_all()
     await honeypot.reconfigure([])
     await ssh_honeypot.reconfigure(0)
@@ -97,6 +99,7 @@ def create_app() -> FastAPI:
     app.include_router(system_routes.router)
     app.include_router(ai_routes.router)
     app.include_router(monitor_routes.router)
+    app.include_router(act_routes.router)
 
     @app.get("/healthz", include_in_schema=False)
     def healthz():
@@ -107,6 +110,10 @@ def create_app() -> FastAPI:
     @app.get("/", include_in_schema=False)
     def index():
         return FileResponse(WEB / "index.html")
+
+    @app.get("/act/{token}", include_in_schema=False)
+    def act_page(token: str):
+        return FileResponse(WEB / "act.html")
 
     @app.get("/status", include_in_schema=False)
     def status_page():

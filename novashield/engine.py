@@ -507,9 +507,12 @@ def _scan_notifications(host_id: int, name: str, findings: list[dict], prev_fail
                and not f["accepted"] and (f["check_id"], f["title"]) not in prev_fail and f["category"] != "health"]
     if new_bad and had_previous:
         worst = "critical" if any(f["severity"] == "critical" for f in new_bad) else "high"
+        compromise = any(f["check_id"] in ("INT-001", "INT-003", "INT-004", "EXP-103") for f in new_bad)
         notify("finding", worst, f"{len(new_bad)} new security issue(s) on {name}",
                "\n".join(f"- [{f['severity']}] {f['title']}: {f['detail'][:140]}" for f in new_bad[:6]),
-               host=name, dedup_key=f"finding:{host_id}:{','.join(sorted(f['check_id'] for f in new_bad))}", link_path=link)
+               host=name, dedup_key=f"finding:{host_id}:{','.join(sorted(f['check_id'] for f in new_bad))}", link_path=link,
+               actions=[{"action": "isolate_host", "params": {"host_id": host_id, "host": name}, "label": "Isolate server"}]
+               if compromise else None)
     if s is not None and prev_score is not None and prev_score - s >= 10:
         notify("score_drop", "medium", f"Security score of {name} dropped {prev_score} -> {s}", host=name,
                dedup_key=f"drop:{host_id}:{s}", link_path=link)

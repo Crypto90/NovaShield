@@ -718,9 +718,22 @@ async def triage(event: str, severity: str, title: str, message: str, host: str,
         inc.trace = trace
         audit(db, "ai-autopilot", "ai.incident", title[:200], f"#{inc_id} {status}; executed={ctx.executed}")
     verdict = next((l for l in report.splitlines() if l.upper().startswith("VERDICT")), "")
+    buttons = []
+    with session_scope() as db:
+        from .remediation import playbooks as _pbs
+
+        for pid in ctx.proposed[:1]:
+            pa = db.get(AIPendingAction, pid)
+            if pa is None:
+                continue
+            pb = _pbs.PLAYBOOKS.get(pa.params.get("playbook", "")) if pa.action == "run_playbook" else None
+            what = (f"block {pa.params.get('ip')}" if pa.action == "block_ip" else f"run {pa.params.get('playbook')}")[:40]
+            risk = "high" if pb is not None and pb.risk == "high" else "low"
+            buttons += [{"action": "ai_approve", "params": {"proposal": pid, "risk": risk}, "label": f"Approve: {what}"},
+                        {"action": "ai_reject", "params": {"proposal": pid}, "label": "Reject"}]
     notify("ai", severity, f"AI Autopilot: {title}"[:200],
            report[:1500] + (f"\n\nPending approvals: {', '.join('#' + str(i) for i in ctx.proposed)}" if ctx.proposed else ""),
-           host=host, dedup_key=f"ai:{inc_id}", link_path=f"/#/ai/incidents/{inc_id}")
+           host=host, dedup_key=f"ai:{inc_id}", link_path=f"/#/ai/incidents/{inc_id}", actions=buttons or None)
     log.info("AI incident #%s %s %s", inc_id, status, verdict)
     return inc_id
 

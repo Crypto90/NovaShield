@@ -79,6 +79,8 @@ const authForms = {
     const d = formData(form);
     try {
       await api("/auth/login", { method: "POST", body: d, allow401: true });
+      const next = new URLSearchParams(location.search).get("next") || "";
+      if (/^\/act\/[A-Za-z0-9_-]+$/.test(next)) { location.href = next; return; }  // back to the action link
       await boot();
     } catch (e) {
       if (e.status === 401 && e.message === "totp_required") return showLogin(true, d);
