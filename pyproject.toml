@@ -1,6 +1,6 @@
 [project]
 name = "novashield"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-hosted security command center: audit, harden, monitor and actively protect servers, websites and network devices."
 requires-python = ">=3.11"
 license = { text = "AGPL-3.0-or-later" }

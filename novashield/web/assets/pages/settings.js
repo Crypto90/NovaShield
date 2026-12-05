@@ -370,7 +370,7 @@ const VIEWS = {
       <div class="card"><h3>Updates</h3><div class="kv"><div>Installed</div><div>${state.status.version}</div>
         <div>Latest release</div><div>${up.latest || "not checked yet"} ${up.available ? html`<span class="pill warn">update available</span>` : up.latest ? html`<span class="pill ok">up to date</span>` : ""}</div></div>
         <div class="row" style="margin-top:10px"><button class="btn" data-action="checkUpdates">Check now</button>${up.url ? html`<a class="btn ghost" href="${up.url}" target="_blank" rel="noopener noreferrer">Release notes</a>` : ""}</div>
-        <p class="small muted" style="margin-top:10px">Update: pull the new image and recreate the container (Portainer: stack › "Pull and redeploy"; Compose: <span class="mono">docker compose pull && docker compose up -d</span>). Your data volume stays; the database is migrated automatically.</p></div>
+        <p class="small muted" style="margin-top:10px">Update: pull the new image and recreate the container (Portainer: stack › Editor › "Update the stack" with re-pull image; Compose from source: <span class="mono">git pull && docker compose up -d --build</span>). Your data volume stays; the database is migrated automatically.</p></div>
     </div>`;
   },
   account(d) {
