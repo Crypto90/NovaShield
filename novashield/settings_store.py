@@ -52,6 +52,7 @@ DEFAULTS: dict[str, Any] = {
     "health_swap_crit": 90,
     "health_load_crit": 4.0,
     "health_sustain_minutes": 10,  # CPU, load, memory and swap must stay high this long (0 = alarm at once)
+    "health_crit_sustain_minutes": 2,  # critical CPU/memory/swap/load alarms after this long (servers that stream metrics)
     "health_disk_forecast_days": 7,  # warn when a disk will be full within this many days (0 = off)
     # Uptime status page & weekly report
     "status_page_enabled": False,  # public page at /status (no login) with monitors marked public

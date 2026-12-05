@@ -14,35 +14,19 @@ import re
 import time
 from collections import defaultdict, deque
 from datetime import timezone
+from pathlib import Path
+from types import SimpleNamespace
 
 from .db import session_scope
 from .models import Host, utcnow
 from .notify import notify
 from .settings_store import all_settings
-from . import shield
+from . import alarms, gate, shield
 
 log = logging.getLogger("novashield.realtime")
 
-WATCH_SCRIPT = r"""export LC_ALL=C
-has() { command -v "$1" >/dev/null 2>&1; }
-# Line-by-line prefixing in plain sh: awk/mawk would block-buffer piped input.
-pfx() { while IFS= read -r l; do printf '%s %s\n' "$1" "$l" || exit 0; done; }
-WEB=$(ls /var/log/nginx/*access*.log /var/log/apache2/*access*.log /var/log/httpd/*access*log /var/log/caddy/*.log /var/log/novashield-waf/audit.log 2>/dev/null | sort -u | head -13)
-[ -n "$WEB" ] && tail -n0 -q -F $WEB 2>/dev/null | pfx W &
-if has journalctl && [ ! -f /var/log/auth.log ] && [ ! -f /var/log/secure ]; then
-  journalctl -f -n0 -q -o short-iso SYSLOG_IDENTIFIER=sshd SYSLOG_IDENTIFIER=sshd-session SYSLOG_IDENTIFIER=sshd-auth \
-    SYSLOG_IDENTIFIER=sudo SYSLOG_IDENTIFIER=su SYSLOG_IDENTIFIER=useradd SYSLOG_IDENTIFIER=usermod \
-    SYSLOG_IDENTIFIER=groupadd SYSLOG_IDENTIFIER=gpasswd SYSLOG_IDENTIFIER=passwd SYSLOG_IDENTIFIER=chpasswd \
-    + _TRANSPORT=kernel 2>/dev/null | pfx S &
-else
-  F=$(ls /var/log/auth.log /var/log/secure /var/log/kern.log 2>/dev/null | head -3)
-  [ -n "$F" ] && tail -n0 -q -F $F 2>/dev/null | pfx S &
-fi
-# Heartbeat: when NovaShield disconnects the write fails and every follower of this group is stopped.
-( trap '' PIPE; while printf 'H\n' 2>/dev/null; do sleep 20; done; kill 0 ) &
-echo "READY"
-wait
-"""
+WATCH_SCRIPT = (Path(__file__).parent / "scanner" / "watch.sh").read_text()
+LIVE_SAMPLES = 360  # one hour of 10-second metrics
 
 ACCOUNT_RULES = [
     (re.compile(r"new user: name=([^,\s]+)"), "high", "New user account created: {0}"),
@@ -73,6 +57,9 @@ class Watcher:
         self.req: dict[str, deque] = defaultdict(deque)
         self.r404: dict[str, deque] = defaultdict(deque)
         self.flood_flagged: dict[str, float] = {}
+        self.access: dict = {"mode": "legacy"}
+        self.metrics: deque = deque(maxlen=LIVE_SAMPLES)
+        self.disks: list[dict] = []
 
     def start(self) -> None:
         self.task = asyncio.get_running_loop().create_task(self._run())
@@ -108,9 +95,18 @@ class Watcher:
             backoff = min(backoff * 2, 300)
 
     async def _stream(self) -> None:
-        cmd, payload = self.conn.wrap(WATCH_SCRIPT, privileged=True)
+        from . import engine
+
+        with session_scope() as db:
+            host = db.get(Host, self.host_id)
+            self.access = engine.access_of(host) if host else {"mode": "legacy"}
+        if self.access.get("mode") == "gate":
+            cmd, payload = gate.cmd("watch"), ""
+        else:
+            cmd, payload = self.conn.wrap(WATCH_SCRIPT, privileged=True)
         proc = await self.conn.conn.create_process(cmd, encoding="utf-8", errors="replace")
-        proc.stdin.write(payload)
+        if payload:
+            proc.stdin.write(payload)
         proc.stdin.write_eof()
         queue: asyncio.Queue = asyncio.Queue()
 
@@ -132,7 +128,9 @@ class Watcher:
                     raise ConnectionError("log stream ended")
                 if line:
                     last_seen = time.monotonic()
-                    if line not in ("H", "READY"):
+                    if line.startswith("M "):
+                        self._metrics(line)
+                    elif line not in ("H", "READY"):
                         batch.append(line)
                 elif time.monotonic() - last_seen > 90:
                     raise ConnectionError("no heartbeat for 90s")
@@ -191,6 +189,28 @@ class Watcher:
             broadcast_block([t.ip for t in newly])
         for body in other:
             self._alert(name, body)
+
+    def _metrics(self, line: str) -> None:
+        """A 10-second health sample from the server: keep it and evaluate the alarms right away."""
+        sample = parse_metrics(line)
+        if sample is None:
+            return
+        self.metrics.append(sample)
+        self.disks = sample.disks
+        try:
+            with session_scope() as db:
+                host = db.get(Host, self.host_id)
+                if host is None:
+                    return
+                alarms.evaluate(db, host, {"disks": sample.disks}, all_settings(db), samples=list(self.metrics),
+                                parts=alarms.LIVE_PARTS)
+        except Exception as exc:  # noqa: BLE001 - a bad sample must not end the stream
+            log.debug("live alarms for %s: %s", self.host_id, exc)
+
+    def live(self) -> dict:
+        pts = [{"t": s.ts.strftime("%Y-%m-%dT%H:%M:%SZ"), "cpu": s.cpu_pct, "mem": s.mem_pct, "swap": s.swap_pct,
+                "load": s.load1, "disk": s.disk_pct} for s in self.metrics]
+        return {"connected": self.conn is not None, "points": pts, "disks": self.disks, "cpus": self.metrics[-1].cpu_count if self.metrics else None}
 
     def _rate(self, info: dict, flood: int) -> list[shield.LogEvent]:
         ip, ts = info["ip"], time.time()
@@ -264,8 +284,43 @@ def stop_all() -> None:
 
 
 def status() -> dict[int, dict]:
-    return {hid: {"connected": w.conn is not None, "since": w.connected_since, "lines": w.lines, "error": w.last_error}
-            for hid, w in _watchers.items()}
+    return {hid: {"connected": w.conn is not None, "since": w.connected_since, "lines": w.lines, "error": w.last_error,
+                  "live_metrics": live_fresh(hid)} for hid, w in _watchers.items()}
+
+
+def parse_metrics(line: str):
+    """`M <epoch> <load1> <cpus> <cpu%> <mem%> <swap%>|<fs> <use%> <mount>|...` -> sample (None if malformed)."""
+    from .scanner.parse import parse_df
+
+    head, _, rest = line[2:].partition("|")
+    parts = head.split()
+    if len(parts) != 6:
+        return None
+    try:
+        load, cpus = float(parts[1]), int(parts[2])
+        cpu, mem, swap = (float(x) for x in parts[3:6])
+    except ValueError:
+        return None
+    df = []
+    for item in rest.split("|") if rest else []:
+        bits = item.split(" ", 2)
+        if len(bits) == 3:
+            df.append(f"{bits[0]} 0 0 0 {bits[1]} {bits[2]}")
+    disks = [{"mount": d["mount"], "pct": d["pct"], "fs": d["fs"]} for d in parse_df(df)]
+    clamp = lambda v: None if v < 0 else round(min(100.0, v), 1)  # noqa: E731
+    return SimpleNamespace(ts=utcnow(), load1=load, cpu_count=max(1, cpus), cpu_pct=clamp(cpu), mem_pct=clamp(mem),
+                           swap_pct=clamp(swap), disk_pct=max([d["pct"] for d in disks] or [0]), disks=disks)
+
+
+def live(host_id: int) -> dict:
+    w = _watchers.get(host_id)
+    return w.live() if w else {"connected": False, "points": [], "disks": [], "cpus": None}
+
+
+def live_fresh(host_id: int, seconds: float = 60) -> bool:
+    """True while the server streams health metrics (the probe then leaves CPU/memory/swap/load alarms to the stream)."""
+    w = _watchers.get(host_id)
+    return bool(w and w.conn is not None and w.metrics and (utcnow() - w.metrics[-1].ts).total_seconds() < seconds)
 
 
 def broadcast_block(ips: list[str], seconds: int = 3600) -> None:
@@ -276,16 +331,19 @@ def broadcast_block(ips: list[str], seconds: int = 3600) -> None:
         return
     with session_scope() as db:
         shielded = {h.id for h in db.query(Host).filter(Host.shield_enabled.is_(True), Host.shield_status == "active").all()}
-    cmd = shield.realtime_block_cmd(ips, seconds)
     loop = asyncio.get_running_loop()
     for hid, w in _watchers.items():
-        if hid in shielded and w.conn is not None:
-            loop.create_task(_push(w, cmd))
+        if hid in shielded and w.conn is not None and gate.allows(w.access, "block"):
+            loop.create_task(_push(w, ips, seconds))
 
 
-async def _push(w: Watcher, cmd: str) -> None:
+async def _push(w: Watcher, ips: list[str], seconds: int) -> None:
     try:
-        await w.conn.run_script(cmd, privileged=True, timeout=20)
+        if w.access.get("mode") == "gate":
+            for i in range(0, len(ips), 200):
+                await w.conn.run(gate.cmd("block", int(seconds), *ips[i:i + 200]), timeout=20)
+        else:
+            await w.conn.run_script(shield.realtime_block_cmd(ips, seconds), privileged=True, timeout=20)
     except Exception as exc:  # noqa: BLE001
         log.debug("realtime push to %s failed: %s", w.host_id, exc)
 

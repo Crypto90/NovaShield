@@ -159,7 +159,8 @@ export default {
       await put("/settings", { health_alarms: d.health_alarms, health_disk_warn: d.health_disk_warn, health_disk_crit: d.health_disk_crit,
         health_cpu_warn: d.health_cpu_warn, health_cpu_crit: d.health_cpu_crit, health_mem_warn: d.health_mem_warn, health_mem_crit: d.health_mem_crit,
         health_swap_warn: d.health_swap_warn, health_swap_crit: d.health_swap_crit, health_load_warn: d.health_load_warn, health_load_crit: d.health_load_crit,
-        health_sustain_minutes: d.health_sustain_minutes, health_disk_forecast_days: d.health_disk_forecast_days });
+        health_sustain_minutes: d.health_sustain_minutes, health_crit_sustain_minutes: d.health_crit_sustain_minutes,
+        health_disk_forecast_days: d.health_disk_forecast_days });
       toast("Saved", "ok"); reload();
     },
     async channel(form) {
@@ -291,9 +292,10 @@ const VIEWS = {
       ${num("Memory warning %", "health_mem_warn", s.health_mem_warn)}${num("Memory critical %", "health_mem_crit", s.health_mem_crit)}
       ${num("Swap warning %", "health_swap_warn", s.health_swap_warn)}${num("Swap critical %", "health_swap_crit", s.health_swap_crit)}
       ${num("Load per CPU core - warning", "health_load_warn", s.health_load_warn)}${num("Load per CPU core - critical", "health_load_crit", s.health_load_crit)}
-      ${num("CPU, load, memory and swap must stay high for (minutes)", "health_sustain_minutes", s.health_sustain_minutes, "Short spikes do not alarm. 0 = alarm on the first measurement.")}
+      ${num("Warning: CPU, load, memory and swap must stay high for (minutes)", "health_sustain_minutes", s.health_sustain_minutes, "Short spikes do not alarm. 0 = alarm on the first measurement.")}
+      ${num("Critical: must stay above the critical level for (minutes)", "health_crit_sustain_minutes", s.health_crit_sustain_minutes, "Servers with the realtime stream report every 10 seconds, so a critical alarm arrives within this time.")}
       ${num("Warn when a disk will be full within (days)", "health_disk_forecast_days", s.health_disk_forecast_days, "Trend of the last 7 days. 0 = off.")}</div>
-      <p class="small faint">Measured every probe (default 5 minutes). Alarms go to channels subscribed to "Health problem".</p>
+      <p class="small faint">Servers with the realtime stream push CPU, load, memory, swap and disk usage <b>every 10 seconds</b> and are evaluated as the samples arrive; the others every probe (default 5 minutes). Alarms go to channels subscribed to "Health problem".</p>
       <p class="small faint">Also detected automatically: failed services, restart loops, OOM kills, zombie and stuck processes, runaway CPU hogs, kernel errors, read-only root filesystem, unhealthy containers.</p>
       <button class="btn primary" ${admin() ? "" : "disabled"}>Save</button></form>`;
   },

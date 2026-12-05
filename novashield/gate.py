@@ -1,0 +1,339 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The NovaShield gate: restricted, server-controlled access instead of root over SSH.
+
+On a gated server NovaShield's SSH key can start exactly one program, the gate (authorized_keys
+``restrict,command="/usr/local/lib/novashield/gate"``, optionally ``from=`` NovaShield's address), and
+sudo allows nothing else. The gate runs only code installed on the server (collector, log stream,
+firewall renderer), takes data instead of code for the firewall, and enforces an access tier that is
+set on the server - NovaShield can lower its own access but never raise it:
+
+* ``monitor`` - security audit, health metrics, log stream (read-only)
+* ``protect`` - plus the Active Shield (blocklist data, validated and rendered on the server)
+* ``manage``  - plus playbooks (scripts as root, each logged with its SHA-256 on the server)
+
+Servers set up before the gate existed ("legacy") still work: NovaShield then has full sudo and
+offers to switch them to the gate.
+"""
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import re
+import shlex
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).parent / "scanner"
+LIB = "/usr/local/lib/novashield"
+GATE_CMD = "novashield-gate"
+TIERS = ("monitor", "protect", "manage")
+TIER_RANK = {"monitor": 1, "protect": 2, "manage": 3}
+TIER_TEXT = {
+    "monitor": "Read-only: security audit, health metrics and the log stream. NovaShield cannot change anything.",
+    "protect": "Monitor + Active Shield. NovaShield sends blocklist data; the firewall rules are rendered, validated and "
+               "loaded on the server with an automatic rollback. No scripts, no shell.",
+    "manage": "Protect + playbooks (updates, hardening, WAF, reboot ...). Scripts run as root - each one is logged with "
+              "its SHA-256 in the server's syslog.",
+}
+# what each NovaShield feature needs
+CAPABILITY = {"collect": "monitor", "watch": "monitor", "uptime": "monitor", "shield": "protect", "block": "protect",
+              "cleanup": "protect", "run": "manage"}
+FROM_RE = re.compile(r"^[0-9A-Za-z.:/*?!,-]{1,400}$")
+TOKEN_RE = re.compile(r"token=([a-z0-9]{6,40})")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+KEY_RE = re.compile(r"^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp\d+|sk-[a-z0-9@.-]+) [A-Za-z0-9+/=]+( [^'\"\\\n]*)?$")
+MIN_PREFIX = {4: 8, 6: 16}  # the gate refuses to block anything broader
+SOURCES = ("gate", "collect.sh", "watch.sh")
+EOF_MARK = "NOVASHIELD_FILE_EOF"
+
+
+class GateError(Exception):
+    pass
+
+
+class Restricted(GateError):
+    """The server's access tier does not allow this."""
+
+
+@lru_cache(maxsize=1)
+def _sources() -> dict[str, str]:
+    return {"gate": (HERE / "gate.sh").read_text(), "collect.sh": (HERE / "collect.sh").read_text(),
+            "watch.sh": (HERE / "watch.sh").read_text()}
+
+
+def version() -> str:
+    h = hashlib.sha256()
+    for name in SOURCES:
+        h.update(name.encode() + b"\0" + _sources()[name].encode())
+    return h.hexdigest()[:12]
+
+
+@lru_cache(maxsize=1)
+def files() -> dict[str, str]:
+    src = dict(_sources())
+    src["gate"] = src["gate"].replace("@@VERSION@@", version())
+    return src
+
+
+def files_hash() -> str:
+    """What `cat gate collect.sh watch.sh | sha256sum` prints on a server with this version installed."""
+    return hashlib.sha256("".join(files()[n] for n in SOURCES).encode()).hexdigest()
+
+
+def cmd(verb: str, *args: Any) -> str:
+    words = [GATE_CMD, verb, *(str(a) for a in args)]
+    for w in words:
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]+", w):
+            raise GateError(f"invalid gate argument: {w!r}")
+    return " ".join(words)
+
+
+# --------------------------------------------------------------------------- installer
+
+
+def installer(user: str = "", tier: str = "", from_: str = "", key: str = "", protect: str = "",
+              keep_root_key: bool = False, backup: bool = False) -> str:
+    """Root shell script that installs or updates the gate.
+
+    Without arguments it only installs/updates the files (access tier and keys are left alone); the
+    values can then be given as environment variables (NS_USER, NS_TIER, NS_FROM, NS_KEY, NS_PROTECT).
+    """
+    if user and (not USER_RE.match(user) or user == "root"):
+        raise GateError("invalid user name")
+    if tier and tier not in TIERS:
+        raise GateError("invalid tier")
+    if from_ and not FROM_RE.match(from_):
+        raise GateError("invalid from= value (addresses, networks or host patterns, comma separated)")
+    if key and not KEY_RE.match(key.strip()):
+        raise GateError("invalid public key")
+    if protect and not FROM_RE.match(protect):
+        raise GateError("invalid protected networks")
+    v = version()
+    out = [f"#!/bin/sh\n# NovaShield gate installer {v} - https://github.com/Crypto90/NovaShield\n"
+           "# Installs the gate (root-owned, /usr/local/lib/novashield) and, with NS_KEY, the account NovaShield uses.\n"
+           "set -eu\numask 022\n"
+           '[ "$(id -u)" = 0 ] || { echo "NovaShield: run this as root"; exit 1; }\n']
+    defaults = {"NS_USER": user, "NS_TIER": tier, "NS_FROM": from_, "NS_KEY": key.strip(), "NS_PROTECT": protect,
+                "NS_KEEP_ROOT_KEY": "1" if keep_root_key else "", "NS_BACKUP": "1" if backup else ""}
+    for k, val in defaults.items():
+        out.append(f"{k}=${{{k}:-{shlex.quote(val) if val else ''}}}\n")
+    out.append(f"L={LIB}\nE=/etc/novashield\nmkdir -p \"$L\" \"$E\"\nchmod 755 \"$L\" \"$E\"\n")
+    for name in SOURCES:
+        body = files()[name]
+        if EOF_MARK in body:
+            raise GateError("file contains the heredoc marker")
+        out.append(f"cat > \"$L/.{name}.new\" <<'{EOF_MARK}'\n{body}{'' if body.endswith(chr(10)) else chr(10)}{EOF_MARK}\n")
+    out.append(_INSTALL_TAIL.replace("@@VERSION@@", v))
+    return "".join(out)
+
+
+_INSTALL_TAIL = r"""for f in gate collect.sh watch.sh; do mv -f "$L/.$f.new" "$L/$f"; done
+chown root:root "$L" "$L/gate" "$L/collect.sh" "$L/watch.sh" 2>/dev/null || chown 0:0 "$L" "$L"/*
+chmod 755 "$L/gate"; chmod 644 "$L/collect.sh" "$L/watch.sh"
+mkdir -p /usr/local/bin && ln -sf "$L/gate" /usr/local/bin/novashield-gate
+setconf() { touch "$E/gate.conf"; { grep -v "^$1=" "$E/gate.conf" || true; echo "$1=$2"; } > "$E/.conf.new"; mv -f "$E/.conf.new" "$E/gate.conf"; chmod 644 "$E/gate.conf"; }
+case "$NS_TIER" in ''|monitor|protect|manage) ;; *) echo "NovaShield: invalid tier '$NS_TIER'"; exit 1 ;; esac
+[ -f "$E/gate.conf" ] && grep -q '^TIER=' "$E/gate.conf" || setconf TIER monitor
+[ -n "$NS_TIER" ] && setconf TIER "$NS_TIER"
+case "$NS_PROTECT" in *[!0-9A-Za-z.:/,-]*) echo "NovaShield: invalid NS_PROTECT"; exit 1 ;; esac
+[ -n "$NS_PROTECT" ] && setconf PROTECT "$NS_PROTECT"
+if [ -n "$NS_KEY" ]; then
+  U=${NS_USER:-novashield}
+  case "$U" in root|''|*[!a-z0-9_-]*) echo "NovaShield: invalid user name '$U'"; exit 1 ;; esac
+  case "$NS_FROM" in *[!0-9A-Za-z.:/*?!,-]*) echo "NovaShield: invalid NS_FROM"; exit 1 ;; esac
+  case "$NS_KEY" in *[\"\'\\]*) echo "NovaShield: invalid key"; exit 1 ;; ssh-*|ecdsa-*|sk-*) ;; *) echo "NovaShield: invalid key"; exit 1 ;; esac
+  command -v sudo >/dev/null 2>&1 || apt-get install -y sudo || dnf install -y sudo || yum install -y sudo || apk add sudo
+  id "$U" >/dev/null 2>&1 || useradd -m -s /bin/sh "$U" 2>/dev/null || adduser -D -s /bin/sh "$U"
+  passwd -l "$U" >/dev/null 2>&1 || true
+  usermod -s /bin/sh "$U" >/dev/null 2>&1 || true
+  if sshd -T 2>/dev/null | grep -qi '^usepam no'; then usermod -p '*' "$U" 2>/dev/null || sed -i "s/^$U:[^:]*:/$U:*:/" /etc/shadow; fi
+  # sudo: nothing but the gate
+  S=/etc/sudoers.d/$U
+  mkdir -p /etc/sudoers.d
+  [ "$NS_BACKUP" = 1 ] && { [ -f "$S" ] && cp -p "$S" "$E/backup.sudoers" || : > "$E/backup.sudoers.none"; }
+  printf 'Defaults:%s !requiretty\n%s ALL=(root) NOPASSWD: %s/gate\n' "$U" "$U" "$L" > "$E/.sudoers.new"
+  visudo -cf "$E/.sudoers.new" >/dev/null || { rm -f "$E/.sudoers.new"; echo "NovaShield: sudoers check failed"; exit 1; }
+  cat "$E/.sudoers.new" > "$S"; rm -f "$E/.sudoers.new"; chmod 440 "$S"
+  # the key may start the gate and nothing else (no shell, no forwarding, no pty)
+  H=$(awk -F: -v u="$U" '$1==u{print $6}' /etc/passwd)
+  [ -n "$H" ] && [ "$H" != / ] || { echo "NovaShield: $U has no home directory"; exit 1; }
+  mkdir -p "$H/.ssh"
+  AK=$H/.ssh/authorized_keys
+  [ "$NS_BACKUP" = 1 ] && { [ -f "$AK" ] && cp -p "$AK" "$E/backup.authorized_keys" || : > "$E/backup.authorized_keys.none"; }
+  B=$(printf '%s\n' "$NS_KEY" | awk '{print $2}')
+  O="restrict,command=\"$L/gate\""
+  [ -n "$NS_FROM" ] && O="$O,from=\"$NS_FROM\""
+  { if [ -f "$AK" ]; then grep -vF "$B" "$AK" || true; fi; printf '%s %s\n' "$O" "$NS_KEY"; } > "$AK.novashield"
+  OTHER=$(grep -vF "$B" "$AK.novashield" | grep -cv '^[[:space:]]*\(#\|$\)' || true)
+  cat "$AK.novashield" > "$AK"; rm -f "$AK.novashield"
+  if [ "${OTHER:-0}" = 0 ]; then
+    # only NovaShield logs in here: root owns home, .ssh and the key file, so the account can't lift its restrictions
+    chown 0:0 "$H" "$H/.ssh" "$AK"; chmod 755 "$H" "$H/.ssh"; chmod 644 "$AK"
+  else
+    chown "$U:$(id -gn "$U")" "$H/.ssh" "$AK"; chmod 700 "$H/.ssh"; chmod 600 "$AK"
+    echo "NOTE: $U has other SSH keys too - a dedicated account for NovaShield is safer"
+  fi
+  command -v restorecon >/dev/null 2>&1 && restorecon -R "$H/.ssh" || true
+  if [ "$NS_KEEP_ROOT_KEY" != 1 ] && [ -f /root/.ssh/authorized_keys ] && grep -qF "$B" /root/.ssh/authorized_keys; then
+    grep -vF "$B" /root/.ssh/authorized_keys > /root/.ssh/.novashield.tmp || true
+    cat /root/.ssh/.novashield.tmp > /root/.ssh/authorized_keys && rm -f /root/.ssh/.novashield.tmp
+    echo "removed the NovaShield key from root"
+  fi
+  A=$(sshd -T 2>/dev/null | grep -iE '^(allowusers|allowgroups) ' || true)
+  [ -z "$A" ] || echo "NOTE: sshd only allows some users ($A) - add $U there"
+  X=$(sudo -l -U "$U" 2>/dev/null | grep -E '\) *(NOPASSWD: *)?ALL *$' || true)
+  [ -z "$X" ] || echo "WARNING: other sudo rules still give $U full root ($X) - remove them"
+  R=$(cd / && su -s /bin/sh "$U" -c "SSH_ORIGINAL_COMMAND='novashield-gate version' SSH_CLIENT='127.0.0.1 1 22' HOME='$H' $L/gate" 2>&1 || true)
+  echo "$R"
+  case "$R" in *root=ok*) echo "gate self-test ok" ;; *) echo "NovaShield: gate self-test FAILED"; exit 1 ;; esac
+  for f in /etc/ssh/ssh_host_*_key.pub; do [ -f "$f" ] && ssh-keygen -lf "$f"; done
+fi
+echo "NovaShield gate @@VERSION@@ installed - access tier: $(sed -n 's/^TIER=//p' "$E/gate.conf" | tail -1)"
+"""
+
+
+def installer_sha256() -> str:
+    return hashlib.sha256(installer().encode()).hexdigest()
+
+
+def setup_command(url: str, user: str, tier: str, from_: str, key: str) -> str:
+    """Copy-paste block for a root shell: download the installer, verify its checksum, install."""
+    installer(user, tier, from_, key)  # validates the values
+    q = shlex.quote
+    return (f"sh -es <<'NOVASHIELD'\nF=/tmp/novashield-gate.$$\n"
+            f"{{ curl -fsSk {q(url)} 2>/dev/null || wget -qO- --no-check-certificate {q(url)}; }} > \"$F\"\n"
+            f"[ \"$(sha256sum \"$F\" | cut -c1-64)\" = {installer_sha256()} ] || "
+            "{ echo \"NovaShield: checksum mismatch - not installing\"; rm -f \"$F\"; exit 1; }\n"
+            f"NS_USER={user} NS_TIER={tier} NS_FROM={q(from_)} NS_KEY={q(key.strip())} sh \"$F\"\nrm -f \"$F\"\nNOVASHIELD")
+
+
+def update_command(url: str) -> str:
+    return (f"sh -es <<'NOVASHIELD'\nF=/tmp/novashield-gate.$$\n"
+            f"{{ curl -fsSk {shlex.quote(url)} 2>/dev/null || wget -qO- --no-check-certificate {shlex.quote(url)}; }} > \"$F\"\n"
+            f"[ \"$(sha256sum \"$F\" | cut -c1-64)\" = {installer_sha256()} ] || "
+            "{ echo \"NovaShield: checksum mismatch - not installing\"; rm -f \"$F\"; exit 1; }\nsh \"$F\"\nrm -f \"$F\"\nNOVASHIELD")
+
+
+def rollback_script(user: str) -> str:
+    """Undo a failed switch to the gate (restores the account's previous sudo rule and keys)."""
+    if not USER_RE.match(user):
+        raise GateError("invalid user")
+    return f"""E=/etc/novashield; U={user}
+H=$(awk -F: -v u="$U" '$1==u{{print $6}}' /etc/passwd)
+if [ -f "$E/backup.sudoers" ]; then cat "$E/backup.sudoers" > /etc/sudoers.d/$U; chmod 440 /etc/sudoers.d/$U; elif [ -f "$E/backup.sudoers.none" ]; then rm -f /etc/sudoers.d/$U; fi
+if [ -f "$E/backup.authorized_keys" ]; then cat "$E/backup.authorized_keys" > "$H/.ssh/authorized_keys"; elif [ -f "$E/backup.authorized_keys.none" ]; then rm -f "$H/.ssh/authorized_keys"; fi
+rm -f "$E"/backup.*
+echo "restored the previous access"
+"""
+
+
+def cleanup_backups_script() -> str:
+    return "rm -f /etc/novashield/backup.*\n"
+
+
+# --------------------------------------------------------------------------- running gate commands without the installed gate
+
+
+def local_script(args: list[str], data: str = "") -> str:
+    """Run the gate from a temporary file as root - for servers without the installed gate (legacy access)."""
+    for a in args:
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]+", a):
+            raise GateError(f"invalid gate argument: {a!r}")
+    if data and not data.endswith("\n"):
+        data += "\n"
+    if "NOVASHIELD_DATA_EOF" in data:
+        raise GateError("invalid data")
+    return ("G=$(mktemp) && D=$(mktemp) || exit 5\n"
+            f"cat > \"$G\" <<'NOVASHIELD_GATE_EOF'\n{files()['gate']}NOVASHIELD_GATE_EOF\n"
+            f"cat > \"$D\" <<'NOVASHIELD_DATA_EOF'\n{data}NOVASHIELD_DATA_EOF\n"
+            f"NS_CLIENT=\"${{NS_SSH_CLIENT%% *}}\" sh \"$G\" {' '.join(args)} < \"$D\"\nrc=$?\nrm -f \"$G\" \"$D\"\nexit $rc\n")
+
+
+# --------------------------------------------------------------------------- shield data
+
+
+def _fit(nets: list[str], version_: int) -> list[str]:
+    """Split networks broader than the gate accepts (e.g. a collapsed /7) into allowed sizes."""
+    out: list[str] = []
+    for n in nets:
+        try:
+            net = ipaddress.ip_network(n, strict=False)
+        except ValueError:
+            continue
+        if net.version != version_:
+            continue
+        if net.prefixlen < MIN_PREFIX[version_]:
+            out += [str(s) for s in net.subnets(new_prefix=MIN_PREFIX[version_])]
+        else:
+            out.append(str(net))
+    return out
+
+
+def shield_data(sets: dict[str, list[str]], ssh_ports: list[int], ratelimit: bool, drop_invalid: bool,
+                port_guard: list[dict[str, Any]] | None = None, observe: bool = False) -> str:
+    """The Active Shield as data for `novashield-gate shield-sync` (the server renders the nftables rules)."""
+    lines = [f"mode {'observe' if observe else 'drop'}", f"ratelimit {int(bool(ratelimit))}",
+             f"invalid {int(bool(drop_invalid))}",
+             "ssh_ports " + ",".join(str(int(p)) for p in sorted(set(ssh_ports or [22])) if 0 < int(p) < 65536)]
+    for name in ("allow4", "allow6", "block4", "block6"):
+        lines += [f"{name} {n}" for n in _fit(sets.get(name) or [], 6 if name.endswith("6") else 4)]
+    for r in port_guard or []:
+        ports = ",".join(str(int(p)) for p in str(r.get("ports", "")).split(",") if p.strip())
+        if not ports:
+            continue
+        if r.get("proto") == "udp":
+            lines.append(f"pg udp {ports} {int(r.get('pps') or 200)}")
+        else:
+            lines.append(f"pg tcp {ports} {int(r.get('new_per_sec') or 20)} {int(r.get('max_conns') or 0)}")
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------- state
+
+
+def parse_version(text: str) -> dict[str, Any] | None:
+    """Parse `novashield-gate version` output. None when the gate did not answer."""
+    line = next((l for l in (text or "").splitlines() if l.startswith("NOVASHIELD-GATE ")), None)
+    if not line:
+        return None
+    kv = dict(p.split("=", 1) for p in line.split()[1:] if "=" in p)
+    return {"version": kv.get("version", ""), "tier": kv.get("tier", "monitor"), "forced": kv.get("forced") == "1",
+            "user": kv.get("user", ""), "from": "" if kv.get("from") in (None, "-") else kv["from"],
+            "files": kv.get("files", ""), "root_ok": "root=ok" in text,
+            "shield_disabled": "shield=disabled-on-host" in text}
+
+
+def state_of(info: dict[str, Any] | None) -> str:
+    """current | outdated | modified | broken (sudo to the gate fails) | none."""
+    if not info:
+        return "none"
+    if not info.get("root_ok"):
+        return "broken"
+    if info.get("version") != version():
+        return "outdated"
+    return "current" if info.get("files") == files_hash() else "modified"
+
+
+def access_record(info: dict[str, Any] | None, checked: str) -> dict[str, Any]:
+    if info and info.get("forced"):
+        return {"mode": "gate", "tier": info["tier"] if info["tier"] in TIERS else "monitor", "version": info["version"],
+                "state": state_of(info), "from": info.get("from", ""), "user": info.get("user", ""),
+                "shield_disabled": info.get("shield_disabled", False), "checked": checked}
+    return {"mode": "legacy", "gate_installed": bool(info), "checked": checked}
+
+
+def allows(access: dict[str, Any] | None, capability: str) -> bool:
+    access = access or {}
+    if access.get("mode") != "gate":
+        return True  # legacy: NovaShield has full sudo
+    return TIER_RANK.get(access.get("tier", "monitor"), 1) >= TIER_RANK[CAPABILITY[capability]]
+
+
+def require(access: dict[str, Any] | None, capability: str, what: str) -> None:
+    if not allows(access, capability):
+        need = CAPABILITY[capability]
+        raise Restricted(f"{what} needs access tier '{need}' - this server grants NovaShield "
+                         f"'{(access or {}).get('tier', 'monitor')}'. Change it on the server (as root): "
+                         f"novashield-gate set-tier {need}")

@@ -80,9 +80,7 @@ def test_monitor_mode_does_not_block():
         assert shield.evaluate(db, _settings(shield_mode="monitor"), res.touched, NOW) == []
 
 
-def test_render_and_feed_parsing():
-    rules = shield.render_nft({"block4": ["203.0.113.0/24"], "block6": [], "allow4": ["198.51.100.1/32"], "allow6": []}, [22], True, True)
-    assert "table inet novashield" in rules and "203.0.113.0/24" in rules and "priority -300" in rules
+def test_feed_parsing():
     feed = shield.parse_feed("# comment\n10.0.0.0/8\n203.0.113.0/24 ; SBL1\n0.0.0.0/0\nnot-an-ip\n198.51.100.7\n")
     assert feed == ["203.0.113.0/24", "198.51.100.7/32"]  # private, huge and invalid entries dropped
     cmd = shield.realtime_block_cmd(["203.0.113.5", "2001:db8::1"], 60)

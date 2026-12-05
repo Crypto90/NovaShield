@@ -8,7 +8,8 @@ import re
 from datetime import timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -23,7 +24,7 @@ from ..models import (Credential, Finding, HealthSample, Host, Job, RiskAcceptan
 from ..remediation import playbooks as pbs
 from ..remediation import runner
 from ..scanner.checks import CATEGORIES
-from .. import engine, realtime
+from .. import engine, gate, realtime
 from .common import ADDRESS_RE, clean_tags, iso, model_dict
 
 router = APIRouter(prefix="/api")
@@ -151,16 +152,68 @@ def generate_credential(body: GenIn, p: Principal = Depends(require("admin")), d
     return _cred_out(c, db)
 
 
+def installer_url(request: Request, db: Session) -> str:
+    from ..settings_store import get_setting
+
+    public = (get_setting(db, "public_url") or "").rstrip("/")
+    return (public or str(request.base_url).rstrip("/")) + "/api/gate/install.sh"
+
+
+def suggested_from(db: Session) -> str:
+    """NovaShield's address as the servers see it (most common observed source address)."""
+    seen: dict[str, int] = {}
+    for h in db.query(Host).filter(Host.observed_source_ip.isnot(None)).all():
+        seen[h.observed_source_ip] = seen.get(h.observed_source_ip, 0) + 1
+    return max(seen, key=seen.get) if seen else ""
+
+
 @router.get("/credentials/{cid}/install")
-def credential_install(cid: int, user: str = "novashield", p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+def credential_install(cid: int, request: Request, user: str = "novashield", tier: str = "protect", from_: str | None = None,
+                       p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    c = db.get(Credential, cid)
+    if not c or not c.public_key:
+        raise HTTPException(404, "no public key")
+    if from_ is None:  # not chosen yet: NovaShield's address as the existing servers see it
+        from_ = suggested_from(db)
+    try:
+        setup = setup_script(c.public_key, user)
+        gated = gate.setup_command(installer_url(request, db), user, tier, from_.strip(), c.public_key)
+    except ValueError as exc:
+        raise HTTPException(400, "user name: lowercase letters, digits, - and _ (not root)") from exc
+    except gate.GateError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"public_key": c.public_key, "command": install_command(c.public_key), "setup": setup, "user": user,
+            "gate_setup": gated, "tier": tier, "from": from_.strip(), "suggested_from": suggested_from(db),
+            "gate_version": gate.version(), "tiers": gate.TIER_TEXT,
+            "download": f"/credentials/{cid}/gate-installer?user={user}&tier={tier}&from_={from_.strip()}"}
+
+
+@router.get("/credentials/{cid}/gate-installer")
+def credential_gate_installer(cid: int, user: str = "novashield", tier: str = "protect", from_: str = "",
+                              p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    """The complete installer with the account settings filled in - for servers that cannot reach NovaShield."""
     c = db.get(Credential, cid)
     if not c or not c.public_key:
         raise HTTPException(404, "no public key")
     try:
-        setup = setup_script(c.public_key, user)
-    except ValueError as exc:
-        raise HTTPException(400, "user name: lowercase letters, digits, - and _ (not root)") from exc
-    return {"public_key": c.public_key, "command": install_command(c.public_key), "setup": setup, "user": user}
+        script = gate.installer(user=user, tier=tier, from_=from_.strip(), key=c.public_key)
+    except gate.GateError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return Response(script, media_type="text/x-shellscript",
+                    headers={"Content-Disposition": 'attachment; filename="novashield-gate-install.sh"'})
+
+
+@router.get("/gate/install.sh", include_in_schema=False)
+def gate_install_script():
+    """The generic installer (no keys, no settings): public, verified by its SHA-256 in the setup command."""
+    return PlainTextResponse(gate.installer(), media_type="text/x-shellscript")
+
+
+@router.get("/gate/info")
+def gate_info(request: Request, p: Principal = Depends(require("viewer")), db: Session = Depends(get_db)):
+    url = installer_url(request, db)
+    return {"version": gate.version(), "installer_sha256": gate.installer_sha256(), "tiers": gate.TIER_TEXT,
+            "installer_url": url, "update_command": gate.update_command(url)}
 
 
 @router.delete("/credentials/{cid}")
@@ -331,6 +384,11 @@ def _apply(db: Session, h: Host, data: dict[str, Any], actor: str) -> None:
             if fps != (h.options or {}).get("host_key_fps", []) and h.status == "hostkey_mismatch":
                 h.status, h.status_detail = "unknown", ""  # retry with the corrected fingerprints
             new["host_key_fps"] = fps
+        if "shield_observe" in o:
+            new["shield_observe"] = bool(o["shield_observe"])
+            if new["shield_observe"] != bool((h.options or {}).get("shield_observe")):
+                audit(db, actor, "shield.observe" if new["shield_observe"] else "shield.enforce", h.name, "")
+                realtime.broadcast_block([])  # resync the host's ruleset
         h.options = new
     if h.kind in ("linux", "windows") and h.username and not SSH_USER_RE.match(h.username):
         raise HTTPException(400, "invalid SSH user name")
@@ -396,16 +454,15 @@ def update_host(hid: int, body: HostPatch, p: Principal = Depends(require("opera
 
 async def _cleanup_host(hid: int) -> str:
     """Remove NovaShield's footprint (shield table, boot service, isolation) from a server before deleting it."""
-    from .. import shield as shield_mod
-    from ..config import get_settings
-
     if get_settings().demo_mode:
         return "skipped (demo mode)"
-    script = shield_mod.REMOVE_SCRIPT + "command -v nft >/dev/null 2>&1 && nft delete table inet novashield_isolate 2>/dev/null; exit 0\n"
     try:
         conn = await asyncio.wait_for(engine.open_host(hid, "cleanup"), 25)
         async with conn:
-            r = await conn.run_script(script, privileged=True, timeout=40)
+            access = await engine.detect_access(conn, hid)
+            if not gate.allows(access, "cleanup"):
+                return "skipped (monitor tier: NovaShield changed nothing on this server)"
+            r = await engine.gate_call(conn, access, "cleanup", timeout=60)
         return "removed" if r.exit_status == 0 else f"failed: {(r.stdout + r.stderr)[-200:]}"
     except Exception as exc:  # noqa: BLE001
         return f"not reachable: {exc}"
@@ -550,6 +607,46 @@ async def switch_user(hid: int, body: SwitchUserIn, p: Principal = Depends(requi
         return await engine.switch_to_dedicated_user(hid, body.user, p.username, body.remove_root_key)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    except ssh_mod.SSHError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+class RestrictIn(BaseModel):
+    tier: str = Field(pattern="^(monitor|protect|manage)$")
+    from_: str = Field(default="", max_length=400, alias="from")
+
+
+@router.get("/hosts/{hid}/live")
+def host_live(hid: int, p: Principal = Depends(require("viewer"))):
+    """Health metrics the server streams every 10 seconds (last hour, kept in memory)."""
+    return realtime.live(hid)
+
+
+@router.post("/hosts/{hid}/restrict")
+async def restrict_access(hid: int, body: RestrictIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    """Switch a server to the NovaShield gate (or lower its tier). NovaShield can never raise its own access."""
+    if get_settings().demo_mode:
+        raise HTTPException(400, "demo mode - SSH is disabled")
+    db.commit()
+    try:
+        return await engine.restrict_access(hid, body.tier, body.from_.strip(), p.username)
+    except gate.Restricted as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (ValueError, gate.GateError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except ssh_mod.SSHError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@router.post("/hosts/{hid}/gate-update")
+async def gate_update(hid: int, request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    if get_settings().demo_mode:
+        raise HTTPException(400, "demo mode - SSH is disabled")
+    db.commit()
+    try:
+        return await engine.update_gate(hid, p.username, installer_url(request, db))
+    except gate.Restricted as exc:
+        raise HTTPException(409, str(exc)) from exc
     except ssh_mod.SSHError as exc:
         raise HTTPException(502, str(exc)) from exc
 

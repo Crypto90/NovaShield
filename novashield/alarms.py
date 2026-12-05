@@ -3,7 +3,9 @@
 """Per-metric resource alarms: disk space and inodes per mount, memory, swap, CPU and load.
 
 Each metric has a warning and a critical level. CPU, load, memory and swap must stay above the
-threshold for a while (default 10 minutes) so short spikes do not page you; disks alarm at once.
+threshold for a while so short spikes do not page you: the warning level for 10 minutes, the critical
+level for 2 (both configurable); disks alarm at once. Servers that stream metrics (every 10 seconds
+over the realtime connection) are evaluated as the samples arrive, the 5-minute probe covers the rest.
 Every change of level is notified once (escalation, de-escalation is silent) and the return to
 normal is notified too. A trend forecast warns days before a disk runs full.
 """
@@ -19,6 +21,9 @@ from .notify import notify
 
 LEVELS = {"ok": 0, "warn": 1, "crit": 2}
 SEVERITY = {"warn": "medium", "crit": "high"}
+ALL_PARTS = ("disk", "inode", "forecast", "cpu", "load", "mem", "swap")
+LIVE_PARTS = ("disk", "cpu", "load", "mem", "swap")  # what the 10-second stream measures
+PROBE_PARTS_WITH_STREAM = ("disk", "inode", "forecast")
 
 
 def _level(value: float | None, warn: float, crit: float) -> str:
@@ -27,18 +32,27 @@ def _level(value: float | None, warn: float, crit: float) -> str:
     return "crit" if value >= crit else "warn" if value >= warn else "ok"
 
 
-def _sustained_level(samples: list[HealthSample], get, warn: float, crit: float, minutes: float, now: datetime) -> tuple[str, float | None]:
-    """Level that held for the whole window (the lowest level of all samples in it)."""
+def _held(samples: list, get, warn: float, crit: float, minutes: float, now: datetime) -> str | None:
+    """Lowest level over the window, or None when there is not enough history to call it sustained."""
+    window = [s for s in samples if s.ts >= now - timedelta(minutes=minutes) and get(s) is not None]
+    if len(window) < 2 or (now - window[0].ts).total_seconds() < minutes * 60 * 0.6:
+        return None
+    return min((_level(get(s), warn, crit) for s in window), key=lambda lv: LEVELS[lv])
+
+
+def _sustained_level(samples: list, get, warn: float, crit: float, minutes: float, now: datetime,
+                     crit_minutes: float | None = None) -> tuple[str, float | None]:
+    """Level that held for the whole window. The critical level may use a shorter window (crit_minutes)."""
     if not samples:
         return "ok", None
     current = get(samples[-1])
     if minutes <= 0:
         return _level(current, warn, crit), current
-    window = [s for s in samples if s.ts >= now - timedelta(minutes=minutes) and get(s) is not None]
-    if len(window) < 2 or (now - window[0].ts).total_seconds() < minutes * 60 * 0.6:
-        return "ok", current  # not enough history yet to call it sustained
-    levels = [_level(get(s), warn, crit) for s in window]
-    return min(levels, key=lambda lv: LEVELS[lv]), current
+    level = _held(samples, get, warn, crit, minutes, now) or "ok"
+    if crit_minutes is not None and 0 < crit_minutes < minutes and level != "crit":
+        if _held(samples, get, warn, crit, crit_minutes, now) == "crit":
+            level = "crit"
+    return level, current
 
 
 def disk_forecast(samples: list[HealthSample], now: datetime) -> float | None:
@@ -58,23 +72,32 @@ def disk_forecast(samples: list[HealthSample], now: datetime) -> float | None:
     return max(0.0, (100.0 - pts[-1][1]) / slope)
 
 
-def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str, Any], now: datetime | None = None) -> list[dict[str, Any]]:
-    """Update host.alarm_state from the latest measurements and notify level changes. Returns the active alarms."""
+def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str, Any], now: datetime | None = None,
+             samples: list | None = None, parts: tuple[str, ...] = ALL_PARTS) -> list[dict[str, Any]]:
+    """Update host.alarm_state from the latest measurements and notify level changes. Returns the active alarms.
+
+    ``samples``: measurements to judge sustained levels by (default: the stored 5-minute samples);
+    ``parts``: which alarms this source evaluates (the realtime stream and the probe split the work).
+    """
     if settings.get("health_alarms") is False:
         return []
     now = now or utcnow()
     s = settings
     minutes = float(s.get("health_sustain_minutes", 10) or 0)
-    samples = (db.query(HealthSample).filter(HealthSample.host_id == host.id, HealthSample.online.is_(True),
-                                             HealthSample.ts >= now - timedelta(days=7)).order_by(HealthSample.ts).all())
+    crit_minutes = float(s.get("health_crit_sustain_minutes", 2) or 0)
+    if samples is None:
+        samples = (db.query(HealthSample).filter(HealthSample.host_id == host.id, HealthSample.online.is_(True),
+                                                 HealthSample.ts >= now - timedelta(days=7)).order_by(HealthSample.ts).all())
     found: dict[str, tuple[str, str, float | None, str]] = {}  # key -> (level, title, value, unit text)
     dw, dc = float(s.get("health_disk_warn", 85)), float(s.get("health_disk_crit", 95))
-    for d in facts.get("disks", []) or []:
-        if d.get("mount"):
-            found[f"disk:{d['mount']}"] = (_level(float(d.get("pct") or 0), dw, dc), f"Disk {d['mount']}", d.get("pct"), "% used")
-    for d in facts.get("inodes", []) or []:
-        if d.get("mount") and d.get("size"):
-            found[f"inode:{d['mount']}"] = (_level(float(d.get("pct") or 0), dw, dc), f"Inodes {d['mount']}", d.get("pct"), "% used")
+    if "disk" in parts:
+        for d in facts.get("disks", []) or []:
+            if d.get("mount"):
+                found[f"disk:{d['mount']}"] = (_level(float(d.get("pct") or 0), dw, dc), f"Disk {d['mount']}", d.get("pct"), "% used")
+    if "inode" in parts:
+        for d in facts.get("inodes", []) or []:
+            if d.get("mount") and d.get("size"):
+                found[f"inode:{d['mount']}"] = (_level(float(d.get("pct") or 0), dw, dc), f"Inodes {d['mount']}", d.get("pct"), "% used")
     recent = [x for x in samples if x.ts >= now - timedelta(minutes=max(minutes, 1) * 2)]
     for key, title, get, w, c in (
         ("cpu", "CPU", lambda x: x.cpu_pct, float(s.get("health_cpu_warn", 90)), float(s.get("health_cpu_crit", 98))),
@@ -83,12 +106,12 @@ def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str,
         ("mem", "Memory", lambda x: x.mem_pct, float(s.get("health_mem_warn", 90)), float(s.get("health_mem_crit", 97))),
         ("swap", "Swap", lambda x: x.swap_pct, float(s.get("health_swap_warn", 50)), float(s.get("health_swap_crit", 90))),
     ):
-        if recent and get(recent[-1]) is not None:
-            lv, val = _sustained_level(recent, get, w, c, minutes, now)
-            found[key] = (lv, title, val, "" if key == "load" else "%")
-    days = disk_forecast(samples, now)
+        if key in parts and recent and get(recent[-1]) is not None:
+            lv, val = _sustained_level(recent, get, w, c, minutes, now, crit_minutes)
+            found[key] = (lv, title, round(val, 2) if isinstance(val, float) else val, "" if key == "load" else "%")
+    days = disk_forecast(samples, now) if "forecast" in parts else None
     horizon = float(s.get("health_disk_forecast_days", 7) or 0)
-    if horizon > 0:
+    if horizon > 0 and "forecast" in parts:
         lv = "warn" if days is not None and days < horizon else "ok"
         found["disk_forecast"] = (lv, "Disk filling up", round(days, 1) if days is not None else None, " days left")
 
@@ -99,7 +122,8 @@ def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str,
         shown = f"{val:g}{unit}" if isinstance(val, (int, float)) else ""
         if lv != prev:
             if LEVELS[lv] > LEVELS[prev]:
-                extra = f" - sustained for {minutes:g} min" if key in ("cpu", "load", "mem", "swap") and minutes > 0 else ""
+                held = crit_minutes if lv == "crit" and 0 < crit_minutes < minutes else minutes
+                extra = f" - sustained for {held:g} min" if key in ("cpu", "load", "mem", "swap") and minutes > 0 else ""
                 text = (f"{title} on {host.name}: {shown}{extra}" if key != "disk_forecast" else
                         f"The fullest disk on {host.name} will be full in about {val:g} days at the current rate.")
                 notify("health", SEVERITY[lv], f"{'CRITICAL' if lv == 'crit' else 'Warning'}: {title} {shown} on {host.name}"
@@ -117,7 +141,8 @@ def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str,
             state[key] = {**(state.get(key) or {}), "value": val, "title": title, "unit": unit}
         else:
             state.pop(key, None)
-    for key in [k for k in state if k not in found and k.startswith(("disk:", "inode:"))]:
+    gone = tuple(p + ":" for p in ("disk", "inode") if p in parts)
+    for key in [k for k in state if k not in found and gone and k.startswith(gone)]:
         state.pop(key)  # a mount that disappeared
     host.alarm_state = state
     return [{"key": k, **v} for k, v in state.items() if v.get("level") in ("warn", "crit")]

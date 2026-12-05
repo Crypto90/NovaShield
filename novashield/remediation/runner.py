@@ -47,11 +47,19 @@ def start_job(host_id: int, playbook: str, params: dict[str, Any], actor: str) -
 
     if get_settings().demo_mode:
         raise pbs.PlaybookError("demo mode - playbooks are not executed (preview still works)")
+    from .. import engine, gate
+
     pb = pbs.get(playbook)
     with session_scope() as db:
         host = db.get(Host, host_id)
         if host is None or host.kind != "linux":
             raise pbs.PlaybookError("playbooks need an SSH-managed Linux host")
+        access = engine.access_of(host)
+        if not gate.allows(access, "run"):
+            raise pbs.PlaybookError(
+                f"{host.name} grants NovaShield the '{access.get('tier')}' access tier: NovaShield cannot run scripts there. "
+                "Use 'Show script' and run it yourself as root, or allow playbooks on the server (as root): "
+                "novashield-gate set-tier manage")
         info = host_info(db, host)
         pbs.render(pb, info, params, "VALIDATE")  # raises PlaybookError on unsafe parameters
         job = Job(host_id=host_id, playbook=playbook, params=params or {}, status="queued", triggered_by=actor)
@@ -66,7 +74,7 @@ def start_job(host_id: int, playbook: str, params: dict[str, Any], actor: str) -
 
 
 async def run_job(job_id: int) -> None:
-    from .. import engine
+    from .. import engine, gate
 
     with session_scope() as db:
         job = db.get(Job, job_id)
@@ -74,6 +82,7 @@ async def run_job(job_id: int) -> None:
         pb = pbs.get(job.playbook)
         info = host_info(db, host)
         params, host_id, name, actor = dict(job.params or {}), host.id, host.name, job.triggered_by
+        access = engine.access_of(host)
     lock = _host_locks.setdefault(host_id, asyncio.Lock())
     async with lock:
         token = secrets.token_hex(8)
@@ -108,9 +117,11 @@ async def run_job(job_id: int) -> None:
         try:
             conn = await engine.open_host(host_id, "job")
             async with conn:
-                res = await conn.stream_script(script, on_output, privileged=True, timeout=pb.timeout)
+                res = await engine.stream_root(conn, access, script, on_output, timeout=pb.timeout, what=pb.title)
                 code = res.exit_status
             status = "success" if code == 0 else ("not_applicable" if code == 10 else "failed")
+        except gate.Restricted as exc:
+            output.append(f"\n[novashield] {exc}\n")
         except SSHError as exc:
             output.append(f"\n[novashield] connection error: {exc}\n")
             if pb.id == "reboot":
@@ -122,7 +133,7 @@ async def run_job(job_id: int) -> None:
             try:
                 conn2 = await engine.open_host(host_id, "verify")
                 async with conn2:
-                    r = await conn2.run_script(f"touch /run/novashield-confirm-{token} && echo confirmed", privileged=True, timeout=30)
+                    r = await engine.run_root(conn2, access, f"touch /run/novashield-confirm-{token} && echo confirmed", timeout=30)
                 if "confirmed" in r.stdout:
                     output.append("[novashield] reconnect OK - change confirmed, automatic rollback cancelled.\n")
                 else:

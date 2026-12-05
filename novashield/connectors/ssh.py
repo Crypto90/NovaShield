@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import secrets
 import shlex
 import time
 from dataclasses import dataclass, field
@@ -150,6 +151,10 @@ class Connection:
     async def stream_script(self, script: str, on_output, privileged: bool = True, timeout: float = 1800) -> RunResult:
         """Run a script and call ``on_output(text)`` with output chunks as they arrive."""
         cmd, payload = self.wrap(script, privileged)
+        return await self.stream(cmd, payload, on_output, timeout)
+
+    async def stream(self, cmd: str, payload: str, on_output, timeout: float = 1800) -> RunResult:
+        """Run a command with ``payload`` on stdin, calling ``on_output(text)`` with output as it arrives."""
         start = time.monotonic()
         chunks: list[str] = []
         try:
@@ -177,6 +182,11 @@ class Connection:
             raise SSHError(str(exc) or type(exc).__name__) from exc
         status = proc.exit_status if proc.exit_status is not None else 255
         return RunResult(status, "".join(chunks), "", time.monotonic() - start)
+
+    async def root_shell(self) -> "RootShell":
+        sh = RootShell(self)
+        await sh.start()
+        return sh
 
     async def close(self) -> None:
         self.conn.close()
@@ -234,3 +244,56 @@ async def connect(target: Target, timeout: float = 20) -> Connection:
     except (OSError, asyncssh.Error, asyncio.TimeoutError) as exc:
         raise SSHError(f"connection to {target.address}:{target.port} failed: {exc or type(exc).__name__}") from exc
     return Connection(target, conn, presented)
+
+
+class RootShell:
+    """A root shell kept open over one SSH session.
+
+    It stays root while the scripts it runs change the very sudo rules and keys that opened it - used to
+    switch a server to the gate and to roll the switch back if the new access does not work.
+    """
+
+    def __init__(self, conn: Connection):
+        self.conn = conn
+        self.proc = None
+
+    async def start(self) -> None:
+        cmd, prefix = self.conn.wrap("", privileged=True)
+        try:
+            self.proc = await self.conn.conn.create_process(cmd, encoding="utf-8", errors="replace", stderr=asyncssh.STDOUT)
+        except (OSError, asyncssh.Error) as exc:
+            raise SSHError(str(exc) or type(exc).__name__) from exc
+        if prefix:
+            self.proc.stdin.write(prefix)
+        r = await self.run("id -u", timeout=60)
+        if r.stdout.strip().splitlines()[-1:] != ["0"]:
+            raise SSHError(f"could not open a root shell: {r.stdout.strip()[-200:]}")
+
+    async def run(self, script: str, timeout: float = 300) -> RunResult:
+        marker = "NS_DONE_" + secrets.token_hex(6)
+        start = time.monotonic()
+        self.proc.stdin.write(f"sh -s <<'{marker}_EOF'\n{script.rstrip()}\n{marker}_EOF\necho \"{marker} $?\"\n")
+        out: list[str] = []
+
+        async def read() -> int:
+            while True:
+                line = await self.proc.stdout.readline()
+                if not line:
+                    raise SSHError("root shell closed: " + "".join(out)[-300:])
+                if line.startswith(marker):
+                    return int(line.split()[1])
+                out.append(line)
+
+        try:
+            code = await asyncio.wait_for(read(), timeout)
+        except asyncio.TimeoutError as exc:
+            raise SSHError(f"timed out after {timeout:.0f}s") from exc
+        return RunResult(code, "".join(out), "", time.monotonic() - start)
+
+    async def close(self) -> None:
+        if self.proc is not None:
+            try:
+                self.proc.stdin.write_eof()
+            except (OSError, asyncssh.Error):
+                pass
+            self.proc.close()

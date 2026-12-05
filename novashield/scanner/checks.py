@@ -24,6 +24,7 @@ CATEGORIES: dict[str, str] = {
     "containers": "Containers",
     "integrity": "Compromise indicators",
     "exposure": "External exposure",
+    "access": "NovaShield's own access",
     "health": "Health & stability",
 }
 SECURITY_CATEGORIES = [c for c in CATEGORIES if c != "health"]
@@ -98,6 +99,59 @@ def run_checks(ctx: Context) -> list[Result]:
 
 def _pass(cid, cat, title, sev, detail="", **kw) -> Result:
     return Result(cid, cat, title, sev, "pass", detail, **kw)
+
+
+# =========================================================================== NovaShield's own access (the gate)
+
+
+@check()
+def novashield_access(ctx: Context) -> list[Result]:
+    a = ctx.facts.get("access")
+    if not a:
+        return []
+    from .. import gate
+
+    if a.get("mode") != "gate":
+        root = ctx.connect_user == "root"
+        return [Result("NSA-001", "access", "NovaShield has unrestricted root access", "medium", "fail",
+                       ("NovaShield logs in as root" if root else f"NovaShield's key ({ctx.connect_user}) may run any command with sudo")
+                       + ". Anyone who takes over NovaShield (or its database together with the master key) would own this "
+                       "server too, and nothing on the server limits what NovaShield runs.",
+                       evidence="legacy access" + (" - gate files present but the key is not bound to them" if a.get("gate_installed") else ""),
+                       remediation="Switch this server to the NovaShield gate (host page -> Access -> Restrict access): the key can "
+                                   "then only start the gate, sudo only allows the gate, and the server decides the tier "
+                                   "(monitor / protect / manage). NovaShield can lower its access but never raise it.")]
+    tier, out = a.get("tier", "monitor"), []
+    out.append(_pass("NSA-001", "access", "NovaShield access is restricted by the gate", "medium",
+                     f"Tier '{tier}': {gate.TIER_TEXT.get(tier, '')}", evidence=f"gate {a.get('version', '?')}, account {a.get('user', '?')}"))
+    if not a.get("from"):
+        out.append(Result("NSA-002", "access", "NovaShield's key is accepted from any address", "low", "warn",
+                          "A stolen NovaShield key would work from anywhere. Binding it to NovaShield's address (from=) "
+                          "makes it useless elsewhere.",
+                          remediation="Host page -> Access -> Restrict access with 'Only from' set, or add "
+                                      'from="<NovaShield IP>" to the key line in the account\'s authorized_keys.'))
+    else:
+        out.append(_pass("NSA-002", "access", "NovaShield's key only works from NovaShield's address", "low", evidence=f"from={a['from']}"))
+    state = a.get("state")
+    if state == "modified":
+        out.append(Result("NSA-003", "access", "NovaShield gate was modified on the server", "critical", "fail",
+                          "The installed gate files differ from the files of this NovaShield version although the version "
+                          "number matches. Someone with root on the server changed them.",
+                          remediation="Find out who changed /usr/local/lib/novashield, then reinstall the gate."))
+    elif state == "broken":
+        out.append(Result("NSA-003", "access", "Gate cannot reach root (sudo rule missing)", "high", "fail",
+                          "The account may not run the gate with sudo, so NovaShield only sees what an unprivileged user sees.",
+                          remediation="Run the gate installer again on the server."))
+    elif state == "outdated":
+        out.append(Result("NSA-004", "access", "Gate update available", "low", "warn",
+                          f"The server runs gate {a.get('version')}, NovaShield ships {gate.version()}. New checks may need "
+                          "the newer collector.",
+                          remediation="Host page -> Access shows the update command (or one click in the 'manage' tier)."))
+    if tier == "manage":
+        out.append(Result("NSA-005", "access", "NovaShield may run scripts as root here (manage tier)", "info", "info",
+                          "Needed for playbooks. Every script is logged with its SHA-256 in the server's syslog "
+                          "(tag novashield-gate). Lower the tier when you do not use playbooks on this server."))
+    return out
 
 
 # =========================================================================== SSH

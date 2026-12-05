@@ -366,6 +366,12 @@ def _guard_playbook(db, host_id: int, playbook: str, cfg: dict[str, Any], autopi
     h = db.get(Host, host_id)
     if not h or h.kind != "linux":
         return "host not found or not SSH-managed"
+    from . import engine, gate
+
+    access = engine.access_of(h)
+    if not gate.allows(access, "run"):
+        return (f"{h.name} grants NovaShield only the '{access.get('tier')}' tier - no scripts can run there "
+                "(the server's admin decides that); recommend the steps instead")
     if not autopilot:
         return None
     allowed = set(cfg.get("allowed_actions") or [])

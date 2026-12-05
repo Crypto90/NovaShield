@@ -135,15 +135,28 @@ export async function hostFormView(h, prefill = {}) {
         <div class="field" data-kinds="linux" ${show(["linux"])}><label>Sudo password (only for "sudo with password")</label><input name="sudo_password" type="password" autocomplete="new-password" placeholder="${h.has_sudo_password ? "•••••• (unchanged)" : ""}"></div>
       </div>
       ${install ? html`<div class="notice" data-kinds="linux" ${show(["linux"])} data-cred="${managed.id}">
-        <div id="setup-dedicated" ${(h.username || "root") === "root" ? "hidden" : ""}><b>Prepare the server</b> - paste once into a <b>root</b> shell on the server:
-          <ul class="small" style="margin:6px 0 8px 18px;padding:0"><li>creates the user <b class="mono" id="setup-user">${h.username && h.username !== "root" ? h.username : "novashield"}</b> (password locked, key login only) with sudo without password</li>
-          <li>installs the NovaShield key for it and removes the NovaShield key from root, if it was there</li>
-          <li>checks that sudo works and prints the server's host key fingerprints - paste them below</li></ul>
-          <pre class="copy" id="setup-cmd" data-action="copy" data-text="${install.setup}" title="click to copy">${install.setup}</pre></div>
+        <div id="setup-dedicated" ${(h.username || "root") === "root" ? "hidden" : ""}><b>Prepare the server</b> - paste once into a <b>root</b> shell on the server. It installs the
+          <b>NovaShield gate</b>: NovaShield's key can then start only the gate, sudo allows only the gate, and <b>the server decides what NovaShield may do</b>.
+          <div class="grid g2" style="margin-top:8px">
+            <div class="field"><label>Access NovaShield gets</label><select name="gate_tier" data-change="gateSetup">
+              ${[["monitor", "Monitor - read-only"], ["protect", "Protect - monitor + Active Shield (recommended)"], ["manage", "Manage - protect + playbooks (scripts as root)"]]
+                .map(([v, l]) => html`<option value="${v}" ${v === "protect" ? "selected" : ""}>${l}</option>`)}</select>
+              <div class="help" id="gate-tier-help">${install.tiers.protect}</div></div>
+            <div class="field"><label>Only accept the key from (NovaShield's address as the server sees it)</label>
+              <input name="gate_from" data-change="gateSetup" value="${install.from}" placeholder="e.g. 192.168.1.10 - empty = any address">
+              <div class="help">A stolen key is then useless anywhere else. Leave empty if NovaShield's address changes.</div></div>
+          </div>
+          <ul class="small" style="margin:6px 0 8px 18px;padding:0"><li>creates the user <b class="mono" id="setup-user">${h.username && h.username !== "root" ? h.username : "novashield"}</b> (no password, no shell) and binds the NovaShield key to the gate</li>
+          <li>downloads the installer from NovaShield and <b>checks its SHA-256</b> before running it; removes the NovaShield key from root</li>
+          <li>prints the server's host key fingerprints - paste them below. Raise or lower the access later on the server: <span class="mono">novashield-gate set-tier &lt;tier&gt;</span></li></ul>
+          <pre class="copy" id="setup-cmd" data-action="copy" data-text="${install.gate_setup}" title="click to copy">${install.gate_setup}</pre>
+          <div class="small muted">The server cannot reach NovaShield? <a href="#" data-action="gateDownload" data-cred="${managed.id}">Download the installer</a>, copy it over and run <span class="mono">sh novashield-gate-install.sh</span> as root.</div>
+          <details class="small" style="margin-top:6px"><summary>Classic setup without the gate (full sudo - not recommended)</summary>
+            <pre class="copy" id="setup-classic" data-action="copy" data-text="${install.setup}" title="click to copy">${install.setup}</pre></details></div>
         <div id="setup-root" ${(h.username || "root") === "root" ? "" : "hidden"}><b>Install the NovaShield key</b> for root - paste this once on the server:
           <pre class="copy" data-action="copy" data-text="${install.command}" title="click to copy">${install.command}</pre>
-          <div class="small muted">Better: use a dedicated user (type e.g. <span class="mono">novashield</span> as SSH user above) - NovaShield then never logs in as root.</div></div>
-        <div class="small muted" style="margin-top:6px">NovaShield key ${managed.fingerprint}. Click a command to copy it.</div></div>` : ""}
+          <div class="small muted">Better: use a dedicated user (type e.g. <span class="mono">novashield</span> as SSH user above) - NovaShield then works through the gate with the access you choose instead of as root.</div></div>
+        <div class="small muted" style="margin-top:6px">NovaShield key ${managed.fingerprint} · gate ${install.gate_version}. Click a command to copy it.</div></div>` : ""}
       <div class="field" data-kinds="linux windows" ${show(SSH_KINDS)}><label>Server host key fingerprint (optional, recommended)</label>
         <textarea name="host_key_fps" rows="2" placeholder="256 SHA256:AbC...xyz root@server (ED25519)">${((h.options || {}).host_key_fps || []).join("\n")}</textarea>
         <div class="help">Output of <span class="mono">ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</span> on the server. NovaShield then refuses to connect
@@ -209,6 +222,16 @@ export const hostFormActions = {
     }
   },
   copy(el) { copyText(el.dataset.text); },
+  async gateDownload(el) {
+    const form = el.closest("form");
+    const user = form.elements.ssh_user.value.trim() || "novashield";
+    const q = `user=${encodeURIComponent(user)}&tier=${form.elements.gate_tier.value}&from_=${encodeURIComponent(form.elements.gate_from.value.trim())}`;
+    const r = await fetch(`/api/credentials/${el.dataset.cred}/gate-installer?${q}`, { credentials: "same-origin", headers: { "X-NovaShield": "1" } });
+    if (!r.ok) { toast((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`, "err"); return; }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(await r.blob()); a.download = "novashield-gate-install.sh";
+    document.body.appendChild(a); a.click(); a.remove();
+  },
 };
 export const hostFormChanges = {
   async sshUser(el) {
@@ -221,13 +244,24 @@ export const hostFormChanges = {
     box.querySelector("#setup-root").hidden = dedicated;
     if (dedicated) {
       if (form.elements.sudo_mode) form.elements.sudo_mode.value = "nopasswd";
-      try {
-        const r = await get(`/credentials/${box.dataset.cred}/install?user=${encodeURIComponent(user)}`);
-        const pre = box.querySelector("#setup-cmd");
-        pre.textContent = r.setup; pre.dataset.text = r.setup;
-        box.querySelector("#setup-user").textContent = user;
-      } catch (e) { toast(e.message, "err"); }
+      await hostFormChanges.gateSetup(el);
     }
+  },
+  async gateSetup(el) {
+    const form = el.closest("form");
+    const box = form.querySelector("[data-cred]");
+    if (!box) return;
+    const user = form.elements.ssh_user.value.trim() || "novashield";
+    const tier = form.elements.gate_tier.value, from = form.elements.gate_from.value.trim();
+    try {
+      const r = await get(`/credentials/${box.dataset.cred}/install?user=${encodeURIComponent(user)}&tier=${tier}&from_=${encodeURIComponent(from)}`);
+      for (const [id, text] of [["#setup-cmd", r.gate_setup], ["#setup-classic", r.setup]]) {
+        const pre = box.querySelector(id);
+        pre.textContent = text; pre.dataset.text = text;
+      }
+      box.querySelector("#setup-user").textContent = user;
+      box.querySelector("#gate-tier-help").textContent = r.tiers[tier];
+    } catch (e) { toast(e.message, "err"); }
   },
   authSel(el) {
     const form = el.closest("form");

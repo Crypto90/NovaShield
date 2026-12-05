@@ -220,7 +220,7 @@ export function repPill(v) {
 }
 export const CAT_ICON = {
   ssh: "🔑", network: "🌐", protection: "🛡", updates: "⬆", vulns: "🐞", accounts: "👤", kernel: "🧬", hardening: "⚙",
-  logging: "🕒", filesystem: "📁", containers: "📦", integrity: "🔍", exposure: "📡", health: "❤",
+  logging: "🕒", filesystem: "📁", containers: "📦", integrity: "🔍", exposure: "📡", access: "🔒", health: "❤",
 };
 
 // ---- passkeys (WebAuthn) ----

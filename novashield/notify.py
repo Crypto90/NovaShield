@@ -52,6 +52,7 @@ EVENTS: dict[str, str] = {
     "update": "New NovaShield version available",
     "monitor": "Uptime monitors (site down / recovered)",
     "integration": "Integration findings (router, Portainer, firewall ...)",
+    "gate": "Server access & firewall safety (gate tier changes, tampering, shield rollbacks)",
     "report": "Weekly security report",
     "test": "Test notification",
 }

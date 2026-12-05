@@ -36,6 +36,7 @@ export default {
     const f = await get(`/hosts/${id}/findings`);
     out.findings = f.findings; out.scan = f.scan;
     if (tab === "overview") out.health = await get(`/hosts/${id}/health?hours=24`);
+    if (tab === "overview" && host.kind === "linux" && host.realtime && host.realtime.live_metrics) out.live = await get(`/hosts/${id}/live`).catch(() => null);
     if (tab === "vulns") out.vulns = await get(`/hosts/${id}/vulns`);
     if (["network", "containers", "overview", "inventory"].includes(tab) && f.scan) out.facts = (await get(`/scans/${f.scan.id}`)).facts;
     if (tab === "network") out.pg = await get(`/hosts/${id}/portguard`);
@@ -60,6 +61,7 @@ export default {
             ${f.release_upgrade ? html`<a class="pill violet" href="#/hosts/${h.id}/findings" title="A newer OS release is available">⬆ ${f.release_upgrade} available</a>` : ""}
             ${h.kind !== "linux" ? "" : h.shield_enabled ? html`<span class="pill ok">⛨ shield ${h.shield_status || ""}</span>` : html`<span class="pill">shield off</span>`}
             ${h.realtime && h.realtime.connected ? html`<span class="pill cyan">● realtime protection</span>` : ""}
+            ${h.kind !== "linux" ? "" : accessPill(h)}
             ${(h.tags || []).map((t) => html`<span class="pill violet">${t}</span>`)}</div></div></div>
       <div class="row">
         ${h.scanning ? html`<span class="pill cyan"><span class="spinner"></span> scanning</span>` : html`<button class="btn primary" data-action="scan">⟳ Scan now</button>`}
@@ -73,9 +75,11 @@ export default {
     ${h.status === "hostkey_mismatch" ? html`<div class="notice bad"><b>SSH host key changed.</b> ${h.status_detail}
       <div style="margin-top:8px">Only if you reinstalled or re-keyed this server: <button class="btn sm danger" data-action="resetKey">Trust the new key</button></div></div>` : ""}
     ${h.status === "offline" && h.status_detail ? html`<div class="notice warn">Unreachable: ${h.status_detail}</div>` : ""}
-    ${h.kind === "linux" && h.username === "root" && h.status === "online" ? html`<div class="notice row" style="justify-content:space-between">
-      <span>NovaShield logs into this server as <b>root</b>. A dedicated user with sudo is safer and easier to audit.</span>
-      <button class="btn sm primary" data-action="switchUser">Switch to a dedicated user</button></div>` : ""}
+    ${h.kind === "linux" && h.status === "online" && accessOf(h).mode !== "gate" ? html`<div class="notice warn row" style="justify-content:space-between">
+      <span>NovaShield has <b>unrestricted root access</b> on this server${h.username === "root" ? " (it logs in as root)" : " (sudo for everything)"}.
+        Switch to the <b>NovaShield gate</b>: the server then decides what NovaShield may do, and NovaShield cannot raise it.</span>
+      <span class="row">${h.username === "root" ? html`<button class="btn sm" data-action="switchUser">Dedicated user only</button>` : ""}
+      <button class="btn sm primary" data-action="restrict">Restrict access</button></span></div>` : ""}
     ${h.status === "online" && h.status_detail ? html`<div class="notice warn">${h.status_detail}</div>` : ""}
     ${h.last_scan && h.last_scan.status === "failed" ? html`<div class="notice bad">Last scan failed: ${h.last_scan.error}</div>` : ""}
     <div class="tabs">${TABS.filter(([k]) => tabsFor(h).includes(k)).map(([k, l]) => html`<a href="#/hosts/${h.id}/${k}" class="${d.tab === k ? "active" : ""}">${l}</a>`)}</div>
@@ -100,6 +104,28 @@ export default {
       const r = await post(`/hosts/${h.id}/reboot`, { only_if_required: false });
       toast(r.message, "ok");
       if (r.job_id) location.hash = `#/jobs/${r.job_id}`; else setTimeout(reload, 1500);
+    },
+    async restrict() { restrictModal(state.data.host); },
+    async gateUpdate() {
+      const h = state.data.host;
+      try {
+        const r = await post(`/hosts/${h.id}/gate-update`);
+        toast(`Gate ${r.version} installed`, "ok"); reload();
+      } catch (e) {
+        if (e.status === 409 || /needs the 'manage' tier/.test(e.message)) {
+          const info = await get("/gate/info");
+          modal(html`<h2>Update the gate on ${h.name}</h2><p class="muted">At the '${accessOf(h).tier}' tier NovaShield cannot update files on this server - that is the point of the tier.
+            Run this as root on the server (it verifies the installer's SHA-256 and keeps the tier and keys):</p>
+            <pre class="copy" data-action="copy" data-text="${info.update_command}">${info.update_command}</pre>
+            <div class="foot"><button class="btn" data-action="close">Close</button></div>`);
+        } else toast(e.message, "err");
+      }
+    },
+    async shieldObserve() {
+      const h = state.data.host;
+      const observe = !(h.options || {}).shield_observe;
+      await patch(`/hosts/${h.id}`, { options: { shield_observe: observe } });
+      toast(observe ? "Observe mode: the shield counts what it would drop - nothing is blocked" : "The shield enforces again", "ok"); reload();
     },
     async switchUser() {
       const h = state.data.host;
@@ -248,6 +274,81 @@ function inventoryCards(d, limit) {
       </tbody></table></div>` : html`<div class="empty">None</div>`}</div>`);
 }
 
+function accessOf(h) { return (h.options || {}).access || { mode: "legacy" }; }
+
+function accessPill(h) {
+  const a = accessOf(h);
+  if (a.mode === "gate") {
+    const cls = a.state === "modified" || a.state === "broken" ? "bad" : a.tier === "manage" ? "warn" : "ok";
+    return html`<span class="pill ${cls}" title="NovaShield's key can only start the gate; the server allows '${a.tier}'">🔒 gate · ${a.tier}</span>`;
+  }
+  return html`<span class="pill warn" title="NovaShield's key may run anything as root">⚠ full root access</span>`;
+}
+
+const TIER_ORDER = ["monitor", "protect", "manage"];
+const CAN = [["Security audit & health", "monitor"], ["Realtime log stream & live metrics", "monitor"], ["Active Shield (firewall blocklist)", "protect"], ["Playbooks, autopilot, reboot (scripts as root)", "manage"]];
+
+function accessCard(h) {
+  const a = accessOf(h);
+  const gated = a.mode === "gate";
+  const rank = gated ? TIER_ORDER.indexOf(a.tier) : 3;
+  const stateTxt = { current: html`<span class="pill ok">current</span>`, outdated: html`<span class="pill warn">update available</span>`,
+    modified: html`<span class="pill bad">MODIFIED on the server</span>`, broken: html`<span class="pill bad">sudo to the gate fails</span>` }[a.state] || "";
+  return html`<div class="card" style="margin-bottom:16px"><div class="head"><h3>🔒 NovaShield's access to this server</h3>
+    <span class="row">${gated && a.tier === "manage" ? html`<button class="btn sm" data-action="restrict">Lower access</button>` : ""}
+      ${gated && a.state === "outdated" ? html`<button class="btn sm primary" data-action="gateUpdate">Update gate</button>` : ""}
+      ${!gated && h.status === "online" ? html`<button class="btn sm primary" data-action="restrict">Restrict access</button>` : ""}</span></div>
+    <div class="grid g2"><div class="kv">
+      <div>Mode</div><div>${gated ? html`<b>NovaShield gate</b> · tier <b>${a.tier}</b>` : html`<span class="st-warn">unrestricted (${h.username === "root" ? "root login" : "sudo for everything"})</span>`}</div>
+      ${gated ? html`<div>Account</div><div class="mono">${a.user || h.username}</div>
+        <div>Key accepted from</div><div>${a.from ? html`<span class="mono">${a.from}</span>` : html`<span class="st-warn">any address</span>`}</div>
+        <div>Gate</div><div class="mono small">${a.version || "?"} ${stateTxt}</div>` : ""}
+      <div>Checked</div><div class="small muted">${a.checked ? ago(a.checked) : "at the next scan"}</div></div>
+      <div>${CAN.map(([label, need]) => html`<div class="row" style="gap:8px;padding:3px 0">${rank >= TIER_ORDER.indexOf(need) ? html`<span class="st-pass">✓</span>` : html`<span class="faint">✗</span>`}<span class="${rank >= TIER_ORDER.indexOf(need) ? "" : "faint"}">${label}</span></div>`)}
+        <div class="small muted" style="margin-top:6px">${gated ? html`The server decides: <span class="mono">novashield-gate set-tier monitor|protect|manage</span> (as root). NovaShield can lower its access, never raise it. Every script is logged in the server's syslog (tag <span class="mono">novashield-gate</span>).`
+          : "Whoever controls NovaShield controls this server. With the gate, the key can only start one root-owned program that accepts fixed commands."}</div></div></div></div>`;
+}
+
+function liveHealth(d) {
+  const lv = d.live;
+  if (!lv || !(lv.points || []).length) return "";
+  const last = lv.points[lv.points.length - 1];
+  const pts = (k) => lv.points.map((p) => [Date.parse(p.t), p[k]]);
+  return html`<div class="head"><h3>Live <span class="pill cyan small">every 10 s</span></h3><span class="small muted">CPU ${pct(last.cpu)} · memory ${pct(last.mem)} · swap ${pct(last.swap)} · load ${last.load} · fullest disk ${pct(last.disk)}</span></div>
+    ${lineChart([{ name: "CPU %", color: "#7c5cff", points: pts("cpu") }, { name: "Memory %", color: "#22d3ee", points: pts("mem") }, { name: "Swap %", color: "#fbbf24", points: pts("swap") }], { height: 120 })}`;
+}
+
+function restrictModal(h) {
+  const a = accessOf(h);
+  const max = a.mode === "gate" ? TIER_ORDER.indexOf(a.tier) : 2;
+  const tiers = [["monitor", "Monitor - read-only: audit, health, log stream"], ["protect", "Protect - monitor + Active Shield (recommended)"], ["manage", "Manage - protect + playbooks (scripts as root)"]]
+    .filter(([t]) => TIER_ORDER.indexOf(t) <= max);
+  const m = modal(html`<h2>${a.mode === "gate" ? "Lower" : "Restrict"} NovaShield's access to ${h.name}</h2>
+    ${a.mode === "gate" ? html`<p class="muted">The gate is installed. NovaShield can lower its own tier; raising it again is only possible on the server.</p>` : html`
+    <p class="muted">Over its current connection NovaShield will:</p>
+    <ol class="small" style="margin:0 0 12px 18px;padding:0;line-height:1.7"><li>install the gate (root-owned, <span class="mono">/usr/local/lib/novashield</span>) and limit sudo to it${h.username === "root" ? " - for a new account <b>novashield</b>" : ""}</li>
+      <li>bind NovaShield's key to the gate: no shell, no forwarding, no pty${" "}- optionally only from the address below</li>
+      <li>log in again through the gate and check the tier and root access</li>
+      <li>if anything fails: restore the previous access (a root shell stays open the whole time)</li></ol>`}
+    <div class="field"><label>Access NovaShield keeps</label><select id="rs-tier">${tiers.map(([v, l]) => html`<option value="${v}" ${v === (a.mode === "gate" ? a.tier : "protect") ? "selected" : ""}>${l}</option>`)}</select></div>
+    ${a.mode === "gate" ? "" : html`<div class="field"><label>Only accept the key from</label><input id="rs-from" value="${h.observed_source_ip || ""}" placeholder="empty = any address">
+      <div class="help">NovaShield's address as this server sees it${h.observed_source_ip ? ` (seen: ${h.observed_source_ip})` : ""}. Leave empty if it changes (dynamic IP).</div></div>`}
+    <p class="small muted">To give NovaShield more access later, run on the server as root: <span class="mono">novashield-gate set-tier manage</span></p>
+    <div id="rs-out"></div>
+    <div class="foot"><button class="btn" data-action="close">Cancel</button><button class="btn primary" id="rs-go">${a.mode === "gate" ? "Lower access" : "Restrict access"}</button></div>`);
+  m.querySelector("#rs-go").onclick = async () => {
+    const go = m.querySelector("#rs-go");
+    go.disabled = true; go.textContent = "Working ...";
+    try {
+      const fromEl = m.querySelector("#rs-from");
+      const r = await post(`/hosts/${h.id}/restrict`, { tier: m.querySelector("#rs-tier").value, from: fromEl ? fromEl.value.trim() : "" });
+      m.querySelector("#rs-out").innerHTML = html`<div class="notice ok">Done - NovaShield now works through the gate with tier <b>${r.tier}</b> as <b>${r.user}</b>${r.from ? ` (key only from ${r.from})` : ""}.
+        ${(r.host_keys || []).length ? html`<div class="small" style="margin-top:6px">Host keys of the server:</div><pre>${r.host_keys.join("\n")}</pre>` : ""}</div>`.toString();
+      go.hidden = true; toast(`${h.name}: access restricted to '${r.tier}'`, "ok"); reload();
+    } catch (e) { m.querySelector("#rs-out").innerHTML = html`<div class="notice bad">${e.message}</div>`.toString(); go.disabled = false; go.textContent = "Retry"; }
+  };
+}
+
 const TAB_VIEWS = {
   overview(d) {
     const h = d.host, f = h.facts || {}, cats = (d.scan && d.scan.summary && d.scan.summary.categories) || {};
@@ -271,11 +372,12 @@ const TAB_VIEWS = {
       <div class="card"><div class="head"><h3>Fix first</h3><a class="small" href="#/hosts/${h.id}/findings">All findings →</a></div>
         ${failing.length ? failing.map((x) => html`<div class="row" style="padding:7px 0;border-bottom:1px solid rgba(150,165,255,.07)">${sevBadge(x.severity)}<span class="grow">${x.title}</span>
           ${x.playbook && h.kind === "linux" ? html`<button class="btn sm primary" data-action="fix" data-pb="${x.playbook}">Fix</button>` : ""}</div>`) : html`<div class="empty">Nothing urgent 🎉</div>`}</div>
-      ${!["linux", "windows"].includes(h.kind) ? "" : html`<div class="card"><h3>Health · 24h</h3>${lineChart(series)}
+      ${!["linux", "windows"].includes(h.kind) ? "" : html`<div class="card">${liveHealth(d)}<h3>Health · 24h</h3>${lineChart(series)}
         <div class="kv" style="margin-top:10px"><div>Load</div><div>${hn.load1 ?? "–"} / ${hn.load5 ?? "–"} / ${hn.load15 ?? "–"} (${hn.nproc || f.nproc || "?"} cores)</div>
         <div>Memory</div><div>${pct(hn.mem_pct)} of ${f.mem_total_mb ? bytesMB(f.mem_total_mb) : "?"}</div>
         ${(f.failing_health || []).length ? html`<div>Problems</div><div>${f.failing_health.map((x) => html`<div>${sevBadge(x.severity)} ${x.title}: <span class="muted">${x.evidence || x.detail}</span></div>`)}</div>` : ""}</div></div>`}
     </div>
+    ${h.kind === "linux" ? accessCard(h) : ""}
     ${h.kind !== "linux" ? inventoryCards(d, 3) : html`<div class="grid g3">
       <div class="card"><h3>System</h3><div class="kv">
         <div>OS</div><div>${f.os_pretty || h.os_name || "–"}</div><div>Kernel</div><div>${h.kernel || "–"}</div><div>CPU</div><div>${f.cpu_model || "–"}</div>
@@ -348,7 +450,10 @@ const TAB_VIEWS = {
     ${h.kind !== "linux" ? "" : html`<div class="grid g2" style="margin-bottom:16px">
       <div class="card"><div class="head"><h3>Active Shield on this host</h3><button class="btn sm ${h.shield_enabled ? "danger" : "primary"}" data-action="shieldToggle">${h.shield_enabled ? "Disable" : "Enable"}</button></div>
         <p class="muted small">Drops blocked attackers before your firewall and Docker see them, rate-limits SSH and enforces Port Guard. Rules live in a separate nftables table (<code>inet novashield</code>) and survive reboots.</p>
-        <div class="kv"><div>Status</div><div>${h.shield_enabled ? html`<span class="pill ok">${h.shield_status || "pending sync"}</span>` : html`<span class="pill">off</span>`}</div>
+        <div class="kv"><div>Status</div><div>${h.shield_enabled ? html`<span class="pill ${String(h.shield_status || "").startsWith("error") ? "bad" : "ok"}">${h.shield_status || "pending sync"}</span>` : html`<span class="pill">off</span>`}</div>
+        <div>Mode</div><div>${(h.options || {}).shield_observe ? html`<span class="pill warn">observe - counts, drops nothing</span>` : html`<span class="pill ok">enforce</span>`}
+          <button class="btn sm" data-action="shieldObserve">${(h.options || {}).shield_observe ? "Start enforcing" : "Observe only"}</button></div>
+        <div>Safety</div><div class="small muted">Rules are rendered and validated on the server; NovaShield's own address is always allowed; every change must be confirmed over a new connection within 90 s or the server restores the previous rules. Emergency on the server: <span class="mono">novashield-gate shield-off</span>.</div>
         <div>Last sync</div><div>${ago(h.shield_last_sync)}</div><div>nftables</div><div>${(h.facts || {}).nft ? "available" : html`<span class="st-warn">not found - install nftables</span>`}</div></div>
         ${(pg.counters || []).length ? html`<h4 style="margin-top:12px">Drop counters</h4><pre>${pg.counters.join("\n")}</pre>` : ""}</div>
       <div class="card"><div class="head"><h3>Port Guard · flood & DDoS limits</h3>${pg.suggested.length ? html`<button class="btn sm primary" data-action="pgSuggest">Add suggested rules</button>` : ""}</div>

@@ -1,0 +1,420 @@
+#!/bin/sh
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# NovaShield gate: the only program NovaShield's SSH key can start on this server.
+#
+# The key is bound to this file in authorized_keys (restrict,command="..."), and sudo allows nothing
+# but this file. It accepts a fixed set of commands, validates every argument and every line of data,
+# and only runs code that is installed here, owned by root. What NovaShield may do is decided on THIS
+# server in /etc/novashield/gate.conf - NovaShield can lower its access, never raise it:
+#
+#   monitor   security audit, health metrics, log stream (read-only)
+#   protect   + Active Shield: NovaShield sends blocklist DATA, the ruleset is rendered and validated
+#             here, loaded with a dead-man rollback; NovaShield's own address is always allowed
+#   manage    + playbooks: scripts run as root, every one logged with its SHA-256 (syslog tag novashield-gate)
+#
+# As root on this server:  novashield-gate status | set-tier <tier> | shield-off | shield-on | uninstall
+# Preview the firewall rules for shield data:  novashield-gate render < data
+set -u
+umask 022
+GATE_VERSION="@@VERSION@@"
+LIB=/usr/local/lib/novashield
+ETC=/etc/novashield
+CONF=$ETC/gate.conf
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+LC_ALL=C
+LANG=C
+export PATH LC_ALL LANG
+
+conf() { [ -f "$CONF" ] && sed -n "s/^$1=\([A-Za-z0-9_.:\/, -]*\)\$/\1/p" "$CONF" | tail -1; }
+TIER=$(conf TIER)
+case "$TIER" in monitor|protect|manage) ;; *) TIER=monitor ;; esac
+PROTECT=$(conf PROTECT)          # never-block networks of your own (admin, VPN), comma separated
+CONFIRM_S=$(conf CONFIRM_SECONDS)
+case "$CONFIRM_S" in ''|*[!0-9]*) CONFIRM_S=90 ;; esac
+MIN4=8                           # broadest networks the shield may block: IPv4 /8, IPv6 /16
+MIN6=16
+CLIENT=""
+LOCAL=0
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'NOVASHIELD-GATE: %s\n' "$1" >&2; exit "${2:-126}"; }
+log() { command -v logger >/dev/null 2>&1 && logger -p auth.notice -t novashield-gate -- "$*" 2>/dev/null; return 0; }
+isint() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ ${#1} -le 10 ]; }
+isip() { case "$1" in ''|*[!0-9a-fA-F:.]*) return 1 ;; esac; [ ${#1} -le 45 ]; }
+rank() { case "$1" in monitor) echo 1 ;; protect) echo 2 ;; manage) echo 3 ;; *) echo 9 ;; esac; }
+sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -c1-64; else openssl dgst -sha256 | sed 's/.*= *//'; fi; }
+files_hash() { cat "$LIB/gate" "$LIB/collect.sh" "$LIB/watch.sh" 2>/dev/null | sha; }
+
+need() {  # command -> lowest tier that allows it
+  case "$1" in
+    version|uptime|ping|collect|watch|render|lower) n=monitor ;;
+    shield-sync|shield-confirm|shield-remove|block|cleanup) n=protect ;;
+    run) n=manage ;;
+    *) die "unknown command '$1'" 127 ;;
+  esac
+  [ "$LOCAL" = 1 ] && return 0
+  if [ "$(rank "$TIER")" -lt "$(rank "$n")" ]; then
+    log "refused '$1': needs tier $n, this server grants $TIER"
+    die "'$1' needs access tier '$n' - this server grants NovaShield '$TIER' (as root on the server: novashield-gate set-tier $n)" 77
+  fi
+}
+
+# ------------------------------------------------------------------------------------------ info
+cmd_version() {
+  forced=0
+  [ -n "${SSH_ORIGINAL_COMMAND+x}" ] && forced=1
+  fr=""
+  [ -r "${HOME:-/nonexistent}/.ssh/authorized_keys" ] && \
+    fr=$(grep -F "command=\"$LIB/gate\"" "$HOME/.ssh/authorized_keys" 2>/dev/null | sed -n 's/.*from="\([^"]*\)".*/\1/p' | head -1)
+  say "NOVASHIELD-GATE version=$GATE_VERSION tier=$TIER forced=$forced user=$(id -un 2>/dev/null) from=${fr:--} files=$(files_hash)"
+  if [ "$(id -u)" = 0 ]; then say "root=ok"; else sudo -n "$LIB/gate" __root - ping 2>&1 | head -3; fi
+  [ -f "$ETC/shield.disabled" ] && say "shield=disabled-on-host"
+  return 0
+}
+
+cmd_status() {
+  cmd_version
+  if command -v nft >/dev/null 2>&1 && nft list table inet novashield >/dev/null 2>&1; then
+    say "shield: active ($(nft list set inet novashield block4 2>/dev/null | grep -c '\.') IPv4 block lines)"
+  else
+    say "shield: not loaded"
+  fi
+  [ -f "$ETC/shield.token" ] && say "shield: a change is waiting for NovaShield's confirmation"
+  return 0
+}
+
+# ------------------------------------------------------------------------------------------ monitor
+cmd_collect() {  # MODE SINCE_SSH SINCE_WEB REFRESH TRIVY
+  case "${1:-}" in scan|probe) ;; *) die "collect: mode must be scan or probe" ;; esac
+  for a in "${2:-0}" "${3:-0}" "${4:-0}" "${5:-0}"; do isint "$a" || die "collect: invalid number"; done
+  [ -f "$LIB/collect.sh" ] || die "collector missing - reinstall the gate" 5
+  exec env NS_MODE="$1" NS_SINCE_SSH="${2:-0}" NS_SINCE_WEB="${3:-0}" NS_REFRESH="${4:-0}" NS_TRIVY="${5:-0}" \
+    NS_SSH_CLIENT="${CLIENT:-} 0 0" NS_GATE="$GATE_VERSION" NS_TIER="$TIER" sh "$LIB/collect.sh"
+}
+
+cmd_watch() {
+  [ -f "$LIB/watch.sh" ] || die "stream script missing - reinstall the gate" 5
+  exec sh "$LIB/watch.sh"
+}
+
+# ------------------------------------------------------------------------------------------ protect
+# Shield data (stdin, one item per line) - anything else is refused:
+#   mode drop|observe        ratelimit 0|1        invalid 0|1        ssh_ports 22,2222
+#   allow4|block4 <IPv4 or CIDR>    allow6|block6 <IPv6 or CIDR>
+#   pg tcp <ports> <new connections/s> <max connections>      pg udp <ports> <packets/s>
+render() {
+  awk -v client="$CLIENT" -v protect="$PROTECT" -v min4="$MIN4" -v min6="$MIN6" '
+  function fail(m) { if (!bad) printf "NOVASHIELD-GATE: refused line %d: %s\n", NR, m > "/dev/stderr"; bad = 1; exit 1 }
+  function v4(s,   a, o, n, i) {
+    if (s !~ /^[0-9.]+(\/[0-9]+)?$/) return 0
+    n = split(s, a, "/"); if (split(a[1], o, ".") != 4) return 0
+    for (i = 1; i <= 4; i++) if (o[i] == "" || length(o[i]) > 3 || o[i] + 0 > 255) return 0
+    if (n == 2 && (a[2] + 0 > 32 || a[2] + 0 < min4)) return 0
+    return 1
+  }
+  function v6(s,   a, n) {
+    if (s !~ /^[0-9a-fA-F:]+(\/[0-9]+)?$/ || s !~ /:/) return 0
+    n = split(s, a, "/"); if (length(a[1]) > 39 || gsub(/::/, "::", a[1]) > 1) return 0
+    if (n == 2 && (a[2] + 0 > 128 || a[2] + 0 < min6)) return 0
+    return 1
+  }
+  function ports(s,   p, n, i) {
+    if (s !~ /^[0-9]+(,[0-9]+)*$/) return 0
+    n = split(s, p, ","); if (n > 30) return 0
+    for (i = 1; i <= n; i++) if (p[i] + 0 < 1 || p[i] + 0 > 65535) return 0
+    return 1
+  }
+  function num(s, lo, hi) { return s ~ /^[0-9]+$/ && length(s) <= 7 && s + 0 >= lo && s + 0 <= hi }
+  function add(set, v) { if (cnt[set] >= 500000) fail("too many entries"); el[set] = el[set] (cnt[set]++ ? ", " : "") v }
+  function elements(set) { return cnt[set] ? " elements = { " el[set] " };" : "" }
+  BEGIN { mode = "drop"; rl = 0; inv = 0; sshp = "22"; npg = 0 }
+  /^[ \t]*$/ { next }
+  NF > 5 { fail("too many fields") }
+  $1 == "mode" { if ($2 != "drop" && $2 != "observe") fail("mode"); mode = $2; next }
+  $1 == "ratelimit" { if ($2 != "0" && $2 != "1") fail("ratelimit"); rl = $2 + 0; next }
+  $1 == "invalid" { if ($2 != "0" && $2 != "1") fail("invalid"); inv = $2 + 0; next }
+  $1 == "ssh_ports" { if (!ports($2)) fail("ports"); sshp = $2; next }
+  $1 == "allow4" || $1 == "block4" { if (NF != 2 || !v4($2)) fail("not an IPv4 address/network, or broader than /" min4); add($1, $2); next }
+  $1 == "allow6" || $1 == "block6" { if (NF != 2 || !v6($2)) fail("not an IPv6 address/network, or broader than /" min6); add($1, $2); next }
+  $1 == "pg" && $2 == "tcp" { if (NF != 5 || !ports($3) || !num($4, 1, 100000) || !num($5, 0, 100000)) fail("port guard"); if (npg >= 20) fail("too many port guard rules"); pg[npg++] = $0; next }
+  $1 == "pg" && $2 == "udp" { if (NF != 4 || !ports($3) || !num($4, 1, 10000000)) fail("port guard"); if (npg >= 20) fail("too many port guard rules"); pg[npg++] = $0; next }
+  { fail("unknown item") }
+  END {
+    if (bad) exit 1
+    # NovaShield itself and the networks protected on this server can never be blocked
+    if (v4(client)) add("allow4", client); else if (v6(client)) add("allow6", client)
+    gsub(/[ \t]/, "", protect); np = split(protect, pr, ","); for (i = 1; i <= np; i++) { if (v4(pr[i])) add("allow4", pr[i]); else if (v6(pr[i])) add("allow6", pr[i]) }
+    D = (mode == "observe") ? "" : " drop"
+    gsub(",", ", ", sshp)
+    print "table inet novashield"
+    print "delete table inet novashield"
+    print "table inet novashield {"
+    print "  set allow4 { type ipv4_addr; flags interval; auto-merge;" elements("allow4") " }"
+    print "  set allow6 { type ipv6_addr; flags interval; auto-merge;" elements("allow6") " }"
+    print "  set block4 { type ipv4_addr; flags interval; auto-merge;" elements("block4") " }"
+    print "  set block6 { type ipv6_addr; flags interval; auto-merge;" elements("block6") " }"
+    print "  set rt4 { type ipv4_addr; flags timeout; }"
+    print "  set rt6 { type ipv6_addr; flags timeout; }"
+    if (rl) {
+      print "  set sshm4 { type ipv4_addr; flags dynamic,timeout; timeout 2m; }"
+      print "  set sshm6 { type ipv6_addr; flags dynamic,timeout; timeout 2m; }"
+    }
+    for (i = 0; i < npg; i++) {
+      split(pg[i], r, " ")
+      if (r[2] == "tcp") {
+        printf "  set pg%dr4 { type ipv4_addr; flags dynamic,timeout; timeout 1m; }\n  set pg%dr6 { type ipv6_addr; flags dynamic,timeout; timeout 1m; }\n", i, i
+        if (r[5] + 0 > 0) printf "  set pg%dc4 { type ipv4_addr; flags dynamic; }\n  set pg%dc6 { type ipv6_addr; flags dynamic; }\n", i, i
+      } else printf "  set pg%du4 { type ipv4_addr; flags dynamic,timeout; timeout 1m; }\n  set pg%du6 { type ipv6_addr; flags dynamic,timeout; timeout 1m; }\n", i, i
+    }
+    print "  chain prerouting {"
+    print "    type filter hook prerouting priority -300; policy accept;"
+    print "    iif \"lo\" accept"
+    print "    ip saddr @allow4 accept"
+    print "    ip6 saddr @allow6 accept"
+    print "    ip saddr @block4 counter" D
+    print "    ip6 saddr @block6 counter" D
+    print "    ip saddr @rt4 counter" D
+    print "    ip6 saddr @rt6 counter" D
+    print "  }"
+    print "  chain input {"
+    print "    type filter hook input priority -5; policy accept;"
+    print "    iif \"lo\" accept"
+    print "    ip saddr @allow4 accept"
+    print "    ip6 saddr @allow6 accept"
+    if (inv) print "    ct state invalid counter" D
+    if (rl) {
+      print "    tcp dport { " sshp " } ct state new add @sshm4 { ip saddr limit rate over 10/minute burst 10 packets } counter" D
+      print "    tcp dport { " sshp " } ct state new add @sshm6 { ip6 saddr limit rate over 10/minute burst 10 packets } counter" D
+    }
+    print "  }"
+    if (npg) {
+      # after conntrack (-200), before Docker DNAT (-100): protects host and container ports alike
+      print "  chain portguard {"
+      print "    type filter hook prerouting priority -150; policy accept;"
+      print "    iif \"lo\" accept"
+      print "    ip saddr @allow4 accept"
+      print "    ip6 saddr @allow6 accept"
+      for (i = 0; i < npg; i++) {
+        split(pg[i], r, " "); p = r[3]; gsub(",", ", ", p)
+        if (r[2] == "tcp") {
+          printf "    tcp dport { %s } ct state new add @pg%dr4 { ip saddr limit rate over %d/second burst %d packets } counter%s comment \"pg%d rate\"\n", p, i, r[4], r[4] * 2, D, i
+          printf "    tcp dport { %s } ct state new add @pg%dr6 { ip6 saddr limit rate over %d/second burst %d packets } counter%s comment \"pg%d rate6\"\n", p, i, r[4], r[4] * 2, D, i
+          if (r[5] + 0 > 0) {
+            printf "    tcp dport { %s } ct state new add @pg%dc4 { ip saddr ct count over %d } counter%s comment \"pg%d conns\"\n", p, i, r[5], D, i
+            printf "    tcp dport { %s } ct state new add @pg%dc6 { ip6 saddr ct count over %d } counter%s comment \"pg%d conns6\"\n", p, i, r[5], D, i
+          }
+        } else {
+          printf "    udp dport { %s } add @pg%du4 { ip saddr limit rate over %d/second burst %d packets } counter%s comment \"pg%d pps\"\n", p, i, r[4], r[4] * 2, D, i
+          printf "    udp dport { %s } add @pg%du6 { ip6 saddr limit rate over %d/second burst %d packets } counter%s comment \"pg%d pps6\"\n", p, i, r[4], r[4] * 2, D, i
+        }
+      }
+      print "  }"
+    }
+    print "}"
+  }'
+}
+
+token() { od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'; }
+
+persist() {  # make the confirmed ruleset survive reboots (systemd)
+  [ -d /run/systemd/system ] || return 0
+  [ -f /etc/systemd/system/novashield-shield.service ] && return 0
+  cat > /etc/systemd/system/novashield-shield.service <<UNIT
+[Unit]
+Description=NovaShield Active Shield blocklist
+After=network-pre.target nftables.service
+Wants=network-pre.target
+ConditionPathExists=$ETC/shield.nft
+ConditionPathExists=!$ETC/shield.disabled
+
+[Service]
+Type=oneshot
+ExecStart=$(command -v nft) -f $ETC/shield.nft
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload >/dev/null 2>&1 && systemctl enable novashield-shield.service >/dev/null 2>&1
+  return 0
+}
+
+cmd_shield_sync() {  # ruleset data on stdin
+  command -v nft >/dev/null 2>&1 || die "nft (nftables) is not installed" 3
+  [ -f "$ETC/shield.disabled" ] && die "the Active Shield was switched off on this server (novashield-gate shield-on enables it again)" 7
+  mkdir -p "$ETC" && chmod 755 "$ETC"
+  T=$(mktemp "$ETC/.shield.XXXXXX") || die "mktemp failed" 5
+  if ! render > "$T"; then rm -f "$T"; log "refused invalid shield data from ${CLIENT:-?}"; die "refused: invalid shield data" 4; fi
+  if ! nft -c -f "$T"; then rm -f "$T"; die "ruleset validation failed" 4; fi
+  nft -f "$T" || { rm -f "$T"; die "loading the ruleset failed" 5; }
+  TK=$(token)
+  [ -n "$TK" ] || TK="t$(date +%s)"
+  mv -f "$T" "$ETC/shield.pending"
+  echo "$TK" > "$ETC/shield.token"
+  # Dead-man switch: unless a NEW NovaShield connection confirms within CONFIRM_SECONDS, the last confirmed
+  # ruleset comes back (or the table is removed when there is none).
+  RB="if [ \"\$(cat $ETC/shield.token 2>/dev/null)\" = $TK ]; then if [ -s $ETC/shield.nft ]; then nft -f $ETC/shield.nft; else nft delete table inet novashield; fi; rm -f $ETC/shield.token $ETC/shield.pending; logger -t novashield-gate 'shield change was not confirmed - rolled back' 2>/dev/null; fi"
+  if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1 && \
+     systemd-run --quiet --unit="novashield-rollback-$TK" --on-active="${CONFIRM_S}s" /bin/sh -c "$RB" >/dev/null 2>&1; then
+    :
+  else
+    nohup /bin/sh -c "sleep $CONFIRM_S; $RB" >/dev/null 2>&1 &
+  fi
+  log "shield ruleset loaded from ${CLIENT:-?}, waiting for confirmation ($TK)"
+  say "NOVASHIELD: shield loaded - confirm token=$TK within ${CONFIRM_S}s"
+}
+
+cmd_shield_confirm() {
+  case "${1:-}" in ''|*[!a-z0-9]*) die "invalid token" ;; esac
+  [ "$(cat "$ETC/shield.token" 2>/dev/null)" = "$1" ] || die "no change waiting for this token (rolled back already?)" 6
+  mv -f "$ETC/shield.pending" "$ETC/shield.nft"
+  rm -f "$ETC/shield.token"
+  command -v systemctl >/dev/null 2>&1 && systemctl stop "novashield-rollback-$1.timer" >/dev/null 2>&1
+  persist
+  say "NOVASHIELD: shield confirmed ($(grep -c . "$ETC/shield.nft") lines)"
+}
+
+cmd_shield_remove() {
+  command -v nft >/dev/null 2>&1 && nft delete table inet novashield 2>/dev/null
+  if [ -f /etc/systemd/system/novashield-shield.service ]; then
+    systemctl disable novashield-shield.service >/dev/null 2>&1
+    rm -f /etc/systemd/system/novashield-shield.service
+    systemctl daemon-reload >/dev/null 2>&1
+  fi
+  rm -f "$ETC/shield.nft" "$ETC/shield.pending" "$ETC/shield.token"
+  say "NOVASHIELD: shield removed"
+}
+
+cmd_block() {  # SECONDS IP [IP ...]  (instant blocks between syncs)
+  isint "${1:-}" && [ "$1" -ge 1 ] && [ "$1" -le 2592000 ] || die "block: seconds"
+  s=$1; shift
+  [ $# -ge 1 ] && [ $# -le 500 ] || die "block: 1-500 addresses"
+  nft list table inet novashield >/dev/null 2>&1 || die "shield table not loaded" 6
+  e4=""; e6=""
+  for ip in "$@"; do
+    isip "$ip" || die "block: invalid address"
+    [ "$ip" = "$CLIENT" ] && continue
+    case "$ip" in *:*) e6="$e6${e6:+, }$ip timeout ${s}s" ;; *) e4="$e4${e4:+, }$ip timeout ${s}s" ;; esac
+  done
+  [ -n "$e4" ] && { nft add element inet novashield rt4 "{ $e4 }" || exit 5; }
+  [ -n "$e6" ] && { nft add element inet novashield rt6 "{ $e6 }" || exit 5; }
+  return 0
+}
+
+cmd_cleanup() {
+  cmd_shield_remove
+  command -v nft >/dev/null 2>&1 && nft delete table inet novashield_isolate 2>/dev/null
+  return 0
+}
+
+# ------------------------------------------------------------------------------------------ manage
+cmd_run() {  # script on stdin, runs as root
+  T=$(mktemp) || die "mktemp failed" 5
+  cat > "$T"
+  log "run script sha256=$(sha < "$T") ($(wc -c < "$T" | tr -d ' ') bytes) from ${CLIENT:-?}"
+  # the script may use the gate itself (e.g. set-tier) - as root, not as the sudo caller
+  ( unset SUDO_UID SUDO_GID SUDO_USER SUDO_COMMAND; NS_SSH_CLIENT="${CLIENT:-} 0 0" sh "$T" )
+  rc=$?
+  rm -f "$T"
+  exit $rc
+}
+
+# ------------------------------------------------------------------------------------------ local admin
+set_conf() {  # KEY VALUE
+  mkdir -p "$ETC"
+  touch "$CONF"
+  { grep -v "^$1=" "$CONF" 2>/dev/null; echo "$1=$2"; } > "$CONF.tmp" && mv -f "$CONF.tmp" "$CONF"
+  chmod 644 "$CONF"
+}
+
+local_cmd() {
+  case "$1" in
+    status) cmd_status ;;
+    set-tier)
+      case "${2:-}" in monitor|protect|manage) set_conf TIER "$2"; log "tier set to $2 by root"; say "NovaShield access tier: $2" ;;
+        *) die "usage: novashield-gate set-tier monitor|protect|manage" 2 ;; esac ;;
+    shield-off) mkdir -p "$ETC"; touch "$ETC/shield.disabled"; cmd_shield_remove; log "shield switched off by root"
+      say "Active Shield switched off on this server. NovaShield cannot load it again until: novashield-gate shield-on" ;;
+    shield-on) rm -f "$ETC/shield.disabled"; say "Active Shield allowed again - NovaShield loads it at its next sync" ;;
+    uninstall)
+      cmd_cleanup
+      for f in /etc/sudoers.d/*; do [ -f "$f" ] && grep -qF "$LIB/gate" "$f" && rm -f "$f" && say "removed $f"; done
+      for h in /root /home/*; do
+        a=$h/.ssh/authorized_keys
+        [ -f "$a" ] && grep -qF "command=\"$LIB/gate\"" "$a" && { grep -vF "command=\"$LIB/gate\"" "$a" > "$a.tmp"; cat "$a.tmp" > "$a"; rm -f "$a.tmp"; say "removed NovaShield's key from $a"; }
+      done
+      rm -f /usr/local/bin/novashield-gate; rm -rf "$LIB" "$CONF"
+      say "NovaShield gate uninstalled (remove the account with: userdel <user>)" ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+
+# ------------------------------------------------------------------------------------------ dispatch
+dispatch() {
+  verb=${1:-version}
+  [ $# -gt 0 ] && shift
+  need "$verb"
+  case "$verb" in
+    version) cmd_version ;;
+    ping) say "root=ok tier=$TIER" ;;
+    render) render ;;
+    uptime) cut -d. -f1 /proc/uptime ;;
+    collect) cmd_collect "$@" ;;
+    watch) cmd_watch ;;
+    shield-sync) cmd_shield_sync ;;
+    shield-confirm) cmd_shield_confirm "$@" ;;
+    shield-remove) log "shield removed by ${CLIENT:-?}"; cmd_shield_remove ;;
+    block) cmd_block "$@" ;;
+    cleanup) log "cleanup by ${CLIENT:-?}"; cmd_cleanup ;;
+    run) cmd_run ;;
+    lower)  # NovaShield may give up access at any tier - never gain it
+      case "${1:-}" in monitor|protect|manage) ;; *) die "lower: tier" ;; esac
+      [ "$(rank "$1")" -lt "$(rank "$TIER")" ] || die "lower: '$1' is not below '$TIER'" 77
+      set_conf TIER "$1"; log "NovaShield lowered its access from $TIER to $1"; say "NovaShield access tier: $1" ;;
+  esac
+}
+
+if [ "$(id -u)" != 0 ]; then
+  # Stage 1: NovaShield's SSH session, as the unprivileged account. Never evaluated by a shell: the
+  # requested command is split into words and every word is validated before it is used.
+  if [ -n "${SSH_ORIGINAL_COMMAND+x}" ]; then
+    set -f
+    # shellcheck disable=SC2086
+    set -- $SSH_ORIGINAL_COMMAND
+    set +f
+  fi
+  [ "${1:-}" = novashield-gate ] && shift
+  verb=${1:-version}
+  need "$verb"
+  case "$verb" in
+    version) cmd_version; exit 0 ;;
+    uptime) cut -d. -f1 /proc/uptime; exit 0 ;;
+    render)  # preview: shield data on stdin -> the nftables ruleset this server would load (changes nothing)
+      if [ -z "${SSH_ORIGINAL_COMMAND+x}" ]; then C=${NS_CLIENT:-}; CLIENT=${C%% *}; isip "$CLIENT" || CLIENT=""; render; exit $?; fi ;;
+  esac
+  C=${SSH_CLIENT:-}
+  C=${C%% *}
+  isip "$C" || C=-
+  exec sudo -n "$LIB/gate" __root "$C" "$@"
+fi
+
+# Stage 2: root
+if [ "${1:-}" = __root ]; then
+  CLIENT=${2:-}
+  isip "$CLIENT" || CLIENT=""
+  shift 2
+elif [ -n "${SUDO_UID:-}" ] && [ "$SUDO_UID" != 0 ]; then
+  die "this program is started by NovaShield's SSH key"
+else
+  # root on this server: everything is allowed
+  LOCAL=1
+  C=${NS_CLIENT:-${NS_SSH_CLIENT:-}}
+  CLIENT=${C%% *}
+  isip "$CLIENT" || CLIENT=""
+  [ "${1:-}" = novashield-gate ] && shift
+  if [ $# -gt 0 ] && local_cmd "$@"; then exit 0; fi
+fi
+dispatch "$@"

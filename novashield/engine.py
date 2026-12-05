@@ -25,7 +25,7 @@ from .scanner.scoring import category_scores, grade, health_status, score
 from .scanner.vulns import ecosystem_for, lookup
 from .scanner import windows as win
 from .settings_store import all_settings
-from . import alarms, integrations, shield
+from . import alarms, gate, integrations, shield
 
 ALARM_CHECKS = {"HLT-001", "HLT-002", "HLT-003", "HLT-004", "HLT-005"}  # notified per metric by alarms.py
 _bg: set = set()  # background tasks (keep references)
@@ -117,12 +117,82 @@ async def open_host(host_id: int, purpose: str = "scan") -> Connection:
     return conn
 
 
+# --------------------------------------------------------------------------- access: gate or legacy sudo
+
+
+def access_of(host: Host) -> dict[str, Any]:
+    """How NovaShield may act on a Linux server: {"mode": "gate", "tier": ...} or {"mode": "legacy"} (full sudo)."""
+    return dict((host.options or {}).get("access") or {"mode": "legacy"})
+
+
+def _store_access(host_id: int, record: dict[str, Any]) -> dict[str, Any]:
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if host is None:
+            return record
+        prev = (host.options or {}).get("access") or {}
+        host.options = {**(host.options or {}), "access": record}
+        if prev and (prev.get("mode"), prev.get("tier")) != (record.get("mode"), record.get("tier")):
+            audit(db, "system", "access.changed", host.name,
+                  f"{prev.get('mode')}/{prev.get('tier', '-')} -> {record.get('mode')}/{record.get('tier', '-')}")
+            if record.get("mode") == "gate" and prev.get("mode") == "gate":
+                notify("gate", "medium", f"NovaShield access on {host.name} is now '{record.get('tier')}'",
+                       f"The server's admin changed the gate tier from '{prev.get('tier')}' to '{record.get('tier')}'.",
+                       host=host.name, dedup_key=f"tier:{host_id}:{record.get('tier')}", link_path=f"/#/hosts/{host_id}")
+        if record.get("state") == "modified" and prev.get("state") != "modified":
+            notify("gate", "critical", f"NovaShield gate on {host.name} was modified",
+                   "The gate files on the server do not match this NovaShield version although the version number does. "
+                   "Someone changed them on the server - check who has root there.", host=host.name,
+                   dedup_key=f"gate-mod:{host_id}", link_path=f"/#/hosts/{host_id}")
+    return record
+
+
+async def detect_access(conn: Connection, host_id: int) -> dict[str, Any]:
+    """Ask the server whether NovaShield's key is bound to the gate, and with which tier."""
+    try:
+        r = await conn.run(gate.cmd("version"), timeout=30)
+        info = gate.parse_version(r.stdout + "\n" + r.stderr)
+    except SSHError:
+        info = None
+    return _store_access(host_id, gate.access_record(info, utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")))
+
+
+async def gate_call(conn: Connection, access: dict[str, Any], verb: str, *args: Any, data: str = "",
+                    timeout: float = 120):
+    """A gate command: the installed gate (restricted access) or a temporary copy run as root (legacy access)."""
+    if access.get("mode") == "gate":
+        return await conn.run(gate.cmd(verb, *args), input=data or None, timeout=timeout)
+    return await conn.run_script(gate.local_script([verb, *(str(a) for a in args)], data), privileged=True, timeout=timeout)
+
+
+async def run_root(conn: Connection, access: dict[str, Any], script: str, timeout: float = 300, what: str = "This action"):
+    """Run a script as root - through the gate's `run` (needs the manage tier) or sudo (legacy)."""
+    if access.get("mode") == "gate":
+        gate.require(access, "run", what)
+        return await conn.run(gate.cmd("run"), input=script, timeout=timeout)
+    return await conn.run_script(script, privileged=True, timeout=timeout)
+
+
+async def stream_root(conn: Connection, access: dict[str, Any], script: str, on_output, timeout: float = 1800,
+                      what: str = "This action"):
+    if access.get("mode") == "gate":
+        gate.require(access, "run", what)
+        return await conn.stream(gate.cmd("run"), script, on_output, timeout)
+    return await conn.stream_script(script, on_output, privileged=True, timeout=timeout)
+
+
 async def run_collect(conn: Connection, mode: str, cursors: dict[str, Any], refresh: bool = False,
-                      trivy: bool = False) -> tuple[str, str]:
+                      trivy: bool = False, access: dict[str, Any] | None = None) -> tuple[str, str]:
+    timeout = 900 if mode == "scan" else 120
+    if (access or {}).get("mode") == "gate":
+        res = await conn.run(gate.cmd("collect", mode, int(float(cursors.get("ssh", 0) or 0)), int(float(cursors.get("web", 0) or 0)),
+                                      int(bool(refresh)), int(bool(trivy))), timeout=timeout)
+        if "@@NS:meta" not in res.stdout:
+            raise SSHError(f"gate collector failed (exit {res.exit_status}): {(res.stderr or res.stdout).strip()[:400]}")
+        return res.stdout, ""
     env = {"NS_MODE": mode, "NS_REFRESH": "1" if refresh else "0",
            "NS_SINCE_SSH": int(float(cursors.get("ssh", 0) or 0)), "NS_SINCE_WEB": int(float(cursors.get("web", 0) or 0)),
            "NS_TRIVY": "1" if trivy else "0"}
-    timeout = 900 if mode == "scan" else 120
     warning = ""
     res = await conn.run_script(COLLECT_SCRIPT, privileged=True, timeout=timeout, env=env)
     if "@@NS:meta" not in res.stdout and not conn.is_root and conn.target.sudo_mode != "none":
@@ -134,6 +204,13 @@ async def run_collect(conn: Connection, mode: str, cursors: dict[str, Any], refr
 
 
 # --------------------------------------------------------------------------- host bookkeeping
+
+
+def _alarm_parts(host_id: int) -> tuple[str, ...]:
+    """While a server streams 10-second metrics, CPU/load/memory/swap alarms are judged by the stream."""
+    from . import realtime
+
+    return alarms.PROBE_PARTS_WITH_STREAM if realtime.live_fresh(host_id) else alarms.ALL_PARTS
 
 
 def _mark_offline(host_id: int, error: str) -> None:
@@ -261,12 +338,28 @@ def _after_block(newly: list) -> None:
 
 
 async def sync_shield(conn: Connection, host_id: int, force: bool = False, table_present: bool | None = None) -> str:
+    """Bring the server's Active Shield in line with NovaShield's blocklist.
+
+    The server receives data, not rules: the gate validates it, renders the nftables table, loads it and
+    starts a dead-man timer. NovaShield then confirms over a NEW connection - if the new rules had locked
+    NovaShield out, the server restores the previous rules by itself.
+    """
     with session_scope() as db:
         host = db.get(Host, host_id)
         settings = all_settings(db)
+        access = access_of(host)
+        name = host.name
+        if access.get("mode") == "gate" and not gate.allows(access, "shield"):
+            if host.shield_enabled:
+                host.shield_status = (f"error: this server grants NovaShield '{access.get('tier')}' access - the Active Shield "
+                                      "needs 'protect' (on the server: novashield-gate set-tier protect)")
+            return "restricted"
+        if host.shield_enabled and access.get("shield_disabled"):
+            host.shield_status = "error: switched off on the server by its admin (novashield-gate shield-on allows it again)"
+            return "disabled on host"
         if not host.shield_enabled:
             if host.shield_status in ("active",) or force:
-                res = await conn.run_script(shield.REMOVE_SCRIPT, privileged=True, timeout=60)
+                res = await gate_call(conn, access, "shield-remove", timeout=60)
                 host = db.get(Host, host_id)
                 host.shield_status = "" if res.exit_status == 0 else f"error: {res.stdout[-200:]}{res.stderr[-200:]}"
                 host.shield_hash = ""
@@ -274,23 +367,43 @@ async def sync_shield(conn: Connection, host_id: int, force: bool = False, table
         sets = shield.desired_sets(db, settings)
         ssh_ports = sorted(set((host.facts or {}).get("ssh_ports") or []) | {host.port or 22})
         pg = list(host.port_guard or [])
-        opts = {"ssh_ports": ssh_ports, "rl": host.shield_ssh_ratelimit, "inv": host.shield_drop_invalid, "pg": pg}
+        observe = bool((host.options or {}).get("shield_observe"))
+        opts = {"ssh_ports": ssh_ports, "rl": host.shield_ssh_ratelimit, "inv": host.shield_drop_invalid, "pg": pg, "observe": observe}
         h = shield.sets_hash(sets, opts)
         if not force and h == host.shield_hash and table_present is not False:
             return "unchanged"
-        rules = shield.render_nft(sets, ssh_ports, host.shield_ssh_ratelimit, host.shield_drop_invalid, pg)
-    res = await conn.run_script(shield.sync_script(rules), privileged=True, timeout=120)
+        data = gate.shield_data(sets, ssh_ports, host.shield_ssh_ratelimit, host.shield_drop_invalid, pg, observe)
+    res = await gate_call(conn, access, "shield-sync", data=data, timeout=180)
+    m = gate.TOKEN_RE.search(res.stdout)
+    if res.exit_status != 0 or not m:
+        msg = (res.stdout + res.stderr).strip()[-400:]
+        with session_scope() as db:
+            host = db.get(Host, host_id)
+            host.shield_last_sync = utcnow()
+            host.shield_status = f"error: {msg}"
+        log.warning("shield sync failed on %s: %s", name, msg)
+        return "error"
+    confirmed, err = False, ""
+    try:
+        c2 = await open_host(host_id, "shield-confirm")
+        async with c2:
+            r2 = await gate_call(c2, access, "shield-confirm", m.group(1), timeout=60)
+        confirmed = r2.exit_status == 0
+        err = (r2.stdout + r2.stderr).strip()[-300:]
+    except (SSHError, OSError, asyncio.TimeoutError) as exc:
+        err = str(exc)[:300]
     with session_scope() as db:
         host = db.get(Host, host_id)
         host.shield_last_sync = utcnow()
-        if res.exit_status == 0:
-            host.shield_status = "active"
-            host.shield_hash = h
+        if confirmed:
+            host.shield_status, host.shield_hash = "active", h
             return "synced"
-        msg = (res.stdout + res.stderr).strip()[-400:]
-        host.shield_status = f"error: {msg}"
-        log.warning("shield sync failed on %s: %s", host.name, msg)
-        return "error"
+        host.shield_status = f"error: rolled back - NovaShield could not confirm the new rules over a new connection ({err})"
+    notify("gate", "high", f"Shield change on {name} was rolled back",
+           f"After loading the new firewall rules NovaShield could not log in again to confirm them ({err}). The server "
+           "restores the previous rules automatically within 90 seconds.", host=name, dedup_key=f"shield-rb:{host_id}",
+           link_path=f"/#/hosts/{host_id}")
+    return "rolled back"
 
 
 # --------------------------------------------------------------------------- full scan
@@ -340,11 +453,13 @@ async def _scan(host_id: int, trigger: str) -> int | None:
         try:
             conn = await open_host(host_id)
             async with conn:
+                access = await detect_access(conn, host_id)
                 with session_scope() as db:
                     cursors = dict(db.get(Host, host_id).log_cursors or {})
                 out, warning = await run_collect(conn, "scan", cursors, refresh=settings.get("refresh_package_index", True),
-                                                 trivy=settings.get("container_image_scan", False))
+                                                 trivy=settings.get("container_image_scan", False), access=access)
                 facts, raw = parse_all(out)
+                facts["access"] = access
                 if warning:
                     facts["meta"]["_warning"] = warning
                 with session_scope() as db:
@@ -518,7 +633,7 @@ async def _scan(host_id: int, trigger: str) -> int | None:
                                 disk_pct=max([d["pct"] for d in facts.get("disks", [])] or [0]),
                                 failed_units=len(h.get("failed_units", [])), attacks=stats.get("ssh_failures_24h", 0)))
             db.flush()
-            alarms.evaluate(db, host, facts, settings)
+            alarms.evaluate(db, host, facts, settings, parts=_alarm_parts(host_id))
     _scan_notifications(host_id, name, findings, prev_fail, s, prev_score, vulns, prev_facts is not None)
     log.info("scan %s of %s finished: score=%s grade=%s health=%s (%.1fs)", scan_id, name, s, g, hs, time.monotonic() - started)
     return scan_id
@@ -587,8 +702,13 @@ async def _probe(host_id: int) -> None:
         async with conn:
             latency = (time.monotonic() - t0) * 1000
             with session_scope() as db:
-                cursors = dict(db.get(Host, host_id).log_cursors or {})
-            out, warning = await run_collect(conn, "probe", cursors)
+                h0 = db.get(Host, host_id)
+                cursors, access = dict(h0.log_cursors or {}), access_of(h0)
+            try:
+                out, warning = await run_collect(conn, "probe", cursors, access=access)
+            except SSHError:
+                access = await detect_access(conn, host_id)  # the server's admin may have changed the access
+                out, warning = await run_collect(conn, "probe", cursors, access=access)
             facts, raw = parse_all(out)
             if warning:
                 facts["meta"]["_warning"] = warning
@@ -627,7 +747,7 @@ async def _probe(host_id: int) -> None:
                             disk_pct=max([d["pct"] for d in facts.get("disks", [])] or [0]),
                             failed_units=len(h.get("failed_units", [])), attacks=ires.attack_events, latency_ms=round(latency, 1)))
         db.flush()
-        alarms.evaluate(db, host, facts, settings)
+        alarms.evaluate(db, host, facts, settings, parts=_alarm_parts(host_id))
     _after_block(newly)
     bad = [r for r in hd if r["status"] == "fail" and r["check_id"] not in ALARM_CHECKS]
     if hstat and hstat != prev_health and hstat in ("degraded", "critical") and bad:
@@ -649,6 +769,7 @@ async def watch_reboot(host_id: int, started: float | None = None, timeout_s: in
         with session_scope() as db:
             h = db.get(Host, host_id)
             name, kind = h.name, h.kind
+            gate_mode = access_of(h).get("mode") == "gate"
             cur = dict(h.log_cursors or {})
             cur["reboot_until"] = started + timeout_s
             h.log_cursors = cur
@@ -661,7 +782,7 @@ async def watch_reboot(host_id: int, started: float | None = None, timeout_s: in
                 conn = await open_host(host_id, "reboot-watch")
                 async with conn:
                     cmd = "powershell -NoProfile -Command \"[int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds\"" \
-                        if kind == "windows" else "cut -d. -f1 /proc/uptime"
+                        if kind == "windows" else gate.cmd("uptime") if gate_mode else "cut -d. -f1 /proc/uptime"
                     r = await conn.run(cmd, timeout=30)
                 up = int((r.stdout or "0").strip().splitlines()[-1] or 0)
                 if 0 < up < time.time() - started + 60:
@@ -732,6 +853,8 @@ async def switch_to_dedicated_user(host_id: int, user: str = "novashield", actor
             raise ValueError("the system must use an SSH key credential (e.g. the NovaShield key)")
         if host.username == user:
             raise ValueError(f"already connecting as {user}")
+        if access_of(host).get("mode") == "gate":
+            raise ValueError("this server already uses the NovaShield gate")
         pub, name, target = cred.public_key, host.name, build_target(host)
     body = setup_body(pub, user, remove_root_key=False)
     conn = await open_host(host_id, "switch-user")
@@ -764,6 +887,112 @@ async def switch_to_dedicated_user(host_id: int, user: str = "novashield", actor
         await c2.close()
     fps = [l for l in out.splitlines() if "SHA256:" in l]
     return {"ok": True, "user": user, "root_key": removed or "kept", "host_keys": fps, "output": out[-1500:]}
+
+
+async def restrict_access(host_id: int, tier: str, from_: str = "", actor: str = "system") -> dict[str, Any]:
+    """Switch a server from full sudo to the NovaShield gate (or lower the gate's tier).
+
+    1. over the current connection open a root shell that stays open throughout
+    2. install the gate, bind NovaShield's key to it (restrict, command=, from=) and limit sudo to the gate
+    3. log in again through the gate and check the tier and root access
+    4. anything wrong: the open root shell restores the previous sudo rule and keys
+    NovaShield can only lower its access this way - raising the tier is done on the server.
+    """
+    import dataclasses
+
+    from .api.host_routes import remove_root_key_snippet
+
+    if tier not in gate.TIERS:
+        raise ValueError("tier must be monitor, protect or manage")
+    if from_ and not gate.FROM_RE.match(from_):
+        raise ValueError("from: comma separated addresses, networks or host patterns")
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if host is None or host.kind != "linux":
+            raise ValueError("only Linux servers use the gate")
+        cred = host.credential
+        if cred is None or cred.kind != "ssh_key" or not cred.public_key:
+            raise ValueError("the gate needs SSH key login (e.g. the NovaShield key) - a password cannot be bound to the gate")
+        pub, name, target = cred.public_key, host.name, build_target(host)
+        old_user = host.username or "root"
+    user = old_user if old_user != "root" else "novashield"
+    conn = await open_host(host_id, "restrict")
+    async with conn:
+        access = await detect_access(conn, host_id)
+        if access.get("mode") == "gate":
+            cur = access.get("tier", "monitor")
+            if gate.TIER_RANK[tier] > gate.TIER_RANK[cur]:
+                raise gate.Restricted(f"NovaShield cannot raise its own access. On the server, as root: novashield-gate set-tier {tier}")
+            if tier == cur:
+                return {"ok": True, "tier": tier, "user": old_user, "output": "nothing to change"}
+            r = await gate_call(conn, access, "lower", tier, timeout=60)  # allowed at every tier, can only go down
+            out = (r.stdout + r.stderr).strip()
+            if r.exit_status != 0:
+                raise SSHError(f"lowering the tier failed: {out[-300:]}")
+            access = await detect_access(conn, host_id)
+            with session_scope() as db:
+                audit(db, actor, "access.lowered", name, f"{cur} -> {tier}")
+            return {"ok": access.get("tier") == tier, "tier": access.get("tier"), "user": old_user, "output": out}
+        shell = await conn.root_shell()
+        try:
+            res = await shell.run(gate.installer(user=user, tier=tier, from_=from_, key=pub, keep_root_key=True, backup=True), timeout=600)
+            out = res.stdout
+            ok, err = res.exit_status == 0 and "gate self-test ok" in out, ""
+            info = None
+            if ok:
+                try:
+                    c2 = await connect(dataclasses.replace(target, username=user, sudo_mode="nopasswd", password=None, sudo_password=None))
+                    async with c2:
+                        r2 = await c2.run(gate.cmd("version"), timeout=30)
+                    info = gate.parse_version(r2.stdout + "\n" + r2.stderr)
+                    ok = bool(info and info["forced"] and info["root_ok"] and info["tier"] == tier)
+                    if not ok:
+                        err = (r2.stdout + r2.stderr).strip()[-300:]
+                except SSHError as exc:
+                    ok, err = False, str(exc)
+            else:
+                err = out.strip()[-600:]
+            if not ok:
+                rb = await shell.run(gate.rollback_script(user), timeout=120)
+                raise SSHError(f"switching to the gate failed - the previous access was restored ({rb.stdout.strip()[-120:]}). "
+                               f"Reason: {err}")
+            cleanup = gate.cleanup_backups_script() + (remove_root_key_snippet(pub) if old_user == "root" else "")
+            await shell.run(cleanup, timeout=60)
+        finally:
+            await shell.close()
+    record = _store_access(host_id, gate.access_record(info, utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")))
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        host.username, host.sudo_mode, host.sudo_password_enc = user, "nopasswd", None
+        audit(db, actor, "access.restricted", name, f"gate tier {tier}, user {user}, from={from_ or 'any address'}")
+    from . import realtime
+
+    realtime.forget(host_id)
+    realtime.reconcile()
+    fps = [l for l in out.splitlines() if "SHA256:" in l]
+    return {"ok": True, "tier": record.get("tier"), "user": user, "from": from_, "host_keys": fps, "output": out[-2000:]}
+
+
+async def update_gate(host_id: int, actor: str, url: str = "") -> dict[str, Any]:
+    """Install the current gate files (tier and keys stay as they are). Needs manage tier or legacy sudo."""
+    conn = await open_host(host_id, "gate-update")
+    async with conn:
+        access = await detect_access(conn, host_id)
+        if access.get("mode") == "gate" and not gate.allows(access, "run"):
+            raise gate.Restricted("Updating the gate needs the 'manage' tier. Run this on the server as root instead:\n"
+                                  + gate.update_command(url or "https://NOVASHIELD/api/gate/install.sh"))
+        r = await run_root(conn, access, gate.installer(), timeout=300, what="Updating the gate")
+        out = (r.stdout + r.stderr).strip()
+        if r.exit_status != 0:
+            raise SSHError(f"gate update failed: {out[-400:]}")
+        access = await detect_access(conn, host_id)
+    with session_scope() as db:
+        audit(db, actor, "gate.updated", db.get(Host, host_id).name, gate.version())
+    from . import realtime
+
+    realtime.forget(host_id)
+    realtime.reconcile()
+    return {"ok": True, "version": gate.version(), "state": access.get("state", ""), "output": out[-1500:]}
 
 
 async def test_connection(host_id: int) -> dict[str, Any]:
@@ -800,14 +1029,23 @@ async def test_connection(host_id: int) -> dict[str, Any]:
     except SSHError as exc:
         return {"ok": False, "error": str(exc)}
     async with conn:
-        res = await conn.run("uname -a; id -un", timeout=20)
-        priv = await conn.run_script("id -u", privileged=True, timeout=30)
+        access = await detect_access(conn, host_id)
+        if access.get("mode") == "gate":
+            r = await conn.run(gate.cmd("collect", "probe", 0, 0, 0, 0), timeout=120)
+            res_text = next((l.split("=", 1)[1] for l in r.stdout.splitlines() if l.startswith("kernel=")), "")
+            root_ok = "uid=0" in r.stdout
+            priv_err = (r.stderr or r.stdout).strip()[:300]
+        else:
+            res = await conn.run("uname -a; id -un", timeout=20)
+            priv = await conn.run_script("id -u", privileged=True, timeout=30)
+            res_text, root_ok, priv_err = res.stdout.strip(), priv.stdout.strip() == "0", priv.stderr.strip()[:300]
     with session_scope() as db:
         host = db.get(Host, host_id)
         fp = host.host_key_fp
         if host.status in ("unknown", "offline", "error"):
             host.status = "online"
             host.last_seen = utcnow()
-    root_ok = priv.stdout.strip() == "0"
-    return {"ok": True, "uname": res.stdout.strip(), "host_key_fp": fp, "root": root_ok,
-            "privilege_error": "" if root_ok else (priv.stderr.strip()[:300] or "sudo did not give root")}
+    return {"ok": True, "uname": (f"Linux {res_text} - NovaShield gate, tier '{access.get('tier')}'"
+                                  if access.get("mode") == "gate" else res_text),
+            "host_key_fp": fp, "root": root_ok, "access": access,
+            "privilege_error": "" if root_ok else (priv_err or "sudo did not give root")}
