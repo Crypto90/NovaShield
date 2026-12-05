@@ -26,7 +26,7 @@ def act_info(token: str, request: Request, db: Session = Depends(get_db)):
     if a is None:
         raise HTTPException(404, "unknown or invalid link")
     p = _principal(request, db)
-    return {**actions.describe(a), "signed_in_as": p.username if p else None}
+    return {**actions.describe(a, db), "signed_in_as": p.username if p else None, "role": p.role if p else None}
 
 
 @router.post("/act/{token}")

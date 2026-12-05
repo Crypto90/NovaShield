@@ -4,7 +4,10 @@
 
 Each action is a single-use random token (only its hash is stored) that expires. Opening the link
 never executes anything - link previews and mail scanners fetch URLs - it shows a confirmation page
-and only a POST executes. High-risk actions additionally require a signed-in NovaShield session.
+and only a POST executes. Whoever reads a notification channel may only do what cannot weaken the
+protection (block the reported attacker, reject an AI proposal): lifting a block, approving an AI proposal
+and isolating a host need a signed-in NovaShield session with the same role the web interface asks for.
+An approval link is bound to the exact proposal (action, server, parameters) it was created for.
 Telegram buttons use callback data and are only accepted from the chat the channel is configured for.
 """
 from __future__ import annotations
@@ -25,16 +28,37 @@ log = logging.getLogger("novashield.actions")
 # action -> (risk, needs login, description)
 ACTIONS: dict[str, tuple[str, bool, str]] = {
     "block_ip": ("low", False, "Block the address on every shielded system"),
-    "unblock_ip": ("low", False, "Lift the block of the address"),
-    "ai_approve": ("medium", False, "Run the action the AI Autopilot proposed"),
+    "unblock_ip": ("medium", True, "Lift the block of the address"),
+    "ai_approve": ("medium", True, "Run the action the AI Autopilot proposed"),
     "ai_reject": ("low", False, "Reject the AI Autopilot proposal"),
     "isolate_host": ("high", True, "Cut the server off the network except for NovaShield (incident response)"),
 }
 
 
+def proposal_hash(action: str, params: dict[str, Any]) -> str:
+    import hashlib
+    import json
+
+    return hashlib.sha256(json.dumps([action, params], sort_keys=True, default=str).encode()).hexdigest()[:32]
+
+
+def _proposal(db: Session, pid: Any):
+    from .models import AIPendingAction
+
+    try:
+        return db.get(AIPendingAction, int(pid))
+    except (TypeError, ValueError):
+        return None
+
+
 def create(db: Session, action: str, params: dict[str, Any], label: str, title: str, hours: float = 24) -> str:
     if action not in ACTIONS:
         raise ValueError(f"unknown action {action}")
+    if action == "ai_approve":  # bound to what the proposal says right now
+        pa = _proposal(db, params.get("proposal"))
+        if pa is None:
+            raise ValueError("unknown proposal")
+        params = {**params, "phash": proposal_hash(pa.action, pa.params or {})}
     token = new_token(24)
     db.add(ActionToken(token_hash=token_hash(token), action=action, params=params, label=label[:64], title=title[:255],
                        expires_at=utcnow() + timedelta(hours=hours)))
@@ -47,14 +71,27 @@ def find(db: Session, token: str) -> ActionToken | None:
     return db.query(ActionToken).filter(ActionToken.token_hash == token_hash(token)).first()
 
 
-def describe(a: ActionToken) -> dict[str, Any]:
+def describe(a: ActionToken, db: Session | None = None) -> dict[str, Any]:
     risk, login, desc = ACTIONS.get(a.action, ("high", True, a.action))
     if a.action == "ai_approve" and a.params.get("risk") == "high":
         risk, login = "high", True
     state = "used" if a.used_at else "expired" if a.expires_at < utcnow() else "open"
-    return {"action": a.action, "label": a.label, "title": a.title, "description": desc, "risk": risk, "requires_login": login,
-            "params": {k: v for k, v in a.params.items() if k in ("ip", "hours", "host", "proposal")},
-            "state": state, "expires_at": a.expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"), "result": a.result, "used_by": a.used_by}
+    out = {"action": a.action, "label": a.label, "title": a.title, "description": desc, "risk": risk, "requires_login": login,
+           "requires_role": "admin" if risk == "high" else "operator" if login else None,
+           "params": {k: v for k, v in a.params.items() if k in ("ip", "hours", "host", "proposal")},
+           "state": state, "expires_at": a.expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"), "result": a.result, "used_by": a.used_by}
+    if a.action in ("ai_approve", "ai_reject") and db is not None:  # everything the approver needs to see
+        pa = _proposal(db, a.params.get("proposal"))
+        if pa is not None:
+            from .models import Host
+
+            hid = (pa.params or {}).get("host_id")
+            h = db.get(Host, int(hid)) if hid else None
+            out["proposal"] = {"action": pa.action, "host": h.name if h else None, "params": pa.params, "reason": pa.reason,
+                               "status": pa.status,
+                               "changed": a.action == "ai_approve" and
+                               a.params.get("phash") != proposal_hash(pa.action, pa.params or {})}
+    return out
 
 
 class ActionError(Exception):
@@ -69,18 +106,22 @@ async def run(token: str, actor: str, logged_in_role: str | None = None) -> str:
         a = find(db, token)
         if a is None:
             raise ActionError("unknown or invalid link")
-        info = describe(a)
+        info = describe(a, db)
         if info["state"] == "used":
             raise ActionError(f"already done: {a.result} ({a.used_by})")
         if info["state"] == "expired":
             raise ActionError("this link has expired - act in NovaShield instead")
+        if info["requires_role"] == "admin" and logged_in_role != "admin":
+            raise ActionError("sign in to NovaShield as an admin to confirm this high-risk action")
         if info["requires_login"] and logged_in_role not in ("operator", "admin"):
             raise ActionError("sign in to NovaShield (operator or admin) to confirm this action")
+        if (info.get("proposal") or {}).get("changed"):
+            raise ActionError("the proposal changed after this link was sent - decide in NovaShield instead")
         # claim it before executing so a double tap cannot run it twice
         a.used_at, a.used_by, a.result = utcnow(), actor[:128], "running"
         action, params, aid = a.action, dict(a.params), a.id
     try:
-        result = await _execute(action, params, actor)
+        result = await _execute(action, params, actor, logged_in_role)
     except Exception as exc:  # noqa: BLE001
         result = f"failed: {exc}"
     with session_scope() as db:
@@ -90,7 +131,7 @@ async def run(token: str, actor: str, logged_in_role: str | None = None) -> str:
     return result
 
 
-async def _execute(action: str, params: dict[str, Any], actor: str) -> str:
+async def _execute(action: str, params: dict[str, Any], actor: str, role: str | None = None) -> str:
     from . import ai, realtime
     from .models import AIPendingAction, ThreatIP
 
@@ -114,6 +155,9 @@ async def _execute(action: str, params: dict[str, Any], actor: str) -> str:
             if action == "ai_reject":
                 pa.status, pa.decided_by, pa.decided_at = "rejected", actor, utcnow()
                 return f"proposal #{aid} rejected"
+            err = ai.approval_refused(db, pa.action, pa.params or {}, role or "")  # the same checks as the web interface
+            if err:
+                return f"refused: {err}"
             pa.status, pa.decided_by, pa.decided_at = "approving", actor, utcnow()
             name, p, reason = pa.action, dict(pa.params), pa.reason
         result = await ai.execute_action(name, p, actor=f"{actor} (approved AI proposal #{aid})", reason=reason)

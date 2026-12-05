@@ -160,8 +160,11 @@ EXPLOIT_PATHS = re.compile(
     r"/api/v1/pods|/debug/pprof|/_profiler|/sftp-config\.json|/aws\.yml|/config\.json\.bak)",
     re.I,
 )
+MAX_SCAN = 2048
 INJECTION = re.compile(
-    r"(union(\s|\+|/\*.*?\*/)+(all(\s|\+)+)?select\s|select.+from\s+information_schema|sleep\(\s*\d+\s*\)|benchmark\(|"
+    # SQL comments are matched linearly (a /*...*/ alternative with .*? backtracks exponentially over many blocks)
+    r"(union(?:\s|\+|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)+(?:all(?:\s|\+)+)?select\s|select\s.{0,200}?from\s+information_schema|"
+    r"sleep\(\s*\d+\s*\)|benchmark\(|"
     r"\bwaitfor\s+delay\b|extractvalue\(|updatexml\(|'\s*or\s+'?\d+'?\s*=\s*'?\d|\bor\s+1\s*=\s*1\b|"
     r"<script|javascript:|onerror\s*=|onload\s*=|<svg[^>]*\bon\w+=|document\.cookie|"
     r"\.\./\.\./|/proc/self/environ|php://(filter|input)|file://|expect://|data://text|"
@@ -286,7 +289,8 @@ def parse_web_line(line: str, now: datetime, host_tz: str = "+0000") -> tuple[Lo
         ua = m.group(7) or ""
     if not ip:
         return None, None
-    decoded = unquote_plus(unquote_plus(path))
+    path, ua = (path or "")[:MAX_SCAN], ua[:MAX_SCAN]  # a log line cannot make the patterns work on megabytes
+    decoded = unquote_plus(unquote_plus(path))[:MAX_SCAN]
     # rejected login *submissions* only: apps polling a session endpoint while logged out also get 401 on GET
     info = {"ip": ip, "ts": ts, "status": status,
             "auth": method in ("POST", "PUT", "PATCH") and status in (401, 403) and bool(AUTH_PATHS.search(decoded.split("?")[0]))}

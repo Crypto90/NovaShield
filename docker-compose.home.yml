@@ -17,6 +17,7 @@ services:
       NOVASHIELD_SECRET_KEY: ${NOVASHIELD_SECRET_KEY:-}
       NOVASHIELD_TLS_HOSTNAMES: ${NOVASHIELD_TLS_HOSTNAMES:-}
     read_only: true
+    mem_limit: ${NOVASHIELD_MEM_LIMIT:-2g}  # a flood of events cannot take the whole machine down with it
     tmpfs:
       - /tmp
     cap_drop:

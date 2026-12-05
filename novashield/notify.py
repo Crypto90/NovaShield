@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import smtplib
 import ssl
 import time
@@ -70,7 +71,9 @@ CHANNEL_KINDS: dict[str, dict[str, Any]] = {
               "fields": ["smtp_host", "smtp_port", "security", "username", "password", "from_addr", "to_addrs"],
               "defaults": {"smtp_port": "587", "security": "starttls"}},
 }
-SECRET_FIELDS = {"token", "app_token", "bot_token", "secret", "password", "webhook_url", "user_key"}
+# never shown again after saving - including what lets someone subscribe to the channel (ntfy topic, chat id, URLs)
+SECRET_FIELDS = {"token", "app_token", "bot_token", "secret", "password", "webhook_url", "user_key", "topic", "url", "chat_id",
+                 "server"}
 
 
 @dataclass
@@ -210,6 +213,27 @@ async def deliver_test(kind: str, cfg: dict) -> str | None:
         return str(exc)
 
 
+_URL = re.compile(r"https?://\S+")
+
+
+def _md_escape(text: str) -> str:
+    return re.sub(r"([\\*_~`|>\[\]()#-])", r"\\\1", text).replace("@", "@\u200b")
+
+
+def _discord_safe(text: str) -> str:
+    """Markdown and mention syntax shown literally (attacker samples, AI text); URLs stay intact but plain."""
+    out, pos = [], 0
+    for m in _URL.finditer(text):
+        out += [_md_escape(text[pos:m.start()]), "<" + m.group(0).replace(">", "%3E") + ">"]
+        pos = m.end()
+    return "".join(out) + _md_escape(text[pos:])
+
+
+def _slack_safe(text: str) -> str:
+    """Slack's control characters escaped: no <!channel>, no <url|disguised links>."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _prio5(sev: str) -> int:
     return {"critical": 5, "high": 4, "medium": 3, "low": 2}.get(sev, 1)
 
@@ -224,6 +248,8 @@ async def send(kind: str, cfg: dict, n: Notification) -> None:
             if n.link:
                 body["click"] = n.link
             acts = [a for a in n.extra.get("actions", []) if a.get("url")]
+            if "ntfy.sh" in server and not cfg.get("token"):
+                acts = []  # a public ntfy.sh topic without a token: anyone who guesses it reads along - no action buttons
             if acts:  # one tap for low-risk actions, confirmation page for the rest
                 body["actions"] = [{"action": "http", "label": a["label"], "url": a["post"], "method": "POST",
                                     "headers": {"X-NovaShield": "1"}, "clear": True}
@@ -252,10 +278,12 @@ async def send(kind: str, cfg: dict, n: Notification) -> None:
             if buttons:
                 payload["reply_markup"] = {"inline_keyboard": [buttons]}
             r = await client.post(f"https://api.telegram.org/bot{cfg['bot_token']}/sendMessage", json=payload)
-        elif kind == "discord":
-            r = await client.post(cfg["webhook_url"], json={"username": "NovaShield", "content": n.text()[:1990]})
+        elif kind == "discord":  # no pings, no link previews, attacker text cannot become markdown links
+            r = await client.post(cfg["webhook_url"], json={"username": "NovaShield", "content": _discord_safe(n.text())[:1990],
+                                                            "allowed_mentions": {"parse": []}, "flags": 4})
         elif kind == "slack":
-            r = await client.post(cfg["webhook_url"], json={"text": n.text()})
+            r = await client.post(cfg["webhook_url"], json={"text": _slack_safe(n.text()), "unfurl_links": False,
+                                                            "unfurl_media": False})
         elif kind == "webhook":
             payload = json.dumps({"event": n.event, "severity": n.severity, "title": n.title,
                                   "message": n.message, "host": n.host, "link": n.link,

@@ -144,7 +144,7 @@ class Watcher:
                     raise ConnectionError("no heartbeat for 90s")
                 if batch and (time.monotonic() - last >= 2 or len(batch) >= 2000):
                     self.lines += len(batch)
-                    self._process(batch)
+                    await asyncio.to_thread(self._process, batch)  # parsing and scoring never block the event loop
                     batch, last = [], time.monotonic()
         finally:
             rtask.cancel()

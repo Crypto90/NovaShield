@@ -51,7 +51,7 @@ async def test(p: Principal = Depends(require("admin")), db: Session = Depends(g
     try:
         return await ai.test_provider(cfg)
     except ai.AIError as exc:
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": str(exc)[:120]}  # short: the test must not read arbitrary endpoints
 
 
 class ChatIn(BaseModel):
@@ -173,12 +173,9 @@ async def approve(aid: int, p: Principal = Depends(require("operator")), db: Ses
     a = db.get(AIPendingAction, aid)
     if not a or a.status != "pending":
         raise HTTPException(404, "no pending action with this id")
-    if a.action == "run_playbook":
-        pb = pbs.PLAYBOOKS.get(a.params.get("playbook", ""))
-        if pb is None or pb.admin_only:
-            raise HTTPException(400, "playbook not allowed")
-        if pb.risk == "high" and not p.has("admin"):
-            raise HTTPException(403, "high-risk playbooks proposed by the AI need an admin to approve")
+    err = ai.approval_refused(db, a.action, a.params or {}, p.role)  # the same check as for action links
+    if err:
+        raise HTTPException(403 if "admin" in err else 400, err)
     a.status, a.decided_by, a.decided_at = "approving", p.username, utcnow()
     db.commit()
     try:

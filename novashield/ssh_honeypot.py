@@ -160,6 +160,11 @@ def _first_touch(s: _Session) -> None:
         return
     s.recorded = True
     now = time.time()
+    if len(_recent) > 20000:  # bounded: forget addresses that went quiet
+        for ip in [ip for ip, ts in _recent.items() if not ts or now - ts[-1] > 600]:
+            del _recent[ip]
+        if len(_recent) > 20000:
+            _recent.clear()
     hits = [t for t in _recent[s.ip] if now - t < 600]
     hits.append(now)
     _recent[s.ip] = hits[-50:]

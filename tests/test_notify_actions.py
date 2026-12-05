@@ -53,8 +53,12 @@ def test_links_describe_but_only_post_executes(client, monkeypatch):
     # protected addresses are refused even through a link
     r = anon.post(f"/api/act/{_token('block_ip', {'ip': '10.0.0.5'})}", headers=H).json()
     assert r["ok"] is False and "refused" in r["result"]
-    # unblock
-    r = anon.post(f"/api/act/{_token('unblock_ip', {'ip': '45.155.205.99'})}", headers=H).json()
+    # lifting a block weakens the protection: whoever only reads the channel cannot do it
+    unblock = _token("unblock_ip", {"ip": "45.155.205.99"})
+    r = anon.post(f"/api/act/{unblock}", headers=H)
+    assert r.status_code == 409 and "sign in" in r.json()["detail"]
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "Adm1n-Password!"}).status_code == 200
+    r = client.post(f"/api/act/{unblock}", headers=H).json()
     assert r["ok"] and "unblocked" in r["result"]
 
 
@@ -89,9 +93,25 @@ def test_ai_proposal_approve_and_reject(client):
         db.flush()
         i1, i2 = p1.id, p2.id
     anon = TestClient(client.app, base_url="https://testserver")
-    assert "blocked" in anon.post(f"/api/act/{_token('ai_approve', {'proposal': i1})}", headers=H).json()["result"]
+    approve = _token("ai_approve", {"proposal": i1})
+    info = anon.get(f"/api/act/{approve}").json()  # the approver sees the whole proposal
+    assert info["proposal"]["params"]["ip"] == "45.155.205.97" and info["proposal"]["reason"] == "test"
+    assert anon.post(f"/api/act/{approve}", headers=H).status_code == 409  # approving needs a signed-in operator
     assert "rejected" in anon.post(f"/api/act/{_token('ai_reject', {'proposal': i2})}", headers=H).json()["result"]
-    assert "already decided" in anon.post(f"/api/act/{_token('ai_approve', {'proposal': i2})}", headers=H).json()["result"]
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "Adm1n-Password!"}).status_code == 200
+    assert "blocked" in client.post(f"/api/act/{approve}", headers=H).json()["result"]
+    assert "already decided" in client.post(f"/api/act/{_token('ai_approve', {'proposal': i2})}", headers=H).json()["result"]
+    # a link is bound to the proposal it was sent for
+    with session_scope() as db:
+        p3 = AIPendingAction(source="autopilot", action="block_ip", params={"ip": "45.155.205.94", "hours": 1}, reason="t")
+        db.add(p3)
+        db.flush()
+        i3 = p3.id
+    bound = _token("ai_approve", {"proposal": i3})
+    with session_scope() as db:
+        db.get(AIPendingAction, i3).params = {"ip": "8.8.8.8", "hours": 720}
+    r = client.post(f"/api/act/{bound}", headers=H)
+    assert r.status_code == 409 and "changed" in r.json()["detail"]
     with session_scope() as db:
         assert db.get(AIPendingAction, i1).status == "executed" and db.get(AIPendingAction, i2).status == "rejected"
     high = _token("ai_approve", {"proposal": i1, "risk": "high"})
