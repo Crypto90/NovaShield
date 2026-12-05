@@ -8,7 +8,7 @@
   <img alt="Docker" src="https://img.shields.io/badge/docker-ready-22d3ee?style=for-the-badge&logo=docker&logoColor=white">
   <img alt="Least privilege" src="https://img.shields.io/badge/access-gate%20%7C%20push%20agent-a78bfa?style=for-the-badge">
   <img alt="Self-hosted" src="https://img.shields.io/badge/self--hosted-100%25-a78bfa?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-165%20passing-2ee59d?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-201%20passing-2ee59d?style=for-the-badge">
   <a href="https://ko-fi.com/crypto90"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/support-Ko--fi-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white"></a>
 </p>
 
@@ -70,7 +70,7 @@ Uptime monitors, file integrity, change detection and phone alerts with one-tap 
 </tr>
 </table>
 
-**Least privilege by design** - on Linux servers NovaShield's key can only start the **NovaShield gate**, a small root-owned program that accepts fixed commands; **the server decides** whether NovaShield may only look (*monitor*), also block attackers (*protect*) or also run playbooks (*manage*) - NovaShield can lower that, never raise it. Or skip inbound access entirely with the **push agent**: the server reports to NovaShield every few seconds. Windows over SSH; FRITZ!Box, Portainer, OPNsense, MikroTik and AWS through read-only API accounts; everything else (NAS, cameras, websites) over the network. **One Docker container** - at home or on a server, installable as an app on your phone. → [Security model](docs/SECURITY.md)
+**Least privilege by design** - on Linux servers NovaShield's key can only start the **NovaShield gate**, a small root-owned program that accepts fixed commands; **the server decides** whether NovaShield may only look (*monitor*), also block attackers (*protect*) or also run playbooks (*manage*) - NovaShield can lower that, never raise it. Or skip inbound access entirely with the **push agent**: the server reports to NovaShield every few seconds. Windows over SSH; FRITZ!Box, Portainer, OPNsense, MikroTik and AWS through API accounts with the fewest rights each device allows; everything else (NAS, cameras, websites) over the network. **One Docker container** - at home or on a server, installable as an app on your phone. → [Security model](docs/SECURITY.md)
 
 ## 📸 Screenshots
 
@@ -150,7 +150,7 @@ Open `https://<NOVASHIELD_BIND address>:8443` (only `127.0.0.1` until you set it
 > [!IMPORTANT]
 > NovaShield is the most valuable system in your network. Run it in your LAN or behind a VPN - **no port forwarding, no DMZ** - set *Settings → NovaShield security → admin networks*, enable passkeys/2FA and keep `NOVASHIELD_SECRET_KEY` off the data volume. See the [security model](docs/SECURITY.md).
 
-**With Portainer** - *Stacks → Add stack → Web editor*, paste [`deploy/portainer-stack.yml`](deploy/portainer-stack.yml) (prebuilt multi-arch image `ghcr.io/crypto90/novashield`, amd64 + arm64, with SBOM and build provenance) and set `NOVASHIELD_SECRET_KEY` and `TZ`. The stack pins a version (`NOVASHIELD_VERSION`, default `0.3.2`).
+**With Portainer** - *Stacks → Add stack → Web editor*, paste [`deploy/portainer-stack.yml`](deploy/portainer-stack.yml) (prebuilt multi-arch image `ghcr.io/crypto90/novashield`, amd64 + arm64, with SBOM and build provenance) and set `NOVASHIELD_SECRET_KEY` and `TZ`. The stack pins a version (`NOVASHIELD_VERSION`, default `0.4.0`).
 
 **At home** (LAN discovery, honeypot ports, local servers)
 
@@ -195,9 +195,9 @@ Open `https://localhost:8443` and sign in with the user `demo` and the password 
 | `protect` | + load the Active Shield: it sends blocklist **data**, the gate renders, validates and loads the nftables rules with an automatic rollback |
 | `manage` | + run playbooks (scripts as root, each one logged with its SHA-256 in the server's syslog) |
 
-Change it any time on the server: `novashield-gate set-tier monitor|protect|manage`. NovaShield can lower its own tier, never raise it. Emergency switch for the firewall part: `novashield-gate shield-off`.
+Change it any time on the server: `novashield-gate set-tier monitor|protect|manage`. NovaShield can lower its own tier, never raise it. Emergency switch for the firewall part: `novashield-gate shield-off`. All blocked networks together may cover at most a /3 of IPv4 and a /14 of IPv6 - only the server raises that: `novashield-gate set-cover <v4> <v6>`.
 
-**Push agent** - for servers that should accept no connection from NovaShield at all. The command installs the same gate files plus `novashield-agent.service`, which sends logs every 3 s, health every 10 s and the collector output every probe/scan over HTTPS (per-server token, certificate pinned) and pulls the blocklist as data. Playbooks are not available - NovaShield shows the script for you to run.
+**Push agent** - for servers that should accept no connection from NovaShield at all. The command installs the same gate files plus `novashield-agent.service`, which sends logs every 3 s, health every 10 s and the collector output every probe/scan over HTTPS only (NovaShield's public https address or its own certificate pinned; per-server token) and pulls the blocklist as data - only if the server's tier allows it, enforced by the gate. Playbooks are not available - NovaShield shows the script for you to run. Set NovaShield's public `https://` URL first (*Settings → General*) when it runs behind a proxy.
 
 **Removing NovaShield from a server** - delete the system and choose *Remove NovaShield completely*: NovaShield removes its firewall rules, the gate, its key and its sudo rule (a legacy full-sudo rule only if the account was used by NovaShield alone - personal admin accounts keep their rights; the account itself always stays). On the server you can do the same at any time with `sudo novashield-gate uninstall`; push-agent servers are removed that way. Want more access back instead? `sudo novashield-gate set-tier manage`.
 
@@ -208,10 +208,10 @@ Paste the fingerprint into the form and NovaShield refuses to connect if a diffe
 | Type | How | What you get |
 |---|---|---|
 | Windows | OpenSSH + PowerShell (the form shows the one-time setup command) | Defender, firewall, updates, RDP/NLA, SMBv1, UAC, BitLocker, accounts, failed logons → shield |
-| FRITZ!Box | TR-064 with a separate FRITZ!Box user (read-only use) | port forwardings, UPnP, remote access, firmware, Wi-Fi, connected devices |
-| Portainer | access token (a standard user's token is enough; admin only for "pull & redeploy") | every environment's containers and stacks, drift, stack updates |
-| OPNsense · MikroTik | API key / REST user with read-only rights (write rights are reported) | firmware, services, exposed management, users, firewall |
-| AWS | read-only access key, one system per region | EC2 + Elastic Beanstalk checks, instances into Discovery |
+| FRITZ!Box | TR-064 with a separate FRITZ!Box user (NovaShield only reads - but the "settings" right it needs also allows changes) | port forwardings, UPnP, remote access, firmware, Wi-Fi, connected devices |
+| Portainer | access token (a standard user's token is enough; admin only for "pull & redeploy" - in Portainer CE standard users with environment access can start containers, which is reported) | every environment's containers and stacks, drift, stack updates |
+| OPNsense · MikroTik | OPNsense: API key with "System: Firmware" + "Diagnostics" (no read-only variant exists) · MikroTik: REST user in a read-only group (write rights are reported) | firmware, services, exposed management, users, firewall |
+| AWS | access key with the ReadOnly policies, one system per region (the policy cannot be verified from outside) | EC2 + Elastic Beanstalk checks, instances into Discovery |
 | Network device / website | address or URL | ports, TLS, headers, leaked files, uptime |
 
 Everything is managed in the web interface: edit any setting, pause monitoring, run bulk actions (scan, shield on/off, auto-patch, pause, delete) and delete systems - optionally removing NovaShield's firewall rules from the server.
@@ -273,24 +273,24 @@ NovaShield is built to be trusted with the keys to your infrastructure - and to 
 * **Admin networks** for the UI and API, and *Settings → NovaShield security* audits NovaShield itself: exposure, second factors, master key location, HTTPS, access held on servers, gate tampering, write-capable integration accounts.
 
 * Credentials (SSH keys, passwords, sudo passwords, AI and notification tokens) encrypted with **AES-256-GCM**, bound to their purpose; master key from `NOVASHIELD_SECRET_KEY`.
-* **Passkeys** (WebAuthn, user verification required) · **single sign-on** via OpenID Connect (PKCE, signature-verified ID tokens, role mapping) · **scrypt** password hashing · login throttling · **TOTP 2FA** · server-side sessions (`HttpOnly`, `SameSite=Strict`, `Secure`) · CSRF protection · roles (admin / operator / viewer) · scoped API tokens · full audit log.
+* **Passkeys** (WebAuthn, user verification required) · **single sign-on** via OpenID Connect (PKCE, signature-verified ID tokens, browser-bound sign-in, no access without a role by default) · **scrypt** password hashing · login throttling per account and address · **TOTP 2FA** · server-side sessions (`HttpOnly`, `SameSite=Strict`, `Secure` by default) · CSRF protection · roles (admin / operator / viewer) · expiring, optionally read-only API tokens · password confirmation for tokens, passkeys, 2FA, key backups and restore · full audit log.
 * Strict Content-Security-Policy, **no third-party JavaScript**, no frontend build chain, only 7 pinned Python dependencies.
 * Container runs as non-root with a read-only root filesystem, all capabilities dropped and `no-new-privileges`.
 * SSH host-key pinning or admin-verified fingerprints · key bound to the gate and to NovaShield's address · checksum-verified installer · one-time setup token · secrets never shown again after saving · encrypted backups (scrypt + AES-256-GCM).
-* Image published with version tags, SBOM and build provenance; no auto-updates - you pin a version and update deliberately.
+* Image built only after the tests pass, published with an SBOM and a signed build attestation (`gh attestation verify oci://ghcr.io/crypto90/novashield:<version> --owner Crypto90`); a version tag is never overwritten; no auto-updates - you pin a version and update deliberately.
 
 Found a vulnerability? Please report it privately to the maintainers instead of opening a public issue.
 
 ## ⚙️ Configuration & API
 
-Environment variables are documented in [`.env.example`](.env.example); everything else lives in *Settings*. The REST API is described at `/api/openapi.json` - create a token under *Settings → API tokens* and send `Authorization: Bearer ns_…`.
+Environment variables are documented in [`.env.example`](.env.example); everything else lives in *Settings*. The REST API is described at `/api/openapi.json` (for signed-in users and API tokens) - create a token under *Settings → API tokens* and send `Authorization: Bearer ns_…`.
 
 ## 🧪 Development
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt pytest
-python -m pytest                                                     # 165 tests
+python -m pytest                                                     # 201 tests
 NOVASHIELD_TLS=off NOVASHIELD_DATA_DIR=./data python -m novashield   # http://localhost:8443
 ```
 

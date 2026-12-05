@@ -3,7 +3,8 @@
 NovaShield watches and protects other systems, so it holds access to them. That makes it the most
 valuable target in the network it protects. This document describes how NovaShield limits that
 access, what an attacker who takes over NovaShield could and could not do, and how the design
-answers the operational-security review it went through for version 0.3.0.
+answers the operational-security review it went through for version 0.3.0 and the external security
+review of 0.3.0, whose findings are fixed in 0.4.0 (summary below).
 
 ## Threat model
 
@@ -12,18 +13,19 @@ answers the operational-security review it went through for version 0.3.0.
 | NovaShield itself (UI, API, database) | takeover from the network, stolen sessions, stolen backups | admin networks, second factor (TOTP/passkeys), HTTPS, master key outside the data volume, audit log |
 | Access to the servers | a compromised NovaShield misused as a "master key" | gate with server-side tiers, push agent (no inbound access), `from=` restriction, per-server agent tokens |
 | Firewalls of the servers | a bad rule set locks everyone out or opens everything | data instead of rules, server-side validation, own table with `policy accept`, dead-man rollback, kill switch |
-| Containers | poisoned images deployed automatically, evidence destroyed | no auto-updates, drift detection, redeploy guard, pinned and attested images |
-| Routers, firewalls, cloud accounts | write access misused | read-only accounts, findings when an account has write rights |
+| Containers | poisoned images deployed automatically, evidence destroyed | no auto-updates, drift detection, fail-closed redeploy guard, pinned images with a signed build attestation |
+| Routers, firewalls, cloud accounts | write access misused | the least rights each device allows (FRITZ!Box and OPNsense have no read-only variant), findings when an account can write or its rights cannot be checked, TLS certificate pinned on first contact |
+| Monitored servers | a compromised server lies to NovaShield (logs, facts, reports) | what a server reports only affects that server: no fleet-wide allow entries, a limit on blocks one server's logs can justify, root-only journal fields, framed collector output |
 
 What an attacker who fully controls NovaShield can do depends on the access you grant per server:
 
 | Server mode | What a compromised NovaShield can do there |
 |---|---|
-| Push agent, tier `monitor` | nothing - it cannot connect; the agent only sends reports |
-| Push agent, tier `protect` | serve blocklist data; the server validates it (no broad networks, never NovaShield's own address) and keeps it only if NovaShield stays reachable |
+| Push agent, tier `monitor` | nothing - it cannot connect; the agent only sends reports (the gate applies the tier to the agent as well, so no firewall data is loaded) |
+| Push agent, tier `protect` | serve blocklist data; the server validates it (no single network broader than /8 or /16, all blocked networks together at most a /3 of IPv4 and a /14 of IPv6, never NovaShield's own address) and keeps it only if NovaShield stays reachable |
 | Gate, tier `monitor` | run the installed read-only collector and log stream |
 | Gate, tier `protect` | the above plus blocklist data (same validation, dead-man rollback) |
-| Gate, tier `manage` | run scripts as root - each one logged with its SHA-256 in the server's syslog |
+| Gate, tier `manage` | run scripts as root - each one logged with its SHA-256 in the server's syslog. At this tier the gate is no boundary: a script can change the gate and the log. |
 | Legacy (pre-0.3 setup) | anything (sudo for everything) - reported as finding NSA-001 with a one-click migration |
 
 The tier is set **on the server** (`/etc/novashield/gate.conf`, `novashield-gate set-tier`). NovaShield
@@ -39,12 +41,16 @@ with `sudo` for everything, so NovaShield was a single key to the whole fleet.
 *Now:*
 * **Gate** (`/usr/local/lib/novashield/gate`, root-owned POSIX sh). NovaShield's key is bound to it with
   `restrict,command="…",from="<NovaShield address>"` - no shell, no port/agent/X11 forwarding, no pty,
-  no sftp. `sudo` allows nothing but the gate. The account's home, `.ssh` and `authorized_keys` belong
-  to root, so the account cannot lift its own restrictions.
+  no sftp. `sudo` allows nothing but the gate - the installer refuses an account that still has full
+  `sudo` through another rule (sudo/wheel group), and the gate reports it (NSA-001). When NovaShield's
+  key is the account's only key, its home, `.ssh` and `authorized_keys` belong to root, so the account
+  cannot lift its own restrictions. Key files are never written by root through paths the account
+  controls (links are refused, the account edits its own files with its own rights).
 * **Server-side tiers** (`monitor` / `protect` / `manage`) as described above.
-* **Push agent**: servers that should not accept any login from NovaShield report to it over HTTPS
-  (per-server token stored only as a hash, certificate key pinned) and pull the blocklist as data.
-  There is no API that sends commands to an agent.
+* **Push agent**: servers that should not accept any login from NovaShield report to it over HTTPS only
+  (NovaShield's public https address, or NovaShield's own certificate pinned; per-server token stored
+  only as a hash) and pull the blocklist as data. There is no API that sends commands to an agent, the
+  agent can only use the gate commands it needs, and the access tier applies to it like to SSH.
 * `from=` binds the key to NovaShield's address; a copied key is useless elsewhere (finding NSA-002).
 * One-click migration of existing servers: NovaShield opens a root shell that stays open, installs
   the gate, logs in again through it and checks the tier - and restores the previous access if
@@ -71,7 +77,11 @@ Verified against a real sshd: shell commands, injected `;`, pty requests, port f
   with `policy accept`: it can only **drop listed sources**, never open anything.
 * NovaShield sends **data** (addresses, networks, port limits), not rules. The gate renders the
   ruleset itself and refuses the whole update on any invalid line, any network broader than /8
-  (IPv4) or /16 (IPv6), or anything that is not data.
+  (IPv4) or /16 (IPv6), blocked networks that together cover more than a /3 of IPv4 or a /14 of IPv6
+  (configurable only on the server: `novashield-gate set-cover`), or anything that is not data. Every
+  address NovaShield handles is rebuilt from its bytes first (no IPv6 scope IDs, no text survives).
+* Blocks apply after connection tracking: answers to connections the server opened itself (DNS,
+  updates, certificates) always pass. Instant blocks between syncs go through the gate as data too.
 * NovaShield's own address and the server's protected networks (`PROTECT=` in gate.conf) are
   always in the allow set, evaluated before any drop.
 * `nft -c` validates, the load is atomic, and a **dead-man timer** restores the last confirmed
@@ -102,8 +112,11 @@ Verified against a real sshd: shell commands, injected `;`, pty requests, port f
 * **Auto-updaters** (Watchtower, Ouroboros, …) are reported (CTR-016).
 * **Unexpected image changes** between scans are reported (CTR-017); pinning by digest is recommended.
 * Portainer "pull & redeploy" **refuses** while a container of the stack shows drift.
-* NovaShield's own image is published with a version tag, an SBOM and a build provenance
-  attestation; the Portainer stack pins a version instead of `:latest`.
+* NovaShield's own image is built only after the test suite passed and published with an SBOM,
+  BuildKit provenance and a **signed GitHub build attestation**
+  (`gh attestation verify oci://ghcr.io/crypto90/novashield:<version> --owner Crypto90`). A version tag
+  is published once and never overwritten; the Portainer stack pins a version instead of `:latest`
+  (pin the digest for full immutability).
 
 ### 6. "Health must be pushed by the device - polling every 5 minutes is far too slow to react"
 
@@ -117,14 +130,23 @@ Verified against a real sshd: shell commands, injected `;`, pty requests, port f
 
 ### 7. "Controlling routers / remotely exposed / DMZ is an absolute no-go"
 
-*Assessment: agreed on exposure; NovaShield does not control routers.* The FRITZ!Box, OPNsense and
-MikroTik integrations are **read-only** (there are no write actions for them).
-* Integration forms explain the read-only account to create; MikroTik accounts with write policies
-  (MKT-011) and Portainer admin tokens (PTN-004) are reported.
-* **Admin networks**: the UI and API answer only from trusted networks; *Settings → NovaShield
-  security* audits NovaShield itself (exposure, second factors, master key, HTTPS, access held on
-  servers, tampering) and states the recommended setup: LAN or VPN only - **no port forwarding, no
-  DMZ or exposed host** for NovaShield or the management interfaces of routers.
+*Assessment: agreed on exposure; NovaShield does not control routers.* NovaShield has no write
+actions for the FRITZ!Box, OPNsense or MikroTik - but not every device can grant read-only access:
+the FRITZ!Box "settings" right and OPNsense's "System: Firmware" privilege also allow changes, and an
+AWS policy cannot be read back. The self-audit (NS-07) lists these instead of calling them read-only.
+* Integration forms explain the account to create; MikroTik accounts with write policies (MKT-011),
+  Portainer admin tokens and CE standard users with environment access (PTN-004), and tokens whose
+  rights cannot be determined are reported. OPNsense's update refresh (a POST) is opt-in.
+* Devices with their own certificate are pinned on first contact (like SSH host keys); any other
+  certificate is refused until an admin confirms the new one.
+* **Admin networks**: once set (they are empty by default, and admins see a hint until they set them)
+  the UI and API answer only from those networks; loopback counts only for direct local connections,
+  and proxy headers only from `NOVASHIELD_TRUSTED_PROXIES`. Action links stay reachable unless you turn
+  that off. *Settings → NovaShield security* audits NovaShield itself (exposure, second factors, master
+  key, HTTPS, access held on servers, tampering, NovaShield running on a server it manages) and states
+  the recommended setup: LAN or VPN only - **no port forwarding, no DMZ or exposed host** for
+  NovaShield or the management interfaces of routers. `docker-compose.yml` publishes the port only on
+  `NOVASHIELD_BIND` (default `127.0.0.1`) - Docker's port publishing bypasses ufw/firewalld.
 * Router findings flag the opposite on your devices: remote management from the internet, risky
   port forwardings, UPnP.
 
@@ -145,10 +167,55 @@ was there, no other key is left and the account has no password); personal admin
 sudo rights. Accounts are never deleted. Gates installed before 0.3.2 cannot remove themselves remotely:
 NovaShield removes the firewall rules and shows the command to finish on the server.
 
+## External security review of 0.3.0 (fixed in 0.4.0)
+
+An external review of 0.3.0 found, among others, ways from attacker-controlled log lines and
+server-reported values into fleet-wide firewall data, operators redirecting stored credentials, and
+gaps between documentation and code. 0.4.0 fixes them at the root:
+
+* **Input handling** - every address from logs, servers, feeds, users or the AI is canonicalised
+  (`netutil`); instant blocks on servers without the gate are data for a temporary gate copy, never a
+  command line; SSH events take the address sshd wrote; collector output sections carry a random tag
+  per run; alerts and SSH events come only from journal entries written by root programs or the kernel.
+* **What servers report stays on that server** - no fleet-wide allow entries from host data, only
+  admin sign-in addresses are protected, one server's logs may justify only a limited number of blocks
+  per hour, block feeds are bounded in prefix, size and growth.
+* **Credentials** - operators cannot attach stored secrets or move a system that has secrets; typed
+  passwords belong to their system; NovaShield's SSH key is never used as an API secret.
+* **Gate and agent** - tier enforced for the agent, link-safe uninstall/installer/rollback, coverage
+  limit, blocks after conntrack, leftover full sudo refused, sandboxed agent unit.
+* **Control plane** - trusted proxies, local-only loopback exception, secure cookies by default,
+  pairwise and atomic sign-in throttle, bounded request bodies, expiring and optionally read-only API
+  tokens revoked with password changes, password confirmation for tokens/passkeys/2FA/backups with the
+  key/restore, OIDC without default access and bound to the browser, version and API description only
+  for signed-in users, setup token not logged.
+* **Supply chain, WAF, containers** - test gate and immutable version tags, signed attestation, staged
+  WAF roll-outs with health check and first-install detection mode, normalised path exclusions,
+  scoring rules not excludable, content-hashed WAF config, fail-closed redeploy guard, web-shell drift.
+* **AI and notifications** - action links that weaken protection need a sign-in and show the whole
+  proposal they are bound to; Autopilot blocks only recently seen attackers for at most 24 h and runs
+  playbooks only on the incident's server with default parameters; attacker text is sealed and secrets
+  are redacted; notification channels cannot ping or disguise links; masked channel identifiers.
+* **Robustness** - linear-time log patterns, bounded per-address state, parsing off the event loop,
+  restore that checks every secret, egress guard against cloud metadata addresses.
+
 ## Residual risks
 
 * **`manage` tier and legacy setups** give NovaShield root. Use them only where you need playbooks,
-  and prefer short periods (raise the tier on the server, run the playbook, lower it again).
+  and prefer short periods (raise the tier on the server, run the playbook, lower it again). In the
+  `manage` tier the gate is no security boundary and its SHA-256 log is written by the server itself.
+* **What a server reports about itself** (gate version and tier, facts, logs) is self-reported. A
+  server whose root is compromised can lie about itself; NovaShield limits what such lies affect (see
+  above) but cannot detect all of them.
+* The **push agent runs as root** (it must read logs and load firewall rules) with basic systemd
+  sandboxing.
+* **TLS pinning of devices is trust on first use**: the first contact must not be intercepted.
+* **Automatic database snapshots** are not encrypted with a passphrase; the secrets inside are
+  encrypted with the vault key - keep that key outside the data volume.
+* GitHub Actions are referenced by version tag and the base image by tag, not by digest.
+* The Content-Security-Policy still allows inline styles (no inline scripts).
+* With the AI enabled, host facts, findings and job output (with secret-looking values redacted) go
+  to the configured AI provider.
 * **Windows** systems are still managed over OpenSSH with an administrator account; the gate is a
   POSIX design. Use a dedicated local administrator for NovaShield and restrict its key with `from=`.
 * The **collector runs as root** in every tier (it must read logs and system configuration). It is
@@ -160,7 +227,10 @@ NovaShield removes the firewall rules and shows the command to finish on the ser
 
 ## Recommended deployment
 
-1. NovaShield in the LAN or behind a VPN; set *admin networks*; never forward its port.
+1. NovaShield in the LAN or behind a VPN; set *admin networks*; never forward its port. Behind a
+   reverse proxy set `NOVASHIELD_TRUSTED_PROXIES`. Push agents on internet servers reach NovaShield
+   through a VPN (e.g. WireGuard) or through a reverse proxy that exposes only `/api/agent/v1/` over
+   HTTPS - not the whole UI.
 2. Master key in `NOVASHIELD_SECRET_KEY` (or a Docker secret), not on the data volume; encrypted
    backups.
 3. Passkeys or TOTP for every user; personal accounts, no shared admin.
