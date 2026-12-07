@@ -77,7 +77,7 @@ async def lifespan(app: FastAPI):
     await ssh_honeypot.reconfigure(0)
 
 
-ALWAYS_PUBLIC = ("/api/agent/v1/", "/api/gate/install.sh", "/api/public/", "/status", "/assets/", "/sw.js", "/favicon",
+ALWAYS_PUBLIC = ("/api/agent/v1/", "/api/gate/install.sh", "/api/gate/bundle", "/api/public/", "/status", "/assets/", "/sw.js", "/favicon",
                  "/healthz", "/manifest")
 ACTION_PATHS = ("/act/", "/api/act/")
 

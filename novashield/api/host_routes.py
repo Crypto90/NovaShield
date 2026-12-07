@@ -209,11 +209,28 @@ def gate_install_script():
     return PlainTextResponse(gate.installer(), media_type="text/x-shellscript")
 
 
+@router.get("/gate/bundle", include_in_schema=False)
+def gate_bundle():
+    """The signed release of the gate files (public: servers check the signature themselves)."""
+    from .. import release
+
+    b = release.bundle()
+    if b is None:
+        raise HTTPException(404, "this NovaShield build carries no signed gate release")
+    return PlainTextResponse(b, media_type="text/plain")
+
+
 @router.get("/gate/info")
 def gate_info(request: Request, p: Principal = Depends(require("viewer")), db: Session = Depends(get_db)):
+    from .. import release
+
     url = installer_url(request, db)
+    rel = release.load()
+    base = url.rsplit("/api/gate/install.sh", 1)[0]
     return {"version": gate.version(), "installer_sha256": gate.installer_sha256(), "tiers": gate.TIER_TEXT,
-            "installer_url": url, "update_command": gate.update_command(url)}
+            "installer_url": url, "update_command": gate.update_command(url),
+            "signed": bool(rel), "release_key": rel["key_id"] if rel else "", "release_seq": rel["seq"] if rel else 0,
+            "self_update_command": gate.self_update_command(base) if rel else ""}
 
 
 @router.delete("/credentials/{cid}")

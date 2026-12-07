@@ -102,7 +102,8 @@ async def hello(request: Request, hid: int = Depends(agent_host)):
     if info:
         rec.update(tier=info["tier"] if info["tier"] in gate.TIERS else "monitor", version=info["version"],
                    state=gate.state_of(info), shield_disabled=info.get("shield_disabled", False),
-                   cover=info.get("cover") or list(gate.DEFAULT_COVER), shield_gate=info.get("shield_gate"))
+                   cover=info.get("cover") or list(gate.DEFAULT_COVER), shield_gate=info.get("shield_gate"),
+                   release=info.get("release", ""), seq=info.get("seq", 0), updates=info.get("updates", ""))
     engine._store_access(hid, rec)
     return _kv({"ok": 1})
 
@@ -134,6 +135,17 @@ async def report(request: Request, mode: str = "probe", hid: int = Depends(agent
     with session_scope() as db:
         cur = dict(db.get(Host, hid).log_cursors or {})
     return _kv({"cursors": f"{int(float(cur.get('ssh', 0) or 0))} {int(float(cur.get('web', 0) or 0))}"})
+
+
+@router.get("/bundle")
+async def gate_bundle(hid: int = Depends(agent_host)):
+    """The signed gate release - the agent's gate installs it only if the signature matches its pinned key."""
+    from .. import release
+
+    b = release.bundle()
+    if b is None:
+        raise HTTPException(404, "no signed gate release")
+    return PlainTextResponse(b)
 
 
 @router.get("/shield")

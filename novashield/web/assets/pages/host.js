@@ -116,13 +116,17 @@ export default {
       const h = state.data.host;
       try {
         const r = await post(`/hosts/${h.id}/gate-update`);
-        toast(`Gate ${r.version} installed`, "ok"); reload();
+        toast(`Gate ${r.version} installed${r.signed ? " (signed release, checked by the server)" : ""}${r.shield ? ` - shield ${r.shield}` : ""}`, "ok"); reload();
       } catch (e) {
-        if (e.status === 409 || /needs the 'manage' tier/.test(e.message)) {
+        if (e.status === 409 || /needs (the 'manage' tier|a signed release)|push agent/.test(e.message)) {
           const info = await get("/gate/info");
-          modal(html`<h2>Update the gate on ${h.name}</h2><p class="muted">At the '${accessOf(h).tier}' tier NovaShield cannot update files on this server - that is the point of the tier.
-            Run this as root on the server (it verifies the installer's SHA-256 and keeps the tier and keys):</p>
-            <pre class="copy" data-action="copy" data-text="${info.update_command}">${info.update_command}</pre>
+          const a = accessOf(h);
+          const signed = info.signed && a.release;
+          const cmd = signed ? info.self_update_command : info.update_command;
+          modal(html`<h2>Update the gate on ${h.name}</h2><p class="muted">${signed
+            ? html`Run this as root on the server. The installed gate downloads NovaShield's release and installs it only if it is signed with the release key pinned on the server (${a.release}) - NovaShield cannot slip in code of its own.`
+            : html`At the '${a.tier}' tier NovaShield cannot update files on this server - that is the point of the tier. Run this as root on the server (it verifies the installer's SHA-256 and keeps the tier and keys${info.signed ? "; it also pins NovaShield's release key, so later updates are signature-checked" : ""}):`}</p>
+            <pre class="copy" data-action="copy" data-text="${cmd}">${cmd}</pre>
             <div class="foot"><button class="btn" data-action="close">Close</button></div>`);
         } else toast(e.message, "err");
       }

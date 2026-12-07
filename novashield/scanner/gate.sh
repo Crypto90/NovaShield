@@ -15,7 +15,10 @@
 #   manage    + playbooks: scripts run as root, every one logged with its SHA-256 (syslog tag novashield-gate)
 #
 # As root on this server:  novashield-gate status | set-tier <tier> | set-cover <v4> <v6> | shield-off | shield-on
-#                          | uninstall | agent
+#                          | self-update <NovaShield URL> | set-updates signed|off | uninstall | agent
+#
+# Updates of these files are accepted only as a release signed with NovaShield's release key, pinned on this
+# server at the first installation (/etc/novashield/release.pub) - NovaShield cannot install code of its own.
 # Preview the firewall rules for shield data:  novashield-gate render < data
 set -u
 umask 022
@@ -58,6 +61,7 @@ files_hash() { cat "$LIB/gate" "$LIB/collect.sh" "$LIB/watch.sh" "$LIB/agent.sh"
 need() {  # command -> lowest tier that allows it
   case "$1" in
     version|uptime|ping|collect|watch|render|lower|uninstall) n=monitor ;;  # giving up access is always allowed
+    update) n=monitor ;;  # only signed releases (checked below); the server can switch this off: set-updates off
     shield-sync|shield-confirm|shield-remove|block|cleanup) n=protect ;;
     run) n=manage ;;
     *) die "unknown command '$1'" 127 ;;
@@ -79,7 +83,9 @@ cmd_version() {
   # shield=<gate version that rendered the confirmed ruleset> | old (rendered before gates recorded it) | - (none)
   sg=-
   if [ -s "$ETC/shield.gate" ]; then sg=$(tr -cd 'a-z0-9' < "$ETC/shield.gate" | cut -c1-32); elif [ -s "$ETC/shield.nft" ]; then sg=old; fi
-  say "NOVASHIELD-GATE version=$GATE_VERSION tier=$TIER forced=$forced user=$(id -un 2>/dev/null) from=${fr:--} files=$(files_hash) cover=$COVER4,$COVER6 shield=${sg:--}"
+  rs=$(cat "$ETC/release.seq" 2>/dev/null); isint "${rs:-x}" || rs=-
+  up=$(conf UPDATES); [ "$up" = off ] || up=signed
+  say "NOVASHIELD-GATE version=$GATE_VERSION tier=$TIER forced=$forced user=$(id -un 2>/dev/null) from=${fr:--} files=$(files_hash) cover=$COVER4,$COVER6 shield=${sg:--} release=$(release_id) seq=$rs updates=$up"
   if [ "$(id -u)" = 0 ]; then say "root=ok"; else
     sudo -n "$LIB/gate" __root - ping 2>&1 | head -3
     # any other sudo rule that gives this account full root makes the gate pointless - NovaShield reports it
@@ -331,6 +337,65 @@ cmd_cleanup() {
   return 0
 }
 
+# ------------------------------------------------------------------------------------------ signed updates
+# id of the pinned release key: first 16 hex digits of the SHA-256 of the key (DER)
+release_id() {
+  r=""
+  [ -s "$ETC/release.pub" ] && command -v openssl >/dev/null 2>&1 && \
+    r=$(openssl pkey -pubin -in "$ETC/release.pub" -outform DER 2>/dev/null | sha | cut -c1-16)
+  echo "${r:--}"
+}
+
+cmd_update() {  # FILE: signed release bundle - manifest, Ed25519 signature, files (base64)
+  [ "$(conf UPDATES)" = off ] && die "updates are switched off on this server (as root: novashield-gate set-updates signed)" 77
+  [ -s "$ETC/release.pub" ] || die "no release key pinned on this server - update once with the installer as root" 6
+  command -v openssl >/dev/null 2>&1 || die "openssl is required to check signed updates" 3
+  W=$(mktemp -d "$ETC/.update.XXXXXX") || die "mktemp failed" 5
+  trap 'rm -rf "$W"' EXIT
+  awk -v dir="$W" '
+    function fail(m) { if (!bad) print "NOVASHIELD-GATE: refused update: " m > "/dev/stderr"; bad = 1; exit 1 }
+    NR > 200000 { fail("too large") }
+    /^NSB1 / {
+      if (out != "") close(out)
+      out = ""
+      if ($2 == "manifest" && NF == 2 && !m) { out = dir "/manifest"; m = 1; next }
+      if ($2 == "signature" && NF == 3 && $3 ~ /^[A-Za-z0-9+\/=]+$/ && !s) { print $3 > (dir "/sig.b64"); close(dir "/sig.b64"); s = 1; next }
+      if ($2 == "file" && NF == 3 && ($3 == "gate" || $3 == "collect.sh" || $3 == "watch.sh" || $3 == "agent.sh") && !seen[$3]++) { out = dir "/" $3 ".b64"; next }
+      if ($2 == "end" && NF == 2) { done = 1; exit 0 }
+      fail("unexpected line " NR)
+    }
+    { if (out == "") fail("data outside a section"); print > out }
+    END { if (bad) exit 1; if (!done || !m || !s) { print "NOVASHIELD-GATE: refused update: incomplete bundle" > "/dev/stderr"; exit 1 } }
+  ' "$1" || die "refused update: not a valid release bundle" 4
+  openssl base64 -d -A -in "$W/sig.b64" -out "$W/sig" 2>/dev/null || die "refused update: unreadable signature" 4
+  if ! openssl pkeyutl -verify -pubin -inkey "$ETC/release.pub" -rawin -in "$W/manifest" -sigfile "$W/sig" >/dev/null 2>&1; then
+    log "refused an update whose signature does not match the pinned release key (from ${CLIENT:-root on this server})"
+    die "refused update: the signature does not match this server's release key $(release_id)" 4
+  fi
+  # the manifest is signed: from here on its content is the release key holder's
+  [ "$(head -1 "$W/manifest")" = "novashield-gate-release 1" ] || die "refused update: unknown release format" 4
+  NV=$(awk '$1 == "version" && NF == 2 && $2 ~ /^[a-z0-9]+$/ { print $2; exit }' "$W/manifest")
+  NSEQ=$(awk '$1 == "seq" && NF == 2 { print $2; exit }' "$W/manifest")
+  isint "${NSEQ:-x}" && [ -n "$NV" ] || die "refused update: incomplete release manifest" 4
+  CUR=$(cat "$ETC/release.seq" 2>/dev/null); isint "${CUR:-x}" || CUR=0
+  if [ "$NV" = "$GATE_VERSION" ] && [ "$NSEQ" -le "$CUR" ]; then say "NOVASHIELD: gate $NV is already installed"; return 0; fi
+  [ "$NSEQ" -gt "$CUR" ] || die "refused update: release $NSEQ is not newer than the installed release $CUR" 4
+  for f in gate collect.sh watch.sh agent.sh; do
+    want=$(awk -v f="$f" '$1 == "file" && $2 == f && $3 ~ /^[0-9a-f]+$/ && length($3) == 64 { print $3; exit }' "$W/manifest")
+    [ -n "$want" ] && [ -s "$W/$f.b64" ] || die "refused update: $f missing" 4
+    openssl base64 -d -in "$W/$f.b64" -out "$W/$f" 2>/dev/null || die "refused update: $f unreadable" 4
+    [ "$(sha < "$W/$f")" = "$want" ] || die "refused update: $f does not match the signed release" 4
+  done
+  for f in gate collect.sh watch.sh agent.sh; do
+    cp "$W/$f" "$LIB/.$f.new" && chown 0:0 "$LIB/.$f.new" && chmod 644 "$LIB/.$f.new" || die "installing $f failed" 5
+  done
+  chmod 755 "$LIB/.gate.new"
+  for f in gate collect.sh watch.sh agent.sh; do mv -f "$LIB/.$f.new" "$LIB/$f"; done  # new files; running copies keep theirs
+  echo "$NSEQ" > "$ETC/release.seq"
+  log "gate updated to $NV (signed release $NSEQ) by ${CLIENT:-root on this server}"
+  say "NOVASHIELD: gate updated to $NV (signed release $NSEQ, key $(release_id))"
+}
+
 # ------------------------------------------------------------------------------------------ manage
 cmd_run() {  # script on stdin, runs as root
   T=$(mktemp) || die "mktemp failed" 5
@@ -419,7 +484,7 @@ PASSWD
     fi
   done
   [ "$dedicated" = 0 ] && [ -n "$U" ] && say "kept the sudo rights of $U (it is not an account only NovaShield used: other keys or a password)"
-  rm -f /usr/local/bin/novashield-gate "$ETC/agent.conf" "$ETC/agent.header" "$ETC/gate.conf" "$ETC"/shield.* "$ETC"/backup.*
+  rm -f /usr/local/bin/novashield-gate "$ETC/agent.conf" "$ETC/agent.header" "$ETC/gate.conf" "$ETC"/shield.* "$ETC"/backup.* "$ETC"/release.*
   rm -rf "$LIB"
   rmdir "$ETC" 2>/dev/null
   if [ "$dedicated" = 1 ]; then
@@ -453,6 +518,21 @@ local_cmd() {
       say "Active Shield switched off on this server. NovaShield cannot load it again until: novashield-gate shield-on" ;;
     shield-on) rm -f "$ETC/shield.disabled"; say "Active Shield allowed again - NovaShield loads it at its next sync" ;;
     agent) [ -f "$LIB/agent.sh" ] || die "agent missing - reinstall the gate" 5; exec sh "$LIB/agent.sh" ;;
+    self-update)  # [NovaShield URL]: fetch NovaShield's signed release; the signature is checked here, not by NovaShield
+      U=${2:-$(conf UPDATE_URL)}
+      case "$U" in https://*|http://*) ;; *) die "usage: novashield-gate self-update https://<NovaShield>:8443" 2 ;; esac
+      case "$U" in *[!A-Za-z0-9_.:/%~@-]*) die "invalid URL" 2 ;; esac
+      T=$(mktemp "$ETC/.bundle.XXXXXX") || die "mktemp failed" 5
+      { curl -fsSk --max-time 120 "${U%/}/api/gate/bundle" 2>/dev/null || wget -qO- -T 120 --no-check-certificate "${U%/}/api/gate/bundle"; } \
+        | head -c 4000000 > "$T"
+      [ -s "$T" ] || { rm -f "$T"; die "no signed release at ${U%/} (NovaShield must be an official, signed build)" 6; }
+      ( cmd_update "$T" ); rc=$?
+      rm -f "$T"
+      [ "$rc" = 0 ] && set_conf UPDATE_URL "${U%/}"
+      exit "$rc" ;;
+    set-updates)
+      case "${2:-}" in signed|off) set_conf UPDATES "$2"; log "signed updates set to $2 by root"; say "Signed gate updates: $2" ;;
+        *) die "usage: novashield-gate set-updates signed|off" 2 ;; esac ;;
     uninstall) cmd_uninstall "${2:-}" "${3:-}" ;;
     *) return 1 ;;
   esac
@@ -477,6 +557,7 @@ dispatch() {
     block) cmd_block "$@" ;;
     cleanup) log "cleanup by ${CLIENT:-?}"; cmd_cleanup ;;
     run) cmd_run ;;
+    update) T=$(mktemp "$ETC/.bundle.XXXXXX") || die "mktemp failed" 5; head -c 4000000 > "$T"; ( cmd_update "$T" ); rc=$?; rm -f "$T"; exit "$rc" ;;
     uninstall) cmd_uninstall "$@" ;;
     lower)  # NovaShield may give up access at any tier - never gain it
       case "${1:-}" in monitor|protect|manage) ;; *) die "lower: tier" ;; esac
@@ -529,7 +610,7 @@ elif [ "${1:-}" = __agent ]; then
   CLIENT=$2
   isip "$CLIENT" || CLIENT=""
   shift 2
-  case "$1" in version|collect|shield-sync|shield-confirm|shield-remove) ;; *) die "the agent may not use '$1'" ;; esac
+  case "$1" in version|collect|shield-sync|shield-confirm|shield-remove|update) ;; *) die "the agent may not use '$1'" ;; esac
 elif [ "$COPY" = 0 ] && [ -n "${SUDO_UID:-}" ] && [ "$SUDO_UID" != 0 ] && \
      ! sudo -l -U "${SUDO_USER:-nobody}" 2>/dev/null | grep -qE '\) *([A-Z_]+: *)*ALL *$'; then
   # called through sudo by an account that may run nothing but the gate (NovaShield's account): the tier applies.

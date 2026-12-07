@@ -5,6 +5,7 @@ import asyncio
 import os
 import subprocess
 import time
+from shutil import which as shutil_which
 from datetime import datetime
 
 import pytest
@@ -705,3 +706,169 @@ def test_the_gate_reports_which_gate_rendered_its_rules(tmp_path):
     assert shown() == "db6ff9fa7054"
     src_text = (gate.HERE / "gate.sh").read_text()
     assert 'echo "$GATE_VERSION" > "$ETC/shield.pending.gate"' in src_text and '"$ETC/shield.gate"' in src_text
+
+
+# --------------------------------------------------------------------------- signed gate releases
+
+
+def _release_tree(tmp_path, name: str, key_pem: bytes, seq: int, marker: str = "", base: dict | None = None):
+    """A signed release of this source tree (optionally with a changed collector, i.e. a 'newer' release)."""
+    from novashield import release
+
+    d = tmp_path / name
+    files = dict(base or gate.files())
+    if marker:
+        files["collect.sh"] = files["collect.sh"] + f"# {marker}\n"
+    manifest_lines = [release.FORMAT, f"version {gate.version() if not marker else 'f' * 12}", f"seq {seq}"]
+    import hashlib
+
+    manifest_lines += [f"file {n} {hashlib.sha256(files[n].encode()).hexdigest()}" for n in release.FILES]
+    manifest = "\n".join(manifest_lines) + "\n"
+    from cryptography.hazmat.primitives import serialization
+
+    key = serialization.load_pem_private_key(key_pem, password=None)
+    import base64
+    import textwrap
+
+    sig = base64.b64encode(key.sign(manifest.encode())).decode()
+    out = ["NSB1 manifest", manifest.rstrip("\n"), f"NSB1 signature {sig}"]
+    for n in release.FILES:
+        out += [f"NSB1 file {n}"] + textwrap.wrap(base64.b64encode(files[n].encode()).decode(), 64)
+    out.append("NSB1 end")
+    d.mkdir()
+    (d / "bundle").write_text("\n".join(out) + "\n")
+    return d / "bundle", files
+
+
+def _ed25519_pem():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    k = Ed25519PrivateKey.generate()
+    priv = k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    pub = k.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return priv, pub
+
+
+@pytest.mark.skipif(not shutil_which("openssl"), reason="needs openssl")
+def test_the_gate_installs_only_signed_newer_releases(tmp_path):
+    lib, etc, shim = tmp_path / "lib", tmp_path / "etc", tmp_path / "shim"
+    for d in (lib, etc, shim):
+        d.mkdir()
+    (shim / "id").write_text('#!/bin/sh\n[ "$1" = -u ] && { echo 0; exit 0; }\nexec /usr/bin/id "$@"\n')
+    for tool in ("chown", "logger"):
+        (shim / tool).write_text("#!/bin/sh\nexit 0\n")
+    for f in shim.iterdir():
+        f.chmod(0o755)
+    src = gate.files()["gate"].replace("LIB=/usr/local/lib/novashield", f"LIB={lib}").replace("ETC=/etc/novashield", f"ETC={etc}")
+    src = src.replace("PATH=/usr/local/sbin:", f"PATH={shim}:/usr/local/sbin:", 1)
+    base = {**gate.files(), "gate": src}
+    for name, body in base.items():
+        (lib / name).write_text(body)
+    priv, pub = _ed25519_pem()
+    other_priv, _ = _ed25519_pem()
+
+    def run(*args, data_file=None):
+        return subprocess.run(["sh", str(lib / "gate"), *args], stdin=open(data_file) if data_file else subprocess.DEVNULL,
+                              capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"})
+
+    newer, files = _release_tree(tmp_path, "r2", priv, 200, marker="release 2", base=base)
+    r = run("update", data_file=newer)
+    assert r.returncode == 6 and "no release key pinned" in r.stderr  # nothing pinned: no signed updates
+    (etc / "release.pub").write_bytes(pub)
+    (etc / "release.seq").write_text("100\n")
+    assert "release=" in run("version").stdout and "seq=100" in run("version").stdout
+    # another key
+    forged, _ = _release_tree(tmp_path, "forged", other_priv, 300, marker="evil", base=base)
+    r = run("update", data_file=forged)
+    assert r.returncode == 4 and "signature does not match" in r.stderr and "evil" not in (lib / "collect.sh").read_text()
+    # a file changed after signing
+    tampered = tmp_path / "tampered"
+    tampered.write_text(newer.read_text().replace("NSB1 file watch.sh", "NSB1 file watch.sh\nZWNobyBwd25lZAo=", 1))
+    r = run("update", data_file=tampered)
+    assert r.returncode == 4 and "watch.sh" in r.stderr
+    # the real, newer release
+    r = run("update", data_file=newer)
+    assert r.returncode == 0, r.stderr
+    assert "release 2" in (lib / "collect.sh").read_text() and (etc / "release.seq").read_text().strip() == "200"
+    # going back to an older signed release is refused
+    older, _ = _release_tree(tmp_path, "r1", priv, 150, marker="release 1", base=base)
+    r = run("update", data_file=older)
+    assert r.returncode == 4 and "not newer" in r.stderr
+    # the server can switch signed updates off
+    (etc / "gate.conf").write_text("UPDATES=off\n")
+    newest, _ = _release_tree(tmp_path, "r3", priv, 300, marker="release 3", base=base)
+    assert run("update", data_file=newest).returncode == 77
+    assert "updates=off" in run("version").stdout
+
+
+def test_release_signing_and_installer_pinning(tmp_path, monkeypatch):
+    from novashield import release
+
+    priv, pub = _ed25519_pem()
+    keyfile = tmp_path / "k.pem"
+    keyfile.write_bytes(priv)
+    monkeypatch.setenv("NOVASHIELD_RELEASE_DIR", str(tmp_path / "rel"))
+    assert release.load() is None and release.bundle() is None  # unsigned build
+    assert release.main(["sign", "--key", str(keyfile), "--seq", "1234"]) == 0
+    rel = release.load()
+    assert rel and rel["seq"] == 1234 and rel["key_id"] == release.key_id(pub.decode())
+    b = release.bundle()
+    assert b.startswith("NSB1 manifest\n") and b.endswith("NSB1 end\n")
+    inst = gate.installer()
+    assert "pinned NovaShield's release key" in inst and f"RID={rel['key_id']}" in inst
+    assert subprocess.run(["sh", "-n"], input=inst, text=True).returncode == 0
+    # a manifest that does not match the shipped files is not offered
+    (tmp_path / "rel" / "manifest").write_text((tmp_path / "rel" / "manifest").read_text().replace("seq 1234", "seq 9999"))
+    assert release.load() is None
+    info = gate.parse_version(f"NOVASHIELD-GATE version=x tier=protect forced=1 user=u from=- files=y cover=3,14 shield=- "
+                              f"release={rel['key_id']} seq=1234 updates=signed\nroot=ok")
+    assert info["release"] == rel["key_id"] and info["seq"] == 1234 and info["updates"] == "signed"
+
+
+def test_panel_uses_signed_updates_at_any_tier(monkeypatch):
+    from novashield import engine, release
+    from novashield.connectors.ssh import RunResult
+
+    pub = _ed25519_pem()[1].decode()
+    monkeypatch.setattr(release, "load", lambda: {"key_id": "0123456789abcdef", "seq": 5, "manifest": "", "sig": "", "pub": pub})
+    monkeypatch.setattr(release, "bundle", lambda: "NSB1 manifest\nNSB1 end\n")
+    monkeypatch.setattr(engine, "notify", lambda *a, **k: None)
+    sent = []
+
+    class Srv(FakeGateServer):
+        def line(self):
+            return super().line().replace("tier=manage", "tier=protect").replace(
+                "\nroot=ok", " release=0123456789abcdef seq=4 updates=signed\nroot=ok")
+
+        async def run(self, command, input=None, timeout=120):
+            if command.endswith(" update"):
+                sent.append(input)
+                self.version = "dddddddddddd"
+                return RunResult(0, "NOVASHIELD: gate updated to dddddddddddd (signed release 5)", "", 0.1)
+            assert not command.endswith(" run"), "protect tier: no scripts"
+            return await super().run(command, input, timeout)
+
+    srv = Srv("aaaaaaaaaaaa")
+
+    async def opener(host_id, purpose="scan"):
+        return srv
+
+    monkeypatch.setattr(engine, "open_host", opener)
+    with session_scope() as db:
+        h = Host(name=f"sg-{time.time_ns()}", address="192.0.2.160", kind="linux", shield_enabled=False,
+                 options={"access": {"mode": "gate", "tier": "protect"}})
+        db.add(h)
+        db.flush()
+        hid = h.id
+    res = asyncio.run(engine.update_gate(hid, "admin"))
+    assert res["signed"] and sent == ["NSB1 manifest\nNSB1 end\n"] and engine.access_of_id(hid)["version"] == "dddddddddddd"
+    # no pinned key and no manage tier: NovaShield cannot update - it shows the command for the server's admin
+    monkeypatch.setattr(Srv, "line", FakeGateServer.line)
+    srv.version = "aaaaaaaaaaaa"
+    with session_scope() as db:
+        db.get(Host, hid).options = {"access": {"mode": "gate", "tier": "protect"}}
+    srv_line = FakeGateServer.line(srv).replace("tier=manage", "tier=protect")
+    monkeypatch.setattr(Srv, "line", lambda self: srv_line)
+    with pytest.raises(gate.Restricted):
+        asyncio.run(engine.update_gate(hid, "admin"))

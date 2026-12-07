@@ -419,7 +419,10 @@ def agent_push(host_id: int, text: str) -> dict:
     else:
         shield_hash = engine.agent_shield(host_id)[0]
         _shield_cache[host_id] = (time.time(), _shield_gen, shield_hash)
-    out = {"shield": shield_hash, "probe_s": int(settings.get("probe_interval_minutes", 5)) * 60,
+    acc = engine.access_of_id(host_id)
+    # a newer signed gate release for this agent: its own gate checks the signature before installing anything
+    update = 1 if acc.get("version") and acc.get("version") != gate.version() and engine.signed_update_possible(acc) else 0
+    out = {"shield": shield_hash, "update": update, "probe_s": int(settings.get("probe_interval_minutes", 5)) * 60,
            "scan_s": max(15, int(settings.get("scan_interval_minutes", 360))) * 60,
            "scan": 1 if w.scan_requested else 0, "hello": 1 if first else 0}
     w.scan_requested = False

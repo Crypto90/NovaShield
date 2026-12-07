@@ -42,6 +42,21 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Sign the gate release
+        # The release key is a repository secret - it never ships in an image. Servers pin its public half at their
+        # first gate installation and from then on install only gate files signed with it.
+        env:
+          NOVASHIELD_RELEASE_KEY: ${{ secrets.NOVASHIELD_RELEASE_KEY }}
+        run: |
+          if [ -z "$NOVASHIELD_RELEASE_KEY" ]; then
+            echo "::warning::NOVASHIELD_RELEASE_KEY is not set - this image carries no signed gate release"
+            exit 0
+          fi
+          pip install --quiet cryptography
+          python -m novashield.release sign --key-env NOVASHIELD_RELEASE_KEY --seq "$(git log -1 --format=%ct)"
       - name: Is this version already published?
         if: github.ref_type == 'branch'
         run: |

@@ -1134,40 +1134,71 @@ async def restrict_access(host_id: int, tier: str, from_: str = "", actor: str =
     return {"ok": True, "tier": record.get("tier"), "user": user, "from": from_, "host_keys": fps, "output": out[-2000:]}
 
 
+def signed_update_possible(access: dict[str, Any] | None) -> bool:
+    """The server pinned a release key, accepts signed updates, and this NovaShield ships a release signed with that key."""
+    from . import release
+
+    access = access or {}
+    rel = release.load()
+    return bool(rel and access.get("release") and access.get("release") == rel["key_id"] and access.get("updates") != "off")
+
+
 async def update_gate(host_id: int, actor: str, url: str = "") -> dict[str, Any]:
-    """Install the current gate files (tier and keys stay as they are). Needs manage tier or legacy sudo."""
+    """Install the current gate files (tier and keys stay as they are).
+
+    Servers with a pinned release key take the signed release at every tier - their gate checks the signature
+    before it installs anything. Others need the 'manage' tier (or legacy sudo), or the server's admin."""
+    from . import release
+
+    base = (url or "https://NOVASHIELD/api/gate/install.sh").rsplit("/api/gate/install.sh", 1)[0]
     if access_of_id(host_id).get("mode") == "agent":
-        raise gate.Restricted("NovaShield cannot change files on a server with the push agent. Run this on the server as root:\n"
-                              + gate.update_command(url or "https://NOVASHIELD/api/gate/install.sh"))
+        acc = access_of_id(host_id)
+        how = (gate.self_update_command(base) if signed_update_possible(acc) else
+               gate.update_command(url or "https://NOVASHIELD/api/gate/install.sh"))
+        raise gate.Restricted("NovaShield cannot change files on a server with the push agent - the agent installs signed "
+                              "releases by itself; otherwise run this on the server as root:\n" + how)
     conn = await open_host(host_id, "gate-update")
     async with conn:
         access = await detect_access(conn, host_id)
+        if access.get("mode") == "gate" and signed_update_possible(access):
+            r = await gate_call(conn, access, "update", data=release.bundle() or "", timeout=300)
+            out = (r.stdout + r.stderr).strip()
+            if r.exit_status != 0:
+                raise SSHError(f"signed gate update refused by the server: {out[-400:]}")
+            return await _after_gate_update(conn, host_id, actor, out, signed=True)
         if access.get("mode") == "gate" and not gate.allows(access, "run"):
-            raise gate.Restricted("Updating the gate needs the 'manage' tier. Run this on the server as root instead:\n"
-                                  + gate.update_command(url or "https://NOVASHIELD/api/gate/install.sh"))
+            how = (gate.self_update_command(base) if release.load() and access.get("release") else
+                   gate.update_command(url or "https://NOVASHIELD/api/gate/install.sh"))
+            raise gate.Restricted("Updating the gate needs a signed release with the server's pinned release key, or the "
+                                  "'manage' tier. Run this on the server as root instead:\n" + how)
         r = await run_root(conn, access, gate.installer(), timeout=300, what="Updating the gate")
         out = (r.stdout + r.stderr).strip()
         if r.exit_status != 0:
             raise SSHError(f"gate update failed: {out[-400:]}")
-        access = await detect_access(conn, host_id)
-        # the new gate renders the rules differently: rebuild the loaded table now, not when the blocklist changes next
-        shield_result = ""
-        with session_scope() as db:
-            h = db.get(Host, host_id)
-            rebuild = h.shield_enabled or h.shield_status == "active"
-        if rebuild:
-            try:
-                shield_result = await sync_shield(conn, host_id, force=True)
-            except (SSHError, OSError, asyncio.TimeoutError) as exc:
-                shield_result = f"error: {exc}"[:300]
+        return await _after_gate_update(conn, host_id, actor, out, signed=False)
+
+
+async def _after_gate_update(conn: Connection, host_id: int, actor: str, out: str, signed: bool) -> dict[str, Any]:
+    access = await detect_access(conn, host_id)
+    # the new gate renders the rules differently: rebuild the loaded table now, not when the blocklist changes next
+    shield_result = ""
     with session_scope() as db:
-        audit(db, actor, "gate.updated", db.get(Host, host_id).name, gate.version() + (f"; shield {shield_result}" if shield_result else ""))
+        h = db.get(Host, host_id)
+        rebuild = h.shield_enabled or h.shield_status == "active"
+    if rebuild:
+        try:
+            shield_result = await sync_shield(conn, host_id, force=True)
+        except (SSHError, OSError, asyncio.TimeoutError) as exc:
+            shield_result = f"error: {exc}"[:300]
+    with session_scope() as db:
+        audit(db, actor, "gate.updated", db.get(Host, host_id).name,
+              gate.version() + (" (signed release)" if signed else " (installer)") + (f"; shield {shield_result}" if shield_result else ""))
     from . import realtime
 
     realtime.forget(host_id)
     realtime.reconcile()
     return {"ok": True, "version": gate.version(), "state": access.get("state", ""), "shield": shield_result,
-            "output": out[-1500:]}
+            "signed": signed, "output": out[-1500:]}
 
 
 async def remove_from_host(host_id: int) -> str:

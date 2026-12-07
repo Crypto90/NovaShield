@@ -161,6 +161,27 @@ def novashield_access(ctx: Context) -> list[Result]:
                           f"The server runs gate {a.get('version')}, NovaShield ships {gate.version()}. New checks may need "
                           "the newer collector.",
                           remediation="Host page -> Access shows the update command (or one click in the 'manage' tier)."))
+    from .. import release as release_mod
+
+    rel = release_mod.load()
+    if rel and a.get("mode") in ("gate", "agent") and a.get("updates") != "" and not a.get("release"):
+        out.append(Result("NSA-007", "access", "Gate updates are not signature-checked on this server", "low", "warn",
+                          "This server has not pinned NovaShield's release key yet, so a gate update relies on the installer "
+                          "NovaShield serves. With the key pinned, the server installs only releases signed by the NovaShield "
+                          "maintainers - even a compromised NovaShield could not slip in code of its own.",
+                          remediation="Update the gate once with the installer (Host page -> Access -> Update gate, or the "
+                                      "command shown there as root). The installer pins the release key; later updates are "
+                                      "checked by the server."))
+    elif rel and a.get("release") and a.get("release") != rel["key_id"]:
+        out.append(Result("NSA-007", "access", "Server pins a different release key", "medium", "warn",
+                          f"The server pins release key {a.get('release')}, this NovaShield ships releases signed with "
+                          f"{rel['key_id']}. Signed updates are refused until this is resolved.",
+                          remediation="If the release key was changed on purpose, replace /etc/novashield/release.pub on the "
+                                      "server (as root) with the new public key; otherwise find out where the other key came from."))
+    elif a.get("release") and a.get("updates") == "off":
+        out.append(Result("NSA-007", "access", "Signed gate updates are switched off on this server", "info", "info",
+                          "The server's admin switched signed updates off (novashield-gate set-updates off). Gate updates "
+                          "need the installer as root."))
     if ctx.shield_enabled and gate.stale_ruleset(a):
         sg = a.get("shield_gate")
         out.append(Result("NSA-006", "access", "Active Shield rules come from an older gate", "medium", "warn",

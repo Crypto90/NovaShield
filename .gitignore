@@ -12,3 +12,6 @@ dist/
 build/
 *.egg-info/
 demo-data/
+
+# signed gate release - written by CI at image build time
+novashield/scanner/release/

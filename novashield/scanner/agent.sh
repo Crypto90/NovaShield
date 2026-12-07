@@ -8,7 +8,9 @@
 #   * every 3 s: attack-relevant log lines and the health metrics (every 10 s) from watch.sh
 #   * every probe / scan interval: the output of the read-only collector
 #   * receives DATA only - the blocklist - and applies it through the gate's validating renderer when the
-#     access tier in /etc/novashield/gate.conf allows it (protect or manage; the gate checks it). New firewall rules are kept only
+#     access tier in /etc/novashield/gate.conf allows it (protect or manage; the gate checks it).
+#   * installs new gate releases only if they are signed with the release key pinned on this server (the gate
+#     checks the signature; `novashield-gate set-updates off` switches this off). New firewall rules are kept only
 #     if NovaShield is still reachable through them; otherwise the gate restores the previous rules.
 # NovaShield cannot send commands or scripts to this agent.
 set -u
@@ -106,6 +108,16 @@ while :; do
   h=$(kv shield "$R")
   case "$h" in ''|*[!a-z0-9]*) ;; *) [ "$h" = "$(cat "$SPOOL/shield.hash" 2>/dev/null)" ] || shield "$h" ;; esac
   [ "$(kv hello "$R")" = 1 ] && hello
+  t=$(cat "$SPOOL/update.tried" 2>/dev/null); case "$t" in ''|*[!0-9]*) t=0 ;; esac
+  if [ "$(kv update "$R")" = 1 ] && [ $((now - t)) -ge 3600 ]; then
+    echo "$now" > "$SPOOL/update.tried"  # at most one attempt an hour
+    if call GET /api/agent/v1/bundle > "$SPOOL/bundle" && gate update < "$SPOOL/bundle" > "$SPOOL/update.out" 2>&1; then
+      rm -f "$SPOOL/bundle"
+      logger -t novashield-agent "gate updated: $(tail -1 "$SPOOL/update.out")" 2>/dev/null
+      exit 0  # systemd starts the new agent
+    fi
+    rm -f "$SPOOL/bundle"
+  fi
   if [ "$(kv scan "$R")" = 1 ] || [ $((now - LAST_SCAN)) -ge "$SCAN_S" ]; then
     LAST_SCAN=$now; LAST_PROBE=$now; report scan &
   elif [ $((now - LAST_PROBE)) -ge "$PROBE_S" ]; then

@@ -138,8 +138,39 @@ def installer(user: str = "", tier: str = "", from_: str = "", key: str = "", pr
         if EOF_MARK in body:
             raise GateError("file contains the heredoc marker")
         out.append(f"cat > \"$L/.{name}.new\" <<'{EOF_MARK}'\n{body}{'' if body.endswith(chr(10)) else chr(10)}{EOF_MARK}\n")
+    out.append(_release_block())
     out.append(_INSTALL_TAIL.replace("@@VERSION@@", v))
     return "".join(out)
+
+
+def _release_block() -> str:
+    """Pin NovaShield's release key at the first installation: later updates must be signed with it."""
+    from . import release
+
+    rel = release.load()
+    if rel is None:
+        return ""
+    if "NSKEY" in rel["pub"] or not re.fullmatch(r"[A-Za-z0-9+/=\n -]+", rel["pub"]):
+        raise GateError("invalid release key")
+    return (f"RID={rel['key_id']}\n"
+            "rid() { command -v openssl >/dev/null 2>&1 && openssl pkey -pubin -in \"$1\" -outform DER 2>/dev/null | "
+            "{ sha256sum 2>/dev/null || openssl dgst -sha256 | sed 's/.*= *//'; } | cut -c1-16; }\n"
+            "if [ ! -s \"$E/release.pub\" ]; then\n"
+            f"cat > \"$E/release.pub\" <<'NSKEY'\n{rel['pub'].strip()}\nNSKEY\n"
+            "chmod 644 \"$E/release.pub\"; echo \"pinned NovaShield's release key $RID (signed updates only)\"\nfi\n"
+            "if [ \"$(rid \"$E/release.pub\")\" = \"$RID\" ]; then\n"
+            f"  C=$(cat \"$E/release.seq\" 2>/dev/null || true); case \"$C\" in ''|*[!0-9]*) C=0 ;; esac\n"
+            f"  if [ {int(rel['seq'])} -gt \"$C\" ]; then echo {int(rel['seq'])} > \"$E/release.seq\"; fi\n"
+            "else\n  echo \"NOTE: this server pins another release key ($(rid \"$E/release.pub\")) - signed updates from this "
+            "NovaShield ($RID) will be refused\"\nfi\n")
+
+
+def self_update_command(base_url: str) -> str:
+    """For servers with a pinned release key: the installed gate fetches the release and checks the signature itself."""
+    base = base_url.rstrip("/")
+    if not re.fullmatch(r"https?://[A-Za-z0-9_.:/%~@-]+", base):
+        raise GateError("invalid NovaShield URL")
+    return f"sudo novashield-gate self-update {base}"
 
 
 _INSTALL_TAIL = r"""for f in gate collect.sh watch.sh agent.sh; do mv -f "$L/.$f.new" "$L/$f"; done
@@ -455,7 +486,11 @@ def parse_version(text: str) -> dict[str, Any] | None:
             "shield_disabled": "shield=disabled-on-host" in text, "sudo_full": "sudo=full" in text.split(),
             "cover": _cover(kv.get("cover", "")),
             # gate version that rendered the loaded ruleset; "old" = before gates recorded it; None = gate does not report it
-            "shield_gate": (kv["shield"] if re.fullmatch(r"[a-z0-9]{1,32}|-", kv["shield"]) else None) if "shield" in kv else None}
+            "shield_gate": (kv["shield"] if re.fullmatch(r"[a-z0-9]{1,32}|-", kv["shield"]) else None) if "shield" in kv else None,
+            # pinned release key (signed updates), installed release sequence, whether the server accepts signed updates
+            "release": kv["release"] if re.fullmatch(r"[0-9a-f]{16}", kv.get("release", "")) else "",
+            "seq": int(kv["seq"]) if kv.get("seq", "").isdigit() else 0,
+            "updates": "off" if kv.get("updates") == "off" else "signed" if "updates" in kv else ""}
 
 
 def _cover(value: str) -> list[int]:
@@ -483,7 +518,9 @@ def access_record(info: dict[str, Any] | None, checked: str) -> dict[str, Any]:
         return {"mode": "gate", "tier": info["tier"] if info["tier"] in TIERS else "monitor", "version": info["version"],
                 "state": state_of(info), "from": info.get("from", ""), "user": info.get("user", ""),
                 "shield_disabled": info.get("shield_disabled", False), "sudo_full": info.get("sudo_full", False),
-                "cover": info.get("cover") or list(DEFAULT_COVER), "shield_gate": info.get("shield_gate"), "checked": checked}
+                "cover": info.get("cover") or list(DEFAULT_COVER), "shield_gate": info.get("shield_gate"),
+                "release": info.get("release", ""), "seq": info.get("seq", 0), "updates": info.get("updates", ""),
+                "checked": checked}
     return {"mode": "legacy", "gate_installed": bool(info), "checked": checked}
 
 
