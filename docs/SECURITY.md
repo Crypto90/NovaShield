@@ -56,6 +56,16 @@ with `sudo` for everything, so NovaShield was a single key to the whole fleet.
   the gate, logs in again through it and checks the tier - and restores the previous access if
   anything fails.
 * Tamper detection: the gate reports the hash of its installed files (finding NSA-003, critical).
+* **Signed gate releases**: the first installation pins NovaShield's release key on the server
+  (`/etc/novashield/release.pub`). From then on the installed gate accepts new gate files only as a release
+  signed with that key - it checks the signature, every file hash and that the release is newer before it
+  replaces anything. NovaShield can deliver such an update at every tier (`novashield-gate update`, or
+  `sudo novashield-gate self-update <url>` on the server; push agents install it themselves), but a
+  compromised NovaShield cannot slip in code of its own: the release key lives with the maintainers (a CI
+  secret), never in an image. `novashield-gate set-updates off` refuses signed updates too. Servers without
+  a pinned key are reported (NSA-007).
+* New Linux servers use the dedicated gate account by default; one added with root or full sudo is switched
+  to the gate after its first connection (key bound to the address the server saw NovaShield at).
 
 ### 2. "SSH can hardly be restricted to specific commands"
 
