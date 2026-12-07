@@ -246,6 +246,21 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   in a signed image). Builds without the secret carry no signed release; servers then keep updating with the
   installer as before.
 
+## NovaShield's own traffic
+
+* NovaShield's **external scan** probes the servers' websites for leaked files - on the server that looks like an
+  attacker. NovaShield never blocks itself: the global addresses of its machine, the source address it uses for
+  outbound traffic and the source addresses of its scans are protected, **IPv6 per /64** (privacy addresses rotate
+  inside it). With the IPv6 grouping a block of that /64 would otherwise hit every device of a home network.
+  Requests with the scanner's user agent count for nothing only when they come from such an address or arrive
+  while one of NovaShield's scans runs; the user agent alone is never trusted. Blocks of NovaShield's own addresses
+  from older versions are lifted automatically, and its own AbuseIPDB reports of them are taken back.
+* Trade-off: other devices in NovaShield's own IPv6 /64 (in a home network: all of them) are never blocked either,
+  as private IPv4 ranges are not.
+* **Binding NovaShield's key to an address** (`from=`) is suggested only for addresses that stay: an IPv6 address
+  is replaced by its /64, and a public IPv4 that changed recently or whose reverse DNS looks like a dynamic home
+  connection is not used (the key would lock NovaShield out after the next change) - the dialog says why.
+
 ## Recommended deployment
 
 1. NovaShield in the LAN or behind a VPN; set *admin networks*; never forward its port. Behind a

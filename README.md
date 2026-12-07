@@ -8,7 +8,7 @@
   <img alt="Docker" src="https://img.shields.io/badge/docker-ready-22d3ee?style=for-the-badge&logo=docker&logoColor=white">
   <img alt="Least privilege" src="https://img.shields.io/badge/access-gate%20%7C%20push%20agent-a78bfa?style=for-the-badge">
   <img alt="Self-hosted" src="https://img.shields.io/badge/self--hosted-100%25-a78bfa?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-215%20passing-2ee59d?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-226%20passing-2ee59d?style=for-the-badge">
   <a href="https://ko-fi.com/crypto90"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/support-Ko--fi-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white"></a>
 </p>
 
@@ -150,7 +150,7 @@ Open `https://<NOVASHIELD_BIND address>:8443` (only `127.0.0.1` until you set it
 > [!IMPORTANT]
 > NovaShield is the most valuable system in your network. Run it in your LAN or behind a VPN - **no port forwarding, no DMZ** - set *Settings → NovaShield security → admin networks*, enable passkeys/2FA and keep `NOVASHIELD_SECRET_KEY` off the data volume. See the [security model](docs/SECURITY.md).
 
-**With Portainer** - *Stacks → Add stack → Web editor*, paste [`deploy/portainer-stack.yml`](deploy/portainer-stack.yml) (prebuilt multi-arch image `ghcr.io/crypto90/novashield`, amd64 + arm64, with SBOM and build provenance) and set `NOVASHIELD_SECRET_KEY` and `TZ`. The stack pins a version (`NOVASHIELD_VERSION`, default `0.4.4`).
+**With Portainer** - *Stacks → Add stack → Web editor*, paste [`deploy/portainer-stack.yml`](deploy/portainer-stack.yml) (prebuilt multi-arch image `ghcr.io/crypto90/novashield`, amd64 + arm64, with SBOM and build provenance) and set `NOVASHIELD_SECRET_KEY` and `TZ`. The stack pins a version (`NOVASHIELD_VERSION`, default `0.4.5`).
 
 **At home** (LAN discovery, honeypot ports, local servers)
 
@@ -240,7 +240,7 @@ flowchart LR
 
 * **Scan** (every 6 h by default): the read-only POSIX shell collector installed with the gate gathers facts; NovaShield evaluates 150+ checks, matches CVEs, tests exposure from the outside and scores the result. An open critical issue always caps the grade at F.
 * **Probe** (every 5 min): attack logs, slower health facts and shield sync.
-* **Realtime**: one stream per server (through the gate, or pushed by the agent) follows `journalctl` / auth and web logs and reports CPU, memory, swap, load and disks every 10 seconds. An IP crossing the threshold (≈ 20 failed SSH logins, 4 exploit probes, 2 injection attempts, 1 honeypot hit …) is blocked on every protected system. Your own systems, admin login IPs, private ranges, Cloudflare's edge and your allowlist are never blocked.
+* **Realtime**: one stream per server (through the gate, or pushed by the agent) follows `journalctl` / auth and web logs and reports CPU, memory, swap, load and disks every 10 seconds. An IP crossing the threshold (≈ 20 failed SSH logins, 4 exploit probes, 2 injection attempts, 1 honeypot hit …) is blocked on every protected system. Your own systems, NovaShield itself (its IPv6 per /64 - its own website scans never count as attacks), admin login IPs, private ranges, Cloudflare's edge and your allowlist are never blocked; the UI says why an address is protected.
 * **Active Shield** updates arrive as data; the server renders and validates the rules, keeps NovaShield's own address allowed and restores the last confirmed rules unless NovaShield confirms over a **new** connection within 90 seconds.
 * **Playbooks** (manage tier) show the exact script before running. Firewall and SSH changes arm a *dead-man's switch*: unless NovaShield can open a **new** SSH connection afterwards and confirm, the host rolls the change back after 2 minutes. nginx, Apache, sshd and Docker changes are validated (`nginx -t`, `apachectl configtest`, `sshd -t`, `dockerd --validate`) and restored on failure.
 
@@ -290,7 +290,7 @@ Environment variables are documented in [`.env.example`](.env.example); everythi
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt pytest
-python -m pytest                                                     # 215 tests
+python -m pytest                                                     # 226 tests
 NOVASHIELD_TLS=off NOVASHIELD_DATA_DIR=./data python -m novashield   # http://localhost:8443
 ```
 
