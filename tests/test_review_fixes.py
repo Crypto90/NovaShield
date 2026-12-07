@@ -964,3 +964,21 @@ def test_fleet_state_lists_what_needs_attention():
     assert "gate update" not in text(rows["fl-ok"]) and rows["fl-ok"]["gate_current"]
     assert "agent is not reporting" in text(rows["fl-agent"])
     assert d["outdated"] >= 1 and d["attention"] >= 3
+
+
+def test_prometheus_metrics():
+    with session_scope() as db:
+        db.add(Host(name=f'm"etric\\host-{time.time_ns()}', address="192.0.2.190", kind="linux", status="online", score=87))
+    with TestClient(create_app(), base_url="https://testserver") as c:
+        assert c.get("/api/metrics").status_code == 401
+        admin = _login(c, "admin")
+        tok = admin.post("/api/tokens", headers=H, json={"name": "prom", "read_only": True, "password": "Review-Pass-123!"}).json()["token"]
+        r = c.get("/api/metrics", headers={"Authorization": f"Bearer {tok}"})
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/plain")
+    body = r.text
+    assert "# TYPE novashield_host_up gauge" in body and "novashield_info{" in body
+    assert 'host="m\\"etric\\\\host-' in body  # label values are escaped
+    import re as _re
+
+    for line in body.splitlines():  # every sample line is valid exposition format
+        assert line.startswith("#") or _re.fullmatch(r'novashield_[a-z0-9_]+(\{.*\})? -?[0-9.e+-]+', line), line

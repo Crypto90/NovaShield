@@ -11,7 +11,7 @@ from datetime import timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import PlainTextResponse, FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -648,6 +648,14 @@ def system_posture(request: Request, p: Principal = Depends(require("admin")), d
     items = posture.evaluate(db, request_scheme(request), p.ip or "", proxied_untrusted(request))
     worst = "fail" if any(i["status"] == "fail" for i in items) else "warn" if any(i["status"] == "warn" for i in items) else "pass"
     return {"items": items, "status": worst, "your_ip": p.ip}
+
+
+@router.get("/metrics")
+def prometheus_metrics(p: Principal = Depends(require("viewer")), db: Session = Depends(get_db)):
+    """Prometheus text format - scrape it with an API token (a read-only one is enough)."""
+    from .. import metrics
+
+    return PlainTextResponse(metrics.render(db), media_type="text/plain; version=0.0.4")
 
 
 @router.put("/settings")

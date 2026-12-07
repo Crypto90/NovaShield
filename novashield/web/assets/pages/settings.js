@@ -401,6 +401,15 @@ const VIEWS = {
     return html`<div class="grid g2"><div class="card"><h3>API tokens</h3><p class="small muted">For scripts, CI/CD and integrations: <code>Authorization: Bearer ns_...</code> against <code>/api/...</code> with your role's permissions.</p>
       ${d.tokens.length ? html`<table><thead><tr><th>Name</th><th>Prefix</th><th>Created</th><th>Expires</th><th>Last used</th><th></th></tr></thead><tbody>${d.tokens.map((t) => html`<tr><td>${t.name}${t.read_only ? html` <span class="badge">read-only</span>` : ""}</td><td class="mono">${t.prefix}…</td>
         <td class="small">${dt(t.created_at)}</td><td class="small">${t.expires_at ? dt(t.expires_at) : "never (old token - replace it)"}</td><td class="small muted">${ago(t.last_used)}</td><td><button class="btn sm ghost" data-action="delToken" data-id="${t.id}">Revoke</button></td></tr>`)}</tbody></table>` : html`<div class="empty">No tokens</div>`}</div>
+      <div class="card" style="grid-column:1/-1"><h3>Prometheus / Grafana</h3><p class="small muted">Metrics for every system (scores, health, findings, CVEs, access and gate state, Active Shield, uptime monitors, AI) at
+        <span class="mono">/api/metrics</span>. Create a <b>read-only</b> token below and scrape with it - the Prometheus server must be inside the admin networks:</p>
+        <pre class="small">scrape_configs:
+  - job_name: novashield
+    scheme: https
+    metrics_path: /api/metrics
+    authorization: { credentials: ns_... }
+    tls_config: { insecure_skip_verify: true }   # NovaShield's own certificate (or ca_file)
+    static_configs: [ { targets: ["${location.host}"] } ]</pre></div>
       <form data-form="token" class="card"><h3>New token</h3><div class="field"><label>Name</label><input name="name" required placeholder="ci-pipeline"></div>
         <div class="field"><label>Valid for</label><select name="days">${[[30, "30 days"], [90, "90 days"], [180, "180 days"], [365, "1 year"]].map(([v, l]) => html`<option value="${v}" ${v === 90 ? "selected" : ""}>${l}</option>`)}</select></div>
         <label class="check"><input type="checkbox" name="read_only"> Read-only (viewer permissions, whatever your role)</label>
