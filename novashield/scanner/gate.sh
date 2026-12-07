@@ -76,7 +76,10 @@ cmd_version() {
   fr=""
   [ -r "${HOME:-/nonexistent}/.ssh/authorized_keys" ] && \
     fr=$(grep -F "command=\"$LIB/gate\"" "$HOME/.ssh/authorized_keys" 2>/dev/null | sed -n 's/.*from="\([^"]*\)".*/\1/p' | head -1)
-  say "NOVASHIELD-GATE version=$GATE_VERSION tier=$TIER forced=$forced user=$(id -un 2>/dev/null) from=${fr:--} files=$(files_hash) cover=$COVER4,$COVER6"
+  # shield=<gate version that rendered the confirmed ruleset> | old (rendered before gates recorded it) | - (none)
+  sg=-
+  if [ -s "$ETC/shield.gate" ]; then sg=$(tr -cd 'a-z0-9' < "$ETC/shield.gate" | cut -c1-32); elif [ -s "$ETC/shield.nft" ]; then sg=old; fi
+  say "NOVASHIELD-GATE version=$GATE_VERSION tier=$TIER forced=$forced user=$(id -un 2>/dev/null) from=${fr:--} files=$(files_hash) cover=$COVER4,$COVER6 shield=${sg:--}"
   if [ "$(id -u)" = 0 ]; then say "root=ok"; else
     sudo -n "$LIB/gate" __root - ping 2>&1 | head -3
     # any other sudo rule that gives this account full root makes the gate pointless - NovaShield reports it
@@ -269,10 +272,11 @@ cmd_shield_sync() {  # ruleset data on stdin
   TK=$(token)
   [ -n "$TK" ] || TK="t$(date +%s)"
   mv -f "$T" "$ETC/shield.pending"
+  echo "$GATE_VERSION" > "$ETC/shield.pending.gate"
   echo "$TK" > "$ETC/shield.token"
   # Dead-man switch: unless a NEW NovaShield connection confirms within CONFIRM_SECONDS, the last confirmed
   # ruleset comes back (or the table is removed when there is none).
-  RB="if [ \"\$(cat $ETC/shield.token 2>/dev/null)\" = $TK ]; then if [ -s $ETC/shield.nft ]; then nft -f $ETC/shield.nft; else nft delete table inet novashield; fi; rm -f $ETC/shield.token $ETC/shield.pending; logger -t novashield-gate 'shield change was not confirmed - rolled back' 2>/dev/null; fi"
+  RB="if [ \"\$(cat $ETC/shield.token 2>/dev/null)\" = $TK ]; then if [ -s $ETC/shield.nft ]; then nft -f $ETC/shield.nft; else nft delete table inet novashield; fi; rm -f $ETC/shield.token $ETC/shield.pending $ETC/shield.pending.gate; logger -t novashield-gate 'shield change was not confirmed - rolled back' 2>/dev/null; fi"
   if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1 && \
      systemd-run --quiet --unit="novashield-rollback-$TK" --on-active="${CONFIRM_S}s" /bin/sh -c "$RB" >/dev/null 2>&1; then
     :
@@ -287,6 +291,7 @@ cmd_shield_confirm() {
   case "${1:-}" in ''|*[!a-z0-9]*) die "invalid token" ;; esac
   [ "$(cat "$ETC/shield.token" 2>/dev/null)" = "$1" ] || die "no change waiting for this token (rolled back already?)" 6
   mv -f "$ETC/shield.pending" "$ETC/shield.nft"
+  if [ -f "$ETC/shield.pending.gate" ]; then mv -f "$ETC/shield.pending.gate" "$ETC/shield.gate"; else rm -f "$ETC/shield.gate"; fi
   rm -f "$ETC/shield.token"
   command -v systemctl >/dev/null 2>&1 && systemctl stop "novashield-rollback-$1.timer" >/dev/null 2>&1
   persist
@@ -300,7 +305,7 @@ cmd_shield_remove() {
     rm -f /etc/systemd/system/novashield-shield.service
     systemctl daemon-reload >/dev/null 2>&1
   fi
-  rm -f "$ETC/shield.nft" "$ETC/shield.pending" "$ETC/shield.token"
+  rm -f "$ETC/shield.nft" "$ETC/shield.pending" "$ETC/shield.token" "$ETC/shield.gate" "$ETC/shield.pending.gate"
   say "NOVASHIELD: shield removed"
 }
 

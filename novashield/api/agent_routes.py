@@ -101,7 +101,8 @@ async def hello(request: Request, hid: int = Depends(agent_host)):
     rec = {"mode": "agent", "tier": "monitor", "checked": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")}
     if info:
         rec.update(tier=info["tier"] if info["tier"] in gate.TIERS else "monitor", version=info["version"],
-                   state=gate.state_of(info), shield_disabled=info.get("shield_disabled", False))
+                   state=gate.state_of(info), shield_disabled=info.get("shield_disabled", False),
+                   cover=info.get("cover") or list(gate.DEFAULT_COVER), shield_gate=info.get("shield_gate"))
     engine._store_access(hid, rec)
     return _kv({"ok": 1})
 

@@ -161,6 +161,16 @@ def novashield_access(ctx: Context) -> list[Result]:
                           f"The server runs gate {a.get('version')}, NovaShield ships {gate.version()}. New checks may need "
                           "the newer collector.",
                           remediation="Host page -> Access shows the update command (or one click in the 'manage' tier)."))
+    if ctx.shield_enabled and gate.stale_ruleset(a):
+        sg = a.get("shield_gate")
+        out.append(Result("NSA-006", "access", "Active Shield rules come from an older gate", "medium", "warn",
+                          ("The firewall rules loaded on this server were rendered by an older gate" +
+                           (f" ({sg})" if sg != "old" else "") + f" than the one installed now ({a.get('version', '?')}). "
+                           "Improvements of the new gate (e.g. answers to the server's own connections always pass) are not "
+                           "active until the rules are rebuilt."),
+                          evidence=f"loaded rules: gate {sg}, installed gate: {a.get('version', '?')}",
+                          remediation="NovaShield rebuilds the rules at the next sync when the tier allows the Active Shield "
+                                      "('protect' or 'manage'). Otherwise: Active Shield -> Sync all systems."))
     if tier == "manage" and a.get("mode") == "gate":
         out.append(Result("NSA-005", "access", "NovaShield may run scripts as root here (manage tier)", "info", "info",
                           "Needed for playbooks. Every script is logged with its SHA-256 in the server's syslog "

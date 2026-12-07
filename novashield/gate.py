@@ -453,7 +453,9 @@ def parse_version(text: str) -> dict[str, Any] | None:
             "user": kv.get("user", ""), "from": "" if kv.get("from") in (None, "-") else kv["from"],
             "files": kv.get("files", ""), "root_ok": "root=ok" in text,
             "shield_disabled": "shield=disabled-on-host" in text, "sudo_full": "sudo=full" in text.split(),
-            "cover": _cover(kv.get("cover", ""))}
+            "cover": _cover(kv.get("cover", "")),
+            # gate version that rendered the loaded ruleset; "old" = before gates recorded it; None = gate does not report it
+            "shield_gate": (kv["shield"] if re.fullmatch(r"[a-z0-9]{1,32}|-", kv["shield"]) else None) if "shield" in kv else None}
 
 
 def _cover(value: str) -> list[int]:
@@ -481,8 +483,20 @@ def access_record(info: dict[str, Any] | None, checked: str) -> dict[str, Any]:
         return {"mode": "gate", "tier": info["tier"] if info["tier"] in TIERS else "monitor", "version": info["version"],
                 "state": state_of(info), "from": info.get("from", ""), "user": info.get("user", ""),
                 "shield_disabled": info.get("shield_disabled", False), "sudo_full": info.get("sudo_full", False),
-                "cover": info.get("cover") or list(DEFAULT_COVER), "checked": checked}
+                "cover": info.get("cover") or list(DEFAULT_COVER), "shield_gate": info.get("shield_gate"), "checked": checked}
     return {"mode": "legacy", "gate_installed": bool(info), "checked": checked}
+
+
+def renderer(access: dict[str, Any] | None) -> str:
+    """Which gate renders the server's firewall rules: the installed one, or NovaShield's temporary copy (legacy)."""
+    access = access or {}
+    return str(access.get("version") or "") if access.get("mode") in ("gate", "agent") else version()
+
+
+def stale_ruleset(access: dict[str, Any] | None) -> bool:
+    """The loaded Active Shield was rendered by another gate than the one now installed (e.g. right after a gate update)."""
+    sg = (access or {}).get("shield_gate")
+    return bool(sg) and sg != "-" and sg != str((access or {}).get("version") or "")
 
 
 def allows(access: dict[str, Any] | None, capability: str) -> bool:

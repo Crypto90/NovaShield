@@ -598,3 +598,110 @@ def test_open_challenges_are_bounded_and_a_lost_stream_is_reported(monkeypatch):
     w.last_error = "connection reset"
     w._report_lost()
     assert w.lost_reported and sent and "Live monitoring" in sent[0][2]
+
+
+# --------------------------------------------------------------------------- 0.4.2: rules rebuilt after a gate update
+
+
+class FakeGateServer:
+    """A server with the installed gate: answers `version`, loads shield data, confirms, runs the installer."""
+
+    def __init__(self, version: str):
+        self.version, self.rendered_by, self.syncs = version, "-", 0
+
+    def line(self) -> str:
+        return (f"NOVASHIELD-GATE version={self.version} tier=manage forced=1 user=novashield from=- files=x cover=3,14 "
+                f"shield={self.rendered_by}\nroot=ok")
+
+    async def run(self, command, input=None, timeout=120):
+        from novashield.connectors.ssh import RunResult
+
+        if command.endswith(" version"):
+            return RunResult(0, self.line(), "", 0.1)
+        if command.endswith(" shield-sync"):
+            self.syncs += 1
+            self.pending = self.version
+            return RunResult(0, "NOVASHIELD: shield loaded - confirm token=abc123 within 90s", "", 0.1)
+        if " shield-confirm " in command:
+            self.rendered_by = self.pending
+            return RunResult(0, "NOVASHIELD: shield confirmed", "", 0.1)
+        if command.endswith(" run"):  # the installer of the gate update
+            self.version = "bbbbbbbbbbbb"
+            return RunResult(0, "gate self-test ok", "", 0.1)
+        return RunResult(0, "", "", 0.1)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+
+def test_a_gate_update_rebuilds_the_loaded_rules(monkeypatch):
+    from novashield import engine
+
+    srv = FakeGateServer("aaaaaaaaaaaa")
+
+    async def opener(host_id, purpose="scan"):
+        return srv
+
+    monkeypatch.setattr(engine, "open_host", opener)
+    monkeypatch.setattr(engine, "notify", lambda *a, **k: None)
+    with session_scope() as db:
+        h = Host(name=f"gw-{time.time_ns()}", address="192.0.2.150", kind="linux", shield_enabled=True,
+                 options={"access": {"mode": "gate", "tier": "manage", "version": "aaaaaaaaaaaa"}})
+        db.add(h)
+        db.flush()
+        hid = h.id
+    asyncio.run(engine.detect_access(srv, hid))
+    assert asyncio.run(engine.sync_shield(srv, hid)) == "synced" and srv.rendered_by == "aaaaaaaaaaaa"
+    assert asyncio.run(engine.sync_shield(srv, hid, table_present=True)) == "unchanged"  # same blocklist, same gate
+    # the reported case: gate update with an unchanged blocklist - the rules are rebuilt by the new gate right away
+    res = asyncio.run(engine.update_gate(hid, "admin"))
+    assert res["shield"] == "synced" and srv.syncs == 2 and srv.rendered_by == "bbbbbbbbbbbb"
+    assert asyncio.run(engine.sync_shield(srv, hid, table_present=True)) == "unchanged"
+    # an update run by the server's admin: noticed with the next access check, rebuilt at the next probe
+    srv.version = "cccccccccccc"
+    asyncio.run(engine.detect_access(srv, hid))
+    assert asyncio.run(engine.sync_shield(srv, hid, table_present=True)) == "synced" and srv.rendered_by == "cccccccccccc"
+    # the server reports rules from another gate (e.g. loaded by hand): rebuilt even with an unchanged hash
+    srv.rendered_by = "old"
+    asyncio.run(engine.detect_access(srv, hid))
+    assert gate.stale_ruleset(engine.access_of_id(hid))
+    assert asyncio.run(engine.sync_shield(srv, hid, table_present=True)) == "synced"
+    assert not gate.stale_ruleset(engine.access_of_id(hid))
+
+
+def test_push_agents_and_legacy_servers_rebuild_too(monkeypatch):
+    from novashield import engine
+
+    with session_scope() as db:
+        h = Host(name=f"ag-{time.time_ns()}", address="192.0.2.151", kind="linux", shield_enabled=True,
+                 options={"access": {"mode": "agent", "tier": "protect", "version": "aaaaaaaaaaaa"}})
+        db.add(h)
+        db.flush()
+        hid = h.id
+    before = engine.agent_shield(hid)
+    engine._store_access(hid, {"mode": "agent", "tier": "protect", "version": "bbbbbbbbbbbb"})
+    after = engine.agent_shield(hid)
+    assert before[1] == after[1] and before[0] != after[0]  # same data, new gate: the agent applies it again
+    assert gate.renderer({"mode": "legacy"}) == gate.version()  # legacy: NovaShield's own gate copy renders
+
+
+def test_the_gate_reports_which_gate_rendered_its_rules(tmp_path):
+    src = (gate.HERE / "gate.sh").read_text().replace("ETC=/etc/novashield", f"ETC={tmp_path}")
+    script = tmp_path / "gate"
+    script.write_text(src)
+
+    def shown():
+        r = subprocess.run(["sh", str(script), "version"], capture_output=True, text=True,
+                           env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path)})
+        return gate.parse_version(r.stdout)["shield_gate"]
+
+    assert shown() == "-"
+    (tmp_path / "shield.nft").write_text("table inet novashield {}\n")
+    assert shown() == "old"  # rules confirmed by a gate that did not record itself yet
+    (tmp_path / "shield.gate").write_text("db6ff9fa7054\n")
+    assert shown() == "db6ff9fa7054"
+    src_text = (gate.HERE / "gate.sh").read_text()
+    assert 'echo "$GATE_VERSION" > "$ETC/shield.pending.gate"' in src_text and '"$ETC/shield.gate"' in src_text

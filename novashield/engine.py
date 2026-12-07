@@ -197,10 +197,12 @@ def agent_shield(host_id: int) -> tuple[str, str]:
         observe = bool((host.options or {}).get("shield_observe"))
         cover, name = access_of(host).get("cover"), host.name
         data = gate.shield_data(sets, ssh_ports, host.shield_ssh_ratelimit, host.shield_drop_invalid, pg, observe, cover)
+        renderer = gate.renderer(access_of(host))
     _cover_note(host_id, name, sets, cover)  # never inside a database session
     import hashlib
 
-    return hashlib.sha256(data.encode()).hexdigest()[:24], data
+    # the agent re-applies whenever this hash changes - including after its gate was updated (same data, new rules)
+    return hashlib.sha256(f"{renderer}\n{data}".encode()).hexdigest()[:24], data
 
 
 def _cover_note(host_id: int, name: str, sets: dict[str, list[str]], cover: Any) -> None:
@@ -471,9 +473,13 @@ async def sync_shield(conn: Connection, host_id: int, force: bool = False, table
         ssh_ports = sorted(set((host.facts or {}).get("ssh_ports") or []) | {host.port or 22})
         pg = list(host.port_guard or [])
         observe = bool((host.options or {}).get("shield_observe"))
-        opts = {"ssh_ports": ssh_ports, "rl": host.shield_ssh_ratelimit, "inv": host.shield_drop_invalid, "pg": pg, "observe": observe}
+        # the gate that renders the rules is part of the hash: a new gate (or, on legacy servers, a new NovaShield with
+        # a new gate copy) renders the same data into different rules, so the table is rebuilt once
+        opts = {"ssh_ports": ssh_ports, "rl": host.shield_ssh_ratelimit, "inv": host.shield_drop_invalid, "pg": pg, "observe": observe,
+                "gate": gate.renderer(access)}
         h = shield.sets_hash(sets, opts)
-        if not force and h == host.shield_hash and table_present is not False:
+        stale = gate.stale_ruleset(access)  # the server says its loaded rules come from another gate version
+        if not force and not stale and h == host.shield_hash and table_present is not False:
             return "unchanged"
         data = gate.shield_data(sets, ssh_ports, host.shield_ssh_ratelimit, host.shield_drop_invalid, pg, observe,
                                 access.get("cover"))
@@ -490,6 +496,9 @@ async def _remove_shield(conn: Connection, host_id: int, access: dict[str, Any])
         if host is not None:
             host.shield_status = "" if res.exit_status == 0 else f"error: {res.stdout[-200:]}{res.stderr[-200:]}"
             host.shield_hash = ""
+            acc = dict((host.options or {}).get("access") or {})
+            if res.exit_status == 0 and acc.get("shield_gate") not in (None, "-"):
+                host.options = {**(host.options or {}), "access": {**acc, "shield_gate": "-"}}
     return "disabled"
 
 
@@ -517,6 +526,10 @@ async def _confirm_shield(host_id: int, name: str, access: dict[str, Any], res, 
         host.shield_last_sync = utcnow()
         if confirmed:
             host.shield_status, host.shield_hash = "active", h
+            acc = dict((host.options or {}).get("access") or {})
+            if acc.get("mode") == "gate" and acc.get("shield_gate") is not None:
+                acc["shield_gate"] = acc.get("version") or "-"  # the installed gate just rendered the loaded rules
+                host.options = {**(host.options or {}), "access": acc}
             return "synced"
         host.shield_status = f"error: rolled back - NovaShield could not confirm the new rules over a new connection ({err})"
     notify("gate", "high", f"Shield change on {name} was rolled back",
@@ -1137,13 +1150,24 @@ async def update_gate(host_id: int, actor: str, url: str = "") -> dict[str, Any]
         if r.exit_status != 0:
             raise SSHError(f"gate update failed: {out[-400:]}")
         access = await detect_access(conn, host_id)
+        # the new gate renders the rules differently: rebuild the loaded table now, not when the blocklist changes next
+        shield_result = ""
+        with session_scope() as db:
+            h = db.get(Host, host_id)
+            rebuild = h.shield_enabled or h.shield_status == "active"
+        if rebuild:
+            try:
+                shield_result = await sync_shield(conn, host_id, force=True)
+            except (SSHError, OSError, asyncio.TimeoutError) as exc:
+                shield_result = f"error: {exc}"[:300]
     with session_scope() as db:
-        audit(db, actor, "gate.updated", db.get(Host, host_id).name, gate.version())
+        audit(db, actor, "gate.updated", db.get(Host, host_id).name, gate.version() + (f"; shield {shield_result}" if shield_result else ""))
     from . import realtime
 
     realtime.forget(host_id)
     realtime.reconcile()
-    return {"ok": True, "version": gate.version(), "state": access.get("state", ""), "output": out[-1500:]}
+    return {"ok": True, "version": gate.version(), "state": access.get("state", ""), "shield": shield_result,
+            "output": out[-1500:]}
 
 
 async def remove_from_host(host_id: int) -> str:
