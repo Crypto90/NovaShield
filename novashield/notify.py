@@ -102,6 +102,13 @@ class Notification:
 
 _loop: asyncio.AbstractEventLoop | None = None
 _recent: dict[str, float] = {}
+# Frequent, individually unimportant events are collected and sent as one summary per window instead of one push
+# per attacker. Critical ones are never held back.
+SUMMARY_EVENTS = ("attack_blocked", "attack_detected", "honeypot")
+_summary: dict[str, list[Notification]] = {}
+_summary_since: dict[str, float] = {}
+_sent: dict[int, list[float]] = {}  # channel -> send times (last hour) for the per-channel cap
+_held: dict[int, int] = {}  # channel -> notifications held back by the cap since its last message
 
 
 def set_loop(loop: asyncio.AbstractEventLoop) -> None:
@@ -159,6 +166,61 @@ def encrypt_config(kind: str, config: dict) -> str:
     return get_vault().encrypt(json.dumps(config), f"notify:{kind}")
 
 
+def _num(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def flush_summaries(force: bool = False) -> None:
+    """Send the collected events as one message per event type once their window is over (called by the scheduler)."""
+    from .settings_store import get_setting
+
+    with session_scope() as db:
+        window = _num(get_setting(db, "notify_summary_minutes"), 60) * 60
+    now = time.time()
+    for event in list(_summary):
+        items = _summary.get(event) or []
+        if not items or (not force and now - _summary_since.get(event, now) < window):
+            continue
+        _summary[event], _summary_since[event] = [], now
+        notify_summary(event, items, window)
+
+
+def notify_summary(event: str, items: list[Notification], window: float) -> None:
+    worst = max(items, key=lambda x: SEVERITY_LEVEL.get(x.severity, 0)).severity
+    what = {"attack_blocked": "attackers blocked", "attack_detected": "attackers crossed the block threshold",
+            "honeypot": "honeypot hits"}.get(event, "events")
+    mins = max(1, int(round(window / 60)))
+    lines = [f"- {x.title}" + (f" ({x.host})" if x.host else "") for x in items[:8]]
+    if len(items) > 8:
+        lines.append(f"... and {len(items) - 8} more - all of them in NovaShield")
+    n = Notification(event, worst, f"Active Shield: {len(items)} {what} in the last {mins} min", "\n".join(lines))
+    n.extra["summary"] = True
+    coro = _deliver(n, None, "/#/shield")
+    if _loop is not None and not _loop.is_closed():
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is _loop:
+            _loop.create_task(coro)
+        else:
+            asyncio.run_coroutine_threadsafe(coro, _loop)
+
+
+def _cap_ok(cid: int, per_hour: int, severity: str) -> bool:
+    now = time.time()
+    times = [t for t in _sent.get(cid, []) if now - t < 3600]
+    _sent[cid] = times
+    if severity != "critical" and per_hour > 0 and len(times) >= per_hour:
+        _held[cid] = _held.get(cid, 0) + 1
+        return False
+    times.append(now)
+    return True
+
+
 async def _deliver(n: Notification, dedup_key: str | None, link_path: str) -> None:
     from .settings_store import get_setting
 
@@ -166,6 +228,8 @@ async def _deliver(n: Notification, dedup_key: str | None, link_path: str) -> No
         with session_scope() as db:
             cooldown = float(get_setting(db, "notify_cooldown_minutes") or 0) * 60
             public_url = (get_setting(db, "public_url") or "").rstrip("/")
+            summary_window = _num(get_setting(db, "notify_summary_minutes"), 60)
+            per_hour = int(_num(get_setting(db, "notify_max_per_hour"), 20))
             channels = [
                 (c.id, c.kind, c.name, _decrypt_config(c))
                 for c in db.query(NotificationChannel).filter(NotificationChannel.enabled.is_(True)).all()
@@ -174,11 +238,27 @@ async def _deliver(n: Notification, dedup_key: str | None, link_path: str) -> No
             ]
         if not channels:
             return
-        if n.event != "test" and cooldown > 0:
+        if n.event != "test" and cooldown > 0 and not n.extra.get("summary"):
             key = f"{n.event}:{dedup_key or n.title}"
             if not _cooldown_ok(key, cooldown):
                 log.debug("notification suppressed by cooldown: %s", key)
                 return
+        if n.event in SUMMARY_EVENTS and n.severity != "critical" and summary_window > 0 and not n.extra.get("summary"):
+            items = _summary.setdefault(n.event, [])
+            if not items:
+                _summary_since[n.event] = time.time()
+            if len(items) < 2000:
+                items.append(n)
+            return  # goes out with the next summary
+        # per channel: at most N messages an hour (critical ones always); the rest is counted and mentioned
+        allowed = []
+        for ch in channels:
+            if n.event == "test" or _cap_ok(ch[0], per_hour, n.severity):
+                allowed.append(ch)
+        if not allowed:
+            log.info("notification held back by the hourly limit: %s", n.title)
+            return
+        channels = allowed
         if public_url and link_path:
             n.link = public_url + link_path
         if n.extra.get("action_specs"):
@@ -189,7 +269,19 @@ async def _deliver(n: Notification, dedup_key: str | None, link_path: str) -> No
                 if settings["notify_actions"] is not False:
                     n.extra["actions"] = act.attach(db, n.extra["action_specs"], n.title, public_url,
                                                     float(settings["notify_action_hours"] or 24))
-        results = await asyncio.gather(*(send(kind, cfg, n) for _, kind, _, cfg in channels), return_exceptions=True)
+        def for_channel(cid: int) -> Notification:
+            held = _held.pop(cid, 0)
+            if not held:
+                return n
+            import copy
+
+            m = copy.copy(n)
+            m.message = (n.message + "\n\n" if n.message else "") + \
+                f"({held} more notification{'s' if held > 1 else ''} held back by the hourly limit - see NovaShield)"
+            return m
+
+        results = await asyncio.gather(*(send(kind, cfg, for_channel(cid)) for cid, kind, _, cfg in channels),
+                                       return_exceptions=True)
         with session_scope() as db:
             for (cid, _kind, name, _cfg), res in zip(channels, results):
                 ch = db.get(NotificationChannel, cid)

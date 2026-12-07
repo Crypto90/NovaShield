@@ -69,6 +69,8 @@ DEFAULTS: dict[str, Any] = {
     "report_hour": 8,  # server local time
     # Notifications
     "notify_cooldown_minutes": 60,
+    "notify_summary_minutes": 60,  # blocked attackers & honeypot hits: one summary per window (0 = one message each)
+    "notify_max_per_hour": 20,  # per channel; critical alerts always go out (0 = no limit)
     "notify_actions": True,  # action buttons in notifications (block, approve, isolate ...) - links need public_url
     "notify_action_hours": 24,  # how long an action link stays valid
     "public_url": "",

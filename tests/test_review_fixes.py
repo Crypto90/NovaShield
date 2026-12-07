@@ -898,3 +898,42 @@ def test_new_servers_are_switched_to_the_gate(monkeypatch):
     assert calls == [(hid, "protect", "198.51.100.10")] and "auto_gate" not in engine.access_of_id(hid) and notes
     asyncio.run(engine._maybe_auto_gate(hid))
     assert len(calls) == 1  # one attempt only
+
+
+def test_blocked_attackers_become_one_summary_and_channels_are_capped(monkeypatch):
+    from novashield import notify
+    from novashield.models import NotificationChannel
+
+    sent = []
+
+    async def fake_send(kind, cfg, n):
+        sent.append(n)
+
+    monkeypatch.setattr(notify, "send", fake_send)
+    notify._summary.clear()
+    notify._sent.clear()
+    notify._held.clear()
+    with session_scope() as db:
+        for c in db.query(NotificationChannel).all():
+            c.enabled = False
+        db.add(NotificationChannel(name=f"phone-{time.time_ns()}", kind="pushover", min_severity="medium", events=["*"],
+                                   enabled=True, config_enc=notify.encrypt_config("pushover", {"user_key": "u", "app_token": "t"})))
+
+    async def scenario():
+        notify._loop = asyncio.get_running_loop()
+        for i in range(30):  # the Active Shield blocks one attacker after the other
+            await notify._deliver(notify.Notification("attack_blocked", "high" if i % 3 == 0 else "medium",
+                                                      f"Blocked 203.0.113.{i} for 24h", "Score 30"), f"block:{i}", "")
+        assert sent == []  # nothing per attacker
+        notify.flush_summaries(force=True)
+        await asyncio.sleep(0.05)
+        assert len(sent) == 1 and "30 attackers blocked" in sent[0].title and "and 22 more" in sent[0].message
+        sent.clear()
+        for i in range(25):  # many other alerts: at most 20 an hour per channel
+            await notify._deliver(notify.Notification("health", "medium", f"Disk {i}", ""), f"disk:{i}", "")
+        assert len(sent) == 19  # the summary above already used one of the 20
+        await notify._deliver(notify.Notification("login", "critical", "Login after brute force", ""), "login:1", "")
+        assert len(sent) == 20 and "held back" in sent[-1].message  # critical always goes out, and says what was held
+
+    asyncio.run(scenario())
+    notify._loop = None

@@ -78,6 +78,9 @@ async def tick() -> None:
         if kind == "linux" and (last_probe is None or now - last_probe >= probe_every or (sync_now and shield_on)):
             spawn(engine.probe_host(hid))
     await intel_tick()
+    from . import notify as notify_mod
+
+    notify_mod.flush_summaries()  # blocked attackers etc.: one message per window
     if time.time() - _state["realtime"] > 60:
         _state["realtime"] = time.time()
         realtime.reconcile()
