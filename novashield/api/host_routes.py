@@ -159,12 +159,20 @@ def installer_url(request: Request, db: Session) -> str:
     return (public or str(request.base_url).rstrip("/")) + "/api/gate/install.sh"
 
 
-def suggested_from(db: Session) -> str:
-    """NovaShield's address as the servers see it (most common observed source address)."""
+def suggested_from(db: Session, request: Request | None = None) -> tuple[str, str]:
+    """(NovaShield's address as the servers see it, where the guess comes from: observed | request | "")."""
     seen: dict[str, int] = {}
     for h in db.query(Host).filter(Host.observed_source_ip.isnot(None)).all():
         seen[h.observed_source_ip] = seen.get(h.observed_source_ip, 0) + 1
-    return max(seen, key=seen.get) if seen else ""
+    if seen:
+        return max(seen, key=seen.get), "observed"
+    # no server seen yet: the address the admin reaches NovaShield at - in a LAN usually the one servers see too
+    from ..netutil import ip_obj
+
+    addr = ip_obj(request.url.hostname if request is not None else "")
+    if addr is not None and not addr.is_loopback and (addr.is_private or addr.is_global):
+        return str(addr), "request"
+    return "", ""
 
 
 @router.get("/credentials/{cid}/install")
@@ -173,8 +181,9 @@ def credential_install(cid: int, request: Request, user: str = "novashield", tie
     c = db.get(Credential, cid)
     if not c or not c.public_key:
         raise HTTPException(404, "no public key")
+    source = "chosen"
     if from_ is None:  # not chosen yet: NovaShield's address as the existing servers see it
-        from_ = suggested_from(db)
+        from_, source = suggested_from(db, request)
     try:
         setup = setup_script(c.public_key, user)
         gated = gate.setup_command(installer_url(request, db), user, tier, from_.strip(), c.public_key)
@@ -183,7 +192,8 @@ def credential_install(cid: int, request: Request, user: str = "novashield", tie
     except gate.GateError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"public_key": c.public_key, "command": install_command(c.public_key), "setup": setup, "user": user,
-            "gate_setup": gated, "tier": tier, "from": from_.strip(), "suggested_from": suggested_from(db),
+            "gate_setup": gated, "tier": tier, "from": from_.strip(), "suggested_from": suggested_from(db, request)[0],
+            "from_source": source,
             "gate_version": gate.version(), "tiers": gate.TIER_TEXT,
             "download": f"/credentials/{cid}/gate-installer?user={user}&tier={tier}&from_={from_.strip()}"}
 
@@ -284,6 +294,8 @@ class HostIn(BaseModel):
     shield_drop_invalid: bool = True
     connection: str = Field(default="ssh", pattern="^(ssh|agent)$")  # agent: the server reports, NovaShield never logs in
     agent_tier: str = Field(default="protect", pattern="^(monitor|protect|manage)$")
+    # still root / full sudo after the first connection? switch to the gate with this tier (empty: leave it)
+    auto_gate: str = Field(default="", pattern="^(|monitor|protect|manage)$")
 
 
 class HostPatch(BaseModel):
@@ -523,6 +535,8 @@ async def create_host(body: HostIn, request: Request, p: Principal = Depends(req
         token, th = new_token()
         h.options = {**(h.options or {}), "agent_token_hash": th,
                      "access": {"mode": "agent", "tier": body.agent_tier, "state": "waiting"}}
+    elif body.kind == "linux" and body.auto_gate:
+        h.options = {**(h.options or {}), "auto_gate": body.auto_gate}
     db.flush()
     audit(db, p.username, "host.created", h.name, f"{h.kind} {h.address}" + (" (push agent)" if agent else ""), ip=p.ip)
     from ..models import DiscoveredDevice

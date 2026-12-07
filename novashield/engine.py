@@ -781,7 +781,39 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None) -> int | 
             alarms.evaluate(db, host, facts, settings, parts=_alarm_parts(host_id))
     _scan_notifications(host_id, name, findings, prev_fail, s, prev_score, vulns, prev_facts is not None)
     log.info("scan %s of %s finished: score=%s grade=%s health=%s (%.1fs)", scan_id, name, s, g, hs, time.monotonic() - started)
+    if kind == "linux":
+        await _maybe_auto_gate(host_id)
     return scan_id
+
+
+async def _maybe_auto_gate(host_id: int) -> None:
+    """A new server that still gives NovaShield root or full sudo is switched to the gate after its first scan -
+    with the tier chosen when it was added, and the key bound to the address the server saw NovaShield at."""
+    with session_scope() as db:
+        h = db.get(Host, host_id)
+        tier = (h.options or {}).get("auto_gate") if h else None
+        if not tier:
+            return
+        h.options = {k: v for k, v in (h.options or {}).items() if k != "auto_gate"}  # one attempt only
+        if access_of(h).get("mode") != "legacy":
+            return  # already on the gate (or the agent)
+        name, src = h.name, h.observed_source_ip or ""
+        key_login = h.credential is not None and h.credential.kind == "ssh_key"
+    if not key_login:
+        notify("gate", "medium", f"{name} still gives NovaShield full root access",
+               "The server was added with a password login - the gate needs the NovaShield key. Install the key and use "
+               "Host page -> Access -> Restrict access.", host=name, dedup_key=f"autogate:{host_id}", link_path=f"/#/hosts/{host_id}")
+        return
+    try:
+        await restrict_access(host_id, tier, from_=src, actor="system (new server)")
+        notify("gate", "low", f"{name} now uses the NovaShield gate ({tier})",
+               f"NovaShield's key works only through the gate{f' and only from {src}' if src else ''}; sudo allows nothing else. "
+               "Change the tier on the server: novashield-gate set-tier <tier>.", host=name, dedup_key=f"autogate:{host_id}",
+               link_path=f"/#/hosts/{host_id}")
+    except Exception as exc:  # noqa: BLE001 - the previous access stays in place (restrict_access restores it)
+        notify("gate", "medium", f"{name} could not be switched to the gate", f"{str(exc)[:400]} The server keeps its "
+               "previous access for now (finding NSA-001).", host=name, dedup_key=f"autogate:{host_id}",
+               link_path=f"/#/hosts/{host_id}")
 
 
 def _scan_notifications(host_id: int, name: str, findings: list[dict], prev_fail: set, s: int | None,

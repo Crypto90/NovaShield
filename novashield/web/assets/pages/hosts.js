@@ -136,7 +136,7 @@ export async function hostFormView(h, prefill = {}) {
     <div data-kinds="linux windows" data-ssh-block ${show(SSH_KINDS)}>
       <div class="grid g3">
         <div class="field"><label>SSH port</label><input name="ssh_port" type="number" value="${SSH_KINDS.includes(kind) ? h.port || 22 : 22}"></div>
-        <div class="field"><label>SSH user</label><input name="ssh_user" data-change="sshUser" value="${SSH_KINDS.includes(kind) ? h.username || "root" : "root"}"></div>
+        <div class="field"><label>SSH user</label><input name="ssh_user" data-change="sshUser" value="${SSH_KINDS.includes(kind) ? h.username || (isNew ? (kind === "windows" ? "Administrator" : "novashield") : "root") : "novashield"}"></div>
         <div class="field" data-kinds="linux" ${show(["linux"])}><label>Privileges (non-root users)</label><select name="sudo_mode">
           ${[["nopasswd", "sudo without password"], ["password", "sudo with password"], ["none", "no sudo (limited checks)"]].map(([v, l]) => html`<option value="${v}" ${h.sudo_mode === v ? "selected" : ""}>${l}</option>`)}</select></div>
       </div>
@@ -157,7 +157,7 @@ export async function hostFormView(h, prefill = {}) {
               <div class="help" id="gate-tier-help">${install.tiers.protect}</div></div>
             <div class="field"><label>Only accept the key from (NovaShield's address as the server sees it)</label>
               <input name="gate_from" data-change="gateSetup" value="${install.from}" placeholder="e.g. 192.168.1.10 - empty = any address">
-              <div class="help">A stolen key is then useless anywhere else. Leave empty if NovaShield's address changes.</div></div>
+              <div class="help">A stolen key is then useless anywhere else. ${install.from_source === "observed" ? "Taken from what your other servers see." : install.from ? "A guess from how you reach NovaShield - check it (behind NAT it is the router's address)." : html`<b>Empty: the key works from any address</b> - leave empty only if NovaShield's address changes.`}</div></div>
           </div>
           <ul class="small" style="margin:6px 0 8px 18px;padding:0"><li>creates the user <b class="mono" id="setup-user">${h.username && h.username !== "root" ? h.username : "novashield"}</b> (no password, no shell) and binds the NovaShield key to the gate</li>
           <li>downloads the installer from NovaShield and <b>checks its SHA-256</b> before running it; removes the NovaShield key from root</li>
@@ -166,6 +166,7 @@ export async function hostFormView(h, prefill = {}) {
           <div class="small muted">The server cannot reach NovaShield? <a href="#" data-action="gateDownload" data-cred="${managed.id}">Download the installer</a>, copy it over and run <span class="mono">sh novashield-gate-install.sh</span> as root.</div>
           <details class="small" style="margin-top:6px"><summary>Classic setup without the gate (full sudo - not recommended)</summary>
             <pre class="copy" id="setup-classic" data-action="copy" data-text="${install.setup}" title="click to copy">${install.setup}</pre></details></div>
+        ${isNew ? html`<label class="check" style="margin-top:8px"><input type="checkbox" name="auto_gate" checked> If the server still gives NovaShield root or full sudo (classic setup): switch it to the gate right after the first connection, with the access chosen above and only from the address the server sees</label>` : ""}
         <div id="setup-root" ${(h.username || "root") === "root" ? "" : "hidden"}><b>Install the NovaShield key</b> for root - paste this once on the server:
           <pre class="copy" data-action="copy" data-text="${install.command}" title="click to copy">${install.command}</pre>
           <div class="small muted">Better: use a dedicated user (type e.g. <span class="mono">novashield</span> as SSH user above) - NovaShield then works through the gate with the access you choose instead of as root.</div></div>
@@ -311,6 +312,7 @@ export async function saveHostForm(form) {
     Object.assign(body, { sudo_mode: agent ? "none" : d.sudo_mode, auto_security_updates: d.auto_security_updates, auto_harden: d.auto_harden,
       auto_reboot: d.auto_reboot, shield_enabled: d.shield_enabled, shield_ssh_ratelimit: d.shield_ssh_ratelimit, shield_drop_invalid: d.shield_drop_invalid });
     if (d.sudo_password && !agent) body.sudo_password = d.sudo_password;
+    if (!agent && !form.dataset.id && d.auto_gate) body.auto_gate = d.gate_tier || "protect";
   }
   if (kind === "windows") body.sudo_mode = "none";
   if (API_KINDS.includes(kind)) {

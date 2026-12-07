@@ -872,3 +872,29 @@ def test_panel_uses_signed_updates_at_any_tier(monkeypatch):
     monkeypatch.setattr(Srv, "line", lambda self: srv_line)
     with pytest.raises(gate.Restricted):
         asyncio.run(engine.update_gate(hid, "admin"))
+
+
+def test_new_servers_are_switched_to_the_gate(monkeypatch):
+    from novashield import engine
+
+    calls, notes = [], []
+
+    async def fake_restrict(host_id, tier, from_="", actor="system"):
+        calls.append((host_id, tier, from_))
+        return {"ok": True}
+
+    monkeypatch.setattr(engine, "restrict_access", fake_restrict)
+    monkeypatch.setattr(engine, "notify", lambda *a, **k: notes.append(a))
+    with session_scope() as db:
+        key = Credential(name=f"NovaShield key {time.time_ns()}", kind="ssh_key", secret_enc="x", public_key="ssh-ed25519 AAAA x")
+        db.add(key)
+        db.flush()
+        h = Host(name=f"new-{time.time_ns()}", address="192.0.2.170", kind="linux", username="root", credential_id=key.id,
+                 observed_source_ip="198.51.100.10", options={"auto_gate": "protect"})
+        db.add(h)
+        db.flush()
+        hid = h.id
+    asyncio.run(engine._maybe_auto_gate(hid))
+    assert calls == [(hid, "protect", "198.51.100.10")] and "auto_gate" not in engine.access_of_id(hid) and notes
+    asyncio.run(engine._maybe_auto_gate(hid))
+    assert len(calls) == 1  # one attempt only
