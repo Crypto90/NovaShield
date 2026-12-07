@@ -232,6 +232,8 @@ class Challenges:
         now = time.time()
         for k in [k for k, v in self._items.items() if v["exp"] < now]:
             self._items.pop(k, None)
+        while len(self._items) >= 5000:  # bounded: the oldest open challenges go first
+            self._items.pop(next(iter(self._items)))
         cid, challenge = secrets.token_urlsafe(16), secrets.token_bytes(32)
         self._items[cid] = {**data, "challenge": challenge, "exp": now + self.ttl}
         return cid, challenge

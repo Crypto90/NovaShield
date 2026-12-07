@@ -63,6 +63,8 @@ class Watcher:
         self.disks: list[dict] = []
         self.push = False  # fed by a push agent instead of an SSH session
         self.last_push = 0.0
+        self.lost_at = 0.0  # when an established live stream dropped
+        self.lost_reported = False
         self.scan_requested = False
 
     @property
@@ -86,6 +88,11 @@ class Watcher:
                 self.connected_since = time.time()
                 self.last_error = ""
                 backoff = 5
+                if self.lost_reported:
+                    self.lost_reported = False
+                    notify("host_up", "low", f"Live monitoring of host #{self.host_id} is back", "The realtime stream reconnected.",
+                           dedup_key=f"stream-back:{self.host_id}:{int(time.time() // 600)}", link_path=f"/#/hosts/{self.host_id}")
+                self.lost_at = 0.0
                 await self._stream()
             except asyncio.CancelledError:
                 break
@@ -93,14 +100,31 @@ class Watcher:
                 self.last_error = str(exc)[:300]
                 log.debug("watcher %s: %s", self.host_id, exc)
             finally:
+                was = self.connected_since
                 conn, self.conn, self.connected_since = self.conn, None, None
+                if was:
+                    self.lost_at = time.time()
                 if conn:
                     try:
                         await conn.close()
                     except Exception:  # noqa: BLE001
                         pass
+            if self.lost_at and time.time() - self.lost_at > 180 and not self.lost_reported:
+                self._report_lost()
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 300)
+
+    def _report_lost(self) -> None:
+        """The live stream has been down for minutes: realtime detection and 10-second health are blind there."""
+        self.lost_reported = True
+        with session_scope() as db:
+            host = db.get(Host, self.host_id)
+            name = host.name if host else f"#{self.host_id}"
+        notify("host_down", "medium", f"Live monitoring of {name} lost",
+               f"The realtime log and health stream from {name} has been down for more than 3 minutes "
+               f"({self.last_error or 'connection closed'}). Attacks and health problems there are only seen at the next "
+               "probe. NovaShield keeps reconnecting.", host=name, dedup_key=f"stream-lost:{self.host_id}",
+               link_path=f"/#/hosts/{self.host_id}")
 
     async def _stream(self) -> None:
         from . import engine

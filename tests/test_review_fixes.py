@@ -583,3 +583,18 @@ def test_log_patterns_stay_linear():
     assert shield.INJECTION.search("union" + "/**/" * 60 + "x") is None
     assert shield.INJECTION.search("1 union/**/select 1")
     assert time.time() - t < 0.5
+
+
+def test_open_challenges_are_bounded_and_a_lost_stream_is_reported(monkeypatch):
+    from novashield import webauthn
+
+    store = webauthn.Challenges()
+    for _ in range(5100):
+        store.new(kind="login")
+    assert len(store._items) <= 5000
+    sent = []
+    monkeypatch.setattr(realtime, "notify", lambda *a, **k: sent.append(a))
+    w = realtime.Watcher(424242)
+    w.last_error = "connection reset"
+    w._report_lost()
+    assert w.lost_reported and sent and "Live monitoring" in sent[0][2]
