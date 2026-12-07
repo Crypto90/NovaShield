@@ -937,3 +937,30 @@ def test_blocked_attackers_become_one_summary_and_channels_are_capped(monkeypatc
 
     asyncio.run(scenario())
     notify._loop = None
+
+
+def test_fleet_state_lists_what_needs_attention():
+    with session_scope() as db:
+        stamp = time.time_ns()
+        db.add_all([
+            Host(name=f"fl-legacy-{stamp}", address="192.0.2.180", kind="linux", status="online"),
+            Host(name=f"fl-old-{stamp}", address="192.0.2.181", kind="linux", status="online", shield_enabled=True,
+                 options={"access": {"mode": "gate", "tier": "protect", "version": "0ld0ld0ld0ld", "state": "outdated",
+                                     "shield_gate": "0lder0lder00", "from": ""}}),
+            Host(name=f"fl-ok-{stamp}", address="192.0.2.182", kind="linux", status="online",
+                 options={"access": {"mode": "gate", "tier": "monitor", "version": gate.version(), "state": "current",
+                                     "from": "198.51.100.10"}}),
+            Host(name=f"fl-agent-{stamp}", address="192.0.2.183", kind="linux", status="online",
+                 options={"access": {"mode": "agent", "tier": "protect", "version": gate.version()}}),
+        ])
+    with TestClient(create_app(), base_url="https://testserver") as c:
+        viewer = _login(c, "viewer")
+        d = viewer.get("/api/fleet").json()
+    rows = {r["name"].rsplit("-", 1)[0]: r for r in d["rows"] if r["name"].endswith(str(stamp))}
+    text = lambda r: " ".join(i["text"] for i in r["issues"])  # noqa: E731
+    assert "full root access" in text(rows["fl-legacy"])
+    old = text(rows["fl-old"])
+    assert "gate update available" in old and "older gate" in old and "any address" in old
+    assert "gate update" not in text(rows["fl-ok"]) and rows["fl-ok"]["gate_current"]
+    assert "agent is not reporting" in text(rows["fl-agent"])
+    assert d["outdated"] >= 1 and d["attention"] >= 3

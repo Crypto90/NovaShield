@@ -599,6 +599,80 @@ def agent_token(hid: int, request: Request, p: Principal = Depends(require("admi
     return {"agent_setup": agent_setup(request, db, tier, tok)}
 
 
+def fleet_row(h: Host, rel: dict | None, rt: dict, now, realtime_on: bool = True) -> dict[str, Any]:
+    """The state of NovaShield's access to one server, and what needs attention there."""
+    a = engine.access_of(h) if h.kind == "linux" else {}
+    mode = a.get("mode", "legacy") if h.kind == "linux" else ("ssh" if h.kind == "windows" else "api")
+    live = rt.get(h.id) or {}
+    issues: list[tuple[str, str]] = []  # (severity, text)
+    if h.kind == "linux":
+        if mode == "legacy":
+            issues.append(("high", "full root access (legacy) - restrict it to the gate"))
+        elif a.get("sudo_full"):
+            issues.append(("high", "gate account still has full sudo through another rule"))
+        if mode in ("gate", "agent"):
+            state = a.get("state", "")
+            if state == "modified":
+                issues.append(("critical", "gate files were changed on the server"))
+            elif state == "broken":
+                issues.append(("high", "gate cannot reach root (sudo rule missing)"))
+            elif a.get("version") and a.get("version") != gate.version():
+                issues.append(("low", f"gate update available ({a.get('version')} -> {gate.version()})"))
+            if rel and not a.get("release"):
+                issues.append(("low", "release key not pinned - updates not signature-checked"))
+            elif rel and a.get("release") and a.get("release") != rel["key_id"]:
+                issues.append(("medium", "server pins another release key"))
+        if h.shield_enabled and gate.stale_ruleset(a):
+            issues.append(("medium", "loaded firewall rules come from an older gate"))
+        if h.shield_enabled and str(h.shield_status or "").startswith("error"):
+            issues.append(("medium", f"shield: {str(h.shield_status)[7:120]}"))
+        if mode == "agent" and not realtime.agent_alive(h.id, 180):
+            issues.append(("high", "agent is not reporting"))
+        elif realtime_on and mode != "agent" and h.enabled and h.status == "online" and not live.get("connected"):
+            issues.append(("low", "no live stream (realtime detection and 10-second health are off)"))
+        if mode == "gate" and not a.get("from"):
+            issues.append(("low", "key accepted from any address (no from=)"))
+    if h.status in ("offline", "error", "hostkey_mismatch"):
+        issues.append(("high" if h.status != "offline" else "medium", f"{h.status}: {str(h.status_detail or '')[:100]}"))
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    issues.sort(key=lambda x: order.get(x[0], 9))
+    return {
+        "id": h.id, "name": h.name, "kind": h.kind, "address": h.address, "status": h.status, "enabled": h.enabled,
+        "mode": mode, "tier": a.get("tier", ""), "user": a.get("user", ""), "from": a.get("from", ""),
+        "gate_version": a.get("version", ""), "gate_state": a.get("state", ""), "gate_current": a.get("version") == gate.version(),
+        "release_key": a.get("release", ""), "release_ok": bool(rel and a.get("release") == rel["key_id"]),
+        "release_seq": a.get("seq", 0), "updates": a.get("updates", ""),
+        "signed_update": engine.signed_update_possible(a),
+        "shield_enabled": h.shield_enabled, "shield_status": h.shield_status or "", "shield_observe": bool((h.options or {}).get("shield_observe")),
+        "shield_last_sync": iso(h.shield_last_sync), "ruleset_gate": a.get("shield_gate"), "ruleset_current": not gate.stale_ruleset(a),
+        "live": bool(live.get("connected")), "live_since": live.get("since"), "live_error": live.get("error", ""),
+        "agent_alive": realtime.agent_alive(h.id, 180) if mode == "agent" else None,
+        "last_scan": iso(h.last_scan_at), "last_probe": iso(h.last_probe_at), "access_checked": a.get("checked", ""),
+        "issues": [{"severity": sev, "text": t} for sev, t in issues],
+    }
+
+
+@router.get("/fleet")
+def fleet_state(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    """Fleet state: how NovaShield reaches every server and what needs attention."""
+    from .. import release
+
+    rel = release.load()
+    rt = realtime.status()
+    now = utcnow()
+    from ..settings_store import get_setting
+
+    realtime_on = get_setting(db, "realtime_enabled") is not False
+    rows = [fleet_row(h, rel, rt, now, realtime_on) for h in db.query(Host).order_by(Host.name).all() if h.kind in ("linux", "windows")]
+    count: dict[str, int] = {}
+    for r in rows:
+        count[r["mode"]] = count.get(r["mode"], 0) + 1
+    return {"rows": rows, "gate_version": gate.version(), "release_key": rel["key_id"] if rel else "",
+            "release_seq": rel["seq"] if rel else 0, "modes": count,
+            "attention": sum(1 for r in rows if r["issues"]),
+            "outdated": sum(1 for r in rows if r["mode"] in ("gate", "agent") and not r["gate_current"])}
+
+
 @router.get("/hosts/{hid}")
 def get_host(hid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     h = db.get(Host, hid)

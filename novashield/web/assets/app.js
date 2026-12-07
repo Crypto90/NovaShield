@@ -13,15 +13,16 @@ import settings from "./pages/settings.js";
 import audit from "./pages/audit.js";
 import monitorsPage from "./pages/monitors.js";
 import reportPage from "./pages/report.js";
+import fleetPage from "./pages/fleet.js";
 
 export const state = { me: null, status: null, page: null, params: [], data: null, timer: null, badges: {} };
 
 const ROUTES = {
   "": dashboard, dashboard, hosts, host, shield: shieldPage, ai: aiPage, discovery, jobs, settings, audit,
-  monitors: monitorsPage, report: reportPage,
+  monitors: monitorsPage, report: reportPage, fleet: fleetPage,
 };
 const NAV = [
-  ["dashboard", "◈", "Dashboard"], ["hosts", "▣", "Systems"], ["shield", "⛨", "Active Shield"], ["monitors", "◷", "Uptime"],
+  ["dashboard", "◈", "Dashboard"], ["hosts", "▣", "Systems"], ["fleet", "▦", "Fleet state"], ["shield", "⛨", "Active Shield"], ["monitors", "◷", "Uptime"],
   ["ai", "✦", "AI Autopilot"], ["discovery", "◎", "Discovery"], ["jobs", "▶", "Jobs"], ["report", "▤", "Report"],
   ["settings", "⚙", "Settings"], ["audit", "☰", "Audit log"],
 ];
