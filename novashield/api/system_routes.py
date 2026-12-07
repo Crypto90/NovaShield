@@ -137,7 +137,7 @@ def shield_overview(p: Principal = Depends(current_principal), db: Session = Dep
     kinds: Counter = Counter()
     for e in events:
         kinds[e.kind] += e.count
-    nets = shield.protected_networks(db, settings)
+    prot = shield.protected_entries(db, settings)
     top = db.query(ThreatIP).order_by(ThreatIP.last_seen.desc()).limit(500).all()
     half = float(settings.get("shield_score_decay_hours", 24))
     return {
@@ -152,9 +152,9 @@ def shield_overview(p: Principal = Depends(current_principal), db: Session = Dep
         "feeds": [{"id": f.id, "name": f.name, "url": f.url, "enabled": f.enabled, "entries": len(f.entries or []),
                    "last_fetch": iso(f.last_fetch), "last_error": f.last_error} for f in db.query(BlockFeed).all()],
         "top": [{**model_dict(t, THREAT_FIELDS), "current_score": round(shield.decayed(t.score, t.last_seen, now, half), 1),
-                 "protected": shield.is_protected(shield.target(t), nets), "target": shield.target(t),
-                 "prefix_len": t.prefix_len or 0}
-                for t in sorted(top, key=lambda t: -shield.decayed(t.score, t.last_seen, now, half))[:200]],
+                 "protected": bool(why), "protected_reason": why, "target": shield.target(t), "prefix_len": t.prefix_len or 0}
+                for t in sorted(top, key=lambda t: -shield.decayed(t.score, t.last_seen, now, half))[:200]
+                for why in [shield.protected_reason(shield.target(t), prot)]],
     }
 
 
@@ -168,7 +168,8 @@ def shield_ip(ip: str, p: Principal = Depends(current_principal), db: Session = 
         g = geo.lookup(ip) or {}
         info.update(asn=g.get("asn"), as_name=g.get("as_name", ""), country=g.get("country", ""))
     cfg = intel.get_config(db)
-    return {"ip": info, "geo": geo.lookup(ip), "reputation_configured": intel.configured(cfg),
+    why = shield.protected_reason(shield.target(t) if t else ip, shield.protected_entries(db, all_settings(db)))
+    return {"ip": info, "geo": geo.lookup(ip), "reputation_configured": intel.configured(cfg), "protected_reason": why,
             "honeypot": [model_dict(x, ["started_at", "attempts", "logged_in", "commands", "urls", "client"])
                          for x in db.query(HoneypotSession).filter(HoneypotSession.ip == ip).order_by(HoneypotSession.id.desc()).limit(20)],
             "events": [{**model_dict(e, ["ts", "kind", "count", "sample"]), "host": names.get(e.host_id, "NovaShield")} for e in ev]}
@@ -207,8 +208,9 @@ def _clean_nets(values, what: str, min4: int = 0, min6: int = 0) -> list[str]:
 async def manual_block(body: BlockIn, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
     ip = _valid_ip(body.ip)
     settings = all_settings(db)
-    if shield.is_protected(ip, shield.protected_networks(db, settings)):
-        raise HTTPException(400, "this address is protected (allowlist, private range, admin or NovaShield address)")
+    why = shield.protected_reason(ip, shield.protected_entries(db, settings))
+    if why:
+        raise HTTPException(400, f"this address is protected: {why}")
     t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
     if t is None:
         t = ThreatIP(ip=ip, score=0, kinds={}, host_ids=[])

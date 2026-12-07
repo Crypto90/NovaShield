@@ -13,6 +13,8 @@ from typing import Any
 
 import httpx
 
+from .. import selfaddr
+
 SCAN_PORTS = sorted({
     21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 465, 587, 873, 993, 995, 1433, 1521, 2049, 2375,
     2376, 2379, 2380, 3000, 3306, 3389, 4369, 5000, 5432, 5601, 5672, 5900, 5984, 6379, 6443, 7001, 8000, 8080,
@@ -27,6 +29,7 @@ async def tcp_open(host: str, port: int, timeout: float = 2.5) -> bool:
         _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
     except (OSError, asyncio.TimeoutError):
         return False
+    selfaddr.record(writer.get_extra_info("sockname"))  # NovaShield's own source address - never an attacker
     writer.close()
     try:
         await asyncio.wait_for(writer.wait_closed(), 1)
@@ -326,7 +329,8 @@ async def external_scan(address: str, extra_ports: list[int], expected_ports: li
         if 80 in open_ports:
             bases.append(f"http://{address}")
     bases = list(dict.fromkeys(bases))[:24]
-    async with httpx.AsyncClient(verify=False, timeout=10, headers={"User-Agent": UA}) as client:  # noqa: S501
+    async with httpx.AsyncClient(verify=False, timeout=10, headers={"User-Agent": UA},  # noqa: S501
+                                 event_hooks={"response": [selfaddr.record_response]}) as client:
         result["http"] = list(await asyncio.gather(*(http_info(client, b) for b in bases)))
         tls_targets = []
         for b in bases:

@@ -110,6 +110,8 @@ def test_reputation_lookup_boost_and_report(monkeypatch):
         assert intel.apply(db, t, rep, settings, cfg) is False  # boost only once
     # reporting: categories derived from attack kinds, no NovaShield host data in the comment
     assert intel.report_categories(["ssh_failed", "web_injection"]) == [18, 22, 21, 16]
+    with session_scope() as db:  # reports go out for blocked addresses only (a lifted block is not reported)
+        db.query(ThreatIP).filter(ThreatIP.ip == "45.155.205.233").one().status = "blocked"
     intel.queue_report("45.155.205.233", {"ssh_failed": 30}, "SSH password guessing x30 - automatically blocked")
     intel.queue_report("10.0.0.5", {"ssh_failed": 30}, "private - never reported")
     sent = asyncio.run(intel.flush_reports())

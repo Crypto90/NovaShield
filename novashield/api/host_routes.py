@@ -162,7 +162,7 @@ def installer_url(request: Request, db: Session) -> str:
 def suggested_from(db: Session, request: Request | None = None) -> tuple[str, str]:
     """(NovaShield's address as the servers see it, where the guess comes from: observed | request | "")."""
     seen: dict[str, int] = {}
-    for h in db.query(Host).filter(Host.observed_source_ip.isnot(None)).all():
+    for h in db.query(Host).filter(Host.observed_source_ip.isnot(None), Host.observed_source_ip != "").all():
         seen[h.observed_source_ip] = seen.get(h.observed_source_ip, 0) + 1
     if seen:
         return max(seen, key=seen.get), "observed"
@@ -181,9 +181,20 @@ def credential_install(cid: int, request: Request, user: str = "novashield", tie
     c = db.get(Credential, cid)
     if not c or not c.public_key:
         raise HTTPException(404, "no public key")
-    source = "chosen"
+    source, warning = "chosen", ""
+    seen, seen_source = suggested_from(db, request)
     if from_ is None:  # not chosen yet: NovaShield's address as the existing servers see it
-        from_, source = suggested_from(db, request)
+        from_, source = seen, seen_source
+        if source == "observed":  # a dynamic address would lock NovaShield out after its next change
+            from .. import selfaddr
+
+            adv = selfaddr.from_advice(db, from_)
+            from_, warning = adv["value"], adv["warning"]
+            views = sorted({h.observed_source_ip for h in db.query(Host).all() if h.observed_source_ip})
+            if len(views) > 1:
+                warning = (warning + " " if warning else "") + (
+                    f"Your servers see NovaShield at different addresses ({', '.join(views[:4])}) - enter the one this "
+                    "server will see.")
     try:
         setup = setup_script(c.public_key, user)
         gated = gate.setup_command(installer_url(request, db), user, tier, from_.strip(), c.public_key)
@@ -192,8 +203,8 @@ def credential_install(cid: int, request: Request, user: str = "novashield", tie
     except gate.GateError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"public_key": c.public_key, "command": install_command(c.public_key), "setup": setup, "user": user,
-            "gate_setup": gated, "tier": tier, "from": from_.strip(), "suggested_from": suggested_from(db, request)[0],
-            "from_source": source,
+            "gate_setup": gated, "tier": tier, "from": from_.strip(), "suggested_from": seen,
+            "from_source": source, "from_warning": warning,
             "gate_version": gate.version(), "tiers": gate.TIER_TEXT,
             "download": f"/credentials/{cid}/gate-installer?user={user}&tier={tier}&from_={from_.strip()}"}
 
@@ -356,6 +367,10 @@ def host_out(db: Session, h: Host, full: bool = False) -> dict[str, Any]:
         d["last_scan"] = {"id": last_any.id, "status": last_any.status, "error": last_any.error,
                           "started_at": iso(last_any.started_at), "finished_at": iso(last_any.finished_at)} if last_any else None
         d["categories"] = CATEGORIES
+        if h.observed_source_ip and h.kind == "linux":
+            from .. import selfaddr
+
+            d["from_advice"] = selfaddr.from_advice(db, h.observed_source_ip)
     return d
 
 

@@ -26,7 +26,7 @@ from .scanner.scoring import category_scores, grade, health_status, score
 from .scanner.vulns import ecosystem_for, lookup
 from .scanner import windows as win
 from .settings_store import all_settings
-from . import alarms, gate, integrations, shield
+from . import alarms, gate, integrations, selfaddr, shield
 
 ALARM_CHECKS = {"HLT-001", "HLT-002", "HLT-003", "HLT-004", "HLT-005"}  # notified per metric by alarms.py
 _bg: set = set()  # background tasks (keep references)
@@ -345,6 +345,7 @@ def _mark_online(db, host: Host, facts: dict[str, Any]) -> None:
         ip = clean_ip(client[0])  # one plain address or nothing - never a network, never a scope ID
         if ip:
             host.observed_source_ip = ip
+            selfaddr.note_seen(db, ip)  # notices when NovaShield's address changes (dynamic connection)
     os_ = facts.get("os") or {}
     if os_.get("id"):
         host.os_id, host.os_name, host.os_version = os_["id"], os_.get("pretty", ""), os_.get("version_id", "")
@@ -400,7 +401,7 @@ def _ingest_logs(db, host: Host, facts: dict[str, Any], raw: dict[str, Any], set
     events, c_ssh, c_web = shield.parse_log_batch(
         raw.get("ssh_log", []), raw.get("web_log", []), facts.get("meta", {}).get("tz", "+0000"), now,
         float(cursors.get("ssh", 0) or 0), float(cursors.get("web", 0) or 0),
-        int(settings.get("shield_web_flood_requests", 1500) or 1500), cursors=waf)
+        int(settings.get("shield_web_flood_requests", 1500) or 1500), cursors=waf, own_probe=selfaddr.own_probe)
     res = shield.ingest(db, host, events, settings, now)
     cursors = dict(host.log_cursors or {})  # ingest may have updated login_ips
     cursors["ssh"], cursors["web"] = max(c_ssh, float(cursors.get("ssh", 0) or 0)), max(c_web, float(cursors.get("web", 0) or 0))
@@ -688,7 +689,8 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None) -> int | 
         extra = [l["port"] for l in facts.get("listening", []) if l.get("exposed") and l["proto"] == "tcp"]
         targets = web_urls or await _own_domains(address, facts.get("websites", {}).get("domains", [])[:10])
         try:
-            external = await external_scan(address, extra, expected, targets)
+            async with selfaddr.scan_window():  # its probes show up in the servers' web logs - they are NovaShield's own
+                external = await external_scan(address, extra, expected, targets)
         except Exception as exc:  # noqa: BLE001
             log.warning("external scan failed for %s: %s", name, exc)
             external = None
@@ -797,7 +799,9 @@ async def _maybe_auto_gate(host_id: int) -> None:
         h.options = {k: v for k, v in (h.options or {}).items() if k != "auto_gate"}  # one attempt only
         if access_of(h).get("mode") != "legacy":
             return  # already on the gate (or the agent)
-        name, src = h.name, h.observed_source_ip or ""
+        name, seen = h.name, h.observed_source_ip or ""
+        # bind the key to that address - unless it changes (home connection, IPv6 privacy address: its /64 instead)
+        src = selfaddr.from_advice(db, seen)["value"] if seen else ""
         key_login = h.credential is not None and h.credential.kind == "ssh_key"
     if not key_login:
         notify("gate", "medium", f"{name} still gives NovaShield full root access",

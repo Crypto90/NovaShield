@@ -157,7 +157,8 @@ export async function hostFormView(h, prefill = {}) {
               <div class="help" id="gate-tier-help">${install.tiers.protect}</div></div>
             <div class="field"><label>Only accept the key from (NovaShield's address as the server sees it)</label>
               <input name="gate_from" data-change="gateSetup" value="${install.from}" placeholder="e.g. 192.168.1.10 - empty = any address">
-              <div class="help">A stolen key is then useless anywhere else. ${install.from_source === "observed" ? "Taken from what your other servers see." : install.from ? "A guess from how you reach NovaShield - check it (behind NAT it is the router's address)." : html`<b>Empty: the key works from any address</b> - leave empty only if NovaShield's address changes.`}</div></div>
+              <div class="help">A stolen key is then useless anywhere else. ${install.from_source === "observed" && install.from ? "Taken from what your other servers see." : install.from ? "A guess from how you reach NovaShield - check it (behind NAT it is the router's address)." : html`<b>Empty: the key works from any address</b> - leave empty only if NovaShield's address changes.`}</div>
+              ${install.from_warning ? html`<div class="help" style="color:var(--medium)">⚠ ${install.from_warning}</div>` : ""}</div>
           </div>
           <ul class="small" style="margin:6px 0 8px 18px;padding:0"><li>creates the user <b class="mono" id="setup-user">${h.username && h.username !== "root" ? h.username : "novashield"}</b> (no password, no shell) and binds the NovaShield key to the gate</li>
           <li>downloads the installer from NovaShield and <b>checks its SHA-256</b> before running it; removes the NovaShield key from root</li>

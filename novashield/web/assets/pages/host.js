@@ -365,8 +365,9 @@ function restrictModal(h) {
       <li>log in again through the gate and check the tier and root access</li>
       <li>if anything fails: restore the previous access (a root shell stays open the whole time)</li></ol>`}
     <div class="field"><label>Access NovaShield keeps</label><select id="rs-tier">${tiers.map(([v, l]) => html`<option value="${v}" ${v === (a.mode === "gate" ? a.tier : "protect") ? "selected" : ""}>${l}</option>`)}</select></div>
-    ${a.mode === "gate" ? "" : html`<div class="field"><label>Only accept the key from</label><input id="rs-from" value="${h.observed_source_ip || ""}" placeholder="empty = any address">
-      <div class="help">NovaShield's address as this server sees it${h.observed_source_ip ? ` (seen: ${h.observed_source_ip})` : ""}. Leave empty if it changes (dynamic IP).</div></div>`}
+    ${a.mode === "gate" ? "" : html`<div class="field"><label>Only accept the key from</label><input id="rs-from" value="${h.from_advice ? h.from_advice.value : h.observed_source_ip || ""}" placeholder="empty = any address">
+      <div class="help">NovaShield's address as this server sees it${h.observed_source_ip ? ` (seen: ${h.observed_source_ip})` : ""}. Leave empty if it changes (dynamic IP).</div>
+      ${h.from_advice && h.from_advice.warning ? html`<div class="help" style="color:var(--medium)">⚠ ${h.from_advice.warning}</div>` : ""}</div>`}
     <p class="small muted">To give NovaShield more access later, run on the server as root: <span class="mono">novashield-gate set-tier manage</span></p>
     <div id="rs-out"></div>
     <div class="foot"><button class="btn" data-action="close">Cancel</button><button class="btn primary" id="rs-go">${a.mode === "gate" ? "Lower access" : "Restrict access"}</button></div>`);

@@ -21,7 +21,7 @@ from .db import session_scope
 from .models import Host, utcnow
 from .notify import notify
 from .settings_store import all_settings
-from . import alarms, gate, shield
+from . import alarms, gate, selfaddr, shield
 
 log = logging.getLogger("novashield.realtime")
 
@@ -199,6 +199,12 @@ class Watcher:
                 if not info:
                     continue
                 stamp = info["ts"].replace(tzinfo=timezone.utc).timestamp()
+                if info.get("ua") and selfaddr.own_probe(info["ip"], info["ts"], info["ua"]):  # NovaShield's own scan
+                    if info.get("waf"):
+                        max_waf = max(max_waf, stamp)
+                    else:
+                        max_web = max(max_web, stamp)
+                    continue
                 if info.get("waf"):
                     max_waf = max(max_waf, stamp)
                 else:

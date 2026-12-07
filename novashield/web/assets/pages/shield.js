@@ -74,7 +74,7 @@ export default {
     <div class="card" style="margin-bottom:16px"><div class="head"><h3>Attacker database</h3><span class="small muted">sorted by current (decaying) threat score</span></div>
       ${o.top.length ? html`<div class="table-wrap" data-keep-scroll style="max-height:620px;overflow:auto"><table><thead><tr><th>IP</th><th>Origin</th><th>Score</th><th>Status</th><th>Attack types</th><th>Systems</th><th>Events</th><th>Last seen</th><th></th></tr></thead><tbody>
       ${o.top.map((t) => html`<tr><td><a class="mono" href="#/shield/ip/${t.ip}">${t.target || t.ip}</a> ${t.prefix_len ? html`<span class="pill" title="IPv6 attackers count per network: a host can use a new address of its /${t.prefix_len} for every request">network</span>` : ""} ${repPill(t.rep_verdict)}</td><td class="small">${origin(t)}</td><td><b>${t.current_score}</b></td>
-        <td>${t.status === "blocked" ? html`<span class="pill bad">blocked ${t.blocked_until ? "· " + ago(t.blocked_until).replace("in ", "") + " left" : ""}</span>` : t.protected ? html`<span class="pill violet">protected</span>` : html`<span class="pill">watching</span>`}</td>
+        <td>${t.status === "blocked" ? html`<span class="pill bad">blocked ${t.blocked_until ? "· " + ago(t.blocked_until).replace("in ", "") + " left" : ""}</span>` : t.protected ? html`<span class="pill violet" title="${t.protected_reason}">protected</span><div class="small muted">${t.protected_reason}</div>` : html`<span class="pill">watching</span>`}</td>
         <td class="small">${Object.entries(t.kinds || {}).map(([k, v]) => `${KIND_LABEL[k] || k} ×${v}`).join(", ")}</td><td>${(t.host_ids || []).length}</td><td>${num(t.events_total)}</td>
         <td class="small muted">${ago(t.last_seen)}</td>
         <td class="nowrap">${t.status === "blocked" ? html`<button class="btn sm" data-action="unblock" data-ip="${t.ip}">Unblock</button>` : t.protected ? "" : html`<button class="btn sm danger" data-action="quickBlock" data-ip="${t.ip}">Block</button>`}</td></tr>`)}
@@ -237,7 +237,8 @@ function ipDetail({ ipView, ip }) {
   return html`<div class="pagehead"><div><h1 class="mono">${ip} ${t ? repPill(t.rep_verdict) : ""}</h1><div class="sub"><a href="#/shield">← Active Shield</a>
       ${g ? html` · ${flag(g.country)} ${countryName(g.country)} · AS${g.asn} ${g.as_name}` : ""}</div></div>
     <div class="row">${ipView.reputation_configured ? html`<button class="btn" data-action="reputation" data-ip="${ip}">Check reputation</button>` : ""}
-      ${t && t.status === "blocked" ? html`<button class="btn" data-action="unblock" data-ip="${ip}">Unblock</button>` : html`<button class="btn danger" data-action="quickBlock" data-ip="${ip}">Block 24h</button>`}</div></div>
+      ${t && t.status === "blocked" ? html`<button class="btn" data-action="unblock" data-ip="${ip}">Unblock</button>` : ipView.protected_reason ? "" : html`<button class="btn danger" data-action="quickBlock" data-ip="${ip}">Block 24h</button>`}</div></div>
+    ${ipView.protected_reason ? html`<div class="notice" style="margin-bottom:16px">🛡 <b>Protected - never blocked:</b> ${ipView.protected_reason}.</div>` : ""}
     ${t ? html`<div class="grid g4" style="margin-bottom:16px">
       <div class="card kpi"><div class="label">Status</div><div class="value">${t.status}</div><div class="hint">${t.blocked_until ? "until " + dt(t.blocked_until) : t.note}</div></div>
       <div class="card kpi"><div class="label">Score</div><div class="value">${Math.round(t.score)}</div><div class="hint">bans so far: ${t.block_count}${t.reported_at ? ` · reported ${ago(t.reported_at)}` : ""}</div></div>

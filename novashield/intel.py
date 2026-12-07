@@ -47,6 +47,7 @@ ABUSE_CATEGORIES = {
 TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests inject a mock transport
 _budget = {"day": "", "used": 0}
 _report_queue: deque[tuple[str, list[str], str]] = deque(maxlen=500)
+_clear_queue: deque[str] = deque(maxlen=100)
 
 
 # ------------------------------------------------------------------ configuration
@@ -252,6 +253,12 @@ def queue_report(ip: str, kinds: dict[str, int], summary: str) -> None:
         _report_queue.append((ip, list(kinds), summary))
 
 
+def queue_clear(ip: str) -> None:
+    """Take back this NovaShield's reports of an address (it turned out to be NovaShield's own)."""
+    if is_public(ip) and ip not in _clear_queue:
+        _clear_queue.append(ip)
+
+
 def report_categories(kinds: list[str]) -> list[int]:
     cats: list[int] = []
     for k in kinds:
@@ -264,20 +271,38 @@ def report_categories(kinds: list[str]) -> list[int]:
 async def flush_reports() -> int:
     from .db import session_scope
 
-    if not _report_queue:
+    if not _report_queue and not _clear_queue:
         return 0
     with session_scope() as db:
         cfg = get_config(db)
     key = _secret(cfg, "abuseipdb_key")
-    if not (cfg.get("abuseipdb_enabled") and cfg.get("abuseipdb_report") and key):
+    if not (cfg.get("abuseipdb_enabled") and key):
         _report_queue.clear()
+        _clear_queue.clear()
         return 0
+    if not cfg.get("abuseipdb_report"):
+        _report_queue.clear()
     sent = 0
     async with httpx.AsyncClient(timeout=15, transport=TRANSPORT, headers={"User-Agent": "NovaShield"}) as c:
+        while _clear_queue:  # reports of addresses that turned out to be NovaShield's own
+            ip = _clear_queue.popleft()
+            try:
+                r = await c.delete(f"{ABUSE_URL}/clear-address", params={"ipAddress": ip},
+                                   headers={"Key": key, "Accept": "application/json"})
+                log.info("AbuseIPDB: own reports of %s taken back (HTTP %s)", ip, r.status_code)
+                if r.status_code < 300:
+                    with session_scope() as db:
+                        t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
+                        if t is not None:
+                            t.reported_at = None
+            except httpx.HTTPError as exc:
+                log.warning("AbuseIPDB clear-address for %s failed: %s", ip, exc)
         while _report_queue:
             ip, kinds, summary = _report_queue.popleft()
             with session_scope() as db:
                 t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
+                if t is not None and t.status != "blocked":
+                    continue  # lifted in the meantime (false alarm, NovaShield's own address)
                 if t is not None and t.reported_at and utcnow() - t.reported_at < timedelta(minutes=20):
                     continue
             try:

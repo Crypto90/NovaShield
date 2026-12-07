@@ -12,7 +12,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import unquote_plus
 
 from sqlalchemy.orm import Session
@@ -239,7 +239,11 @@ def parse_waf_entry(d: dict[str, Any], now: datetime, host_tz: str = "+0000") ->
             ts = now
     if not ip:
         return None, None
-    info = {"ip": ip, "ts": ts, "status": code, "waf": True}
+    hdrs = ((t.get("request") or {}) if "client_ip" in t else (d.get("request") or {})).get("headers") or {}
+    ua = ""
+    if isinstance(hdrs, dict):
+        ua = next((str(v) for k, v in hdrs.items() if str(k).lower() == "user-agent"), "")[:MAX_SCAN]
+    info = {"ip": ip, "ts": ts, "status": code, "waf": True, "ua": ua}
     blocked = code == 403 and bool(msgs)
     exceeded = any(rid in WAF_SCORE_RULES for rid, _ in msgs)
     if not (blocked or exceeded):
@@ -292,7 +296,7 @@ def parse_web_line(line: str, now: datetime, host_tz: str = "+0000") -> tuple[Lo
     path, ua = (path or "")[:MAX_SCAN], ua[:MAX_SCAN]  # a log line cannot make the patterns work on megabytes
     decoded = unquote_plus(unquote_plus(path))[:MAX_SCAN]
     # rejected login *submissions* only: apps polling a session endpoint while logged out also get 401 on GET
-    info = {"ip": ip, "ts": ts, "status": status,
+    info = {"ip": ip, "ts": ts, "status": status, "ua": ua,
             "auth": method in ("POST", "PUT", "PATCH") and status in (401, 403) and bool(AUTH_PATHS.search(decoded.split("?")[0]))}
     sample = f'{method} {path[:200]} -> {status} "{ua[:80]}"'
     # binary / foreign protocol on the HTTP port (TLS ClientHello, SSH banner, RDP cookie ...), odd methods, open-proxy tests
@@ -315,11 +319,13 @@ def parse_web_line(line: str, now: datetime, host_tz: str = "+0000") -> tuple[Lo
 
 def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, now: datetime,
                     ssh_cursor: float, web_cursor: float, flood_threshold: int = 1500,
-                    window_s: float = 300, cursors: dict[str, float] | None = None) -> tuple[list[LogEvent], float, float]:
+                    window_s: float = 300, cursors: dict[str, float] | None = None,
+                    own_probe: Callable[[str, datetime, str], bool] | None = None) -> tuple[list[LogEvent], float, float]:
     """Parse collected log tails. Returns (events, new_ssh_cursor, new_web_cursor).
 
     WAF audit entries have their own cursor (cursors["waf"], read and updated in place): they carry the same
     timestamps as the access log lines of the same requests, so a shared cursor would skip them.
+    own_probe(ip, ts, user_agent): True for NovaShield's own scan requests - they count for nothing.
     """
     events: list[LogEvent] = []
     floor = now - timedelta(hours=24)
@@ -345,6 +351,12 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
             continue
         ev, info = parse_web_line(line, now, host_tz)
         if not info:
+            continue
+        if own_probe is not None and info.get("ua") and own_probe(info["ip"], info["ts"], info["ua"]):
+            if info.get("waf"):  # NovaShield's own scan request: moves the cursor, counts for nothing
+                max_waf = max(max_waf, info["ts"]) if info["ts"] > waf_after else max_waf
+            elif info["ts"] > web_after:
+                max_web = max(max_web, info["ts"])
             continue
         if info.get("waf"):  # own cursor; the access log already counts the same request for 404/error/flood statistics
             if info["ts"] > waf_after:
@@ -414,24 +426,55 @@ def _nets(items: Iterable[str]) -> list[IPNet]:
     return out
 
 
-def protected_networks(db: Session, settings: dict[str, Any]) -> list[IPNet]:
-    nets: list[IPNet] = _nets(settings.get("shield_allowlist") or [])
+def protected_entries(db: Session, settings: dict[str, Any]) -> list[tuple[IPNet, str]]:
+    """Every network the Active Shield never blocks, with the reason shown in the UI."""
+    from . import selfaddr
+
+    out: list[tuple[IPNet, str]] = [(n, "on the allowlist") for n in _nets(settings.get("shield_allowlist") or [])]
     if settings.get("shield_protect_private", True):
-        nets += PRIVATE
-    nets += _nets(CDN_RANGES)
-    # single addresses only - values reported by hosts or set by logins never widen to networks
+        out += [(n, "private or special address range") for n in PRIVATE]
+    out += [(n, "CDN / proxy range") for n in _nets(CDN_RANGES)]
+    # NovaShield's own outbound addresses (its scans must never block NovaShield or, over IPv6, its whole network)
+    out += selfaddr.own_networks()
+    # values reported by hosts or set by logins never widen to networks - except IPv6 to the /64 the address lives
+    # in: privacy addresses rotate inside it, and attackers are grouped per /64 anyway
     for h in db.query(Host).all():
-        for v in (h.observed_source_ip, h.address if h.kind in ("linux", "windows") and h.host_key else None):
-            n = single_host_net(v)
-            if n is not None:
-                nets.append(n)
+        n = _own_net(h.observed_source_ip)
+        if n is not None:
+            out.append((n, f"NovaShield's address as {h.name} sees it"))
+        n = single_host_net(h.address) if h.kind in ("linux", "windows") and h.host_key else None
+        if n is not None:
+            out.append((n, f"address of your system {h.name}"))
     if settings.get("shield_allowlist_admin_ips", True):
         cutoff = utcnow() - timedelta(days=30)
         for u in db.query(User).filter(User.last_login >= cutoff, User.role == "admin").all():
             n = single_host_net(u.last_login_ip)
             if n is not None:
-                nets.append(n)
-    return nets
+                out.append((n, "recent sign-in of an admin"))
+    return out
+
+
+def _own_net(value: Any) -> IPNet | None:
+    """NovaShield's source address seen by a server: the address itself, for IPv6 the /64 around it."""
+    n = single_host_net(value)
+    if n is not None and n.version == 6:
+        n = ipaddress.ip_network(f"{n.network_address}/64", strict=False)
+    return n
+
+
+def protected_networks(db: Session, settings: dict[str, Any]) -> list[IPNet]:
+    return [n for n, _ in protected_entries(db, settings)]
+
+
+def protected_reason(ip: str, entries: list[tuple[IPNet, str]]) -> str:
+    """Why an address or network is never blocked ("" if it is not protected)."""
+    target_net = net_obj(ip) if "/" in str(ip) else single_host_net(ip)
+    if target_net is None:
+        return "not a clean address"
+    for n, why in entries:
+        if target_net.version == n.version and target_net.overlaps(n):
+            return why
+    return ""
 
 
 def is_protected(ip: str, nets: list[IPNet]) -> bool:
@@ -507,7 +550,11 @@ def ingest(db: Session, host: Host, events: list[LogEvent], settings: dict[str, 
         weights["web_ai_crawler"] = 0.0
     half_life = float(settings.get("shield_score_decay_hours", 24) or 24)
     grouped: dict[tuple[str, str], list[LogEvent]] = defaultdict(list)
+    from . import selfaddr
+
     for ev in events:
+        if ev.kind != "ssh_login" and selfaddr.own_traffic(ev.ip, ev.ts):
+            continue  # NovaShield's own scan (ports, TLS, SMB) from its own address
         if ev.kind == "ssh_login":
             res.logins.append(ev)
         else:
@@ -603,6 +650,8 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
                                        ThreatIP.blocked_until < now).all():
         t.status = "observed"
         t.score = round(decayed(t.score, t.last_seen, now, half_life), 2)
+    if ips is None:  # the periodic run (scheduler): blocks NovaShield's own addresses never should have had
+        release_own(db)
     if mode == "off":
         return []
     q = db.query(ThreatIP).filter(ThreatIP.status == "observed")
@@ -614,7 +663,7 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
     candidates = [t for t in q.all() if decayed(t.score, t.last_seen, now, half_life) >= threshold]
     if not candidates:
         return []
-    nets = protected_networks(db, settings)
+    entries = protected_entries(db, settings)
     try:
         limit = max(0, int(float(settings.get("shield_single_host_block_limit", 200) or 0)))
     except (TypeError, ValueError):
@@ -623,8 +672,9 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
     for t in candidates:
         kinds = ", ".join(f"{KIND_LABEL.get(k, k)} x{v}" for k, v in sorted((t.kinds or {}).items(), key=lambda kv: -kv[1])[:4])
         hosts = len(t.host_ids or [])
-        if is_protected(target(t), nets):
-            if t.note != "protected":
+        why = protected_reason(target(t), entries)
+        if why:
+            if not (t.note or "").startswith("protected"):
                 t.note = "protected"
             continue
         if mode == "protect" and limit and hosts == 1 and not _single_host_budget(t.host_ids[0], limit, time.time()):
@@ -661,6 +711,46 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
                             {"action": "block_ip", "params": {"ip": t.ip, "hours": 168}, "label": "Block 7 days"}])
     db.flush()
     return newly
+
+
+_release_state: dict[str, Any] = {"t": 0.0, "sig": ""}
+
+
+def release_own(db: Session, force: bool = False) -> list[str]:
+    """Lift blocks that hit NovaShield's own addresses (e.g. its external scan over IPv6 before 0.4.5).
+    Every 5 minutes, or at once when NovaShield's addresses change."""
+    from . import selfaddr
+
+    own = selfaddr.own_networks()
+    sig = ",".join(sorted(str(n) for n, _ in own))
+    if not own or (not force and sig == _release_state["sig"] and time.time() - _release_state["t"] < 300):
+        return []
+    _release_state.update(t=time.time(), sig=sig)
+    lifted = []
+    for t in db.query(ThreatIP).filter(ThreatIP.status == "blocked").all():
+        why = protected_reason(target(t), own)
+        if not why:
+            continue
+        t.status, t.blocked_until, t.note = "observed", None, f"protected: {why} - block lifted"
+        lifted.append(target(t))
+        if t.reported_at:
+            from . import intel
+
+            intel.queue_clear(t.ip)  # take back NovaShield's own reports of this address
+    if lifted:
+        db.flush()
+        from .models import AuditLog
+
+        db.add(AuditLog(actor="system", action="shield.unblock_own", target=", ".join(lifted)[:250],
+                        detail="NovaShield's own address - its own scan traffic had been scored as an attack"))
+        notify("attack_blocked", "medium", "Lifted blocks of NovaShield's own address",
+               f"{', '.join(lifted[:5])} belong to NovaShield itself (its external scan had been counted as an "
+               "attack). The blocks are lifted; NovaShield's own addresses are protected from now on.",
+               dedup_key="unblock-own", link_path="/#/shield")
+        from . import realtime
+
+        realtime.broadcast_block([])
+    return lifted
 
 
 def host_threat_stats(db: Session, host_id: int, now: datetime | None = None) -> dict[str, Any]:
