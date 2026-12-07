@@ -7,5 +7,5 @@ import warnings
 # asyncssh still imports deprecated DSA types from cryptography; harmless noise for users.
 warnings.filterwarnings("ignore", message=".*DSA is deprecated.*")
 
-__version__ = "0.4.3"
+__version__ = "0.4.4"
 SUPPORT_URL = "https://ko-fi.com/crypto90"  # support the project

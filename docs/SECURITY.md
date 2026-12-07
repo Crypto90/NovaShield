@@ -235,6 +235,17 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
 * NovaShield's own host remains critical: if an attacker controls it they see all findings, logs and
   integration secrets (encrypted with the master key, which the running process holds).
 
+## Off-site backups, metrics, signing key
+
+* **Off-site backups** upload the same encrypted file as a manual backup (scrypt + AES-256-GCM with the off-site
+  passphrase); the vault key is included only if you choose so. Changing the target or its keys needs the admin's
+  password and is notified - an attacker with a stolen session cannot redirect your backups.
+* **`/api/metrics`** is behind the admin networks like the rest of the API; use a read-only token.
+* **Release key**: maintainers create it once (`openssl genpkey -algorithm ed25519 -out release.pem`), store it as
+  the repository secret `NOVASHIELD_RELEASE_KEY` and publish its fingerprint (`python -m novashield.release show`
+  in a signed image). Builds without the secret carry no signed release; servers then keep updating with the
+  installer as before.
+
 ## Recommended deployment
 
 1. NovaShield in the LAN or behind a VPN; set *admin networks*; never forward its port. Behind a
