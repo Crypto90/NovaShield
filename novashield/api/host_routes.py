@@ -191,10 +191,11 @@ def credential_install(cid: int, request: Request, user: str = "novashield", tie
             adv = selfaddr.from_advice(db, from_)
             from_, warning = adv["value"], adv["warning"]
             views = sorted({h.observed_source_ip for h in db.query(Host).all() if h.observed_source_ip})
-            if len(views) > 1:
+            if len(views) > 1:  # which one the new server will see is unknown: a wrong guess locks NovaShield out
+                from_ = ""
                 warning = (warning + " " if warning else "") + (
-                    f"Your servers see NovaShield at different addresses ({', '.join(views[:4])}) - enter the one this "
-                    "server will see.")
+                    f"Your servers see NovaShield at different addresses ({', '.join(views[:4])}), so the field is left "
+                    "empty - enter the one this server will see if you know it.")
     try:
         setup = setup_script(c.public_key, user)
         gated = gate.setup_command(installer_url(request, db), user, tier, from_.strip(), c.public_key)

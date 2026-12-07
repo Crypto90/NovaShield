@@ -197,8 +197,40 @@ def test_from_advice(own, monkeypatch):
         assert adv["value"] == "" and "changed recently" in adv["warning"]
 
 
+@pytest.mark.parametrize("name,ip,dynamic", [
+    ("ip-093-184-216-039.um44.pools.example-ip.de", "93.184.216.39", True),  # zero-padded octets, "pools"
+    ("host-093-184-216-040.example.net", "93.184.216.40", True),  # only the (padded) address
+    ("40.216.184.93.example.net", "93.184.216.40", True),  # reversed
+    ("cpe-12-34.dynamicip.example.net", "93.184.216.41", True),  # compound keyword
+    ("a1-b2.dhcp-pool.example.net", "93.184.216.42", True),
+    ("static-093-184-216-043.example.net", "93.184.216.43", False),
+    ("mail.example.org", "93.184.216.44", False),
+    ("ns1.example-1-2-3-4.org", "93.184.216.45", False),  # other digits
+    ("", "93.184.216.46", False),
+])
+def test_dynamic_reverse_names(name, ip, dynamic):
+    assert selfaddr.looks_dynamic(name, ip) is dynamic
+
+
+def test_installer_leaves_from_empty_when_servers_see_different_addresses(own, monkeypatch):
+    monkeypatch.setattr(selfaddr, "reverse_name", lambda ip, timeout=2.0: "mail.example.org")  # looks fixed
+    with TestClient(create_app(), base_url="https://testserver") as c:
+        from tests.test_review_fixes import _login
+
+        admin = _login(c, "admin")
+        admin.get("/api/credentials")  # creates the NovaShield key if needed
+        with session_scope() as db:
+            for h in db.query(Host).all():
+                h.observed_source_ip = ""
+            for i, seen in enumerate(("93.184.216.37", "93.184.216.37", "192.168.178.10")):
+                db.add(Host(name=f"view-{i}-{time.time_ns()}", address=f"192.0.2.{50 + i}", kind="linux", observed_source_ip=seen))
+            cid = db.query(Credential).filter(Credential.managed.is_(True)).first().id
+        r = admin.get(f"/api/credentials/{cid}/install", headers={"X-NovaShield": "1"}).json()
+        assert r["suggested_from"] == "93.184.216.37" and r["from"] == "" and "different addresses" in r["from_warning"]
+
+
 def test_installer_does_not_bind_the_key_to_a_dynamic_address(own, monkeypatch):
-    monkeypatch.setattr(selfaddr, "reverse_name", lambda ip, timeout=2.0: "ip-93-184-216-34.hsi06.example-cable.de")
+    monkeypatch.setattr(selfaddr, "reverse_name", lambda ip, timeout=2.0: "ip-093-184-216-034.um44.pools.example-ip.de")
     with TestClient(create_app(), base_url="https://testserver") as c:
         from tests.test_review_fixes import _login
 

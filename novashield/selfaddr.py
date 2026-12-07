@@ -248,10 +248,11 @@ def own_traffic(ip: str, ts: datetime) -> bool:
 KEEP_SEEN_S = 90 * 86400
 _rdns: dict[str, tuple[float, str]] = {}
 _ULA = ipaddress.ip_network("fc00::/7")
-_DYN_TOKENS = {"dyn", "dynamic", "dynip", "dip", "dhcp", "pool", "dsl", "adsl", "vdsl", "xdsl", "cable", "kabel", "customer",
-               "cust", "dial", "dialup", "ppp", "pppoe", "broadband", "residential", "cpe", "hsi", "ftth", "fttb", "fttx",
-               "mobile", "lte", "cgnat", "wwan"}
-_STATIC_TOKENS = {"static", "fixed", "stat"}
+# a label (letters only) starting with one of these: pools, dynamicip, dhcp-pool, dialup, cable-customers ...
+_DYN_PREFIXES = ("dyn", "dip", "dhcp", "pool", "dsl", "adsl", "vdsl", "xdsl", "cable", "kabel", "cust", "dial", "ppp",
+                 "broadband", "residential", "cpe", "hsi", "ftth", "fttb", "fttx", "mobile", "lte", "cgnat", "wwan")
+# ... or containing one of these anywhere (ipdynamic, kabeldsl ...)
+_DYN_WORDS = ("dynamic", "dialup", "broadband", "residential", "customer", "pppoe", "cgnat", "pool")
 
 
 def note_seen(db: Any, ip: str) -> None:
@@ -307,24 +308,25 @@ def reverse_name(ip: str, timeout: float = 2.0) -> str:
 
 
 def looks_dynamic(name: str, ip: str) -> bool:
-    """Reverse DNS typical of a consumer line: pool keywords, or the address itself in the name (without "static")."""
+    """Reverse DNS typical of a consumer line: pool keywords, or the address itself in the name (unless "static")."""
+    name = (name or "").lower()
     if not name:
         return False
-    tokens = [t.rstrip("0123456789") for t in re_split(name)]
-    if any(t in _STATIC_TOKENS for t in tokens):
+    labels = [re.sub(r"[^a-z]", "", t) for t in re.split(r"[.\-_]", name)]
+    if any(t.startswith("static") or t in ("fixed", "stat") for t in labels):
         return False
-    if any(t in _DYN_TOKENS for t in tokens):
+    if any(t.startswith(_DYN_PREFIXES) or any(w in t for w in _DYN_WORDS) for t in labels if t):
         return True
     a = ip_obj(ip)
     if a is None or a.version != 4:
         return False
-    o = str(a).split(".")
-    flat = name.replace("-", ".")
-    return ".".join(o) in flat or ".".join(reversed(o)) in flat or a.packed.hex() in name
-
-
-def re_split(name: str) -> list[str]:
-    return [t for t in re.split(r"[.\-_]", name) if t]
+    if a.packed.hex() in name:  # p5db8d823.dip0... - the address in hex
+        return True
+    # the four octets in a row, forwards or backwards, numerically: ip-176-199-229-055 (zero-padded) counts too
+    octets = [int(x) for x in str(a).split(".")]
+    nums = [int(g) if len(g) <= 3 else -1 for g in re.findall(r"\d+", name)]
+    runs = [nums[i:i + 4] for i in range(len(nums) - 3)]
+    return octets in runs or octets[::-1] in runs
 
 
 def from_advice(db: Any, addr: str) -> dict[str, str]:
