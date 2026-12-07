@@ -53,6 +53,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "allowed_actions": ["block_ip", "run_safe_playbook"],  # + "isolate_host" (opt-in)
     "max_actions_per_hour": 10,
     "max_incidents_per_hour": 20,
+    "max_tokens_per_day": 2_000_000,  # input + output tokens of all AI requests per day (0 = no limit)
+    "max_incidents_per_day": 100,  # Autopilot investigations per day
     "daily_briefing": False,
 }
 ACTIONS = {
@@ -83,7 +85,53 @@ def get_config(db) -> dict[str, Any]:
 def public_config(cfg: dict[str, Any]) -> dict[str, Any]:
     out = {k: v for k, v in cfg.items() if k != "api_key_enc"}
     out["api_key_set"] = bool(cfg.get("api_key_enc"))
+    out["usage_today"] = usage_today()
     return out
+
+
+# --------------------------------------------------------------------------- daily budget
+
+
+def usage_today() -> dict[str, Any]:
+    """Tokens and Autopilot incidents used today (UTC); kept in the database so a restart does not reset it."""
+    today = utcnow().strftime("%Y-%m-%d")
+    with session_scope() as db:
+        row = db.get(Setting, "ai_usage")
+        u = dict(row.value) if row is not None and isinstance(row.value, dict) else {}
+    if u.get("day") != today:
+        u = {"day": today, "tokens": 0, "incidents": 0, "notified": False}
+    return u
+
+
+def _add_usage(tokens: int = 0, incidents: int = 0, notified: bool | None = None) -> dict[str, Any]:
+    u = usage_today()
+    u["tokens"] = int(u.get("tokens", 0)) + max(0, int(tokens))
+    u["incidents"] = int(u.get("incidents", 0)) + max(0, int(incidents))
+    if notified is not None:
+        u["notified"] = notified
+    with session_scope() as db:
+        row = db.get(Setting, "ai_usage")
+        if row is None:
+            db.add(Setting(key="ai_usage", value=u))
+        else:
+            row.value = u
+    return u
+
+
+def budget_left(cfg: dict[str, Any]) -> str | None:
+    """Why the AI must not be used right now (daily limit reached), or None."""
+    u = usage_today()
+    limit = int(cfg.get("max_tokens_per_day") or 0)
+    if limit and u.get("tokens", 0) >= limit:
+        return f"the daily AI budget is used up ({u['tokens']:,} of {limit:,} tokens) - it resets at midnight UTC (Settings -> AI)"
+    return None
+
+
+def _budget_notice(why: str) -> None:
+    if not usage_today().get("notified"):
+        _add_usage(notified=True)
+        notify("ai", "medium", "AI daily budget reached", f"{why}. Alerts and the Active Shield continue without the AI.",
+               dedup_key=f"ai-day:{utcnow():%Y-%m-%d}")
 
 
 def save_config(db, values: dict[str, Any]) -> dict[str, Any]:
@@ -117,6 +165,8 @@ def save_config(db, values: dict[str, Any]) -> dict[str, Any]:
     cfg["allowed_actions"] = [a for a in cfg.get("allowed_actions") or [] if a in ACTIONS]
     cfg["max_actions_per_hour"] = max(0, min(100, int(cfg["max_actions_per_hour"])))
     cfg["max_incidents_per_hour"] = max(1, min(200, int(cfg["max_incidents_per_hour"])))
+    cfg["max_tokens_per_day"] = max(0, min(1_000_000_000, int(cfg.get("max_tokens_per_day") or 0)))
+    cfg["max_incidents_per_day"] = max(1, min(5000, int(cfg.get("max_incidents_per_day") or 100)))
     row = db.get(Setting, "ai")
     if row is None:
         db.add(Setting(key="ai", value=cfg))
@@ -301,7 +351,9 @@ def _tool_read(name: str, a: dict[str, Any]) -> str:
                         "disk": r.disk_pct, "failed_units": r.failed_units, "attacks": r.attacks} for r in rows[::step]])
         if name == "get_ip_intel":
             ip = str(a["ip"]).strip()
-            t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
+            from .shield import find_threat
+
+            t = find_threat(db, ip)  # its own entry, or the one of its IPv6 /64
             names = {h.id: h.name for h in db.query(Host).all()}
             ev = db.query(ThreatEvent).filter(ThreatEvent.ip == ip).order_by(ThreatEvent.ts.desc()).limit(40).all()
             from . import geo
@@ -716,8 +768,17 @@ async def run_model(cfg: dict[str, Any], system: str, messages: list[dict[str, A
             log.exception("AI tool %s failed", name)
             return f"error: {type(exc).__name__}: {exc}", True
 
+    why = budget_left(cfg)
+    if why:
+        raise AIError(why)
     runner = _run_anthropic if cfg["provider"] == "anthropic" else _run_openai
-    return await runner(cfg, system, messages, tool_exec, trace)
+    start = len(trace)
+    try:
+        return await runner(cfg, system, messages, tool_exec, trace)
+    finally:  # count what was used, also when the run failed half-way
+        used = sum(int(t.get("input") or 0) + int(t.get("output") or 0) for t in trace[start:] if t.get("type") == "usage")
+        if used:
+            _add_usage(tokens=used)
 
 
 # --------------------------------------------------------------------------- chat
@@ -799,6 +860,14 @@ async def _maybe_triage(event: str, severity: str, title: str, message: str, hos
             return
         while _incident_times and now - _incident_times[0] > 3600:
             _incident_times.popleft()
+        u = usage_today()
+        if u.get("incidents", 0) >= int(cfg.get("max_incidents_per_day") or 100):
+            _budget_notice(f"{u['incidents']} Autopilot investigations today - the daily limit")
+            return
+        why = budget_left(cfg)
+        if why:
+            _budget_notice(why)
+            return
         budget = int(cfg["max_incidents_per_hour"])
         reserve = max(1, budget // 4)  # the last quarter of the budget is kept for critical events
         if len(_incident_times) >= budget or (severity != "critical" and len(_incident_times) >= budget - reserve):
@@ -813,6 +882,7 @@ async def _maybe_triage(event: str, severity: str, title: str, message: str, hos
             return
         _recent_keys[key] = now
         _incident_times.append(now)
+        _add_usage(incidents=1)
         await triage(event, severity, title, message, host, cfg)
     except Exception:  # noqa: BLE001
         log.exception("AI triage failed")

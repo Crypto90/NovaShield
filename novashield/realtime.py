@@ -64,6 +64,7 @@ class Watcher:
         self.push = False  # fed by a push agent instead of an SSH session
         self.last_push = 0.0
         self.lost_at = 0.0  # when an established live stream dropped
+        self.ipv6_prefix = 64
         self.lost_reported = False
         self.scan_requested = False
 
@@ -188,6 +189,7 @@ class Watcher:
             if host is None:
                 return
             settings = all_settings(db)
+            self.ipv6_prefix = shield.ipv6_prefix(settings)
             tz = (host.facts or {}).get("tz", "+0000")
             events = [e for e in (shield.parse_ssh_line(l, tz, now) for l in ssh_lines) if e]
             flood = int(settings.get("shield_web_flood_requests", 1500) or 1500)
@@ -247,6 +249,7 @@ class Watcher:
 
     def _rate(self, info: dict, flood: int) -> list[shield.LogEvent]:
         ip, ts = info["ip"], time.time()
+        ip = shield.threat_key(ip, {"shield_ipv6_prefix": self.ipv6_prefix})[0]  # IPv6 floods count per /64
         if len(self.req) > 50000 or len(self.r404) > 50000:  # bounded memory, whatever a server sends
             for d in (self.req, self.r404):
                 for k in [k for k, q in d.items() if not q or ts - q[-1] > 300]:

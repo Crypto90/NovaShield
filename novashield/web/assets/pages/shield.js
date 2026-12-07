@@ -73,7 +73,7 @@ export default {
     </div>
     <div class="card" style="margin-bottom:16px"><div class="head"><h3>Attacker database</h3><span class="small muted">sorted by current (decaying) threat score</span></div>
       ${o.top.length ? html`<div class="table-wrap" data-keep-scroll style="max-height:620px;overflow:auto"><table><thead><tr><th>IP</th><th>Origin</th><th>Score</th><th>Status</th><th>Attack types</th><th>Systems</th><th>Events</th><th>Last seen</th><th></th></tr></thead><tbody>
-      ${o.top.map((t) => html`<tr><td><a class="mono" href="#/shield/ip/${t.ip}">${t.ip}</a> ${repPill(t.rep_verdict)}</td><td class="small">${origin(t)}</td><td><b>${t.current_score}</b></td>
+      ${o.top.map((t) => html`<tr><td><a class="mono" href="#/shield/ip/${t.ip}">${t.target || t.ip}</a> ${t.prefix_len ? html`<span class="pill" title="IPv6 attackers count per network: a host can use a new address of its /${t.prefix_len} for every request">network</span>` : ""} ${repPill(t.rep_verdict)}</td><td class="small">${origin(t)}</td><td><b>${t.current_score}</b></td>
         <td>${t.status === "blocked" ? html`<span class="pill bad">blocked ${t.blocked_until ? "· " + ago(t.blocked_until).replace("in ", "") + " left" : ""}</span>` : t.protected ? html`<span class="pill violet">protected</span>` : html`<span class="pill">watching</span>`}</td>
         <td class="small">${Object.entries(t.kinds || {}).map(([k, v]) => `${KIND_LABEL[k] || k} ×${v}`).join(", ")}</td><td>${(t.host_ids || []).length}</td><td>${num(t.events_total)}</td>
         <td class="small muted">${ago(t.last_seen)}</td>

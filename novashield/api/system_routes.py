@@ -152,7 +152,8 @@ def shield_overview(p: Principal = Depends(current_principal), db: Session = Dep
         "feeds": [{"id": f.id, "name": f.name, "url": f.url, "enabled": f.enabled, "entries": len(f.entries or []),
                    "last_fetch": iso(f.last_fetch), "last_error": f.last_error} for f in db.query(BlockFeed).all()],
         "top": [{**model_dict(t, THREAT_FIELDS), "current_score": round(shield.decayed(t.score, t.last_seen, now, half), 1),
-                 "protected": shield.is_protected(t.ip, nets)}
+                 "protected": shield.is_protected(shield.target(t), nets), "target": shield.target(t),
+                 "prefix_len": t.prefix_len or 0}
                 for t in sorted(top, key=lambda t: -shield.decayed(t.score, t.last_seen, now, half))[:200]],
     }
 
@@ -251,7 +252,7 @@ def allow(body: AllowIn, p: Principal = Depends(require("admin")), db: Session =
         cur.append(net)
     set_settings(db, {"shield_allowlist": cur})
     for t in db.query(ThreatIP).filter(ThreatIP.status == "blocked").all():
-        if shield.is_protected(t.ip, shield._nets([net])):
+        if shield.is_protected(shield.target(t), shield._nets([net])):
             t.status, t.blocked_until = "observed", None
     audit(db, p.username, "shield.allowlist_add", net, ip=p.ip)
     realtime.broadcast_block([])

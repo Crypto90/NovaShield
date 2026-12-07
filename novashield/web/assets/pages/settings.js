@@ -163,7 +163,7 @@ export default {
       const d = formData(form);
       await put("/settings", { shield_threshold: d.shield_threshold, shield_ban_hours: csv(d.shield_ban_hours).map(Number), shield_allowlist: csv(d.shield_allowlist),
         shield_protect_private: d.shield_protect_private, shield_allowlist_admin_ips: d.shield_allowlist_admin_ips, shield_block_ai_crawlers: d.shield_block_ai_crawlers,
-        shield_web_flood_requests: d.shield_web_flood_requests, shield_single_host_block_limit: d.shield_single_host_block_limit, shield_score_decay_hours: d.shield_score_decay_hours, realtime_enabled: d.realtime_enabled,
+        shield_web_flood_requests: d.shield_web_flood_requests, shield_single_host_block_limit: d.shield_single_host_block_limit, shield_ipv6_prefix: Number(d.shield_ipv6_prefix) || 64, shield_score_decay_hours: d.shield_score_decay_hours, realtime_enabled: d.realtime_enabled,
         honeypot_ports: csv(d.honeypot_ports).map(Number), honeypot_ssh_port: Number(d.honeypot_ssh_port) || 0, honeypot_ssh_shell: d.honeypot_ssh_shell });
       toast("Saved", "ok"); reload();
     },
@@ -291,6 +291,8 @@ const VIEWS = {
         <div class="field"><label>Ban durations in hours (escalating)</label><input name="shield_ban_hours" value="${(s.shield_ban_hours || []).join(", ")}"></div>
         ${num("Score half-life (hours)", "shield_score_decay_hours", s.shield_score_decay_hours)}
         ${num("L7 flood: requests per IP in 5 minutes", "shield_web_flood_requests", s.shield_web_flood_requests)}
+        <div class="field"><label>IPv6 attackers count per</label><select name="shield_ipv6_prefix">${[[64, "/64 network (recommended)"], [56, "/56 network"], [48, "/48 network"], [128, "single address"]].map(([v, l]) => html`<option value="${v}" ${Number(s.shield_ipv6_prefix || 64) === v ? "selected" : ""}>${l}</option>`)}</select>
+          <div class="help">One IPv6 host usually owns a whole /64 and can use a new address for every request - scores, blocks and AI incidents add up per network.</div></div>
         ${num("Blocks per server and hour", "shield_single_host_block_limit", s.shield_single_host_block_limit, "How many addresses the logs of one single server may block fleet-wide per hour (0 = no limit). Whoever has root on a server can write any log line - this keeps one server from blocking large parts of the internet for all others.")}
         ${chk("Block AI crawlers / scrapers (GPTBot, ClaudeBot, CCBot, Bytespider ...)", "shield_block_ai_crawlers", s.shield_block_ai_crawlers)}
         ${chk("Realtime protection: stream logs from servers (blocks within seconds)", "realtime_enabled", s.realtime_enabled)}</div>

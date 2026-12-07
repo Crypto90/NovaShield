@@ -982,3 +982,52 @@ def test_prometheus_metrics():
 
     for line in body.splitlines():  # every sample line is valid exposition format
         assert line.startswith("#") or _re.fullmatch(r'novashield_[a-z0-9_]+(\{.*\})? -?[0-9.e+-]+', line), line
+
+
+def test_ipv6_attackers_add_up_per_64(monkeypatch):
+    from novashield.models import ThreatIP
+
+    monkeypatch.setattr(shield, "notify", lambda *a, **k: None)
+    base = time.time_ns() % 65000
+    prefix = f"2a0{base % 9 + 1}:db8:{base:x}:1"
+    with session_scope() as db:
+        h = Host(name=f"v6-{time.time_ns()}", address="192.0.2.200", kind="linux")
+        db.add(h)
+        db.flush()
+        settings = {"shield_mode": "protect", "shield_threshold": 20, "shield_allowlist": [], "shield_protect_private": True,
+                    "shield_allowlist_admin_ips": False, "shield_single_host_block_limit": 0}
+        now = datetime(2026, 12, 7, 12)
+        # 30 failed logins, each from another address of the same /64: per address it would never reach the threshold
+        events = [shield.LogEvent(now, f"{prefix}::{i + 1:x}", "ssh_failed", "x") for i in range(30)]
+        res = shield.ingest(db, h, events, settings, now)
+        key, p = shield.threat_key(f"{prefix}::1", settings)
+        assert p == 64 and res.touched == {key}
+        t = db.query(ThreatIP).filter(ThreatIP.ip == key).one()
+        assert t.prefix_len == 64 and t.events_total == 30
+        newly = shield.evaluate(db, settings, res.touched, now)
+        assert [x.ip for x in newly] == [key]
+        sets = shield.desired_sets(db, settings, now)
+        assert f"{key}/64" in sets["block6"]
+        assert shield.find_threat(db, f"{prefix}::abcd").id == t.id  # any address of the network finds the entry
+    assert shield.threat_key("203.0.113.5") == ("203.0.113.5", 0)
+    assert shield.threat_key("2001:db8::1", {"shield_ipv6_prefix": 128}) == ("2001:db8::1", 0)
+    assert shield.is_protected("2001:db8::/64", [netutil.net_obj("2001:db8::1/128")])  # a protected address inside protects it
+
+
+def test_ai_daily_budget(monkeypatch):
+    from novashield import ai
+
+    with session_scope() as db:
+        from novashield.models import Setting
+
+        row = db.get(Setting, "ai_usage")
+        if row is not None:
+            db.delete(row)
+    cfg = {**ai.DEFAULT_CONFIG, "max_tokens_per_day": 1000}
+    assert ai.budget_left(cfg) is None
+    ai._add_usage(tokens=1200)
+    assert "budget is used up" in ai.budget_left(cfg)
+    ctx = ai.ActionContext("readonly", cfg)
+    with pytest.raises(ai.AIError):
+        asyncio.run(ai.run_model(cfg, "s", [{"role": "user", "content": "x"}], ctx, []))
+    assert ai.budget_left({**cfg, "max_tokens_per_day": 0}) is None  # 0 = no limit

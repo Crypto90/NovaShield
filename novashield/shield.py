@@ -435,10 +435,49 @@ def protected_networks(db: Session, settings: dict[str, Any]) -> list[IPNet]:
 
 
 def is_protected(ip: str, nets: list[IPNet]) -> bool:
+    """An address - or a network ("addr/prefix") that touches any protected network - is never blocked."""
+    if "/" in str(ip):
+        net = net_obj(ip)
+        return net is None or any(net.version == n.version and net.overlaps(n) for n in nets)
     addr = ip_obj(ip)
     if addr is None:
         return True  # not a clean address: never act on it
     return any(addr.version == n.version and addr in n for n in nets)
+
+
+def ipv6_prefix(settings: dict[str, Any] | None) -> int:
+    try:
+        p = int((settings or {}).get("shield_ipv6_prefix", 64) or 128)
+    except (TypeError, ValueError):
+        p = 64
+    return p if p in (48, 56, 64) else 128
+
+
+def threat_key(ip: str, settings: dict[str, Any] | None = None) -> tuple[str, int]:
+    """(key, prefix) under which an attacker address is scored: IPv6 per /64 (configurable), IPv4 per address.
+    One host on IPv6 gets a whole /64 and can use a new address for every request."""
+    addr = ip_obj(ip)
+    if addr is None or addr.version == 4:
+        return ip, 0
+    p = ipv6_prefix(settings)
+    if p >= 128:
+        return str(addr), 0
+    return str(ipaddress.ip_network(f"{addr}/{p}", strict=False).network_address), p
+
+
+def target(t: "ThreatIP") -> str:
+    """What a threat entry blocks: the address, or its network."""
+    return f"{t.ip}/{t.prefix_len}" if t.prefix_len else t.ip
+
+
+def find_threat(db: Session, ip: str, settings: dict[str, Any] | None = None) -> "ThreatIP | None":
+    """The threat entry of an address: its own one, or the one of its IPv6 network."""
+    t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
+    if t is None:
+        key, p = threat_key(ip, settings)
+        if p:
+            t = db.query(ThreatIP).filter(ThreatIP.ip == key, ThreatIP.prefix_len == p).first()
+    return t
 
 
 # =========================================================================== scoring & decisions
@@ -477,10 +516,12 @@ def ingest(db: Session, host: Host, events: list[LogEvent], settings: dict[str, 
         count = sum(int(e.extra.get("count", 1)) for e in evs)
         last_ts = max(e.ts for e in evs)
         db.add(ThreatEvent(ip=ip, host_id=host.id, kind=kind, count=count, ts=last_ts, sample=evs[-1].sample[:500]))
-        t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
+        key, prefix = threat_key(ip, settings)  # the event keeps the real address, the score adds up per IPv6 /64
+        t = db.query(ThreatIP).filter(ThreatIP.ip == key).first()
         if t is None:
-            t = ThreatIP(ip=ip, score=0.0, first_seen=last_ts, last_seen=last_ts, kinds={}, host_ids=[])
+            t = ThreatIP(ip=key, prefix_len=prefix, score=0.0, first_seen=last_ts, last_seen=last_ts, kinds={}, host_ids=[])
             db.add(t)
+        ip = key
         base = decayed(t.score or 0.0, t.last_seen, now, half_life)
         add = weights.get(kind, 1.0) * count
         hosts = list(t.host_ids or [])
@@ -582,7 +623,7 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
     for t in candidates:
         kinds = ", ".join(f"{KIND_LABEL.get(k, k)} x{v}" for k, v in sorted((t.kinds or {}).items(), key=lambda kv: -kv[1])[:4])
         hosts = len(t.host_ids or [])
-        if is_protected(t.ip, nets):
+        if is_protected(target(t), nets):
             if t.note != "protected":
                 t.note = "protected"
             continue
@@ -606,13 +647,14 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
             newly.append(t)
             from . import intel
 
-            intel.queue_report(t.ip, t.kinds or {}, f"{kinds} - automatically blocked")
+            if not t.prefix_len:  # reputation services know addresses, not networks
+                intel.queue_report(t.ip, t.kinds or {}, f"{kinds} - automatically blocked")
             notify("attack_blocked", "high" if hosts > 1 or "web_injection" in (t.kinds or {}) else "medium",
-                   f"Blocked {t.ip} for {hours}h", f"Score {t.score:.0f} - {kinds}. Seen on {hosts} system(s). "
+                   f"Blocked {target(t)} for {hours}h", f"Score {t.score:.0f} - {kinds}. Seen on {hosts} system(s). "
                    f"Ban #{t.block_count}.", dedup_key=f"block:{t.ip}", link_path=f"/#/shield/ip/{t.ip}",
                    actions=[{"action": "unblock_ip", "params": {"ip": t.ip}, "label": "Unblock (false alarm)"}])
         else:
-            notify("attack_detected", "medium", f"Attacker {t.ip} crossed the block threshold (monitor mode)",
+            notify("attack_detected", "medium", f"Attacker {target(t)} crossed the block threshold (monitor mode)",
                    f"Score {t.score:.0f} - {kinds}. Seen on {hosts} system(s). Enable 'protect' mode to block automatically.",
                    dedup_key=f"detect:{t.ip}", link_path=f"/#/shield/ip/{t.ip}",
                    actions=[{"action": "block_ip", "params": {"ip": t.ip, "hours": 24}, "label": "Block 24h"},
@@ -658,7 +700,7 @@ def desired_sets(db: Session, settings: dict[str, Any], now: datetime | None = N
     for t in db.query(ThreatIP).filter(ThreatIP.status == "blocked").all():
         if t.blocked_until and t.blocked_until < now:
             continue
-        block += _nets([t.ip])
+        block += _nets([target(t)])
     for f in db.query(BlockFeed).filter(BlockFeed.enabled.is_(True)).all():
         block += _nets(f.entries or [])
     # never enforce a block that overlaps a protected network

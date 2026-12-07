@@ -45,9 +45,10 @@ def record(ip: str, port: int, sample: str, kind: str = "honeypot") -> None:
     with session_scope() as db:
         settings = all_settings(db)
         db.add(ThreatEvent(ip=ip, host_id=None, kind=kind, count=1, ts=utcnow(), sample=f"port {port}: {sample}"))
-        t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
+        key, prefix = shield.threat_key(ip, settings)  # IPv6 adds up per /64
+        t = db.query(ThreatIP).filter(ThreatIP.ip == key).first()
         if t is None:
-            t = ThreatIP(ip=ip, score=0.0, kinds={}, host_ids=[], first_seen=utcnow(), last_seen=utcnow())
+            t = ThreatIP(ip=key, prefix_len=prefix, score=0.0, kinds={}, host_ids=[], first_seen=utcnow(), last_seen=utcnow())
             db.add(t)
         now = utcnow()
         t.score = round(shield.decayed(t.score or 0, t.last_seen, now, float(settings.get("shield_score_decay_hours", 24))) + shield.WEIGHTS[kind], 2)
@@ -55,7 +56,7 @@ def record(ip: str, port: int, sample: str, kind: str = "honeypot") -> None:
         kinds[kind] = kinds.get(kind, 0) + 1
         t.kinds, t.last_seen, t.events_total = kinds, now, (t.events_total or 0) + 1
         db.flush()
-        newly = shield.evaluate(db, settings, [ip])
+        newly = shield.evaluate(db, settings, [key])
     what = "the SSH honeypot" if kind == "ssh_honeypot" else f"decoy port {port}"
     if internal:
         notify("honeypot", "high", f"Device {ip} is probing your network",

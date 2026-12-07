@@ -260,6 +260,9 @@ class ThreatIP(Base):
     __tablename__ = "threat_ips"
     id: Mapped[int] = mapped_column(primary_key=True)
     ip: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    # 0: a single address. 64 (IPv6): the whole /64 network starting at `ip` - attackers that rotate through their
+    # /64 add up to one entry, one score and one block
+    prefix_len: Mapped[int] = mapped_column(Integer, default=0)
     score: Mapped[float] = mapped_column(Float, default=0)
     status: Mapped[str] = mapped_column(String(16), default="observed")  # observed|blocked|allowlisted
     source: Mapped[str] = mapped_column(String(16), default="detected")  # detected|manual
