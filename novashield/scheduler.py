@@ -54,6 +54,30 @@ async def loop() -> None:
         await asyncio.sleep(TICK)
 
 
+async def _offsite_tick() -> None:
+    """Encrypted off-site backup when it is due (its own interval, not bound to the maintenance window)."""
+    from . import offsite
+
+    if _state.get("offsite_running"):
+        return
+    with session_scope() as db:
+        cfg = offsite.get_config(db)
+    if not offsite.due(cfg) or time.time() - _state.get("offsite_try", 0) < 1800:
+        return
+    _state["offsite_running"], _state["offsite_try"] = True, time.time()
+
+    async def run() -> None:
+        try:
+            r = await offsite.upload(cfg)
+            log.info("off-site backup: %s", r)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("off-site backup failed: %s", exc)
+        finally:
+            _state["offsite_running"] = False
+
+    spawn(run())
+
+
 async def tick() -> None:
     now = utcnow()
     with session_scope() as db:
@@ -81,6 +105,7 @@ async def tick() -> None:
     from . import notify as notify_mod
 
     notify_mod.flush_summaries()  # blocked attackers etc.: one message per window
+    await _offsite_tick()
     if time.time() - _state["realtime"] > 60:
         _state["realtime"] = time.time()
         realtime.reconcile()

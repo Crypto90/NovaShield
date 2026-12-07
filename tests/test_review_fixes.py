@@ -1031,3 +1031,54 @@ def test_ai_daily_budget(monkeypatch):
     with pytest.raises(ai.AIError):
         asyncio.run(ai.run_model(cfg, "s", [{"role": "user", "content": "x"}], ctx, []))
     assert ai.budget_left({**cfg, "max_tokens_per_day": 0}) is None  # 0 = no limit
+
+
+def test_offsite_backup_to_s3(monkeypatch):
+    import hashlib as _h
+
+    import httpx
+
+    from novashield import backup, offsite
+
+    store: dict[str, bytes] = {"novashield/novashield-20260101-000000.nsbackup": b"old1",
+                               "novashield/novashield-20260102-000000.nsbackup": b"old2"}
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        assert req.headers["authorization"].startswith("AWS4-HMAC-SHA256 Credential=AKIATEST/")
+        assert req.headers["x-amz-content-sha256"] == _h.sha256(req.content).hexdigest()
+        key = req.url.path.split("/backups/", 1)[-1] if "/backups/" in req.url.path else ""
+        if req.method == "PUT":
+            store[key] = req.content
+            return httpx.Response(200)
+        if req.method == "DELETE":
+            store.pop(key, None)
+            return httpx.Response(204)
+        keys = "".join(f"<Contents><Key>{k}</Key></Contents>" for k in sorted(store))
+        return httpx.Response(200, text=f'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{keys}</ListBucketResult>')
+
+    monkeypatch.setattr(offsite, "TRANSPORT", httpx.MockTransport(handler))
+    monkeypatch.setattr("novashield.netutil.guard_request", lambda req: _noop())
+    with session_scope() as db:
+        cfg = offsite.save_config(db, {"endpoint": "https://s3.example.test", "bucket": "backups", "access_key_id": "AKIATEST",
+                                       "secret_access_key": "s3cr3t", "passphrase": "offsite-pass-123", "keep": 2,
+                                       "include_key": False, "enabled": True})
+    assert asyncio.run(offsite.test(cfg))["ok"]
+    r = asyncio.run(offsite.upload(cfg))
+    assert r["ok"] and r["removed"] == 1 and len(store) == 2 and r["key"] in store
+    manifest, db_bytes, key = backup.open_backup(store[r["key"]], "offsite-pass-123")  # only ciphertext left the house
+    assert db_bytes[:15] == b"SQLite format 3" and not key
+    with session_scope() as db:
+        assert offsite.get_config(db)["last_key"] == r["key"]
+    # changing where the backups go needs the admin's password
+    with TestClient(create_app(), base_url="https://testserver") as c:
+        admin = _login(c, "admin")
+        assert admin.put("/api/backup/offsite", headers=H, json={"bucket": "attacker"}).status_code == 400
+        assert admin.put("/api/backup/offsite", headers=H, json={"keep": 5}).status_code == 200  # no target change
+        r = admin.put("/api/backup/offsite", headers=H, json={"bucket": "other", "confirm_password": "Review-Pass-123!"})
+        assert r.status_code == 200 and r.json()["bucket"] == "other" and "secret_access_key_enc" not in r.text
+
+
+async def _noop():
+    return None

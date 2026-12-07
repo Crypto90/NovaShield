@@ -787,6 +787,64 @@ def backup_snapshot(name: str, p: Principal = Depends(require("admin")), db: Ses
     return FileResponse(path, media_type="application/octet-stream", filename=name)
 
 
+@router.get("/backup/offsite")
+def offsite_get(p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    from .. import offsite
+
+    return offsite.public_config(offsite.get_config(db))
+
+
+@router.put("/backup/offsite")
+def offsite_put(values: dict[str, Any], request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    from .. import offsite
+    from ..auth import step_up
+
+    password = values.pop("confirm_password", None)
+    cfg = offsite.get_config(db)
+    changed = offsite.target_changed(cfg, values)
+    if changed:  # where a copy of everything goes: never with just a session or an API token
+        step_up(db, request, p, password)
+    try:
+        cfg = offsite.save_config(db, values)
+    except (offsite.OffsiteError, ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit(db, p.username, "backup.offsite_config", cfg.get("endpoint", ""),
+          f"bucket={cfg.get('bucket')} include_key={cfg.get('include_key')} enabled={cfg.get('enabled')}", ip=p.ip)
+    if changed:
+        from ..notify import notify
+
+        notify("backup", "high", "Off-site backup target changed",
+               f"{p.username} set the off-site backup to {cfg.get('endpoint')} / {cfg.get('bucket')}"
+               f"{' (including the vault key)' if cfg.get('include_key') else ''}. If this was not you, change it back and "
+               "check who has admin access.", dedup_key=f"offsite-target:{cfg.get('endpoint')}:{cfg.get('bucket')}",
+               link_path="/#/settings/backup")
+    return offsite.public_config(cfg)
+
+
+@router.post("/backup/offsite/test")
+async def offsite_test(p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    from .. import offsite
+
+    cfg = offsite.get_config(db)
+    db.close()
+    if not (cfg.get("endpoint") and cfg.get("bucket") and cfg.get("secret_access_key_enc")):
+        raise HTTPException(400, "save endpoint, bucket and keys first")
+    return await offsite.test(cfg)
+
+
+@router.post("/backup/offsite/run")
+async def offsite_run(p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    from .. import offsite
+
+    audit(db, p.username, "backup.offsite_run", "", ip=p.ip)
+    db.commit()
+    db.close()
+    try:
+        return await offsite.upload()
+    except offsite.OffsiteError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.post("/backup/restore")
 async def backup_restore(request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
     from .. import backup as bk

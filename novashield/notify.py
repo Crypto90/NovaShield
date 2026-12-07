@@ -55,6 +55,7 @@ EVENTS: dict[str, str] = {
     "integration": "Integration findings (router, Portainer, firewall ...)",
     "gate": "Server access & firewall safety (gate tier changes, tampering, shield rollbacks)",
     "report": "Weekly security report",
+    "backup": "Off-site backups (failures, target changes)",
     "test": "Test notification",
 }
 

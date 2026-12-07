@@ -35,7 +35,7 @@ export default {
     if (tab === "risks") out.risks = await get("/acceptances");
     if (tab === "intel" && admin) out.intel = await get("/intel");
     if (tab === "account") out.passkeys = await get("/auth/passkeys");
-    if (tab === "backup" && admin) out.backup = await get("/backup");
+    if (tab === "backup" && admin) { out.backup = await get("/backup"); out.offsite = await get("/backup/offsite"); }
     if (tab === "security" && admin) out.posture = await get("/system/posture");
     if (tab === "users" && admin) out.sso = await get("/sso");
     return out;
@@ -77,6 +77,8 @@ export default {
     async delPasskey(el) {
       if (await confirmDialog(`Remove passkey "${el.dataset.name}"?`, "You can no longer sign in with it.", { danger: true, ok: "Remove" })) { await del(`/auth/passkeys/${el.dataset.id}`); reload(); }
     },
+    async offsiteTest() { const r = await post("/backup/offsite/test"); toast(r.ok ? "Connection works (write, list, delete)" : `Failed: ${r.error}`, r.ok ? "ok" : "err"); },
+    async offsiteRun(el) { el.disabled = true; try { const r = await post("/backup/offsite/run"); toast(r.ok ? `Uploaded ${r.key} (${(r.size / 1048576).toFixed(1)} MB)` : `Failed: ${r.error}`, r.ok ? "ok" : "err"); } finally { el.disabled = false; reload(); } },
     async delToken(el) { await del(`/tokens/${el.dataset.id}`); reload(); },
     async delRisk(el) { await del(`/acceptances/${el.dataset.id}`); toast("Risk acceptance revoked - applies from the next scan", "ok"); reload(); },
     async totpSetup() {
@@ -122,6 +124,15 @@ export default {
         await new Promise((ok) => setTimeout(ok, 3000));
         try { if ((await fetch("/api/status")).ok && i > 1) { location.reload(); return; } } catch { /* restarting */ }
       }
+    },
+    async offsite(form) {
+      const d = formData(form);
+      const body = { enabled: d.enabled, endpoint: d.endpoint.trim(), region: d.region.trim(), bucket: d.bucket.trim(), prefix: d.prefix.trim(),
+        addressing: d.addressing, interval_hours: Number(d.interval_hours) || 24, keep: Number(d.keep) || 14, access_key_id: d.access_key_id.trim(),
+        include_key: d.include_key, confirm_password: d.confirm_password || null };
+      if (d.secret_access_key) body.secret_access_key = d.secret_access_key;
+      if (d.passphrase) body.passphrase = d.passphrase;
+      await put("/backup/offsite", body); toast("Off-site backup saved", "ok"); reload();
     },
     async backupAuto(form) {
       const d = formData(form);
@@ -214,6 +225,26 @@ function openChannel(kind, ch) {
       <div class="field"><label>Minimum severity</label><select name="min_severity">${["info", "low", "medium", "high", "critical"].map((s) => html`<option ${(ch ? ch.min_severity : "medium") === s ? "selected" : ""}>${s}</option>`)}</select></div>
       <label>Events (none selected = all)</label><div class="grid g2" style="gap:0 16px">${Object.entries(n.events).filter(([k]) => k !== "test").map(([k, l]) => html`<label class="check small"><input type="checkbox" name="ev_${k}" ${evs.includes(k) ? "checked" : ""}> ${l}</label>`)}</div>
       <div class="foot"><button type="button" class="btn" data-action="close">Cancel</button><button class="btn primary">Save</button></div></form>`, { wide: true });
+}
+
+function offsiteCard(o) {
+  return html`<form data-form="offsite" class="card" style="grid-column:1/-1"><h3>Off-site backup (S3-compatible)</h3>
+    <p class="small muted">An encrypted backup (scrypt + AES-256-GCM, your passphrase) is uploaded to AWS S3, MinIO, Backblaze B2, Wasabi, Cloudflare R2,
+      Hetzner Object Storage ... - the provider only sees ciphertext. Use a bucket and key only for this (write + list + delete in that folder).</p>
+    <label class="check"><input type="checkbox" name="enabled" ${o.enabled ? "checked" : ""}> Upload automatically</label>
+    <div class="grid g3"><div class="field"><label>Endpoint</label><input name="endpoint" value="${o.endpoint || ""}" placeholder="https://s3.eu-central-1.amazonaws.com"></div>
+      <div class="field"><label>Region</label><input name="region" value="${o.region || "us-east-1"}" placeholder="eu-central-1 (R2: auto)"></div>
+      <div class="field"><label>Bucket</label><input name="bucket" value="${o.bucket || ""}"></div></div>
+    <div class="grid g3"><div class="field"><label>Folder</label><input name="prefix" value="${o.prefix || "novashield/"}"></div>
+      <div class="field"><label>Addressing</label><select name="addressing">${[["path", "path style (MinIO, most providers)"], ["virtual", "virtual-hosted (bucket.endpoint)"]].map(([v, l]) => html`<option value="${v}" ${o.addressing === v ? "selected" : ""}>${l}</option>`)}</select></div>
+      <div class="field"><label>Every (hours) / keep</label><div class="row"><input name="interval_hours" type="number" min="1" value="${o.interval_hours || 24}"><input name="keep" type="number" min="1" value="${o.keep || 14}"></div></div></div>
+    <div class="grid g3"><div class="field"><label>Access key ID</label><input name="access_key_id" value="${o.access_key_id || ""}" autocomplete="off"></div>
+      <div class="field"><label>Secret access key</label><input name="secret_access_key" type="password" autocomplete="new-password" placeholder="${o.secret_access_key_set ? "•••••• (saved)" : ""}"></div>
+      <div class="field"><label>Backup passphrase (min. 12)</label><input name="passphrase" type="password" autocomplete="new-password" placeholder="${o.passphrase_set ? "•••••• (saved)" : ""}"></div></div>
+    <label class="check"><input type="checkbox" name="include_key" ${o.include_key ? "checked" : ""}> Include the vault key (restore anywhere with the passphrase alone - otherwise keep NOVASHIELD_SECRET_KEY safe yourself)</label>
+    <div class="field"><label>Your password (needed when the target or its keys change)</label><input name="confirm_password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
+    <div class="row"><button class="btn primary">Save</button><button type="button" class="btn" data-action="offsiteTest">Test connection</button><button type="button" class="btn" data-action="offsiteRun">Back up now</button>
+      <span class="small muted">${o.last_upload ? `Last upload ${ago(o.last_upload)} · ${(o.last_size / 1048576).toFixed(1)} MB` : "No upload yet"}${o.last_error ? html` · <span class="pill bad">${o.last_error}</span>` : ""}</span></div></form>`;
 }
 
 // single-sign-on accounts confirm with a fresh sign-in instead of a password
@@ -442,6 +473,7 @@ const VIEWS = {
         ${b.snapshots.length ? html`<table style="margin-top:12px"><thead><tr><th>Snapshot</th><th>Size</th><th>Created</th></tr></thead><tbody>${b.snapshots.map((x) => html`<tr>
           <td><a class="mono small" href="/api/backup/snapshots/${encodeURIComponent(x.name)}">${x.name}</a></td><td class="small">${(x.size / 1048576).toFixed(1)} MB</td><td class="small muted">${ago(x.created)}</td></tr>`)}</tbody></table>`
           : html`<p class="small faint" style="margin-top:10px">No snapshots yet.</p>`}</form>
+      ${offsiteCard(d.offsite || {})}
       <div class="card"><h3>Updates</h3><div class="kv"><div>Installed</div><div>${state.status.version}</div>
         <div>Latest release</div><div>${up.latest || "not checked yet"} ${up.available ? html`<span class="pill warn">update available</span>` : up.latest ? html`<span class="pill ok">up to date</span>` : ""}</div></div>
         <div class="row" style="margin-top:10px"><button class="btn" data-action="checkUpdates">Check now</button>${up.url ? html`<a class="btn ghost" href="${up.url}" target="_blank" rel="noopener noreferrer">Release notes</a>` : ""}</div>

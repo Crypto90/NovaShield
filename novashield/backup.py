@@ -127,8 +127,8 @@ def rekey(session, old: Vault, new: Vault) -> int:
 
 def setting_context(key: str, field: str) -> str:
     """The encryption context of a secret stored in a settings row - the same one its module encrypts with."""
-    if key == "intel":
-        return f"intel:{field[:-4] if field.endswith('_enc') else field}"
+    if key in ("intel", "offsite"):
+        return f"{key}:{field[:-4] if field.endswith('_enc') else field}"
     return key  # "ai", "oidc", ...
 
 
