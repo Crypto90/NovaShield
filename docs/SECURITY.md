@@ -259,7 +259,9 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   as private IPv4 ranges are not.
 * **Binding NovaShield's key to an address** (`from=`) is suggested only for addresses that stay: an IPv6 address
   is replaced by its /64, and a public IPv4 that changed recently or whose reverse DNS looks like a dynamic home
-  connection is not used (the key would lock NovaShield out after the next change) - the dialog says why.
+  connection (pool names, the address itself in the name - zero-padded or reversed) is not used, nor is any
+  address when the servers see NovaShield at different addresses (the key would lock NovaShield out after the next
+  change) - the dialog says why.
 
 ## Recommended deployment
 
