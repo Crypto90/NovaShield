@@ -220,9 +220,9 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
 * The **push agent runs as root** (it must read logs and load firewall rules) with basic systemd
   sandboxing.
 * **TLS pinning of devices is trust on first use**: the first contact must not be intercepted.
-* **Automatic database snapshots** are not encrypted with a passphrase; the secrets inside are
-  encrypted with the vault key - keep that key outside the data volume.
-* GitHub Actions are referenced by version tag and the base image by tag, not by digest.
+* **Automatic database snapshots** are encrypted with a key derived from the vault key
+  (`NOVASHIELD_SECRET_KEY`): they protect against a copied data volume only if that key is kept outside it
+  (environment variable or Docker secret, not the generated `secret.key` in the data directory).
 * The Content-Security-Policy still allows inline styles (no inline scripts).
 * With the AI enabled, host facts, findings and job output (with secret-looking values redacted) go
   to the configured AI provider.
@@ -245,6 +245,18 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   the repository secret `NOVASHIELD_RELEASE_KEY` and publish its fingerprint (`python -m novashield.release show`
   in a signed image). Builds without the secret carry no signed release; servers then keep updating with the
   installer as before.
+
+## Hardening in 0.4.7
+
+* **Supply chain**: every GitHub Action is pinned by commit SHA (on current Node 24 releases) and the base image
+  by digest; Dependabot proposes updates for actions, the base image and the Python dependencies as pull requests -
+  nothing is updated automatically.
+* **Local snapshots** (daily, and the copy kept before a restore) are encrypted (AES-256-GCM, key derived from the
+  vault key); plain snapshots of older versions are encrypted at the next start. Settings -> Backups restores a
+  snapshot (password required); `python -m novashield.backup decrypt-snapshot FILE OUT.db` decrypts one by hand
+  with the instance's `NOVASHIELD_SECRET_KEY`.
+* **API tokens** always expire: tokens from before 0.4 without an expiry date get 30 days (audited and notified),
+  and every token's owner is reminded a week before it expires.
 
 ## NovaShield's own traffic
 

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Service worker: makes NovaShield installable and lets the app shell open offline.
 // API responses are never cached - security data must always be live.
-const CACHE = "novashield-shell-v4";
+const CACHE = "novashield-shell-v5";
 const SHELL = ["/", "/assets/style.css", "/assets/app.js", "/assets/lib.js", "/assets/logo.svg", "/assets/manifest.json",
   "/assets/icons/icon-192.png"];
 
