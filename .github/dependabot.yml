@@ -1,0 +1,21 @@
+# Updates for everything the build pulls in - proposed as pull requests, never applied automatically.
+version: 2
+updates:
+  - package-ecosystem: github-actions  # actions are pinned by commit SHA; Dependabot keeps SHA and version comment in step
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker  # the base image is pinned by digest
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ["*"]
