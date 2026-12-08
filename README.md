@@ -150,7 +150,7 @@ Open `https://<NOVASHIELD_BIND address>:8443` (only `127.0.0.1` until you set it
 > [!IMPORTANT]
 > NovaShield is the most valuable system in your network. Run it in your LAN or behind a VPN - **no port forwarding, no DMZ** - set *Settings → NovaShield security → admin networks*, enable passkeys/2FA and keep `NOVASHIELD_SECRET_KEY` off the data volume. See the [security model](docs/SECURITY.md).
 
-**With Portainer** - *Stacks → Add stack → Web editor*, paste [`deploy/portainer-stack.yml`](deploy/portainer-stack.yml) (prebuilt multi-arch image `ghcr.io/crypto90/novashield`, amd64 + arm64, with SBOM and build provenance) and set `NOVASHIELD_SECRET_KEY` and `TZ`. The stack pins a version (`NOVASHIELD_VERSION`, default `0.4.8`).
+**With Portainer** - *Stacks → Add stack → Web editor*, paste [`deploy/portainer-stack.yml`](deploy/portainer-stack.yml) (prebuilt multi-arch image `ghcr.io/crypto90/novashield`, amd64 + arm64, with SBOM and build provenance) and set `NOVASHIELD_SECRET_KEY` and `TZ`. The stack pins a version (`NOVASHIELD_VERSION`, default `0.4.9`).
 
 **At home** (LAN discovery, honeypot ports, local servers)
 
