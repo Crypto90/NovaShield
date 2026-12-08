@@ -201,6 +201,8 @@ export const KIND_LABEL = {
   honeypot: "Honeypot hits", win_logon_failed: "Windows logon failures", ssh_honeypot: "SSH honeypot logins",
   bad_reputation: "Known malicious (reputation)", web_probe: "Protocol / proxy probing", web_auth_fail: "Web login failures",
   web_errors: "Error bursts (400/403/405)", waf_block: "Blocked by the WAF", waf_alert: "WAF alerts (detection mode)",
+  mail_auth: "Mail login failures", proxmox_auth: "Proxmox login failures", nextcloud_auth: "Nextcloud login failures",
+  vaultwarden_auth: "Vaultwarden login failures", homeassistant_auth: "Home Assistant login failures",
 };
 // Countries: ISO 3166 alpha-2 -> flag emoji / English name (no data files needed)
 let regionNames = null;

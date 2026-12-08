@@ -255,7 +255,7 @@ def seed(data_dir: Path) -> None:
     attackers = [f"203.0.113.{i}" for i in (11, 17, 23, 42, 66, 77, 89, 101, 133, 150, 171, 199)] + \
                 [f"198.51.100.{i}" for i in (5, 14, 33, 51, 62, 88, 97, 120, 144, 201)] + [f"192.0.2.{i}" for i in (9, 31, 48, 140)]
     kinds = [("ssh_failed", 0.30), ("ssh_invalid_user", 0.22), ("web_exploit", 0.14), ("web_scanner", 0.06), ("web_injection", 0.07),
-             ("web_ai_crawler", 0.10), ("ssh_probe", 0.06), ("web_404", 0.05)]
+             ("web_ai_crawler", 0.10), ("ssh_probe", 0.06), ("web_404", 0.05), ("nextcloud_auth", 0.03), ("mail_auth", 0.03)]
     targets = {"web-01": 0.35, "apps-02": 0.15, "legacy-crm": 0.35, "game-01": 0.1, "homelab-pi": 0.05}
     samples = {"ssh_failed": "sshd[2211]: Failed password for root from {ip} port 51522 ssh2",
                "ssh_invalid_user": "sshd[2310]: Invalid user oracle from {ip} port 40422",
@@ -264,7 +264,9 @@ def seed(data_dir: Path) -> None:
                "web_scanner": 'GET /index.php?id=1 -> 200 "sqlmap/1.8.4#stable (https://sqlmap.org)"',
                "web_injection": "GET /search?q=1'%20union%20select%20username,password%20from%20users-- -> 403 \"Mozilla/5.0\"",
                "web_ai_crawler": 'GET /blog/how-we-scaled -> 200 "Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/gptbot)"',
-               "web_404": "37 x 404"}
+               "web_404": "37 x 404",
+               "nextcloud_auth": "Login failed: 'admin' (Remote IP: '{ip}')",
+               "mail_auth": "postfix/smtpd[811]: warning: unknown[{ip}]: SASL LOGIN authentication failed"}
     settings = {"shield_mode": "protect", "shield_threshold": 20, "shield_ban_hours": [24, 168, 720], "shield_protect_private": True,
                 "shield_allowlist": [], "shield_allowlist_admin_ips": True, "shield_score_decay_hours": 24, "shield_block_ai_crawlers": True}
     with session_scope() as db:

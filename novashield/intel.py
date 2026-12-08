@@ -42,7 +42,8 @@ ABUSE_CATEGORIES = {
     "ssh_failed": [18, 22], "ssh_invalid_user": [18, 22], "ssh_preauth": [22, 14], "ssh_probe": [22, 14],
     "ssh_honeypot": [18, 22], "win_logon_failed": [18], "web_exploit": [21, 15], "web_injection": [21, 16],
     "web_scanner": [21, 19], "web_ai_crawler": [19], "web_404": [21], "web_flood": [4], "web_bruteforce": [18, 21],
-    "honeypot": [14],
+    "honeypot": [14], "mail_auth": [18], "proxmox_auth": [18], "nextcloud_auth": [18, 21], "vaultwarden_auth": [18, 21],
+    "homeassistant_auth": [18, 21],
 }
 TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests inject a mock transport
 _budget = {"day": "", "used": 0}

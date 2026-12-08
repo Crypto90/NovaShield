@@ -114,6 +114,34 @@ for f in /var/log/nginx/*access*.log /var/log/apache2/*access*.log /var/log/http
   tail -n 4000 "$f"
 done
 
+# Logins of self-hosted services: mail (Postfix, Dovecot), Proxmox VE / Backup Server, Vaultwarden, Home Assistant,
+# Nextcloud. Read-only. Journal: the service's own unit (set by journald from the cgroup - a local user cannot log
+# into another service's unit). Docker: the JSON log of the app's container. Nextcloud: its own log file.
+sec app_log
+APP_PAT='authentication fail|auth failed|Username or password is incorrect|Invalid admin token|invalid authentication|Login failed|Bruteforce attempt'
+if has journalctl && $TO journalctl -n 1 -q --no-pager >/dev/null 2>&1; then
+  if [ "$NS_SINCE_SSH" -gt 600 ] 2>/dev/null; then SINCE="@$((NS_SINCE_SSH - 600))"; else SINCE="-24h"; fi
+  echo "#source=journal"
+  $TO journalctl -u 'postfix*' -u dovecot -u pvedaemon -u pveproxy -u proxmox-backup-proxy -u vaultwarden -u 'home-assistant*' \
+    --since "$SINCE" -o short-iso -q --no-pager 2>/dev/null | grep -iE "$APP_PAT" | tail -n 3000
+fi
+if has docker; then
+  ids=$($TO docker ps -q --no-trunc 2>/dev/null | head -100)
+  [ -n "$ids" ] && $TO docker inspect -f '{{.Config.Image}} {{.LogPath}}' $ids 2>/dev/null | while read -r img lp; do
+    case "$img" in *vaultwarden*|*nextcloud*|*home-assistant*|*homeassistant*) ;; *) continue ;; esac
+    case "$lp" in /*-json.log) ;; *) continue ;; esac
+    [ -f "$lp" ] && [ ! -L "$lp" ] || continue
+    echo "#docker=$img"
+    tail -n 20000 "$lp" | grep -iE "$APP_PAT" | tail -n 2000
+  done
+fi
+for f in /var/www/nextcloud/data/nextcloud.log /var/www/html/data/nextcloud.log /var/www/html/nextcloud/data/nextcloud.log \
+  /srv/nextcloud/data/nextcloud.log /var/snap/nextcloud/current/logs/nextcloud.log /var/lib/docker/volumes/*/_data/data/nextcloud.log; do
+  [ -f "$f" ] && [ ! -L "$f" ] && [ -r "$f" ] || continue
+  echo "#file=$f"
+  tail -n 20000 "$f" | grep -E 'Login failed|Bruteforce attempt' | tail -n 2000
+done
+
 sec fail2ban
 if has fail2ban-client; then
   echo "active=$(systemctl is-active fail2ban 2>/dev/null || (pgrep -f fail2ban-server >/dev/null && echo active))"

@@ -40,6 +40,8 @@ WEIGHTS = {
     "web_404": 0.25, "web_flood": 25.0, "web_bruteforce": 1.0, "honeypot": 25.0, "win_logon_failed": 1.0,
     "ssh_honeypot": 25.0, "web_probe": 3.0, "web_auth_fail": 1.0, "web_errors": 0.25,
     "waf_block": 6.0, "waf_alert": 3.0,
+    # logins of self-hosted services: about ten failures from one source within hours cross the default threshold
+    "mail_auth": 2.0, "proxmox_auth": 2.0, "nextcloud_auth": 2.0, "vaultwarden_auth": 2.0, "homeassistant_auth": 2.0,
 }
 KIND_LABEL = {
     "ssh_failed": "SSH password guessing", "ssh_invalid_user": "SSH invalid users", "ssh_preauth": "SSH pre-auth drops",
@@ -50,6 +52,9 @@ KIND_LABEL = {
     "bad_reputation": "known malicious (reputation)", "web_probe": "protocol / proxy / method probing",
     "web_auth_fail": "web login failures (credential stuffing)", "web_errors": "error burst (400/403/405)",
     "waf_block": "blocked by the WAF (ModSecurity)", "waf_alert": "WAF alert (detection mode)",
+    "mail_auth": "mail login failures (SMTP / IMAP)", "proxmox_auth": "Proxmox login failures",
+    "nextcloud_auth": "Nextcloud login failures", "vaultwarden_auth": "Vaultwarden login failures",
+    "homeassistant_auth": "Home Assistant login failures",
 }
 
 
@@ -145,6 +150,69 @@ def parse_ssh_line(line: str, host_tz: str, now: datetime) -> LogEvent | None:
             if um:
                 user = um.group(1)
             return LogEvent(ts, ip, kind, line[:300], user=user)
+    return None
+
+
+# --------------------------------------------------------------------------- logins of self-hosted services
+# Lines come from the journal of the service's own unit (set by journald from the cgroup - a local user cannot log
+# into another service's unit), from the JSON log of the app's Docker container, or from Nextcloud's own log.
+_IP = r"([0-9A-Fa-f:.]{3,45})"
+APP_RULES: list[tuple[re.Pattern, str, int]] = [
+    (re.compile(r"\[" + _IP + r"\]:? SASL \S+ authentication failed"), "mail_auth", 1),  # Postfix
+    (re.compile(r"\(auth failed[^)]*\):.*\brip=" + _IP), "mail_auth", 1),  # Dovecot: connection closed after failures
+    (re.compile(r"authentication failure; rhost=\[?(?:::ffff:)?" + _IP), "proxmox_auth", 1),  # PVE, PBS
+    (re.compile(r"Username or password is incorrect\. Try again\. IP: " + _IP), "vaultwarden_auth", 1),
+    (re.compile(r"Invalid admin token\. IP: " + _IP), "vaultwarden_auth", 3),
+    (re.compile(r"invalid authentication from " + _IP), "homeassistant_auth", 1),
+    (re.compile(r"Login failed: .*\(Remote IP: '?" + _IP), "nextcloud_auth", 1),
+    (re.compile(r'Bruteforce attempt from \\?"' + _IP), "nextcloud_auth", 3),
+]
+APP_HINT = re.compile(r"authentication fail|auth failed|Username or password is incorrect|Invalid admin token|"
+                      r"invalid authentication|Login failed|Bruteforce attempt", re.I)
+_JSON_TIME = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?$")
+
+
+def _json_ts(value: Any, now: datetime) -> datetime:
+    m = _JSON_TIME.match(str(value or "").strip())
+    if not m:
+        return now
+    tz = timezone.utc if m.group(2) in (None, "Z") else _tz(m.group(2))
+    return datetime.fromisoformat(m.group(1)).replace(tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def parse_app_line(line: str, host_tz: str, now: datetime) -> LogEvent | None:
+    """A failed login of a self-hosted service: journal line, Docker JSON log line or Nextcloud log line."""
+    line = line[:MAX_SCAN]
+    if not APP_HINT.search(line):
+        return None
+    ts, msg, remote = None, line, None
+    if line.startswith("{"):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(d, dict):
+            return None
+        if "log" in d:  # Docker json-file: {"log": "...", "stream": "stdout", "time": "..."}
+            msg, ts = str(d.get("log", "")), _json_ts(d.get("time"), now)
+        else:  # Nextcloud: {"time": "...", "remoteAddr": "...", "message": "Login failed: ..."}
+            msg, ts = str(d.get("message", "")), _json_ts(d.get("time"), now)
+            remote = valid_ip(str(d.get("remoteAddr") or ""))  # set by Nextcloud, not part of the user's input
+    else:
+        ts = parse_syslog_ts(line, host_tz, now)
+    msg = msg[:MAX_SCAN]
+    for rx, kind, count in APP_RULES:
+        m = rx.search(msg)
+        if not m:
+            continue
+        cand = m.group(1).rstrip(".,;:")
+        if cand.count(":") == 1 and "." in cand:  # address:port (Proxmox Backup Server)
+            cand = cand.split(":")[0]
+        ip = remote if kind == "nextcloud_auth" and remote else valid_ip(cand)
+        if not ip:
+            return None
+        sample = re.sub(r"\s+", " ", msg.strip())[:300]
+        return LogEvent(ts or now, ip, kind, sample, extra={"count": count} if count > 1 else {})
     return None
 
 
@@ -320,12 +388,14 @@ def parse_web_line(line: str, now: datetime, host_tz: str = "+0000") -> tuple[Lo
 def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, now: datetime,
                     ssh_cursor: float, web_cursor: float, flood_threshold: int = 1500,
                     window_s: float = 300, cursors: dict[str, float] | None = None,
-                    own_probe: Callable[[str, datetime, str], bool] | None = None) -> tuple[list[LogEvent], float, float]:
+                    own_probe: Callable[[str, datetime, str], bool] | None = None,
+                    app_lines: Iterable[str] = ()) -> tuple[list[LogEvent], float, float]:
     """Parse collected log tails. Returns (events, new_ssh_cursor, new_web_cursor).
 
     WAF audit entries have their own cursor (cursors["waf"], read and updated in place): they carry the same
     timestamps as the access log lines of the same requests, so a shared cursor would skip them.
     own_probe(ip, ts, user_agent): True for NovaShield's own scan requests - they count for nothing.
+    app_lines: logins of self-hosted services (mail, Proxmox, Nextcloud ...) - own cursor cursors["app"].
     """
     events: list[LogEvent] = []
     floor = now - timedelta(hours=24)
@@ -378,8 +448,19 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
         per_ip_req[info["ip"]].append(info["ts"])
     events += aggregate_web(per_ip_404, per_ip_req, flood_threshold, window_s, per_ip_err, per_ip_auth)
     to_epoch = lambda d: d.replace(tzinfo=timezone.utc).timestamp()  # noqa: E731
+    app_cursor = float((cursors or {}).get("app", 0) or 0)
+    app_after = max(datetime.fromtimestamp(app_cursor, timezone.utc).replace(tzinfo=None), floor) if app_cursor else floor
+    max_app = app_after
+    for line in app_lines:
+        if line.startswith("#"):
+            continue
+        ev = parse_app_line(line, host_tz, now)
+        if ev and ev.ts > app_after:
+            events.append(ev)
+            max_app = max(max_app, ev.ts)
     if cursors is not None:
         cursors["waf"] = to_epoch(max_waf)
+        cursors["app"] = to_epoch(max_app)
     return events, to_epoch(max_ssh), to_epoch(max_web)
 
 

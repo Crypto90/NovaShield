@@ -703,6 +703,7 @@ def parse_all(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
     raw = {
         "ssh_log": s.get("ssh_log", []),
         "web_log": s.get("web_log", []),
+        "app_log": s.get("app_log", []),
         "packages": parse_packages(s.get("packages", [])) if "packages" in s else {"fmt": "", "packages": {}},
     }
     if "packages" in s:

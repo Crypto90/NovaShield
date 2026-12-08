@@ -177,13 +177,15 @@ class Watcher:
 
     def _process(self, lines: list[str]) -> None:
         now = utcnow()
-        ssh_lines, web_lines, other = [], [], []
+        ssh_lines, web_lines, app_lines, other = [], [], [], []
         for l in lines:
             if l.startswith("S "):
                 body = l[2:]
                 (ssh_lines if re.search(r"\bsshd(-session|-auth)?\[", body) else other).append(body)
             elif l.startswith("W "):
                 web_lines.append(l[2:])
+            elif l.startswith("A "):  # logins of self-hosted services (mail, Proxmox, Nextcloud ...)
+                app_lines.append(l[2:])
         with session_scope() as db:
             host = db.get(Host, self.host_id)
             if host is None:
@@ -213,8 +215,16 @@ class Watcher:
                     events.append(ev)
                 if not info.get("waf"):  # the access log line of the same request already counts for rate limits
                     events += self._rate(info, flood)
+            max_app = 0.0
+            for l in app_lines:
+                ev = shield.parse_app_line(l, tz, now)
+                if ev:
+                    events.append(ev)
+                    max_app = max(max_app, ev.ts.replace(tzinfo=timezone.utc).timestamp())
             res = shield.ingest(db, host, events, settings, now)
             cur = dict(host.log_cursors or {})
+            if max_app:
+                cur["app"] = max(float(cur.get("app", 0) or 0), max_app)
             ssh_ts = [e.ts for e in events if e.kind.startswith("ssh")]
             if ssh_ts:
                 cur["ssh"] = max(float(cur.get("ssh", 0) or 0), max(ssh_ts).replace(tzinfo=timezone.utc).timestamp())
