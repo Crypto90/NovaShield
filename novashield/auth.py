@@ -336,3 +336,54 @@ def require(role: str):
         return p
 
     return dep
+
+
+# --------------------------------------------------------------------------- API token lifetime
+
+TOKEN_GRACE_DAYS = 30  # tokens from before 0.4 (no expiry) get this long before they stop working
+TOKEN_REMIND_DAYS = 7
+
+
+def token_housekeeping(db: Session, now=None) -> dict:
+    """No token lives forever: give old tokens without an expiry date one, remind before any token expires."""
+    from .audit import audit
+    from .models import Setting
+    from .notify import notify
+
+    now = now or utcnow()
+    legacy = db.query(ApiToken).filter(ApiToken.expires_at.is_(None)).all()
+    until = now + timedelta(days=TOKEN_GRACE_DAYS)
+    for t in legacy:
+        t.expires_at = until
+    if legacy:
+        names = ", ".join(sorted(t.name for t in legacy))[:200]
+        audit(db, "system", "token.expiry_set", names, f"{len(legacy)} token(s) without expiry now expire {until:%Y-%m-%d}")
+        notify("token", "medium", f"{len(legacy)} API token(s) without an expiry date now expire on {until:%Y-%m-%d}",
+               f"Tokens created before NovaShield 0.4 never expired ({names}). They keep working until {until:%Y-%m-%d}; "
+               "create new tokens (Settings -> API tokens) and replace them before then.", dedup_key="token-legacy",
+               link_path="/#/settings/tokens")
+    row = db.get(Setting, "token_reminders")
+    sent = dict(row.value) if row is not None and isinstance(row.value, dict) else {}
+    users = {u.id: u.username for u in db.query(User).all()}
+    soon = db.query(ApiToken).filter(ApiToken.expires_at.isnot(None), ApiToken.expires_at > now,
+                                     ApiToken.expires_at <= now + timedelta(days=TOKEN_REMIND_DAYS)).all()
+    reminded = 0
+    for t in soon:
+        mark = t.expires_at.strftime("%Y-%m-%dT%H:%M")
+        if sent.get(str(t.id)) == mark:
+            continue
+        sent[str(t.id)] = mark
+        reminded += 1
+        days = max(0, (t.expires_at - now).days)
+        notify("token", "low", f"API token '{t.name}' of {users.get(t.user_id, '?')} expires "
+               + ("today" if days == 0 else f"in {days} day{'s' if days != 1 else ''}"),
+               f"It stops working on {t.expires_at:%Y-%m-%d %H:%M} UTC. Create a new token (Settings -> API tokens) "
+               "and replace it where it is used (Prometheus, scripts ...).", dedup_key=f"token-exp:{t.id}",
+               link_path="/#/settings/tokens")
+    live = {str(t.id) for t in db.query(ApiToken).all()}
+    sent = {k: v for k, v in sent.items() if k in live}
+    if row is None:
+        db.add(Setting(key="token_reminders", value=sent))
+    else:
+        row.value = sent
+    return {"expiry_set": len(legacy), "reminded": reminded}

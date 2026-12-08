@@ -56,6 +56,7 @@ EVENTS: dict[str, str] = {
     "gate": "Server access & firewall safety (gate tier changes, tampering, shield rollbacks)",
     "report": "Weekly security report",
     "backup": "Off-site backups (failures, target changes)",
+    "token": "API tokens (expiring soon, lifetime limited)",
     "test": "Test notification",
 }
 

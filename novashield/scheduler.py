@@ -20,7 +20,7 @@ log = logging.getLogger("novashield.scheduler")
 
 _tasks: set[asyncio.Task] = set()
 _state: dict[str, float] = {"feeds": 0.0, "retention": 0.0, "discovery": 0.0, "realtime": 0.0, "updates": 0.0, "backup": 0.0,
-                           "geo": 0.0, "intel": 0.0, "releases": 0.0}
+                           "geo": 0.0, "intel": 0.0, "releases": 0.0, "tokens": 0.0}
 _briefing_day = ""
 TICK = 20
 
@@ -106,6 +106,12 @@ async def tick() -> None:
 
     notify_mod.flush_summaries()  # blocked attackers etc.: one message per window
     await _offsite_tick()
+    if time.time() - _state["tokens"] > 3600:  # no API token lives forever; reminders before one expires
+        _state["tokens"] = time.time()
+        from .auth import token_housekeeping
+
+        with session_scope() as db:
+            token_housekeeping(db)
     if time.time() - _state["realtime"] > 60:
         _state["realtime"] = time.time()
         realtime.reconcile()

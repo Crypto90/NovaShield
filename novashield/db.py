@@ -41,9 +41,14 @@ def init_engine(url: str) -> Engine:
     if url.startswith("sqlite:///"):
         from pathlib import Path
 
-        from .backup import activate_pending_restore
+        from .backup import activate_pending_restore, encrypt_plain_snapshots
 
-        activate_pending_restore(Path(url[len("sqlite:///"):]).parent)
+        data_dir = Path(url[len("sqlite:///"):]).parent
+        activate_pending_restore(data_dir)
+        try:
+            encrypt_plain_snapshots(data_dir / "backups")  # plain snapshots from before 0.4.7
+        except Exception:  # noqa: BLE001 - never keeps NovaShield from starting
+            pass
     _engine = create_engine(url, **kwargs)
 
     if url.startswith("sqlite"):

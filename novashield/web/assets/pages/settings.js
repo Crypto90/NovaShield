@@ -68,6 +68,25 @@ export default {
       el.disabled = true; toast("Downloading GeoIP/ASN dataset (~7 MB) ...");
       try { const r = await post("/intel/geo/refresh"); toast(`Loaded ${r.ranges.toLocaleString()} address ranges`, "ok"); reload(); } catch (e) { toast(e.message, "err"); el.disabled = false; }
     },
+    async restoreSnapshot(el) {
+      const name = el.dataset.name;
+      const m = modal(html`<h2>Restore snapshot ${name}?</h2>
+        <p class="muted">All current data is replaced by this snapshot and NovaShield restarts. The current database is kept as a pre-restore snapshot.</p>
+        <div class="field"><label>Your password</label><input id="snap-pw" type="password" autocomplete="current-password"></div>
+        <div class="foot"><button class="btn" data-c="no">Cancel</button><button class="btn danger" data-c="yes">Restore</button></div>`);
+      m.querySelector('[data-c="no"]').onclick = closeModal;
+      m.querySelector('[data-c="yes"]').onclick = async () => {
+        let res;
+        try { res = await post(`/backup/snapshots/${encodeURIComponent(name)}/restore`, { password: m.querySelector("#snap-pw").value || null }); }
+        catch (e) { toast(e.message, "err"); return; }
+        closeModal();
+        toast(res.note, "ok");
+        for (let i = 0; i < 60; i++) {
+          await new Promise((ok) => setTimeout(ok, 3000));
+          try { if ((await fetch("/api/status")).ok && i > 1) { location.reload(); return; } } catch { /* restarting */ }
+        }
+      };
+    },
     async clearKey(el) { await put("/intel", { [el.dataset.k]: "" }); toast("Key removed", "ok"); reload(); },
     async checkUpdates() {
       const r = await post("/updates/check");
@@ -467,11 +486,12 @@ const VIEWS = {
         <div class="field"><label>Your password</label><input name="password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
         <button class="btn danger">Restore backup</button></form>
       <form data-form="backupAuto" class="card"><h3>Automatic snapshots</h3>
-        <label class="check"><input type="checkbox" name="backup_auto" ${b.auto ? "checked" : ""}> Daily database snapshot in the maintenance window (in data/backups, unencrypted - same protection as the data volume)</label>
+        <label class="check"><input type="checkbox" name="backup_auto" ${b.auto ? "checked" : ""}> Daily database snapshot in the maintenance window (in data/backups, encrypted with the vault key - keep NOVASHIELD_SECRET_KEY outside the data volume)</label>
         <div class="field"><label>Keep the last</label><input name="backup_keep" type="number" min="1" max="60" value="${b.keep}"></div>
         <button class="btn">Save</button>
-        ${b.snapshots.length ? html`<table style="margin-top:12px"><thead><tr><th>Snapshot</th><th>Size</th><th>Created</th></tr></thead><tbody>${b.snapshots.map((x) => html`<tr>
-          <td><a class="mono small" href="/api/backup/snapshots/${encodeURIComponent(x.name)}">${x.name}</a></td><td class="small">${(x.size / 1048576).toFixed(1)} MB</td><td class="small muted">${ago(x.created)}</td></tr>`)}</tbody></table>`
+        ${b.snapshots.length ? html`<table style="margin-top:12px"><thead><tr><th>Snapshot</th><th>Size</th><th>Created</th><th></th></tr></thead><tbody>${b.snapshots.map((x) => html`<tr>
+          <td><a class="mono small" href="/api/backup/snapshots/${encodeURIComponent(x.name)}">${x.name}</a>${x.encrypted ? "" : html` <span class="pill warn">unencrypted</span>`}</td><td class="small">${(x.size / 1048576).toFixed(1)} MB</td><td class="small muted">${ago(x.created)}</td>
+          <td><button type="button" class="btn sm danger" data-action="restoreSnapshot" data-name="${x.name}">Restore</button></td></tr>`)}</tbody></table>`
           : html`<p class="small faint" style="margin-top:10px">No snapshots yet.</p>`}</form>
       ${offsiteCard(d.offsite || {})}
       <div class="card"><h3>Updates</h3><div class="kv"><div>Installed</div><div>${state.status.version}</div>

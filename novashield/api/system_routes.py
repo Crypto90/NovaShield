@@ -780,13 +780,38 @@ def backup_snapshot(name: str, p: Principal = Depends(require("admin")), db: Ses
 
     from ..config import get_settings as _gs
 
-    if not _re.match(r"^[A-Za-z0-9._-]+\.db$", name):
+    if not _re.match(r"^[A-Za-z0-9._-]+\.(nssnap|db)$", name) or name.startswith("."):
         raise HTTPException(400, "invalid name")
     path = _gs().data_dir / "backups" / name
     if not path.is_file():
         raise HTTPException(404, "not found")
     audit(db, p.username, "backup.downloaded", name, ip=p.ip)
     return FileResponse(path, media_type="application/octet-stream", filename=name)
+
+
+class SnapshotRestoreIn(BaseModel):
+    password: str | None = Field(default=None, max_length=256)
+
+
+@router.post("/backup/snapshots/{name}/restore")
+async def backup_snapshot_restore(name: str, body: SnapshotRestoreIn, request: Request, p: Principal = Depends(require("admin")),
+                                  db: Session = Depends(get_db)):
+    """Go back to a local snapshot (it replaces everything: the admin's password is needed)."""
+    from .. import backup as bk
+    from ..auth import step_up
+
+    step_up(db, request, p, body.password)
+    try:
+        info = bk.stage_snapshot(name)
+    except bk.BackupError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit(db, p.username, "backup.restore_staged", name, "local snapshot", ip=p.ip)
+    db.commit()
+    import asyncio as _a
+    import os as _os
+
+    _a.get_running_loop().call_later(1.5, _os._exit, 3)  # the container restart policy brings NovaShield back
+    return {"ok": True, **info, "note": "Restore staged - NovaShield restarts now and comes back with the snapshot's data."}
 
 
 @router.get("/backup/offsite")

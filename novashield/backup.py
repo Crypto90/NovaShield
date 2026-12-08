@@ -163,10 +163,22 @@ def verify_secrets(session, vault: Vault) -> list[str]:
 
 def stage_restore(blob: bytes, passphrase: str) -> dict:
     """Validate a backup and stage it; it is activated on the next start."""
+    manifest, db_bytes, key = open_backup(blob, passphrase)
+    count = _stage_db(db_bytes, key)
+    if count is not None:
+        manifest["rekeyed"] = count
+    return manifest
+
+
+def _stage_db(db_bytes: bytes, key: str | None) -> int | None:
+    """Write a database to the pending slot after checking that every secret opens with this instance's vault key
+    (re-encrypting it from `key` first if the backup carries another one). Returns the number re-encrypted."""
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
 
-    manifest, db_bytes, key = open_backup(blob, passphrase)
+    if not db_bytes.startswith(b"SQLite format 3\x00"):
+        raise BackupError("the backup does not contain a NovaShield database")
+    count = None
     settings = get_settings()
     pending = settings.data_dir / PENDING
     pending.write_bytes(db_bytes)
@@ -182,7 +194,6 @@ def stage_restore(blob: bytes, passphrase: str) -> dict:
                     raise BackupError(f"the secrets in this backup could not be re-encrypted ({type(exc).__name__}) - "
                                       "nothing was changed") from exc
                 s.commit()
-                manifest["rekeyed"] = count
             bad = verify_secrets(s, current)  # every secret must open with the key NovaShield runs with
             if bad:
                 raise BackupError(("this backup was encrypted with a different vault key and does not include it - create "
@@ -193,7 +204,7 @@ def stage_restore(blob: bytes, passphrase: str) -> dict:
         raise
     finally:
         eng.dispose()
-    return manifest
+    return count
 
 
 def activate_pending_restore(data_dir: Path) -> bool:
@@ -208,24 +219,95 @@ def activate_pending_restore(data_dir: Path) -> bool:
     if db.exists():
         shutil.move(str(db), str(backups / f"pre-restore-{stamp}.db"))
         os.chmod(backups / f"pre-restore-{stamp}.db", 0o600)
-        for old in sorted(backups.glob("pre-restore-*.db"))[:-2]:  # keep the two most recent ones
+        encrypt_plain_snapshots(backups)  # -> pre-restore-<stamp>.nssnap
+        for old in sorted(backups.glob(f"pre-restore-*{SNAP_EXT}"))[:-2]:  # keep the two most recent ones
             old.unlink(missing_ok=True)
     for suffix in ("-wal", "-shm"):
         Path(str(db) + suffix).unlink(missing_ok=True)
     shutil.move(str(pending), str(db))
-    log.warning("restored database from backup (previous database kept in backups/pre-restore-%s.db)", stamp)
+    log.warning("restored database from backup (previous database kept in backups/pre-restore-%s%s)", stamp, SNAP_EXT)
     return True
 
 
+# --------------------------------------------------------------------------- local snapshots
+# Automatic snapshots (and the copy kept before a restore) are encrypted with a key derived from the vault key
+# (NOVASHIELD_SECRET_KEY): a copy of the data volume alone - without that key - reveals nothing. Restoring one
+# needs the same key, which is what this instance runs with.
+SNAP_MAGIC = b"NSSNAP1\n"
+SNAP_EXT = ".nssnap"
+
+
+def _snap_aead(secret_key: str | None = None) -> AESGCM:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    key = HKDF(algorithm=hashes.SHA256(), length=32, salt=b"novashield-snapshot",
+               info=b"aes-256-gcm").derive((secret_key or get_settings().secret_key).encode())
+    return AESGCM(key)
+
+
+def encrypt_snapshot(db_file: Path, dest: Path) -> None:
+    """SNAP_MAGIC | nonce(12) | AES-256-GCM(zlib(database)) - written via a temporary file, mode 0600."""
+    import zlib
+
+    nonce = os.urandom(12)
+    blob = SNAP_MAGIC + nonce + _snap_aead().encrypt(nonce, zlib.compress(db_file.read_bytes(), 6), SNAP_MAGIC)
+    tmp = dest.with_name(f".{dest.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(blob)
+    os.replace(tmp, dest)
+
+
+def decrypt_snapshot(path: Path, secret_key: str | None = None) -> bytes:
+    """The database of an encrypted snapshot (or of a plaintext one from before 0.4.7)."""
+    import zlib
+
+    blob = path.read_bytes()
+    if blob.startswith(b"SQLite format 3\x00"):
+        return blob
+    if not blob.startswith(SNAP_MAGIC) or len(blob) < len(SNAP_MAGIC) + 28:
+        raise BackupError("not a NovaShield snapshot")
+    nonce = blob[len(SNAP_MAGIC):len(SNAP_MAGIC) + 12]
+    try:
+        return zlib.decompress(_snap_aead(secret_key).decrypt(nonce, blob[len(SNAP_MAGIC) + 12:], SNAP_MAGIC))
+    except Exception as exc:  # noqa: BLE001
+        raise BackupError("this snapshot was encrypted with another vault key (NOVASHIELD_SECRET_KEY) or is damaged") from exc
+
+
+def encrypt_plain_snapshots(backups: Path) -> int:
+    """Snapshots from before 0.4.7 (and copies kept before a restore) were plain SQLite files: encrypt them."""
+    if not backups.is_dir():
+        return 0
+    n = 0
+    for plain in sorted(backups.glob("*.db")):
+        if not plain.is_file() or plain.is_symlink():
+            continue
+        dest = plain.with_suffix(SNAP_EXT)
+        try:
+            encrypt_snapshot(plain, dest)
+            if decrypt_snapshot(dest) != plain.read_bytes():
+                raise BackupError("verification failed")
+            os.utime(dest, (plain.stat().st_atime, plain.stat().st_mtime))  # keeps its age in the list
+            plain.unlink()
+            n += 1
+        except (OSError, BackupError) as exc:
+            log.warning("could not encrypt snapshot %s: %s", plain.name, exc)
+    return n
+
+
 def auto_backup(keep: int = 7) -> Path:
-    """Daily local snapshot (secrets stay encrypted with the vault key; the key itself is not included)."""
+    """Daily local snapshot, encrypted (secrets inside stay encrypted with the vault key as well)."""
     backups = get_settings().data_dir / "backups"
     backups.mkdir(exist_ok=True)
     os.chmod(backups, 0o700)
-    dest = backups / f"novashield-{time.strftime('%Y%m%d-%H%M%S')}.db"
-    snapshot_db(dest)
-    os.chmod(dest, 0o600)
-    snaps = sorted(backups.glob("novashield-*.db"))
+    encrypt_plain_snapshots(backups)
+    dest = backups / f"novashield-{time.strftime('%Y%m%d-%H%M%S')}{SNAP_EXT}"
+    with tempfile.TemporaryDirectory(dir=backups) as tmp:  # the plain copy never leaves the protected folder
+        db_copy = Path(tmp) / "snapshot.db"
+        snapshot_db(db_copy)
+        encrypt_snapshot(db_copy, dest)
+    snaps = sorted(backups.glob(f"novashield-*{SNAP_EXT}"))
     for old in snaps[:-keep]:
         old.unlink(missing_ok=True)
     return dest
@@ -235,6 +317,47 @@ def list_backups() -> list[dict]:
     backups = get_settings().data_dir / "backups"
     if not backups.exists():
         return []
-    return [{"name": p.name, "size": p.stat().st_size,
+    files = [p for p in backups.iterdir() if p.is_file() and p.suffix in (SNAP_EXT, ".db") and not p.name.startswith(".")]
+    return [{"name": p.name, "size": p.stat().st_size, "encrypted": p.suffix == SNAP_EXT,
              "created": datetime.fromtimestamp(p.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
-            for p in sorted(backups.glob("*.db"), reverse=True)]
+            for p in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)]
+
+
+def stage_snapshot(name: str) -> dict:
+    """Stage a local snapshot for restore (activated at the next start, like a backup file)."""
+    import re
+
+    if not re.fullmatch(r"[A-Za-z0-9._-]+\.(nssnap|db)", name):
+        raise BackupError("invalid snapshot name")
+    path = get_settings().data_dir / "backups" / name
+    if not path.is_file() or path.is_symlink():
+        raise BackupError("snapshot not found")
+    _stage_db(decrypt_snapshot(path), None)
+    return {"snapshot": name, "created": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """python -m novashield.backup decrypt-snapshot SNAPSHOT OUT.db (needs NOVASHIELD_SECRET_KEY of the instance)."""
+    import argparse
+    import sys
+
+    ap = argparse.ArgumentParser(prog="python -m novashield.backup")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("decrypt-snapshot", help="write the database of an encrypted snapshot to a file")
+    d.add_argument("snapshot", type=Path)
+    d.add_argument("out", type=Path)
+    a = ap.parse_args(argv)
+    try:
+        data = decrypt_snapshot(a.snapshot)
+    except (OSError, BackupError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    print(f"wrote {a.out} ({len(data)} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
