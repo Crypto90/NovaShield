@@ -258,6 +258,20 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
 * **API tokens** always expire: tokens from before 0.4 without an expiry date get 30 days (audited and notified),
   and every token's owner is reminded a week before it expires.
 
+## Logins of self-hosted services (0.4.8)
+
+* The Active Shield also counts failed logins of mail (Postfix SASL, Dovecot), Proxmox VE / Backup Server,
+  Nextcloud, Vaultwarden and Home Assistant - about ten failures from one source within hours lead to a block.
+* Sources, read-only: the journal of the service's own unit (journald sets the unit from the process' cgroup - a
+  local user cannot log into another service's unit), the JSON log files of Docker containers whose image is one of
+  these apps, and Nextcloud's own log. Lines are filtered on the server; only failed logins leave it.
+* Where a log line contains text the attacker chooses (a user name), the address is taken from the field the
+  service writes itself (Nextcloud's `remoteAddr`, the last `rip=` of Dovecot, the first `IP:` of Vaultwarden).
+  An app that sees only its reverse proxy's address (no trusted-proxy setup) reports a private address, which is
+  never blocked - configure the app's trusted proxies so it logs the real client.
+* As with web logs, whoever controls an app on a server can write its log; the per-server block budget limits
+  what such a server can block for the fleet.
+
 ## NovaShield's own traffic
 
 * NovaShield's **external scan** probes the servers' websites for leaked files - on the server that looks like an

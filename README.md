@@ -8,7 +8,7 @@
   <img alt="Docker" src="https://img.shields.io/badge/docker-ready-22d3ee?style=for-the-badge&logo=docker&logoColor=white">
   <img alt="Least privilege" src="https://img.shields.io/badge/access-gate%20%7C%20push%20agent-a78bfa?style=for-the-badge">
   <img alt="Self-hosted" src="https://img.shields.io/badge/self--hosted-100%25-a78bfa?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-241%20passing-2ee59d?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-253%20passing-2ee59d?style=for-the-badge">
   <a href="https://ko-fi.com/crypto90"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/support-Ko--fi-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white"></a>
 </p>
 
@@ -116,7 +116,7 @@ Uptime monitors, file integrity, change detection and phone alerts with one-tap 
 <tr><td valign="top"><b>📦 Containers</b></td><td>Docker & Podman auto-detected on every host (and in every Portainer environment): <b>runtime drift</b> (binaries, libraries, account files or SSH keys changed inside a running container - a compromise indicator) · <b>auto-updaters</b> like Watchtower flagged · containers that suddenly run a different image · privileged / host-PID containers · mounted <code>docker.sock</code> · admin UIs published to the internet · dangerous capabilities · writable host mounts · outdated & <code>:latest</code> images · unhealthy / crash-looping containers · daemon hardening · Docker bypassing UFW · optional Trivy image scans</td></tr>
 <tr><td valign="top"><b>🌐 Websites & TLS</b></td><td>Domains auto-discovered from nginx/Apache · certificates on <b>every</b> TLS port incl. SMTP/IMAP/POP3 STARTTLS, LDAPS and admin UIs: trust, expiry, key size, SHA-1, legacy TLS · certificates on disk (origin certs behind Cloudflare) and Let's Encrypt auto-renewal · security headers · cookie flags · HTTP→HTTPS · version disclosure · <b>leaked files</b> (<code>.env</code>, <code>.git</code>, backups …)</td></tr>
 <tr><td valign="top"><b>🧱 Web application firewall</b></td><td><b>ModSecurity + OWASP Core Rule Set</b> on nginx and Apache: inspects bodies, cookies and headers and blocks SQLi, XSS, RCE, LFI and scanners before they reach your apps · <b>one central policy</b> for all servers (mode, paranoia, threshold, app and rule exclusions) with drift detection and one-click roll-out · WAF hits grouped by rule and path - a false positive becomes a fleet-wide exclusion with one click · blocked requests feed the fleet-wide shield · plus a lightweight WAF-lite with rate and connection limits</td></tr>
-<tr><td valign="top"><b>🛡 Active Shield</b></td><td>SSH brute force, invalid users, credential stuffing on any web login, exploit probes, injections (SQLi, XSS, XXE, NoSQL, traversal, Log4Shell, SSRF, command injection), scanners, protocol & open-proxy probing, AI crawlers, 404/error bursts and L7 floods from SSH, nginx, Apache, Caddy and WAF logs · fleet-wide threat scores with decay (IPv6 attackers counted per /64) · escalating bans · allowlists · blocklist feeds · enforced via its own nftables table <b>before</b> ufw, firewalld and Docker - rendered and validated <b>on the server</b> from data, NovaShield's own address always allowed, automatic rollback unless confirmed over a new connection, observe-only mode, local kill switch</td></tr>
+<tr><td valign="top"><b>🛡 Active Shield</b></td><td>SSH brute force, invalid users, credential stuffing on any web login, exploit probes, injections (SQLi, XSS, XXE, NoSQL, traversal, Log4Shell, SSRF, command injection), scanners, protocol & open-proxy probing, AI crawlers, 404/error bursts and L7 floods from SSH, nginx, Apache, Caddy and WAF logs · failed logins of self-hosted services: mail (Postfix, Dovecot), Proxmox VE / Backup Server, Nextcloud, Vaultwarden and Home Assistant (also in Docker) · fleet-wide threat scores with decay (IPv6 attackers counted per /64) · escalating bans · allowlists · blocklist feeds · enforced via its own nftables table <b>before</b> ufw, firewalld and Docker - rendered and validated <b>on the server</b> from data, NovaShield's own address always allowed, automatic rollback unless confirmed over a new connection, observe-only mode, local kill switch</td></tr>
 <tr><td valign="top"><b>🗺 Threat intelligence</b></td><td>Country and network (ASN) of every attacker (free iptoasn.com data) · world map · block a whole hosting network or country · reputation from <b>AbuseIPDB</b> and <b>CrowdSec</b> (known attackers are blocked sooner) · optional reporting of blocked attackers to AbuseIPDB</td></tr>
 <tr><td valign="top"><b>🍯 Honeypots</b></td><td>SSH honeypot that looks like Ubuntu and records every password and key tried - optional fake shell records commands and malware URLs (nothing is executed or fetched) · decoy TCP ports · every touch blocks the source fleet-wide</td></tr>
 <tr><td valign="top"><b>📡 Internet view</b></td><td>What scanners know about your public IPs (Shodan InternetDB, free): open ports, banner CVEs, "compromised" / end-of-life tags - per system and on the dashboard</td></tr>
@@ -150,7 +150,7 @@ Open `https://<NOVASHIELD_BIND address>:8443` (only `127.0.0.1` until you set it
 > [!IMPORTANT]
 > NovaShield is the most valuable system in your network. Run it in your LAN or behind a VPN - **no port forwarding, no DMZ** - set *Settings → NovaShield security → admin networks*, enable passkeys/2FA and keep `NOVASHIELD_SECRET_KEY` off the data volume. See the [security model](docs/SECURITY.md).
 
-**With Portainer** - *Stacks → Add stack → Web editor*, paste [`deploy/portainer-stack.yml`](deploy/portainer-stack.yml) (prebuilt multi-arch image `ghcr.io/crypto90/novashield`, amd64 + arm64, with SBOM and build provenance) and set `NOVASHIELD_SECRET_KEY` and `TZ`. The stack pins a version (`NOVASHIELD_VERSION`, default `0.4.7`).
+**With Portainer** - *Stacks → Add stack → Web editor*, paste [`deploy/portainer-stack.yml`](deploy/portainer-stack.yml) (prebuilt multi-arch image `ghcr.io/crypto90/novashield`, amd64 + arm64, with SBOM and build provenance) and set `NOVASHIELD_SECRET_KEY` and `TZ`. The stack pins a version (`NOVASHIELD_VERSION`, default `0.4.8`).
 
 **At home** (LAN discovery, honeypot ports, local servers)
 
@@ -290,7 +290,7 @@ Environment variables are documented in [`.env.example`](.env.example); everythi
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt pytest
-python -m pytest                                                     # 241 tests
+python -m pytest                                                     # 253 tests
 NOVASHIELD_TLS=off NOVASHIELD_DATA_DIR=./data python -m novashield   # http://localhost:8443
 ```
 
