@@ -229,7 +229,8 @@ def test_collector_calls_no_missing_tool(tmp_path):
     """Synology's shell logs every "command not found" to the system log: optional tools are checked first."""
     bin_ = tmp_path / "bin"
     bin_.mkdir()
-    for t in BASIC:
+    # a system with systemd always has its tools (the collector uses them when /run/systemd/system exists)
+    for t in BASIC + (["systemctl", "journalctl"] if Path("/run/systemd/system").is_dir() else []):
         p = shutil.which(t)
         if p:
             (bin_ / t).symlink_to(p)
