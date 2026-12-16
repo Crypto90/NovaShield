@@ -292,31 +292,17 @@ PIN=%s
   ( umask 077; printf 'Authorization: Bearer %s
 ' "$NS_AGENT_TOKEN" > "$E/agent.header" )
   if [ -d /run/systemd/system ]; then
-    cat > /etc/systemd/system/novashield-agent.service <<UNIT
-[Unit]
-Description=NovaShield agent (reports to NovaShield - no inbound access)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-ExecStart=$L/gate agent
-Restart=always
-RestartSec=10
-UMask=0077
-NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectHome=read-only
-ProtectClock=yes
-ProtectHostname=yes
-ProtectControlGroups=yes
-RestrictSUIDSGID=yes
-RestrictRealtime=yes
-RestrictNamespaces=yes
-LockPersonality=yes
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+    # sandboxing options only where this systemd knows them (older ones, e.g. Synology DSM, warn about each)
+    SV=$(systemctl --version 2>/dev/null | awk 'NR == 1 { print $2 + 0 }'); case "$SV" in ''|*[!0-9]*) SV=0 ;; esac
+    opt() { if [ "$SV" -ge "$1" ]; then echo "$2"; fi; }
+    {
+      printf '[Unit]\nDescription=NovaShield agent (reports to NovaShield - no inbound access)\nAfter=network-online.target\n'
+      printf 'Wants=network-online.target\n\n[Service]\nExecStart=%s/gate agent\nRestart=always\nRestartSec=10\nUMask=0077\n' "$L"
+      printf 'NoNewPrivileges=yes\nPrivateTmp=yes\nProtectHome=read-only\n'
+      opt 245 ProtectClock=yes; opt 242 ProtectHostname=yes; opt 232 ProtectControlGroups=yes; opt 242 RestrictSUIDSGID=yes
+      opt 231 RestrictRealtime=yes; opt 233 RestrictNamespaces=yes; opt 235 LockPersonality=yes
+      printf '\n[Install]\nWantedBy=multi-user.target\n'
+    } > /etc/systemd/system/novashield-agent.service
     systemctl daemon-reload && systemctl enable novashield-agent.service >/dev/null 2>&1 && systemctl restart novashield-agent.service
     echo "NovaShield agent started (systemctl status novashield-agent)"
   else

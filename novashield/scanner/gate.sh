@@ -242,7 +242,10 @@ render() {
   }'
 }
 
-token() { od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'; }
+token() {
+  if command -v od >/dev/null 2>&1; then od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'
+  else tr -dc 'a-f0-9' < /proc/sys/kernel/random/uuid 2>/dev/null | cut -c1-16; fi
+}
 
 persist() {  # make the confirmed ruleset survive reboots (systemd)
   [ -d /run/systemd/system ] || return 0

@@ -11,8 +11,11 @@ NS_SINCE_WEB=${NS_SINCE_WEB:-0}
 has() { command -v "$1" >/dev/null 2>&1; }
 # Section headers carry a random tag chosen per run: data a local user can put into the output (process
 # names, log lines, file names) cannot fake a section, because nobody else knows the tag.
-NS_TAG=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
-[ -n "$NS_TAG" ] || NS_TAG=$(date +%s%N | cksum | tr -d ' ')
+NS_TAG=""
+command -v od >/dev/null 2>&1 && NS_TAG=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+[ -n "$NS_TAG" ] || NS_TAG=$(tr -dc 'a-f0-9' < /proc/sys/kernel/random/uuid 2>/dev/null | cut -c1-16)
+[ -n "$NS_TAG" ] || NS_TAG="$(date +%s%N)$$"
+# (some shells, e.g. Synology's, log every "command not found" to the system log: every tool is checked first)
 sec() { echo "@@NS-$NS_TAG:$1"; }
 TO=""; has timeout && TO="timeout 60"
 SYSTEMD=0; [ -d /run/systemd/system ] && SYSTEMD=1
@@ -40,7 +43,7 @@ cat /etc/os-release 2>/dev/null || cat /usr/lib/os-release 2>/dev/null
 # ------------------------------------------------------------------ health (scan + probe)
 sec health
 echo "loadavg=$(cat /proc/loadavg 2>/dev/null)"
-echo "nproc=$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo)"
+if has nproc; then echo "nproc=$(nproc)"; else echo "nproc=$(grep -c ^processor /proc/cpuinfo)"; fi
 cpu_sample() { awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8+$9, $5+$6}' /proc/stat; }
 a=$(cpu_sample); sleep 1; b=$(cpu_sample)
 echo "cpu=$a $b"
@@ -63,7 +66,7 @@ if has journalctl; then
   echo "oom_24h=$($TO journalctl -k --since '-24h' -q --no-pager 2>/dev/null | grep -ciE 'out of memory|oom-kill|oom_reaper')"
   echo "kernel_err_24h=$($TO journalctl -k -p err --since '-24h' -q --no-pager 2>/dev/null | wc -l)"
 elif [ "$IS_ROOT" = 1 ]; then
-  echo "oom_24h=$(dmesg 2>/dev/null | grep -ciE 'out of memory|oom-kill')"
+  echo "oom_24h=$(if has dmesg; then dmesg 2>/dev/null | grep -ciE 'out of memory|oom-kill'; else echo 0; fi)"
 fi
 
 sec disks
@@ -144,7 +147,7 @@ done
 
 sec fail2ban
 if has fail2ban-client; then
-  echo "active=$(systemctl is-active fail2ban 2>/dev/null || (pgrep -f fail2ban-server >/dev/null && echo active))"
+  echo "active=$(systemctl is-active fail2ban 2>/dev/null || (has pgrep && pgrep -f fail2ban-server >/dev/null && echo active))"
   for j in $(fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p' | tr ',' ' '); do
     echo "jail=$j"
     fail2ban-client status "$j" 2>/dev/null | sed -n 's/.*Banned IP list:[[:space:]]*/banned=/p'
@@ -173,7 +176,7 @@ else
   cat /etc/ssh/sshd_config 2>/dev/null
 fi
 sec ssh_version
-(ssh -V 2>&1 || sshd -V 2>&1) | head -1
+if has ssh; then ssh -V 2>&1; elif has sshd; then sshd -V 2>&1; fi | head -1
 
 sec listening
 if has ss; then ss -H -tulpn 2>/dev/null || ss -tulpn 2>/dev/null | tail -n +2
@@ -201,7 +204,7 @@ fi
 
 sec intrusion
 for s in fail2ban crowdsec crowdsec-firewall-bouncer sshguard; do
-  if [ "$SYSTEMD" = 1 ]; then echo "$s=$(systemctl is-active $s 2>/dev/null)"; elif pgrep -x "$s" >/dev/null 2>&1; then echo "$s=active"; fi
+  if [ "$SYSTEMD" = 1 ]; then echo "$s=$(systemctl is-active $s 2>/dev/null)"; elif has pgrep && pgrep -x "$s" >/dev/null 2>&1; then echo "$s=active"; fi
 done
 
 # ------------------------------------------------------------------ updates / packages
@@ -375,7 +378,7 @@ awk -F: '($7 !~ /(nologin|false)$/ || $1=="root") && $6!="" {print $1":"$6}' /et
 done
 sec persistence
 for f in /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/* /var/spool/cron/*; do
-  [ -f "$f" ] && echo "cron=$f|$(cksum <"$f" 2>/dev/null | cut -d' ' -f1)"
+  [ -f "$f" ] && echo "cron=$f|$(if has cksum; then cksum <"$f" | cut -d' ' -f1; else wc -c <"$f"; fi 2>/dev/null)"
 done
 if [ "$SYSTEMD" = 1 ]; then
   systemctl list-unit-files --state=enabled --no-legend --plain 2>/dev/null | awk '{print "enabled="$1}' | head -300
@@ -389,14 +392,16 @@ if has nginx; then
   $TO nginx -T 2>/dev/null | grep -E '^\s*server_name\s' | sed 's/^\s*server_name\s*//; s/;.*//' | tr ' ' '\n' | grep -E '^[A-Za-z0-9*.-]+\.[A-Za-z]{2,}$' | sort -u | head -40 | sed 's/^/domain=/'
   [ -f /etc/nginx/conf.d/novashield-protect.conf ] && echo "ns_protect=1"
 fi
+ACTL=""
+for c in apache2ctl apachectl httpd; do has $c && { ACTL=$c; break; }; done
 for a in apache2 httpd; do
   has $a || continue
   echo "server=$a|$($a -v 2>/dev/null | head -1)"
-  ( apache2ctl -S 2>/dev/null || httpd -S 2>/dev/null ) | grep -oE '(namevhost|alias) [A-Za-z0-9.-]+\.[A-Za-z]{2,}' | awk '{print "domain="$2}' | sort -u | head -40
+  [ -n "$ACTL" ] && $ACTL -S 2>/dev/null | grep -oE '(namevhost|alias) [A-Za-z0-9.-]+\.[A-Za-z]{2,}' | awk '{print "domain="$2}' | sort -u | head -40
 done
 has caddy && echo "server=caddy|$(caddy version 2>/dev/null | head -1)"
 if has nginx && $TO nginx -T 2>/dev/null | grep -qE '^[[:space:]]*modsecurity[[:space:]]+on'; then echo "waf=modsecurity-nginx"; fi
-if ( apache2ctl -M 2>/dev/null || httpd -M 2>/dev/null ) | grep -q security2_module; then echo "waf=modsecurity-apache"; fi
+if [ -n "$ACTL" ] && $ACTL -M 2>/dev/null | grep -q security2_module; then echo "waf=modsecurity-apache"; fi
 grep -hsE '^[[:space:]]*SecRuleEngine' /etc/nginx/novashield-waf/main.conf /etc/modsecurity/novashield-waf.conf /etc/httpd/modsecurity.d/novashield-waf.conf \
   /etc/modsecurity/modsecurity.conf /etc/httpd/conf.d/mod_security.conf 2>/dev/null | head -1 | awk '{print "waf_mode="$2}'
 # NovaShield's WAF file names the policy and the SHA-256 of what follows: a hand edit on the server shows up

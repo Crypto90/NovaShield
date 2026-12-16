@@ -218,3 +218,47 @@ def test_smb1_probe_and_samba():
     assert samba("Version 4.9.5-Debian") == "fail"  # SMB1 allowed by default before 4.11
     assert samba("Version 4.19.5-Ubuntu") == "pass"
     assert samba("Version 4.19.5-Ubuntu", "samba_min_protocol=server min protocol = NT1") == "fail"
+
+
+BASIC = ("sh bash awk grep sed cat head tail sort uniq cut tr wc ls find ps date id uname df stat readlink mktemp timeout "
+         "env printf echo sleep basename dirname test expr tee xargs mkdir rm touch chmod ln hostname").split()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_collector_calls_no_missing_tool(tmp_path):
+    """Synology's shell logs every "command not found" to the system log: optional tools are checked first."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    for t in BASIC:
+        p = shutil.which(t)
+        if p:
+            (bin_ / t).symlink_to(p)
+    log = tmp_path / "cnf.log"
+    script = tmp_path / "collect.sh"
+    src = COLLECT.read_text()
+    line = next(l for l in src.splitlines() if l.startswith("export PATH="))
+    script.write_text(src.replace(line, f"export PATH={bin_}", 1))
+    hook = f'command_not_found_handle() {{ echo "$1" >> {log}; return 127; }}; export -f command_not_found_handle; '
+    subprocess.run([str(bin_ / "bash"), "-c", hook + f"bash {script} >/dev/null 2>&1"], env={"PATH": str(bin_), "NS_MODE": "scan"},
+                   timeout=180)
+    assert not log.exists() or log.read_text() == "", log.read_text()
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX shell")
+def test_agent_unit_has_only_options_systemd_knows(tmp_path):
+    import re as _re
+
+    from novashield import gate
+
+    src = gate.installer(agent_url="https://ns.example:8443", agent_token="t" * 40)
+    block = _re.search(r"    SV=\$\(systemctl.*?\n    \} > /etc/systemd/system/novashield-agent\.service\n", src, _re.S).group(0)
+    block = block.replace("> /etc/systemd/system/novashield-agent.service", "")
+    fake = tmp_path / "systemctl"
+    for version, absent, present in ((219, "ProtectClock", "ProtectHome"), (252, None, "LockPersonality")):
+        fake.write_text(f"#!/bin/sh\necho 'systemd {version} (v{version})'\n")
+        fake.chmod(0o755)
+        out = subprocess.run(["sh", "-c", "L=/usr/local/lib/novashield\n" + block], env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+                             capture_output=True, text=True, timeout=10).stdout
+        assert present in out and "ExecStart=/usr/local/lib/novashield/gate agent" in out and "WantedBy=multi-user.target" in out
+        if absent:
+            assert absent not in out and "LockPersonality" not in out and "RestrictNamespaces" not in out

@@ -113,7 +113,7 @@ while :; do
     echo "$now" > "$SPOOL/update.tried"  # at most one attempt an hour
     if call GET /api/agent/v1/bundle > "$SPOOL/bundle" && gate update < "$SPOOL/bundle" > "$SPOOL/update.out" 2>&1; then
       rm -f "$SPOOL/bundle"
-      logger -t novashield-agent "gate updated: $(tail -1 "$SPOOL/update.out")" 2>/dev/null
+      command -v logger >/dev/null 2>&1 && logger -t novashield-agent "gate updated: $(tail -1 "$SPOOL/update.out")" 2>/dev/null
       exit 0  # systemd starts the new agent
     fi
     rm -f "$SPOOL/bundle"
