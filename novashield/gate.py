@@ -132,6 +132,7 @@ def installer(user: str = "", tier: str = "", from_: str = "", key: str = "", pr
                 "NS_AGENT_URL": agent_url, "NS_AGENT_TOKEN": agent_token, "NS_AGENT_PIN": agent_pin}
     for k, val in defaults.items():
         out.append(f"{k}=${{{k}:-{shlex.quote(val) if val else ''}}}\n")
+    out.append(PRECHECK)
     out.append(f"L={LIB}\nE=/etc/novashield\nmkdir -p \"$L\" \"$E\"\nchmod 755 \"$L\" \"$E\"\n")
     for name in SOURCES:
         body = files()[name]
@@ -141,6 +142,25 @@ def installer(user: str = "", tier: str = "", from_: str = "", key: str = "", pr
     out.append(_release_block())
     out.append(_INSTALL_TAIL.replace("@@VERSION@@", v))
     return "".join(out)
+
+
+# Before anything is written: can this system get the account NovaShield logs in with? Synology DSM manages its
+# accounts itself (no useradd/adduser) and lets only DSM administrators log in over SSH - the push agent needs
+# no account at all.
+PRECHECK = r"""if [ -n "$NS_KEY" ]; then
+  if [ -f /etc/synoinfo.conf ] || command -v synouser >/dev/null 2>&1; then
+    echo "NovaShield: this is Synology DSM - it manages accounts itself and lets only DSM administrators log in over SSH,"
+    echo "NovaShield: so the SSH gate cannot be set up here. Use the push agent instead (Add system -> How NovaShield"
+    echo "NovaShield: reaches this server -> push agent): it needs no account and no inbound SSH. Nothing was changed."
+    exit 1
+  fi
+  if ! id "${NS_USER:-novashield}" >/dev/null 2>&1 && ! command -v useradd >/dev/null 2>&1 && ! command -v adduser >/dev/null 2>&1; then
+    echo "NovaShield: neither useradd nor adduser is available to create the account '${NS_USER:-novashield}' -"
+    echo "NovaShield: create it yourself (with a shell and a home directory) or use the push agent. Nothing was changed."
+    exit 1
+  fi
+fi
+"""
 
 
 def _release_block() -> str:

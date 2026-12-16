@@ -1082,3 +1082,25 @@ def test_offsite_backup_to_s3(monkeypatch):
 
 async def _noop():
     return None
+
+
+# --------------------------------------------------------------------------- 0.4.10: systems without useradd
+
+
+@pytest.mark.skipif(shutil_which("sh") is None, reason="needs a POSIX shell")
+@pytest.mark.parametrize("tools,expect", [(["synouser"], "Synology DSM"), ([], "neither useradd nor adduser"), (["adduser"], None)])
+def test_installer_stops_before_writing_when_no_account_can_be_made(tmp_path, tools, expect):
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    for t in ("id",):
+        os.symlink(shutil_which(t), bin_ / t)
+    for t in tools:
+        (bin_ / t).write_text("#!/bin/sh\nexit 0\n")
+        (bin_ / t).chmod(0o755)
+    env = {"PATH": str(bin_), "NS_KEY": "ssh-ed25519 AAAA novashield", "NS_USER": f"nouser{time.time_ns() % 10**6}"}
+    r = subprocess.run([shutil_which("sh"), "-c", gate.PRECHECK + "echo GO"], env=env, capture_output=True, text=True, timeout=10)
+    if expect is None:
+        assert r.returncode == 0 and "GO" in r.stdout
+    else:
+        assert r.returncode == 1 and expect in r.stdout and "Nothing was changed" in r.stdout and "GO" not in r.stdout
+    assert gate.PRECHECK in gate.installer() and gate.installer().index(gate.PRECHECK) < gate.installer().index('mkdir -p "$L"')
