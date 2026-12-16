@@ -128,3 +128,11 @@ def test_supply_chain_is_pinned():
     assert re.search(r"^FROM python:[\w.-]+@sha256:[0-9a-f]{64}$", (ROOT / "Dockerfile").read_text(), re.M)
     dep = (ROOT / ".github/dependabot.yml").read_text()
     assert all(f"package-ecosystem: {e}" in dep for e in ("github-actions", "docker", "pip"))
+
+
+def test_version_parts_are_single_digits():
+    from novashield import __version__
+
+    assert re.fullmatch(r"\d\.\d\.\d", __version__), f"{__version__}: after x.y.9 comes x.(y+1).0, after x.9.9 comes (x+1).0.0"
+    assert f'version = "{__version__}"' in (ROOT / "pyproject.toml").read_text()
+    assert f"NOVASHIELD_VERSION:-{__version__}" in (ROOT / "deploy/portainer-stack.yml").read_text()
