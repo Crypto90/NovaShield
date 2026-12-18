@@ -1168,7 +1168,28 @@ probe() {  # does the web server still answer (any HTTP status)?
   done
   return 1
 }
+normal() {  # HTTP status for an ordinary current browser without Referer or cookie (what the rule must never block)
+  has curl || { echo skip; return; }
+  u=$(probe) || { echo 000; return; }
+  curl -sk -o /dev/null -m 5 -A "$NS_NORMAL_UA" -w '%{http_code}' "$u" 2>/dev/null || true
+}
+normal_broken() {  # $1 before, $2 after: the change made the site refuse or fail ordinary visitors
+  [ "$1" = skip ] && return 1
+  [ "$2" = 403 ] && [ "$1" != 403 ] && return 0
+  case "$1" in 2??|3??) case "$2" in 2??|3??) return 1 ;; *) return 0 ;; esac ;; esac
+  return 1
+}
 """
+
+
+def normal_ua(today: Any = None) -> str:
+    """A current desktop Chrome User-Agent (the version estimated from Chrome's release cadence)."""
+    from datetime import date
+
+    from ..botnet import expected_major
+
+    major = expected_major("Chrome", today or date.today())
+    return f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
 
 
 def _defaults_scraper(info: dict[str, Any]) -> dict[str, Any]:
@@ -1227,7 +1248,8 @@ log "NovaShield scraper block removed"
                  f'map "{last}$ns_scr_cookie" $ns_scraper {{', "    default 0;", '    "10" 1;', "}"]
     else:
         maps += [f"map {last} $ns_scraper {{", "    default 0;", '    "1" 1;', "}"]
-    nginx = PRELUDE + SCRAPER_PROBE + rf"""
+    normal_env = f"NS_NORMAL_UA='{normal_ua()}'\n"
+    nginx = PRELUDE + normal_env + SCRAPER_PROBE + rf"""
 has nginx || {{ log "nginx is not installed on this host"; exit 10; }}
 B=/var/backups/novashield/scraper-$NS_TOKEN; mkdir -p $B
 CONF=/etc/nginx/conf.d/novashield-scraper.conf
@@ -1236,6 +1258,7 @@ mkdir -p /etc/nginx/conf.d /etc/nginx/snippets
 [ -f $CONF ] && cp -a $CONF $B/conf; [ -f $SNIP ] && cp -a $SNIP $B/snip
 : > $B/edited
 UP=$(probe || true)
+NB=$(normal)
 cat > $CONF <<'NSEOF'
 {chr(10).join(maps)}
 NSEOF
@@ -1266,10 +1289,16 @@ if [ -n "$UP" ] && ! probe >/dev/null; then
   log "nginx no longer answers after the change - restoring the previous state"
   restore; nginx -t && (systemctl reload nginx 2>/dev/null || nginx -s reload); exit 1
 fi
+NA=$(normal)
+if normal_broken "$NB" "$NA"; then
+  log "an ordinary browser got HTTP $NA after the change (before: $NB) - restoring the previous state"
+  restore; nginx -t && (systemctl reload nginx 2>/dev/null || nginx -s reload); exit 1
+fi
+[ "$NA" = skip ] || log "ordinary browser check: HTTP $NB before, $NA after"
 log "scraper block active on nginx ({what}); added to $n config file(s)"
 log "server blocks without it can opt in with: include /etc/nginx/snippets/novashield-scraper.conf;"
 """
-    apache = PRELUDE + SCRAPER_PROBE + rf"""
+    apache = PRELUDE + normal_env + SCRAPER_PROBE + rf"""
 APCTL=$(command -v apache2ctl || command -v apachectl)
 [ -n "$APCTL" ] || {{ log "Apache is not installed on this host"; exit 10; }}
 if [ -d /etc/apache2/conf-available ]; then
@@ -1281,6 +1310,7 @@ fi
 B=/var/backups/novashield/scraper-$NS_TOKEN; mkdir -p $B
 [ -f "$CONF" ] && cp -a "$CONF" $B/conf
 UP=$(probe || true)
+NB=$(normal)
 cat > "$CONF" <<'NSEOF'
 {apache_conf}
 NSEOF
@@ -1298,6 +1328,12 @@ if [ -n "$UP" ] && ! probe >/dev/null; then
   log "Apache no longer answers after the change - restoring the previous state"
   restore; $APCTL configtest && ($APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd); exit 1
 fi
+NA=$(normal)
+if normal_broken "$NB" "$NA"; then
+  log "an ordinary browser got HTTP $NA after the change (before: $NB) - restoring the previous state"
+  restore; $APCTL configtest && ($APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd); exit 1
+fi
+[ "$NA" = skip ] || log "ordinary browser check: HTTP $NB before, $NA after"
 log "scraper block active on Apache ({what}): $CONF"
 """
     if server == "nginx":

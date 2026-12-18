@@ -21,6 +21,7 @@ Nothing here scores or blocks addresses - the per-address Active Shield stays as
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
@@ -241,6 +242,12 @@ class Traffic:
                     acc.update(g)
         return {"total": total, "err5": err5, "e503": e503, "ips": ips.count(), "groups": groups}
 
+    def seen(self, uas: list[str]) -> bool:
+        """Whether any of these exact User-Agents sent requests in the kept hour (blocked 403s count too)."""
+        want = set(uas)
+        with self.lock:
+            return any(want & g.members.keys() for b in self.buckets.values() for g in b.groups.values())
+
     def take_hours(self) -> dict[int, int]:
         with self.lock:
             out, self.hours = dict(self.hours), Counter()
@@ -456,14 +463,15 @@ def check(db, host: Host, settings: dict[str, Any], now: datetime | None = None,
         db.flush()
     minutes = max(1.0, min(float(KEEP_MIN), _num(settings, "shield_botnet_window_minutes", 10)))
     det = analyse(t.window(now, minutes), settings, now.date(), _baseline(db, host.id, now), minutes)
-    _apply(db, host, det, now)
+    _apply(db, host, det, now, settings)
+    _expire(db, host, t, settings, now)
     return det
 
 
 ALARM_KEY = "web_botnet"
 
 
-def _apply(db, host: Host, det: dict[str, Any] | None, now: datetime) -> None:
+def _apply(db, host: Host, det: dict[str, Any] | None, now: datetime, settings: dict[str, Any] | None = None) -> None:
     from .notify import notify
 
     state = dict(host.alarm_state or {})
@@ -488,20 +496,32 @@ def _apply(db, host: Host, det: dict[str, Any] | None, now: datetime) -> None:
     down = monitors_down_for(db, host)
     if down:
         text = f"Uptime monitors down right now: {', '.join(down)} - most likely because of this.\n" + text
-    entry = {"level": level, "since": prev.get("since") or now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-             "title": "Distributed scraper" if is_bot else "Web traffic spike",
+    kind_title = "Distributed scraper" if is_bot else "Web traffic spike"
+    uas = det.get("user_agents") or []
+    new = not (prev.get("level") == level and prev.get("title") == kind_title)
+    auto_note, auto_start = ("" if new else prev.get("auto_note", "")), False
+    if new and is_bot and level == "crit" and (settings or {}).get("shield_botnet_auto_block"):
+        why = auto_block_refusal(host, uas, settings or {}, now)
+        auto_start = not why
+        auto_note = (f"Not blocked automatically: {why}." if why else
+                     f"Blocked automatically at the web server ({_stamp(now)} UTC) - a second message reports the result.")
+    if auto_note:
+        text = auto_note + "\n" + text
+    entry = {"level": level, "since": prev.get("since") or now.strftime("%Y-%m-%dT%H:%M:%SZ"), "title": kind_title,
              "value": det.get("ips") if is_bot else det.get("per_hour"), "unit": " addresses" if is_bot else " requests/h",
-             "detail": text[:4000], "user_agents": det.get("user_agents") or [], "cookie": cookie_rule}
+             "detail": text[:4000], "user_agents": uas, "cookie": cookie_rule, "auto_note": auto_note}
     state[ALARM_KEY] = entry
     host.alarm_state = state
     _active[host.id] = {"host": host.name, "title": title, "summary": text.split("\n")[0][:300], "since": entry["since"],
                         "e503": det.get("e503", 0), "total": det.get("total", 0), "domains": _domains(host)}
-    if prev.get("level") == level and prev.get("title") == entry["title"]:
+    if auto_start:
+        _start_auto_block(db, host, uas, cookie_rule, now)
+    if not new:
         return  # already reported, nothing changed
     actions = []
-    if is_bot and host.kind == "linux" and entry["user_agents"]:
+    if is_bot and host.kind == "linux" and uas and not auto_start:
         actions.append({"action": "block_scraper", "label": "Block at the web server (403)",
-                        "params": {"host_id": host.id, "user_agents": entry["user_agents"][:5], "cookie": cookie_rule}})
+                        "params": {"host_id": host.id, "user_agents": uas[:5], "cookie": cookie_rule}})
     severity = "critical" if level == "crit" else ("high" if is_bot else "medium")
     notify("attack_detected" if is_bot else "health", severity, title, text, host=host.name,
            dedup_key=f"botnet:{host.id}:{level}", link_path=link, actions=actions or None)
@@ -542,3 +562,191 @@ def explain_monitor(target: str, host_id: int | None = None) -> str:
     a = hits[0]
     share = f" - its web server answered 503 to {a['e503'] / a['total']:.0%} of requests" if a.get("e503") and a.get("total") else ""
     return f"Likely cause: {a['title']} (since {a['since']} UTC){share}. {a['summary']}"
+
+
+# --------------------------------------------------------------------------- automatic blocking (opt-in)
+
+AUTO_KEY = "scraper_block"  # host.options: the scraper rule NovaShield put on this server's web server
+AUTO_ACTOR = "shield (automatic scraper block)"
+START_DELAY_S = 2.0  # lets the alarm's own database write finish before the job writes its records
+JOB_POLL_S = 3.0
+JOB_WAIT_S = 420.0
+
+
+def auto_block_refusal(host: Host, uas: list[str], settings: dict[str, Any], now: datetime) -> str:
+    """Why a critical scraper alarm must NOT be blocked automatically on this server ("" = it may)."""
+    from . import engine, gate
+    from .remediation.playbooks import SCRAPER_UA_RE
+
+    names = [str(n).strip().lower() for n in settings.get("shield_botnet_auto_block_hosts") or [] if str(n).strip()]
+    if names and host.name.lower() not in names:
+        return "automatic blocking is switched on only for " + ", ".join(names)
+    if host.kind != "linux":
+        return "it is not an SSH-managed Linux server"
+    access = engine.access_of(host)
+    if not gate.allows(access, "run"):
+        if access.get("mode") == "agent":
+            return "the server uses the push agent - NovaShield cannot change its web server"
+        return (f"the server grants NovaShield the '{access.get('tier', 'monitor')}' tier - changing the web server needs "
+                "'manage' (on the server: novashield-gate set-tier manage)")
+    if not uas:
+        return "no exact User-Agent to block"
+    behind_min = _num(settings, "shield_botnet_outdated_versions", 6)
+    for ua in uas:
+        if not SCRAPER_UA_RE.match(ua):
+            return f"the User-Agent is not a plain browser string: {ua[:80]!r}"
+        age = browser_age(ua, now.date())
+        if age is None:
+            return (f"{ua[:80]!r} is no Chrome/Edge/Firefox version NovaShield can date - only outdated browser "
+                    "signatures are blocked automatically")
+        if age[2] < behind_min:
+            return (f"{age[0]} {age[1]} is a current browser version (about {max(0, age[2])} behind) - real visitors use it, "
+                    "so it is never blocked automatically")
+    hours = _num(settings, "shield_botnet_auto_block_hours", 24)
+    prev = (host.options or {}).get(AUTO_KEY) or {}
+    if prev.get("auto") and prev.get("at") and hours > 0:
+        try:
+            last = datetime.strptime(prev["at"], "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            last = None
+        if last and now - last < timedelta(hours=hours):
+            return f"it was already blocked automatically at {prev['at']} UTC (at most once in {hours:g} h per server)"
+    return ""
+
+
+def _stamp(now: datetime) -> str:
+    return now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _set_block(host: Host, **changes: Any) -> dict[str, Any]:
+    cur = {**((host.options or {}).get(AUTO_KEY) or {}), **changes}
+    host.options = {**(host.options or {}), AUTO_KEY: cur}
+    return cur
+
+
+_tasks: set = set()
+
+
+def _spawn(coro) -> None:
+    """Run on NovaShield's event loop - from the loop itself or from the log-processing thread."""
+    from . import notify as nt
+
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is not None:
+        task = running.create_task(coro)
+        _tasks.add(task)
+        task.add_done_callback(_tasks.discard)
+    elif nt._loop is not None and not nt._loop.is_closed():
+        asyncio.run_coroutine_threadsafe(coro, nt._loop)
+    else:
+        coro.close()
+        log.warning("no event loop - automatic scraper block not started")
+
+
+def _start_auto_block(db, host: Host, uas: list[str], cookie: str, now: datetime) -> None:
+    from .audit import audit
+
+    params = {"action": "install", "user_agents": "\n".join(uas), "cookie": cookie, "require_no_referer": True}
+    _set_block(host, state="pending", auto=True, at=_stamp(now), last_seen=_stamp(now), user_agents=list(uas),
+               cookie=cookie, job=None)
+    audit(db, AUTO_ACTOR, "shield.scraper_autoblock", host.name,
+          f"critical distributed-scraper alarm: blocking {uas} (no Referer, no cookie {cookie or '-'}) at the web server")
+    _spawn(_run_block_job(host.id, host.name, params, "install"))
+
+
+async def _wait_job(job_id: int) -> str:
+    from .db import session_scope
+    from .models import Job
+
+    waited = 0.0
+    while waited < JOB_WAIT_S:
+        with session_scope() as db:
+            j = db.get(Job, job_id)
+            status = j.status if j else "missing"
+        if status not in ("queued", "running"):
+            return status
+        await asyncio.sleep(JOB_POLL_S)
+        waited += max(JOB_POLL_S, 0.01)
+    return "timeout"
+
+
+async def _run_block_job(host_id: int, name: str, params: dict[str, Any], what: str, reason: str = "",
+                         actor: str = AUTO_ACTOR) -> str:
+    """Install (or remove) the scraper rule through the playbook, wait for it, record and report the outcome."""
+    from .audit import audit
+    from .db import session_scope
+    from .notify import notify
+    from .remediation import playbooks as pbs
+    from .remediation import runner
+
+    await asyncio.sleep(START_DELAY_S)
+    try:
+        jid = runner.start_job(host_id, "web_scraper_block", params, actor)
+        status = await _wait_job(jid)
+    except pbs.PlaybookError as exc:
+        jid, status = None, f"refused: {exc}"
+    except Exception as exc:  # noqa: BLE001 - reported, never raised into the loop
+        log.exception("automatic scraper %s on %s failed", what, name)
+        jid, status = None, f"error: {exc}"
+    ok = status == "success"
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if host is None:
+            return status
+        now = utcnow()
+        if what == "install":
+            cur = _set_block(host, state="applied" if ok else "failed", job=jid, result=status, applied_at=_stamp(now) if ok else None)
+        else:
+            cur = _set_block(host, state="removed" if ok else "applied", removed_job=jid, removed_at=_stamp(now) if ok else None,
+                             result=status)
+        audit(db, actor, f"shield.scraper_auto{'block' if what == 'install' else 'unblock'}.{'done' if ok else 'failed'}",
+              name, f"job #{jid}: {status}{' - ' + reason if reason else ''}")
+        uas = cur.get("user_agents") or []
+        cookie = cur.get("cookie") or ""
+    link = f"/#/jobs/{jid}" if jid else f"/#/hosts/{host_id}"
+    if what == "install":
+        rule = rule_text({"user_agents": uas}, cookie)["apache"]
+        if ok:
+            notify("job", "high", f"Distributed scraper blocked automatically on {name}",
+                   "Requests with these exact User-Agents, no Referer" + (f" and no cookie matching '{cookie}'" if cookie else "")
+                   + " now get 403 from the web server (checked: configtest, the site still answers a normal browser):\n"
+                   + "\n".join(f"  {u}" for u in uas) + f"\n\nRule:\n{rule}", host=name,
+                   dedup_key=f"autoblock:{host_id}", link_path=link,
+                   actions=[{"action": "unblock_scraper", "label": "Undo (remove the rule)", "params": {"host_id": host_id}}])
+        else:
+            notify("job", "high", f"Automatic scraper block on {name} did not apply: {status}",
+                   "The web server configuration was restored. Block it by hand from the alarm, or check the job output.",
+                   host=name, dedup_key=f"autoblock-failed:{host_id}", link_path=link)
+    else:
+        notify("job", "medium" if ok else "high",
+               f"Scraper rule on {name} {'removed' if ok else 'could NOT be removed: ' + status}",
+               reason or "", host=name, dedup_key=f"autounblock:{host_id}", link_path=link)
+    return status
+
+
+def _expire(db, host: Host, t: "Traffic", settings: dict[str, Any], now: datetime) -> None:
+    """Take an automatic rule away after `shield_botnet_auto_block_expire_days` without a single request of its
+    signature (its blocked requests still show up in the access log as 403)."""
+    cur = (host.options or {}).get(AUTO_KEY) or {}
+    if not cur.get("auto") or cur.get("state") != "applied":
+        return
+    if t.seen(cur.get("user_agents") or []):
+        if cur.get("last_seen", "")[:15] != _stamp(now)[:15]:  # at most one write per 10 minutes
+            _set_block(host, last_seen=_stamp(now))
+        return
+    days = _num(settings, "shield_botnet_auto_block_expire_days", 7)
+    try:
+        last = datetime.strptime(cur.get("last_seen") or cur.get("at") or "", "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return
+    if days <= 0 or now - last < timedelta(days=days):
+        return
+    from .audit import audit
+
+    reason = f"the signature sent no request for {days:g} days (last seen {cur.get('last_seen')} UTC)"
+    _set_block(host, state="expiring")
+    audit(db, AUTO_ACTOR, "shield.scraper_autounblock", host.name, reason)
+    _spawn(_run_block_job(host.id, host.name, {"action": "remove"}, "remove", reason))
