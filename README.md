@@ -197,7 +197,7 @@ Open `https://localhost:8443` and sign in with the user `demo` and the password 
 **NovaShield gate (SSH)** - one command to paste into a **root** shell. It downloads the installer from NovaShield, **checks its SHA-256**, and:
 
 * installs the gate (`/usr/local/lib/novashield`, root-owned) and creates the account `novashield` (no password, no shell),
-* binds NovaShield's Ed25519 key to the gate: `restrict,command="…/gate"` and optionally `from="<NovaShield's address>"` - no shell, no forwarding, no pty,
+* binds NovaShield's key (Ed25519, or post-quantum ML-DSA-44 + Ed25519) to the gate: `restrict,command="…/gate"` and optionally `from="<NovaShield's address>"` - no shell, no forwarding, no pty,
 * allows `sudo` for the gate only, sets the **access tier** you chose and prints the server's **host key fingerprints**.
 
 | Tier (set on the server) | NovaShield may |
@@ -207,6 +207,8 @@ Open `https://localhost:8443` and sign in with the user `demo` and the password 
 | `manage` | + run playbooks (scripts as root, each one logged with its SHA-256 in the server's syslog) |
 
 Change it any time on the server: `novashield-gate set-tier monitor|protect|manage`. NovaShield can lower its own tier, never raise it. Emergency switch for the firewall part: `novashield-gate shield-off`. All blocked networks together may cover at most a /3 of IPv4 and a /14 of IPv6 - only the server raises that: `novashield-gate set-cover <v4> <v6>`. Gate updates are **signed**: the installer pins NovaShield's release key, and from then on the server installs only releases signed with it (`sudo novashield-gate self-update <NovaShield URL>`, or one click in NovaShield at any tier).
+
+**Post-quantum SSH** - NovaShield speaks `ssh-mldsa44-ed25519` (ML-DSA-44 combined with Ed25519, OpenSSH 10.6 or newer on the server): generate such a key under *Settings → Credentials* (type *ML-DSA-44 + Ed25519*) and select it for the server. It also works on servers that accept no classical key at all (`PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519`). A server's ML-DSA host key is preferred for pinning, and the key exchange is the ML-KEM hybrid `mlkem768x25519-sha256` whenever the server offers it. Ed25519 stays the default, because older servers do not know the new key type.
 
 **Push agent** - for servers that should accept no connection from NovaShield at all. The command installs the same gate files plus `novashield-agent.service`, which sends logs every 3 s, health every 10 s and the collector output every probe/scan over HTTPS only (NovaShield's public https address or its own certificate pinned; per-server token) and pulls the blocklist as data - only if the server's tier allows it, enforced by the gate. Playbooks are not available - NovaShield shows the script for you to run. New signed gate releases are installed by the agent itself (see *Updating*). Set NovaShield's public `https://` URL first (*Settings → General*) when it runs behind a proxy.
 
@@ -289,7 +291,7 @@ NovaShield is built to be trusted with the keys to your infrastructure - and to 
 * **Passkeys** (WebAuthn, user verification required) · **single sign-on** via OpenID Connect (PKCE, signature-verified ID tokens, browser-bound sign-in, no access without a role by default) · **scrypt** password hashing · login throttling per account and address · **TOTP 2FA** · server-side sessions (`HttpOnly`, `SameSite=Strict`, `Secure` by default) · CSRF protection · roles (admin / operator / viewer) · expiring, optionally read-only API tokens · password confirmation for tokens, passkeys, 2FA, key backups and restore · full audit log.
 * Strict Content-Security-Policy, **no third-party JavaScript**, no frontend build chain, only 7 pinned Python dependencies.
 * Container runs as non-root with a read-only root filesystem, all capabilities dropped and `no-new-privileges`.
-* SSH host-key pinning or admin-verified fingerprints · key bound to the gate and to NovaShield's address · checksum-verified installer · one-time setup token · secrets never shown again after saving · encrypted backups (scrypt + AES-256-GCM) and encrypted local snapshots.
+* SSH host-key pinning or admin-verified fingerprints · post-quantum SSH keys (`ssh-mldsa44-ed25519`) and ML-KEM hybrid key exchange where the server supports them · key bound to the gate and to NovaShield's address · checksum-verified installer · one-time setup token · secrets never shown again after saving · encrypted backups (scrypt + AES-256-GCM) and encrypted local snapshots.
 * Image built only after the tests pass, published with an SBOM and a signed build attestation (`gh attestation verify oci://ghcr.io/crypto90/novashield:<version> --owner Crypto90`); a version tag is never overwritten; GitHub Actions pinned by commit and the base image by digest (Dependabot proposes updates); NovaShield does not update itself - you pin a version and update deliberately, or opt in to the host-side updater (backup, health check, automatic rollback; it never gives the container the Docker socket).
 
 Found a vulnerability? Please report it privately to the maintainers instead of opening a public issue.

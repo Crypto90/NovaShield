@@ -205,7 +205,7 @@ export async function hostFormView(h, prefill = {}) {
       <div class="grid g2">
         <div class="field"><label>Authentication</label><select name="credential_id" data-change="authSel">
           ${credOpts}<option value="password">New password ...</option></select>
-          <div class="help">Recommended: the NovaShield key (Ed25519). Passwords are stored encrypted.</div></div>
+          <div class="help">Recommended: the NovaShield key (Ed25519), or a post-quantum ML-DSA key generated under Settings for servers with OpenSSH 10.6+. Passwords are stored encrypted.</div></div>
         <div class="field" data-show-auth="password" hidden><label>SSH password</label><input name="password" type="password" autocomplete="new-password"></div>
         <div class="field" data-kinds="linux" ${show(["linux"])}><label>Sudo password (only for "sudo with password")</label><input name="sudo_password" type="password" autocomplete="new-password" placeholder="${h.has_sudo_password ? "•••••• (unchanged)" : ""}"></div>
       </div>
@@ -236,7 +236,7 @@ export async function hostFormView(h, prefill = {}) {
         <div class="small muted" style="margin-top:6px">NovaShield key ${managed.fingerprint} · gate ${install.gate_version}. Click a command to copy it.</div></div>` : ""}
       <div class="field" data-kinds="linux windows" ${show(SSH_KINDS)}><label>Server host key fingerprint (optional, recommended)</label>
         <textarea name="host_key_fps" rows="2" placeholder="256 SHA256:AbC...xyz root@server (ED25519)">${((h.options || {}).host_key_fps || []).join("\n")}</textarea>
-        <div class="help">Output of <span class="mono">ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</span> on the server. NovaShield then refuses to connect
+        <div class="help">Output of <span class="mono">ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</span> on the server (any of its host keys works, also <span class="mono">ssh_host_mldsa44_ed25519_key.pub</span>). NovaShield then refuses to connect
           if a different machine answers, instead of trusting the first key it sees${h.host_key_fp ? html` (pinned now: <span class="mono">${h.host_key_fp}</span>)` : ""}.</div></div>
       ${winCmd ? html`<div class="notice" data-kinds="windows" ${show(["windows"])}><b>Enable OpenSSH and install the NovaShield key</b> - run once in an <b>administrator</b> PowerShell
         (connect with an administrator account):<pre class="copy" data-action="copy" data-text="${winCmd}" title="click to copy">${winCmd}</pre></div>` : ""}

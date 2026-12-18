@@ -43,7 +43,7 @@ CAPABILITY = {"collect": "monitor", "watch": "monitor", "uptime": "monitor", "sh
 FROM_RE = re.compile(r"^[0-9A-Za-z.:/*?!,-]{1,400}$")
 TOKEN_RE = re.compile(r"token=([a-z0-9]{6,40})")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
-KEY_RE = re.compile(r"^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp\d+|sk-[a-z0-9@.-]+) [A-Za-z0-9+/=]+( [^'\"\\\n]*)?$")
+KEY_RE = re.compile(r"^(ssh-(ed25519|mldsa44-ed25519|rsa|dss)|ecdsa-sha2-nistp\d+|sk-[a-z0-9@.-]+) [A-Za-z0-9+/=]+( [^'\"\\\n]*)?$")
 MIN_PREFIX = {4: 8, 6: 16}  # the gate refuses to block anything broader
 DEFAULT_COVER = (3, 14)  # all blocked networks together: at most a /3 of IPv4, a /14 of IPv6 (gate.conf COVER4/COVER6)
 SOURCES = ("gate", "collect.sh", "watch.sh", "agent.sh")

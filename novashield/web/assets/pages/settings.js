@@ -456,10 +456,10 @@ const VIEWS = {
   credentials(d) {
     return html`<div class="card" style="margin-bottom:16px"><h3>Stored credentials</h3><p class="small muted">Encrypted at rest (AES-256-GCM). Private keys and passwords are never shown again.</p>
       <table><thead><tr><th>Name</th><th>Type</th><th>Fingerprint</th><th>Used by</th><th></th></tr></thead><tbody>${d.creds.map((c) => html`<tr><td><b>${c.name}</b> ${c.managed ? html`<span class="pill violet">generated</span>` : ""}</td>
-        <td>${c.kind === "ssh_key" ? "SSH key" : "password"}</td><td class="mono small">${c.fingerprint || "–"}</td><td>${c.used_by} systems</td>
+        <td>${c.kind === "ssh_key" ? "SSH key" + (c.key_type ? ` (${c.key_type.replace(/^ssh-/, "")})` : "") : "password"}</td><td class="mono small">${c.fingerprint || "–"}</td><td>${c.used_by} systems</td>
         <td class="nowrap">${c.public_key ? html`<button class="btn sm" data-action="showInstall" data-id="${c.id}">Install command</button>` : ""}
         ${admin() && c.name !== "NovaShield key" ? html`<button class="btn sm ghost" data-action="delCred" data-id="${c.id}" data-name="${c.name}">Delete</button>` : ""}</td></tr>`)}</tbody></table></div>
-      ${admin() ? html`<div class="grid g2"><form data-form="genkey" class="card"><h3>Generate a new Ed25519 key</h3><div class="field"><label>Name</label><input name="name" required placeholder="production key"></div><button class="btn primary">Generate</button></form>
+      ${admin() ? html`<div class="grid g2"><form data-form="genkey" class="card"><h3>Generate a new key</h3><div class="field"><label>Name</label><input name="name" required placeholder="production key"></div><div class="field"><label>Type</label><select name="key_type"><option value="ed25519">Ed25519 (works on every server)</option><option value="mldsa44-ed25519">ML-DSA-44 + Ed25519 (post-quantum, server needs OpenSSH 10.6+)</option></select></div><button class="btn primary">Generate</button></form>
       <form data-form="cred" class="card"><h3>Import existing key or password</h3><div class="field"><label>Name</label><input name="name" required></div>
         <div class="field"><label>Type</label><select name="kind"><option value="ssh_key">SSH private key</option><option value="password">Password</option></select></div>
         <div class="field"><label>Private key (OpenSSH/PEM) or password</label><textarea name="secret" required></textarea></div>
