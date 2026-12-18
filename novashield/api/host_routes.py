@@ -349,7 +349,18 @@ def _latest_scan(db: Session, host_id: int, done_only: bool = True) -> Scan | No
     return q.order_by(Scan.id.desc()).first()
 
 
-def host_out(db: Session, h: Host, full: bool = False) -> dict[str, Any]:
+def _resources(db: Session, h: Host, settings: dict[str, Any], summary: dict[str, Any]) -> dict[str, Any] | None:
+    from .. import alarms
+
+    live = realtime.live(h.id) if realtime.live_fresh(h.id) else None
+    sample = None
+    if not live:
+        sample = (db.query(HealthSample).filter(HealthSample.host_id == h.id, HealthSample.online.is_(True))
+                  .order_by(HealthSample.ts.desc()).first())
+    return alarms.resources(h, settings, sample=sample, live=live, summary=summary)
+
+
+def host_out(db: Session, h: Host, full: bool = False, settings: dict[str, Any] | None = None) -> dict[str, Any]:
     d = model_dict(h, HOST_FIELDS)
     d["options"] = {k: v for k, v in (d.get("options") or {}).items() if k not in ("tls_pin_pem", "agent_token_hash")}
     d["facts"] = h.facts or {}
@@ -361,6 +372,12 @@ def host_out(db: Session, h: Host, full: bool = False) -> dict[str, Any]:
     d["realtime"] = rt
     s = _latest_scan(db, h.id)
     d["summary"] = s.summary if s else {}
+    if h.kind in ("linux", "windows"):
+        from ..settings_store import all_settings
+
+        d["resources"] = r = _resources(db, h, settings if settings is not None else all_settings(db), d["summary"] or {})
+        if r and r.get("uptime_s") and s and s.finished_at and h.status == "online":  # uptime as of now, not of the scan
+            r["uptime_s"] = float(r["uptime_s"]) + max(0.0, (utcnow() - s.finished_at).total_seconds())
     d["attacks_24h"] = sum(e.count for e in db.query(ThreatEvent).filter(
         ThreatEvent.host_id == h.id, ThreatEvent.ts >= utcnow() - timedelta(hours=24)).all())
     if full:
@@ -527,7 +544,10 @@ def _apply(db: Session, h: Host, data: dict[str, Any], actor: str, role: str = "
 
 @router.get("/hosts")
 def list_hosts(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
-    return [host_out(db, h) for h in db.query(Host).order_by(Host.name).all()]
+    from ..settings_store import all_settings
+
+    settings = all_settings(db)
+    return [host_out(db, h, settings=settings) for h in db.query(Host).order_by(Host.name).all()]
 
 
 @router.post("/hosts")

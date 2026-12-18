@@ -1,6 +1,6 @@
 // NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { html, get, post, patch, gradeBadge, healthPill, statusDot, scoreBar, ago, toast, copyText, csv, formData, modal, closeModal, confirmDialog } from "../lib.js";
+import { html, get, post, patch, gradeBadge, healthPill, statusDot, scoreBar, ago, dur, toast, copyText, csv, formData, modal, closeModal, confirmDialog } from "../lib.js";
 import { state, reload } from "../app.js";
 
 export default {
@@ -15,7 +15,8 @@ export default {
     const admin = state.me.role === "admin";
     return html`
     <div class="pagehead"><div><h1>Systems</h1><div class="sub">Servers, devices and websites under NovaShield protection</div></div>
-      <div class="row"><input placeholder="Filter by name, address, tag, OS ..." value="${state.hostFilter || ""}" data-change="filter" style="width:280px">
+      <div class="row"><div class="seg"><button type="button" class="${state.hostView === "resources" ? "" : "on"}" data-action="view" data-v="overview">Overview</button><button type="button" class="${state.hostView === "resources" ? "on" : ""}" data-action="view" data-v="resources">Resources</button></div>
+      <input placeholder="Filter by name, address, tag, OS ..." value="${state.hostFilter || ""}" data-change="filter" style="width:280px">
       <button class="btn" data-action="scanAll">⟳ Scan all</button><a class="btn primary" href="#/hosts/new">＋ Add system</a></div></div>
     ${sel.size ? html`<div class="card glow row" style="margin-bottom:12px;padding:10px 14px"><b>${sel.size} selected</b><span class="grow"></span>
       <button class="btn sm" data-action="bulk" data-op="scan">⟳ Scan</button>
@@ -23,7 +24,7 @@ export default {
       <button class="btn sm" data-action="bulk" data-op="auto_patch_on">Auto-patch on</button><button class="btn sm" data-action="bulk" data-op="auto_patch_off">Auto-patch off</button>
       <button class="btn sm" data-action="bulk" data-op="pause">Pause</button><button class="btn sm" data-action="bulk" data-op="resume">Resume</button>
       ${admin ? html`<button class="btn sm danger" data-action="bulkDelete">Delete</button>` : ""}<button class="btn sm ghost" data-action="clearSel">✕</button></div>` : ""}
-    <div class="card">${list.length ? html`<div class="table-wrap"><table><thead><tr><th><input type="checkbox" data-change="selAll" ${list.length && list.every((h) => sel.has(h.id)) ? "checked" : ""} title="select all"></th><th></th><th>System</th><th>Address</th><th>Grade</th><th style="width:16%">Security</th>
+    ${state.hostView === "resources" ? resourcesView(list, hosts) : html`<div class="card">${list.length ? html`<div class="table-wrap"><table><thead><tr><th><input type="checkbox" data-change="selAll" ${list.length && list.every((h) => sel.has(h.id)) ? "checked" : ""} title="select all"></th><th></th><th>System</th><th>Address</th><th>Grade</th><th style="width:16%">Security</th>
       <th>Health</th><th>Protection</th><th>Attacks 24h</th><th>Last scan</th></tr></thead><tbody>
       ${list.map((h) => html`<tr class="click" data-action="go" data-href="/hosts/${h.id}">
         <td><input type="checkbox" data-change="sel" data-id="${h.id}" ${sel.has(h.id) ? "checked" : ""}></td>
@@ -39,7 +40,7 @@ export default {
         <td>${h.attacks_24h ? html`<b>${h.attacks_24h}</b>` : html`<span class="faint">0</span>`}</td>
         <td class="small muted">${h.status === "hostkey_mismatch" ? html`<span class="st-fail">host key changed!</span>` : ago(h.last_scan_at)}</td>
       </tr>`)}</tbody></table></div>` : html`<div class="empty">${hosts.length ? "No match" : html`No systems yet. <a href="#/hosts/new">Add one</a> or run <a href="#/discovery">network discovery</a>.`}</div>`}
-    </div>`;
+    </div>`}`;
   },
   changes: {
     filter(el) { state.hostFilter = el.value; rerender(); },
@@ -55,6 +56,8 @@ export default {
   actions: {
     async scanAll() { const r = await post("/scan-all"); toast(`Scanning ${r.started} systems`, "ok"); },
     clearSel() { state.sel = new Set(); rerender(); },
+    view(el) { state.hostView = el.dataset.v; rerender(); },
+    sort(el) { const k = el.dataset.k; state.hostSort = state.hostSort === k ? "-" + k : k; rerender(); },
     async bulk(el) {
       const r = await post("/hosts/bulk", { ids: [...state.sel], action: el.dataset.op });
       toast(`${el.textContent.trim()}: ${r.count} system(s)`, "ok"); reload();
@@ -76,6 +79,65 @@ export default {
     },
   },
 };
+
+// ------------------------------------------------------------------ resources of many servers at a glance
+
+const LV = { ok: 0, warn: 1, crit: 2 };
+const RES_COLS = [["cpu", "CPU"], ["mem", "Memory"], ["disk", "Disk"], ["swap", "Swap"], ["load", "Load / core"], ["uptime", "Uptime"]];
+
+function resValue(h, k) {
+  const r = h.resources;
+  if (!r) return -1;
+  if (k === "load") return r.load_per_core ?? -1;
+  if (k === "uptime") return r.uptime_s ?? -1;
+  if (k === "worst") return LV[r.worst] * 1000 + Math.max(r.cpu || 0, r.mem || 0, r.disk || 0, r.swap || 0);
+  return r[k] ?? -1;
+}
+
+function meter(v, level, unit = "%", max = 100, sub = "") {
+  if (v === null || v === undefined) return html`<span class="faint">–</span>`;
+  const cls = level === "crit" ? "bad" : level === "warn" ? "warn" : "";
+  return html`<div class="row" style="gap:8px;min-width:120px"><div class="bar ${cls} grow"><span data-w="${Math.min(100, (v / max) * 100)}"></span></div>
+    <span class="small mono ${level === "crit" ? "st-fail" : ""}" style="min-width:44px;text-align:right">${Math.round(v * 10) / 10}${unit}</span></div>${sub ? html`<div class="small faint">${sub}</div>` : ""}`;
+}
+
+function gb(mb) { return mb ? (mb >= 1024 ? `${(mb / 1024).toFixed(mb >= 10240 ? 0 : 1)} GB` : `${mb} MB`) : ""; }
+
+function resourcesView(list, hosts) {
+  const measured = list.filter((h) => h.resources);
+  const key = (state.hostSort || "worst").replace(/^-/, "");
+  const asc = (state.hostSort || "").startsWith("-");
+  const servers = list.filter((h) => h.kind === "linux" || h.kind === "windows");
+  const rank = (h) => (h.resources ? 0 : servers.includes(h) ? 1 : 2);  // unmeasured servers, then devices: always last
+  const rows = [...list].sort((a, b) => rank(a) - rank(b) || (asc ? 1 : -1) * (resValue(a, key) - resValue(b, key)) || a.name.localeCompare(b.name));
+  const count = (lv) => measured.filter((h) => h.resources.worst === lv).length;
+  const avg = (k) => measured.length ? Math.round(measured.reduce((s, h) => s + (h.resources[k] || 0), 0) / measured.length) : null;
+  const head = (k, label) => html`<th class="click" data-action="sort" data-k="${k}" title="sort">${label}${key === k ? (asc ? " ▴" : " ▾") : ""}</th>`;
+  const kpi = (label, value, hint) => html`<div class="card kpi"><div class="label">${label}</div><div class="value">${value}</div><div class="hint">${hint}</div></div>`;
+  const worst = (k) => measured.reduce((m, h) => ((h.resources[k] ?? -1) > (m ? m.resources[k] ?? -1 : -1) ? h : m), null);
+  const top = (k) => { const h = worst(k); return h && h.resources[k] !== null && h.resources[k] !== undefined ? `highest: ${h.name} ${Math.round(h.resources[k])}%` : ""; };
+  return html`<div class="kpis" style="margin-bottom:14px">
+      ${kpi("Need attention", html`<span class="${count("crit") ? "st-fail" : ""}">${count("crit")}</span> / ${count("warn")}`, "critical / warning by the health thresholds")}
+      ${kpi("Average CPU", avg("cpu") === null ? "–" : `${avg("cpu")}%`, top("cpu"))}
+      ${kpi("Average memory", avg("mem") === null ? "–" : `${avg("mem")}%`, top("mem"))}
+      ${kpi("Fullest disk", worst("disk") ? `${Math.round(worst("disk").resources.disk)}%` : "–", worst("disk") ? `${worst("disk").name} ${worst("disk").resources.disk_mount || ""}` : "")}
+      ${kpi("Not measured / stale", `${servers.length - measured.length} / ${measured.filter((h) => h.resources.stale).length}`, `${measured.filter((h) => h.resources.source === "live").length} of ${servers.length} servers streaming live`)}</div>
+    <div class="card">${list.length ? html`<div class="table-wrap"><table><thead><tr><th></th>${head("worst", "System")}
+      ${RES_COLS.map(([k, l]) => head(k, l))}<th>Measured</th></tr></thead><tbody>
+      ${rows.map((h) => { const r = h.resources; return html`<tr class="click" data-action="go" data-href="/hosts/${h.id}">
+        <td>${statusDot(h.status)}</td>
+        <td><b>${h.name}</b>${r && r.worst !== "ok" ? html` <span class="pill ${r.worst === "crit" ? "bad" : "warn"}">${r.worst === "crit" ? "critical" : "warning"}</span>` : ""}
+          <div class="small muted">${h.os_name || HOST_KIND_LABEL[h.kind] || h.kind}</div></td>
+        ${r ? html`<td>${meter(r.cpu, r.levels.cpu, "%", 100, r.cpus ? `${r.cpus} core${r.cpus > 1 ? "s" : ""}` : "")}</td>
+          <td>${meter(r.mem, r.levels.mem, "%", 100, r.mem_total_mb ? `of ${gb(r.mem_total_mb)}` : "")}</td>
+          <td>${meter(r.disk, r.levels.disk, "%", 100, r.disk_mount ? `fullest: ${r.disk_mount}` : "")}</td>
+          <td>${meter(r.swap, r.levels.swap)}</td>
+          <td>${meter(r.load_per_core, r.levels.load, "", 4, r.load !== null && r.load !== undefined ? `load ${r.load}` : "")}</td>
+          <td class="small">${r.uptime_s ? dur(r.uptime_s) : html`<span class="faint">–</span>`}</td>
+          <td class="small ${r.stale ? "st-fail" : "muted"}">${r.source === "live" ? html`<span class="pill cyan">● live</span>` : ago(r.ts)}</td>`
+        : html`<td colspan="7" class="small faint">${h.kind === "linux" || h.kind === "windows" ? "no measurements yet - scan or connect the agent" : "not a server (no resource metrics)"}</td>`}
+      </tr>`; })}</tbody></table></div>` : html`<div class="empty">${hosts.length ? "No match" : "No systems yet."}</div>`}</div>`;
+}
 
 function rerender() { document.getElementById("main").innerHTML = state.page.view(state.data).s; import("../lib.js").then((l) => l.applyBars(document.getElementById("main"))); }
 
