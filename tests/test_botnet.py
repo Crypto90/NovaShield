@@ -235,3 +235,191 @@ def test_scraper_playbook_renders_rules_and_refuses_unsafe_input():
     with pytest.raises(pbs.PlaybookError):
         pbs.render(pbs.PLAYBOOKS["web_scraper_block"], {}, {"user_agents": BOT_UA, "cookie": "a/b"}, "t9")
     assert "removed" in pbs.render(pbs.PLAYBOOKS["web_scraper_block"], {}, {"action": "remove"}, "t9")
+
+
+# --------------------------------------------------------------------------- automatic blocking (opt-in)
+
+import asyncio  # noqa: E402
+import subprocess  # noqa: E402
+
+from novashield import actions  # noqa: E402
+from novashield.models import AuditLog, Job  # noqa: E402
+from novashield.remediation import runner  # noqa: E402
+
+AUTO = {**SETTINGS, "shield_botnet_auto_block": True, "shield_botnet_auto_block_hours": 24,
+        "shield_botnet_auto_block_expire_days": 7}
+CURRENT_UA = BROWSERS[0][0]  # Chrome 155 on Windows: what real visitors use in December 2026
+
+
+@pytest.fixture()
+def jobs(monkeypatch):
+    """runner.start_job recorded instead of run; spawned coroutines collected; no waiting."""
+    started, spawned, sent = [], [], []
+
+    def fake_start(host_id, playbook, params, actor):
+        with session_scope() as db:
+            j = Job(host_id=host_id, playbook=playbook, params=params, status="success", triggered_by=actor)
+            db.add(j)
+            db.flush()
+            started.append((host_id, playbook, dict(params), actor))
+            return j.id
+
+    monkeypatch.setattr(runner, "start_job", fake_start)
+    monkeypatch.setattr(botnet, "_spawn", spawned.append)
+    monkeypatch.setattr(botnet, "START_DELAY_S", 0)
+    monkeypatch.setattr(botnet, "JOB_POLL_S", 0)
+    import novashield.notify as nt
+
+    monkeypatch.setattr(nt, "notify", lambda *a, **k: sent.append((a, k)))
+    return started, spawned, sent
+
+
+def _attacked_host(name, rng, ua=BOT_UA, options=None):
+    with session_scope() as db:
+        h = Host(name=name, address="192.0.2.90", facts={"websites": [f"{name}.example.org"]}, options=options or {})
+        db.add(h)
+        db.flush()
+        hid = h.id
+    botnet.forget(hid)
+    for line in attack_lines(rng, 8000, 6000, uas=(ua,)) + normal_lines(rng, visitors=150):
+        _, info = shield.parse_web_line(line, NOW)
+        botnet.observe(hid, info)
+    return hid
+
+
+def _check(hid, settings, now=NOW):
+    with session_scope() as db:
+        return botnet.check(db, db.get(Host, hid), settings, now, force=True)
+
+
+def test_auto_block_runs_the_playbook_once_with_the_alarms_user_agent(jobs):
+    started, spawned, sent = jobs
+    hid = _attacked_host("auto1", random.Random(11))
+    assert _check(hid, AUTO)["level"] == "crit"
+    assert len(spawned) == 1
+    asyncio.run(spawned.pop())
+    assert len(started) == 1
+    host_id, playbook, params, actor = started[0]
+    assert (host_id, playbook) == (hid, "web_scraper_block") and actor.startswith("shield (automatic")
+    assert params["user_agents"] == BOT_UA and params["cookie"] == "phpbb3_" and params["require_no_referer"] is True
+    with session_scope() as db:
+        host = db.get(Host, hid)
+        sb = host.options["scraper_block"]
+        assert sb["state"] == "applied" and sb["auto"] and sb["user_agents"] == [BOT_UA]
+        acts = [a.action for a in db.query(AuditLog).filter(AuditLog.target == "auto1").all()]
+        assert "shield.scraper_autoblock" in acts and "shield.scraper_autoblock.done" in acts
+    title, msg = sent[-1][0][2], sent[-1][0][3]
+    assert "blocked automatically" in title and BOT_UA in msg and "SetEnvIfExpr" in msg
+    assert sent[-1][1]["actions"][0]["action"] == "unblock_scraper"
+    # the same alarm stays on: nothing new; it recovers and comes back within 24 h: not again (at most one per day)
+    assert _check(hid, AUTO)["level"] == "crit" and not spawned
+    assert _check(hid, AUTO, NOW + timedelta(hours=2)) is None
+    det = {"level": "crit", "family": "x", "user_agents": [BOT_UA], "ips": 6000, "share": 0.9, "total": 8000,
+           "minutes": 10, "signals": ["a", "b"], "top_networks": [], "top_paths": [], "per_hour": 1, "baseline": None, "e503": 0}
+    with session_scope() as db:
+        host = db.get(Host, hid)
+        botnet._apply(db, host, det, NOW + timedelta(hours=3), AUTO)
+        assert "already blocked automatically" in host.alarm_state["web_botnet"]["detail"]
+        botnet._apply(db, host, det, NOW + timedelta(hours=3, minutes=1), AUTO)  # the alarm goes on: the reason stays
+        assert host.alarm_state["web_botnet"]["detail"].startswith("Not blocked automatically: it was already blocked")
+    assert not spawned and len(started) == 1
+
+
+def test_auto_block_is_not_started_when_off_warning_only_or_refused(jobs):
+    started, spawned, _ = jobs
+    hid = _attacked_host("auto2", random.Random(13))
+    assert _check(hid, SETTINGS)["level"] == "crit" and not spawned  # setting off (the default)
+    with session_scope() as db:
+        host = db.get(Host, hid)
+        warn = {"level": "warn", "family": "x", "user_agents": [BOT_UA], "ips": 2000, "share": 0.5, "total": 5000,
+                "minutes": 10, "signals": ["about 1.0 requests per address"], "top_networks": [], "top_paths": [],
+                "per_hour": 1, "baseline": None, "e503": 0}
+        host.alarm_state = {}
+        botnet._apply(db, host, warn, NOW, AUTO)  # warning only
+        assert host.alarm_state["web_botnet"]["level"] == "warn"
+    assert not spawned and not started
+
+
+def test_auto_block_refusals():
+    host = Host(id=1, name="forum", kind="linux", address="192.0.2.5", options={})
+    ok = botnet.auto_block_refusal(host, [BOT_UA], AUTO, NOW)
+    assert ok == ""
+    assert "current browser version" in botnet.auto_block_refusal(host, [CURRENT_UA], AUTO, NOW)
+    assert "current browser version" in botnet.auto_block_refusal(host, [BOT_UA, CURRENT_UA], AUTO, NOW)
+    assert "can date" in botnet.auto_block_refusal(host, [BROWSERS[2][0]], AUTO, NOW)  # Safari: not dated -> never automatic
+    assert "only for" in botnet.auto_block_refusal(host, [BOT_UA], {**AUTO, "shield_botnet_auto_block_hosts": ["other"]}, NOW)
+    assert botnet.auto_block_refusal(host, [BOT_UA], {**AUTO, "shield_botnet_auto_block_hosts": ["Forum"]}, NOW) == ""
+    low = Host(id=2, name="x", kind="linux", address="x", options={"access": {"mode": "gate", "tier": "protect"}})
+    assert "'manage'" in botnet.auto_block_refusal(low, [BOT_UA], AUTO, NOW)
+    agent = Host(id=3, name="y", kind="linux", address="x", options={"access": {"mode": "agent", "tier": "manage"}})
+    assert "push agent" in botnet.auto_block_refusal(agent, [BOT_UA], AUTO, NOW)
+    recent = Host(id=4, name="z", kind="linux", address="x",
+                  options={"scraper_block": {"auto": True, "at": "2026-12-18T02:00:00Z", "state": "applied"}})
+    assert "at most once" in botnet.auto_block_refusal(recent, [BOT_UA], AUTO, NOW)
+    assert botnet.auto_block_refusal(recent, [BOT_UA], {**AUTO, "shield_botnet_auto_block_hours": 6}, NOW) == ""
+    assert "plain browser" in botnet.auto_block_refusal(host, ['Mozilla/5.0 (X11) Chrome/100.0 "; Require all granted'], AUTO, NOW)
+
+
+def test_undo_removes_the_rule(jobs):
+    started, spawned, _ = jobs
+    with session_scope() as db:
+        h = Host(name="undo1", address="192.0.2.91", options={"scraper_block": {"auto": True, "state": "applied", "user_agents": [BOT_UA]}})
+        db.add(h)
+        db.flush()
+        hid = h.id
+    result = asyncio.run(actions._execute("unblock_scraper", {"host_id": hid}, "alice"))
+    assert "removing" in result
+    with session_scope() as db:
+        assert db.get(Host, hid).options["scraper_block"]["state"] == "removing"
+    asyncio.run(spawned.pop())
+    assert started[-1] == (hid, "web_scraper_block", {"action": "remove"}, "alice")
+    with session_scope() as db:
+        sb = db.get(Host, hid).options["scraper_block"]
+        assert sb["state"] == "removed" and sb["removed_by"] == "alice"
+        assert db.query(AuditLog).filter(AuditLog.target == "undo1", AuditLog.actor == "alice",
+                                         AuditLog.action == "shield.scraper_autounblock.done").count() == 1
+    assert actions.ACTIONS["unblock_scraper"][1] is True  # lifting protection needs a signed-in operator
+
+
+def test_automatic_rule_expires_when_the_signature_is_gone(jobs):
+    started, spawned, _ = jobs
+    rng = random.Random(14)
+    old = (NOW - timedelta(days=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with session_scope() as db:
+        h = Host(name="exp1", address="192.0.2.92",
+                 options={"scraper_block": {"auto": True, "state": "applied", "user_agents": [BOT_UA], "at": old, "last_seen": old}})
+        db.add(h)
+        db.flush()
+        hid = h.id
+    botnet.forget(hid)
+    for line in normal_lines(rng, visitors=100):  # only ordinary visitors: the scraper is gone
+        _, info = shield.parse_web_line(line, NOW)
+        botnet.observe(hid, info)
+    _check(hid, AUTO)
+    assert len(spawned) == 1
+    asyncio.run(spawned.pop())
+    assert started[-1][1:3] == ("web_scraper_block", {"action": "remove"})
+    with session_scope() as db:
+        assert db.get(Host, hid).options["scraper_block"]["state"] == "removed"
+    # still sending (its 403s are in the log): the rule stays and last_seen moves
+    with session_scope() as db:
+        h = db.get(Host, hid)
+        h.options = {**h.options, "scraper_block": {"auto": True, "state": "applied", "user_agents": [BOT_UA], "at": old, "last_seen": old}}
+    for line in attack_lines(rng, 50, 50, status=403):
+        _, info = shield.parse_web_line(line, NOW)
+        botnet.observe(hid, info)
+    _check(hid, AUTO)
+    assert not spawned
+    with session_scope() as db:
+        assert db.get(Host, hid).options["scraper_block"]["last_seen"] == NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.mark.parametrize("before,after,broken", [("200", "403", True), ("503", "403", True), ("200", "503", True),
+                                                 ("200", "200", False), ("503", "503", False), ("503", "200", False),
+                                                 ("301", "302", False), ("skip", "skip", False), ("403", "403", False)])
+def test_playbook_restores_when_an_ordinary_browser_is_refused(before, after, broken):
+    script = pbs.render(pbs.PLAYBOOKS["web_scraper_block"], {}, {"user_agents": BOT_UA, "server": "apache"}, "t9")
+    assert "NS_NORMAL_UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64)" in script and 'normal_broken "$NB" "$NA"' in script
+    fn = script[script.index("normal_broken() {"):script.index("\n}\n", script.index("normal_broken() {")) + 3]
+    r = subprocess.run(["sh", "-c", fn + f'normal_broken "{before}" "{after}"'], capture_output=True)
+    assert (r.returncode == 0) is broken

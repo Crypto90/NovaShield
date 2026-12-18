@@ -32,6 +32,7 @@ ACTIONS: dict[str, tuple[str, bool, str]] = {
     "ai_approve": ("medium", True, "Run the action the AI Autopilot proposed"),
     "ai_reject": ("low", False, "Reject the AI Autopilot proposal"),
     "isolate_host": ("high", True, "Cut the server off the network except for NovaShield (incident response)"),
+    "unblock_scraper": ("medium", True, "Remove NovaShield's scraper rule from the web server (configtest, graceful reload)"),
     "block_scraper": ("medium", True, "Answer the distributed scraper's requests with 403 at the web server "
                       "(its User-Agent, no Referer, no application cookie; configtest, graceful reload, restore on error)"),
 }
@@ -82,7 +83,7 @@ def describe(a: ActionToken, db: Session | None = None) -> dict[str, Any]:
            "requires_role": "admin" if risk == "high" else "operator" if login else None,
            "params": {k: v for k, v in a.params.items() if k in ("ip", "hours", "host", "proposal", "user_agents", "cookie")},
            "state": state, "expires_at": a.expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"), "result": a.result, "used_by": a.used_by}
-    if a.action == "block_scraper" and db is not None:  # which server's web server changes
+    if a.action in ("block_scraper", "unblock_scraper") and db is not None:  # which server's web server changes
         from .models import Host
 
         h = db.get(Host, int(a.params.get("host_id") or 0))
@@ -183,6 +184,19 @@ async def _execute(action: str, params: dict[str, Any], actor: str, role: str | 
         except pbs.PlaybookError as exc:
             return f"refused: {exc}"
         return f"job #{jid} started (web_scraper_block on host {params['host_id']})"
+    if action == "unblock_scraper":
+        from . import botnet
+        from .models import Host
+
+        hid = int(params["host_id"])
+        with session_scope() as db:
+            h = db.get(Host, hid)
+            if h is None:
+                return "unknown server"
+            name = h.name
+            botnet._set_block(h, state="removing", removed_by=actor)
+        botnet._spawn(botnet._run_block_job(hid, name, {"action": "remove"}, "remove", f"undone by {actor}", actor=actor))
+        return f"removing the scraper rule on {name} - the result follows as a notification"
     if action == "isolate_host":
         return await ai.execute_action("run_playbook", {"host_id": int(params["host_id"]), "playbook": "isolate_host", "params": {}},
                                        actor=actor, reason="from a notification")

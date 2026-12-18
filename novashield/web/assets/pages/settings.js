@@ -196,6 +196,8 @@ export default {
         shield_web_flood_requests: d.shield_web_flood_requests, shield_single_host_block_limit: d.shield_single_host_block_limit, shield_ipv6_prefix: Number(d.shield_ipv6_prefix) || 64, shield_score_decay_hours: d.shield_score_decay_hours, realtime_enabled: d.realtime_enabled,
         shield_botnet_detection: d.shield_botnet_detection, shield_botnet_ua_share: d.shield_botnet_ua_share, shield_botnet_min_ips: d.shield_botnet_min_ips,
         shield_botnet_spike_factor: d.shield_botnet_spike_factor, shield_botnet_window_minutes: d.shield_botnet_window_minutes,
+        shield_botnet_auto_block: d.shield_botnet_auto_block, shield_botnet_auto_block_hosts: String(d.shield_botnet_auto_block_hosts || "").split(",").map((x) => x.trim()).filter(Boolean),
+        shield_botnet_auto_block_hours: d.shield_botnet_auto_block_hours, shield_botnet_auto_block_expire_days: d.shield_botnet_auto_block_expire_days,
         honeypot_ports: csv(d.honeypot_ports).map(Number), honeypot_ssh_port: Number(d.honeypot_ssh_port) || 0, honeypot_ssh_shell: d.honeypot_ssh_shell });
       toast("Saved", "ok"); reload();
     },
@@ -354,7 +356,12 @@ const VIEWS = {
         ${num("Share of all requests one signature must reach (0-1)", "shield_botnet_ua_share", s.shield_botnet_ua_share)}
         ${num("...from at least this many addresses", "shield_botnet_min_ips", s.shield_botnet_min_ips)}
         ${num("Window (minutes)", "shield_botnet_window_minutes", s.shield_botnet_window_minutes)}
-        ${num("Traffic spike: times the usual rate of the hour (0 = off)", "shield_botnet_spike_factor", s.shield_botnet_spike_factor, "Compared with the median of the same hour on the previous 7 days.")}</div>
+        ${num("Traffic spike: times the usual rate of the hour (0 = off)", "shield_botnet_spike_factor", s.shield_botnet_spike_factor, "Compared with the median of the same hour on the previous 7 days.")}
+        ${chk("Block automatically when the alarm is critical", "shield_botnet_auto_block", s.shield_botnet_auto_block)}
+        <div class="help">Runs the playbook 'Block a distributed scraper' with the exact User-Agents of the alarm (no Referer, no app cookie → 403). Only outdated Chrome/Edge/Firefox signatures, never a current browser version; needs the 'manage' tier; configtest, a check with an ordinary browser and automatic restore. You get the rule and an Undo button.</div>
+        <div class="field"><label>...only on these servers (names, empty = all)</label><input name="shield_botnet_auto_block_hosts" value="${(s.shield_botnet_auto_block_hosts || []).join(", ")}" placeholder="MusicBot Netcup VPS"></div>
+        ${num("At most one automatic block per server within (hours)", "shield_botnet_auto_block_hours", s.shield_botnet_auto_block_hours)}
+        ${num("Remove the rule after days without the signature (0 = keep)", "shield_botnet_auto_block_expire_days", s.shield_botnet_auto_block_expire_days)}</div>
       <div class="card"><h3>Never block</h3>
         <div class="field"><label>Allowlist (IPs / CIDRs)</label><textarea name="shield_allowlist" placeholder="one IP or CIDR per line">${(s.shield_allowlist || []).join("\n")}</textarea></div>
         ${chk("Private / reserved ranges (LAN, VPN, CGNAT)", "shield_protect_private", s.shield_protect_private)}
