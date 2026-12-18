@@ -65,7 +65,7 @@ export default {
       <div class="card">${(d.alarms || []).length ? html`<h3>Active alarms</h3><div class="feed" style="margin-bottom:14px">${d.alarms.map((a) => html`<div class="item">
           <span class="t"><span class="pill ${a.level === "crit" ? "bad" : "warn"}">${a.level === "crit" ? "critical" : "warning"}</span></span>
           <span><a href="#/hosts/${a.host_id}">${a.host}</a> · ${a.title} <b>${a.value === null || a.value === undefined ? "" : `${a.value}${a.unit || ""}`}</b>
-            <div class="small faint">since ${ago(a.since)}</div></span></div>`)}</div>` : ""}
+            <div class="small faint">since ${ago(a.since)}</div>${a.detail ? html`<details class="small"><summary>Details and suggested rule</summary><pre class="small" style="white-space:pre-wrap;margin:4px 0 0">${a.detail}</pre></details>` : ""}</span></div>`)}</div>` : ""}
         ${(d.internet_exposure || []).length ? html`<h3>Visible from the internet</h3><div class="feed" style="margin-bottom:14px">${d.internet_exposure.map((x) => html`<div class="item">
           <span class="t">${x.vulns ? html`<span class="pill bad">${x.vulns} CVE</span>` : html`<span class="pill">${x.ports.length} ports</span>`}</span>
           <span><a href="#/hosts/${x.host_id}/network">${x.host}</a> <span class="mono small faint">${x.ip}</span><div class="small muted mono">${x.ports.join(", ")}${x.tags.length ? " · " + x.tags.join(", ") : ""}</div></span></div>`)}</div>` : ""}

@@ -26,7 +26,7 @@ from .scanner.scoring import category_scores, grade, health_status, score
 from .scanner.vulns import ecosystem_for, lookup
 from .scanner import windows as win
 from .settings_store import all_settings
-from . import alarms, gate, integrations, selfaddr, shield
+from . import alarms, botnet, gate, integrations, selfaddr, shield
 
 ALARM_CHECKS = {"HLT-001", "HLT-002", "HLT-003", "HLT-004", "HLT-005"}  # notified per metric by alarms.py
 _bg: set = set()  # background tasks (keep references)
@@ -402,8 +402,12 @@ def _ingest_logs(db, host: Host, facts: dict[str, Any], raw: dict[str, Any], set
         raw.get("ssh_log", []), raw.get("web_log", []), facts.get("meta", {}).get("tz", "+0000"), now,
         float(cursors.get("ssh", 0) or 0), float(cursors.get("web", 0) or 0),
         int(settings.get("shield_web_flood_requests", 1500) or 1500), cursors=waf, own_probe=selfaddr.own_probe,
-        app_lines=raw.get("app_log", []))
+        app_lines=raw.get("app_log", []), traffic=lambda info: botnet.observe(host.id, info))
     res = shield.ingest(db, host, events, settings, now)
+    try:
+        botnet.check(db, host, settings, now, force=True)
+    except Exception:  # noqa: BLE001 - the statistics must never break a scan
+        log.exception("distributed-scraper check of %s failed", host.name)
     cursors = dict(host.log_cursors or {})  # ingest may have updated login_ips
     cursors["ssh"], cursors["web"] = max(c_ssh, float(cursors.get("ssh", 0) or 0)), max(c_web, float(cursors.get("web", 0) or 0))
     cursors["waf"] = max(waf["waf"], float(cursors.get("waf", 0) or 0))

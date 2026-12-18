@@ -108,8 +108,8 @@ async def run_check(mid: int) -> dict[str, Any] | None:
         m = db.get(Monitor, mid)
         if m is None:
             return None
-        spec = (m.kind, m.target, m.timeout_s, m.verify_tls, m.expect_status, m.expect_text, m.cert_checked)
-    kind, target, timeout, verify, expect, text, cert_checked = spec
+        spec = (m.kind, m.target, m.timeout_s, m.verify_tls, m.expect_status, m.expect_text, m.cert_checked, m.host_id)
+    kind, target, timeout, verify, expect, text, cert_checked, mon_host = spec
     async with _semaphore():
         if kind == "tcp":
             ok, ms, code, err = await check_tcp(target, timeout)
@@ -162,7 +162,11 @@ async def run_check(mid: int) -> dict[str, Any] | None:
             elif m.status == "unknown" and m.fails >= DOWN_AFTER:
                 m.status = "down"
     if event and event[0] == "down":
-        notify("monitor", "high", f"{event[1]} is DOWN", f"{event[2]}: {err}", dedup_key=f"mon:{mid}:down", link_path="/#/monitors")
+        from . import botnet
+
+        why = botnet.explain_monitor(event[2], mon_host)  # e.g. a distributed scraper exhausting the site's sessions (503)
+        notify("monitor", "high", f"{event[1]} is DOWN", f"{event[2]}: {err}" + (f"\n{why}" if why else ""),
+               dedup_key=f"mon:{mid}:down", link_path="/#/monitors")
     elif event:
         mins = int(event[3].total_seconds() // 60)
         notify("monitor", "low", f"{event[1]} is back up", f"Down for {mins} min. Responded in {ms} ms.",

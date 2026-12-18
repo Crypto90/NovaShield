@@ -10,7 +10,9 @@ from novashield.remediation import playbooks as pbs
 INFO = {"ssh_ports": [22, 2222], "user": "root", "cred_kind": "ssh_key", "ns_ip": "198.51.100.250",
         "facts": {"listening": [{"proto": "tcp", "port": 443, "exposed": True}, {"proto": "tcp", "port": 6379, "exposed": True}],
                   "containers": {"daemon": {"log-driver": "json-file"}}}}
-PARAMS = {"kill_process": {"pid": 4242}, "custom_command": {"script": "echo hi"}, "release_upgrade": {"confirm": "UPGRADE"}}
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+PARAMS = {"kill_process": {"pid": 4242}, "custom_command": {"script": "echo hi"}, "release_upgrade": {"confirm": "UPGRADE"},
+          "web_scraper_block": {"user_agents": UA, "cookie": "phpbb3_"}}
 
 
 @pytest.mark.parametrize("pid", sorted(pbs.PLAYBOOKS))

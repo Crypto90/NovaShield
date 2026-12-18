@@ -295,6 +295,16 @@ class ThreatEvent(Base):
     sample: Mapped[str] = mapped_column(Text, default="")
 
 
+class WebTrafficHour(Base):
+    """Web requests of one server per hour (UTC) - the baseline the distributed-scraper detector compares with."""
+    __tablename__ = "web_traffic_hours"
+    __table_args__ = (UniqueConstraint("host_id", "hour"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    host_id: Mapped[int] = mapped_column(ForeignKey("hosts.id", ondelete="CASCADE"), index=True)
+    hour: Mapped[datetime] = mapped_column(DateTime, index=True)
+    requests: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class BlockFeed(Base):
     __tablename__ = "block_feeds"
     id: Mapped[int] = mapped_column(primary_key=True)

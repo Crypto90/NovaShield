@@ -33,7 +33,8 @@ def host_info(db, host: Host) -> dict[str, Any]:
 
     return {"ssh_ports": sorted(set(ports or [22])), "user": host.username, "waf_policy": get_setting(db, "waf_policy"),
             "cred_kind": host.credential.kind if host.credential else None,
-            "ns_ip": host.observed_source_ip or "", "facts": facts, "os": facts.get("os", {})}
+            "ns_ip": host.observed_source_ip or "", "facts": facts, "os": facts.get("os", {}),
+            "scraper": (host.alarm_state or {}).get("web_botnet") or {}}
 
 
 def preview(host_id: int, playbook: str, params: dict[str, Any]) -> str:
