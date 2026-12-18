@@ -32,6 +32,8 @@ ACTIONS: dict[str, tuple[str, bool, str]] = {
     "ai_approve": ("medium", True, "Run the action the AI Autopilot proposed"),
     "ai_reject": ("low", False, "Reject the AI Autopilot proposal"),
     "isolate_host": ("high", True, "Cut the server off the network except for NovaShield (incident response)"),
+    "block_scraper": ("medium", True, "Answer the distributed scraper's requests with 403 at the web server "
+                      "(its User-Agent, no Referer, no application cookie; configtest, graceful reload, restore on error)"),
 }
 
 
@@ -78,8 +80,13 @@ def describe(a: ActionToken, db: Session | None = None) -> dict[str, Any]:
     state = "used" if a.used_at else "expired" if a.expires_at < utcnow() else "open"
     out = {"action": a.action, "label": a.label, "title": a.title, "description": desc, "risk": risk, "requires_login": login,
            "requires_role": "admin" if risk == "high" else "operator" if login else None,
-           "params": {k: v for k, v in a.params.items() if k in ("ip", "hours", "host", "proposal")},
+           "params": {k: v for k, v in a.params.items() if k in ("ip", "hours", "host", "proposal", "user_agents", "cookie")},
            "state": state, "expires_at": a.expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"), "result": a.result, "used_by": a.used_by}
+    if a.action == "block_scraper" and db is not None:  # which server's web server changes
+        from .models import Host
+
+        h = db.get(Host, int(a.params.get("host_id") or 0))
+        out["params"]["host"] = h.name if h else f"#{a.params.get('host_id')}"
     if a.action in ("ai_approve", "ai_reject") and db is not None:  # everything the approver needs to see
         pa = _proposal(db, a.params.get("proposal"))
         if pa is not None:
@@ -127,7 +134,7 @@ async def run(token: str, actor: str, logged_in_role: str | None = None) -> str:
     with session_scope() as db:
         a = db.get(ActionToken, aid)
         a.result = result[:500]
-        audit(db, actor, f"action.{action}", str(params.get("ip") or params.get("host") or params.get("proposal") or ""), result[:500])
+        audit(db, actor, f"action.{action}", str(params.get("ip") or params.get("host") or params.get("host_id") or params.get("proposal") or ""), result[:500])
     return result
 
 
@@ -165,6 +172,17 @@ async def _execute(action: str, params: dict[str, Any], actor: str, role: str | 
             pa = db.get(AIPendingAction, aid)
             pa.status, pa.result = ("failed" if result.startswith("refused") else "executed"), result
         return result
+    if action == "block_scraper":
+        from .remediation import playbooks as pbs
+        from .remediation import runner
+
+        p = {"action": "install", "user_agents": "\n".join(params.get("user_agents") or []), "cookie": params.get("cookie") or "",
+             "require_no_referer": True}
+        try:
+            jid = runner.start_job(int(params["host_id"]), "web_scraper_block", p, actor)
+        except pbs.PlaybookError as exc:
+            return f"refused: {exc}"
+        return f"job #{jid} started (web_scraper_block on host {params['host_id']})"
     if action == "isolate_host":
         return await ai.execute_action("run_playbook", {"host_id": int(params["host_id"]), "playbook": "isolate_host", "params": {}},
                                        actor=actor, reason="from a notification")

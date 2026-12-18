@@ -194,6 +194,8 @@ export default {
       await put("/settings", { shield_threshold: d.shield_threshold, shield_ban_hours: csv(d.shield_ban_hours).map(Number), shield_allowlist: csv(d.shield_allowlist),
         shield_protect_private: d.shield_protect_private, shield_allowlist_admin_ips: d.shield_allowlist_admin_ips, shield_block_ai_crawlers: d.shield_block_ai_crawlers,
         shield_web_flood_requests: d.shield_web_flood_requests, shield_single_host_block_limit: d.shield_single_host_block_limit, shield_ipv6_prefix: Number(d.shield_ipv6_prefix) || 64, shield_score_decay_hours: d.shield_score_decay_hours, realtime_enabled: d.realtime_enabled,
+        shield_botnet_detection: d.shield_botnet_detection, shield_botnet_ua_share: d.shield_botnet_ua_share, shield_botnet_min_ips: d.shield_botnet_min_ips,
+        shield_botnet_spike_factor: d.shield_botnet_spike_factor, shield_botnet_window_minutes: d.shield_botnet_window_minutes,
         honeypot_ports: csv(d.honeypot_ports).map(Number), honeypot_ssh_port: Number(d.honeypot_ssh_port) || 0, honeypot_ssh_shell: d.honeypot_ssh_shell });
       toast("Saved", "ok"); reload();
     },
@@ -345,7 +347,14 @@ const VIEWS = {
           <div class="help">One IPv6 host usually owns a whole /64 and can use a new address for every request - scores, blocks and AI incidents add up per network.</div></div>
         ${num("Blocks per server and hour", "shield_single_host_block_limit", s.shield_single_host_block_limit, "How many addresses the logs of one single server may block fleet-wide per hour (0 = no limit). Whoever has root on a server can write any log line - this keeps one server from blocking large parts of the internet for all others.")}
         ${chk("Block AI crawlers / scrapers (GPTBot, ClaudeBot, CCBot, Bytespider ...)", "shield_block_ai_crawlers", s.shield_block_ai_crawlers)}
-        ${chk("Realtime protection: stream logs from servers (blocks within seconds)", "realtime_enabled", s.realtime_enabled)}</div>
+        ${chk("Realtime protection: stream logs from servers (blocks within seconds)", "realtime_enabled", s.realtime_enabled)}
+        <h3 style="margin-top:14px">Distributed scrapers</h3>
+        ${chk("Detect scrapers spread over thousands of addresses (one browser signature, a request or two per address)", "shield_botnet_detection", s.shield_botnet_detection)}
+        <div class="help">Per-address limits never see them. The alarm names the signature, its networks and proposes a web server rule (403) - firewall blocks cannot help here.</div>
+        ${num("Share of all requests one signature must reach (0-1)", "shield_botnet_ua_share", s.shield_botnet_ua_share)}
+        ${num("...from at least this many addresses", "shield_botnet_min_ips", s.shield_botnet_min_ips)}
+        ${num("Window (minutes)", "shield_botnet_window_minutes", s.shield_botnet_window_minutes)}
+        ${num("Traffic spike: times the usual rate of the hour (0 = off)", "shield_botnet_spike_factor", s.shield_botnet_spike_factor, "Compared with the median of the same hour on the previous 7 days.")}</div>
       <div class="card"><h3>Never block</h3>
         <div class="field"><label>Allowlist (IPs / CIDRs)</label><textarea name="shield_allowlist" placeholder="one IP or CIDR per line">${(s.shield_allowlist || []).join("\n")}</textarea></div>
         ${chk("Private / reserved ranges (LAN, VPN, CGNAT)", "shield_protect_private", s.shield_protect_private)}

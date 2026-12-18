@@ -1131,6 +1131,187 @@ log "ModSecurity + OWASP CRS active on Apache: mode {mode}, paranoia {pl}, anoma
         "NS_TOKEN=$NS_TOKEN sh /run/novashield-waf-$NS_TOKEN.sh; rc=$?; rm -f /run/novashield-waf-$NS_TOKEN.sh; exit $rc\n"
 
 
+# --------------------------------------------------------------------------- distributed scrapers
+
+# what a browser User-Agent consists of; anything else (quotes, $, %, backslash, braces) could break out of the rule
+SCRAPER_UA_RE = re.compile(r"^[A-Za-z0-9 ._;:,()/+\-]{20,400}$")
+SCRAPER_COOKIE_RE = re.compile(r"^[A-Za-z0-9_\-]{0,64}$")
+
+
+def scraper_params(p: dict[str, Any]) -> tuple[list[str], bool, str]:
+    """Validated (user agents, require no Referer, cookie name part) - raises PlaybookError."""
+    raw = p.get("user_agents") or ""
+    items = raw if isinstance(raw, list) else str(raw).splitlines()
+    uas = []
+    for it in items:
+        ua = str(it).strip()
+        if not ua:
+            continue
+        if not SCRAPER_UA_RE.match(ua):
+            raise PlaybookError(f"not a plain browser User-Agent (20-400 characters, no quotes, $, % or backslashes): {ua[:80]!r}")
+        if ua not in uas:
+            uas.append(ua)
+    if not uas:
+        raise PlaybookError("give the exact User-Agent of the scraper (one per line)")
+    if len(uas) > 10:
+        raise PlaybookError("at most 10 User-Agents")
+    cookie = str(p.get("cookie") or "").strip()
+    if not SCRAPER_COOKIE_RE.match(cookie):
+        raise PlaybookError("cookie: letters, digits, _ and - only (a part of the application's cookie name, e.g. phpbb3_)")
+    return uas, _b(p.get("require_no_referer", True)), cookie
+
+
+SCRAPER_PROBE = r"""
+probe() {  # does the web server still answer (any HTTP status)?
+  for u in http://127.0.0.1/ https://127.0.0.1/; do
+    if has curl; then c=$(curl -sk -o /dev/null -m 5 -w '%{http_code}' "$u" 2>/dev/null); [ "${c:-000}" != 000 ] && { echo "$u"; return 0; }; fi
+  done
+  return 1
+}
+"""
+
+
+def _defaults_scraper(info: dict[str, Any]) -> dict[str, Any]:
+    """Pre-filled from the distributed-scraper alarm of the server, if one is on."""
+    s = info.get("scraper") or {}
+    if not s.get("user_agents"):
+        return {}
+    return {"user_agents": "\n".join(s["user_agents"]), "cookie": s.get("cookie") or ""}
+
+
+def build_scraper(info, p) -> str:
+    server = str(p.get("server") or "auto")
+    if str(p.get("action") or "install") == "remove":
+        return PRELUDE + r"""
+removed=0
+if [ -f /etc/nginx/conf.d/novashield-scraper.conf ] && has nginx; then
+  for f in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
+    [ -f "$f" ] || continue
+    grep -q novashield-scraper "$f" || continue
+    t=$(readlink -f "$f"); sed '/novashield-scraper\.conf;/d' "$t" > "$t.ns" && cat "$t.ns" > "$t" && rm -f "$t.ns"
+  done
+  rm -f /etc/nginx/conf.d/novashield-scraper.conf /etc/nginx/snippets/novashield-scraper.conf
+  nginx -t && (systemctl reload nginx 2>/dev/null || nginx -s reload) && removed=1
+fi
+if has a2disconf && [ -f /etc/apache2/conf-available/zz-novashield-scraper.conf ]; then a2disconf -q zz-novashield-scraper >/dev/null 2>&1; rm -f /etc/apache2/conf-available/zz-novashield-scraper.conf; removed=1; fi
+[ -f /etc/httpd/conf.d/zz-novashield-scraper.conf ] && rm -f /etc/httpd/conf.d/zz-novashield-scraper.conf && removed=1
+APCTL=$(command -v apache2ctl || command -v apachectl)
+if [ -n "$APCTL" ] && [ $removed = 1 ]; then $APCTL configtest && ($APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd); fi
+log "NovaShield scraper block removed"
+"""
+    uas, no_ref, cookie = scraper_params(p)
+    what = "User-Agent " + ("+ no Referer " if no_ref else "") + (f"+ no cookie matching '{cookie}' " if cookie else "") + "-> 403"
+    # Apache: one expression, evaluated before authorization (the application - and its session table - is never reached)
+    cond = "%{HTTP_USER_AGENT} in { " + ", ".join(f"'{ua}'" for ua in uas) + " }"
+    if no_ref:
+        cond += " && -z %{HTTP_REFERER}"
+    if cookie:
+        cond += f" && %{{HTTP_COOKIE}} !~ /{cookie}/"
+    apache_conf = "\n".join([
+        f"# Managed by NovaShield: distributed scraper block ({what}). Lift it: playbook web_scraper_block, action=remove",
+        "<IfModule mod_setenvif.c>",
+        f'    SetEnvIfExpr "{cond}" ns_scraper',
+        "</IfModule>",
+        "# AuthMerging And: only ever ADDS a restriction - existing Require rules of your sites keep applying.",
+        '<Location "/">', "    AuthMerging And", "    <RequireAll>", "        Require all granted",
+        "        Require not env ns_scraper", "    </RequireAll>", "</Location>"])
+    # nginx: maps in the http context, one "if" per server block
+    maps = [f"# Managed by NovaShield: distributed scraper block ({what}). Lift it: playbook web_scraper_block, action=remove",
+            "map $http_user_agent $ns_scr_ua {", "    default 0;"] + [f'    "{ua}" 1;' for ua in uas] + ["}"]
+    last = "$ns_scr_ua"
+    if no_ref:
+        maps += ['map "$ns_scr_ua:$http_referer" $ns_scr_noref {', "    default 0;", '    "1:" 1;', "}"]
+        last = "$ns_scr_noref"
+    if cookie:
+        maps += ["map $http_cookie $ns_scr_cookie {", "    default 0;", f'    "~{cookie}" 1;', "}",
+                 f'map "{last}$ns_scr_cookie" $ns_scraper {{', "    default 0;", '    "10" 1;', "}"]
+    else:
+        maps += [f"map {last} $ns_scraper {{", "    default 0;", '    "1" 1;', "}"]
+    nginx = PRELUDE + SCRAPER_PROBE + rf"""
+has nginx || {{ log "nginx is not installed on this host"; exit 10; }}
+B=/var/backups/novashield/scraper-$NS_TOKEN; mkdir -p $B
+CONF=/etc/nginx/conf.d/novashield-scraper.conf
+SNIP=/etc/nginx/snippets/novashield-scraper.conf
+mkdir -p /etc/nginx/conf.d /etc/nginx/snippets
+[ -f $CONF ] && cp -a $CONF $B/conf; [ -f $SNIP ] && cp -a $SNIP $B/snip
+: > $B/edited
+UP=$(probe || true)
+cat > $CONF <<'NSEOF'
+{chr(10).join(maps)}
+NSEOF
+cat > $SNIP <<'NSEOF'
+# Managed by NovaShield (server context): distributed scraper block
+if ($ns_scraper) {{ return 403; }}
+NSEOF
+n=0
+for f in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
+  [ -f "$f" ] || continue
+  t=$(readlink -f "$f")
+  [ "$t" = "$CONF" ] && continue
+  grep -q 'novashield-scraper' "$t" && continue
+  grep -qE '^[[:space:]]*server_name[[:space:]].*;' "$t" || continue
+  cp -a "$t" "$B/$(echo "$t" | tr / _)"; echo "$t" >> $B/edited
+  awk '{{print}} /^[ \t]*server_name[ \t].*;[ \t]*(#.*)?$/ {{match($0,/^[ \t]*/); print substr($0,1,RLENGTH) "include /etc/nginx/snippets/novashield-scraper.conf;"}}' "$t" > "$t.ns" && cat "$t.ns" > "$t" && rm -f "$t.ns"
+  n=$((n+1))
+done
+restore() {{
+  while IFS= read -r t; do [ -n "$t" ] && cp -a "$B/$(echo "$t" | tr / _)" "$t"; done < $B/edited
+  if [ -f $B/conf ]; then cp -a $B/conf $CONF; else rm -f $CONF; fi
+  if [ -f $B/snip ]; then cp -a $B/snip $SNIP; else rm -f $SNIP; fi
+}}
+if ! nginx -t; then log "nginx -t failed - all changes restored"; restore; nginx -t; exit 1; fi
+systemctl reload nginx 2>/dev/null || nginx -s reload || {{ restore; exit 1; }}
+sleep 2
+if [ -n "$UP" ] && ! probe >/dev/null; then
+  log "nginx no longer answers after the change - restoring the previous state"
+  restore; nginx -t && (systemctl reload nginx 2>/dev/null || nginx -s reload); exit 1
+fi
+log "scraper block active on nginx ({what}); added to $n config file(s)"
+log "server blocks without it can opt in with: include /etc/nginx/snippets/novashield-scraper.conf;"
+"""
+    apache = PRELUDE + SCRAPER_PROBE + rf"""
+APCTL=$(command -v apache2ctl || command -v apachectl)
+[ -n "$APCTL" ] || {{ log "Apache is not installed on this host"; exit 10; }}
+if [ -d /etc/apache2/conf-available ]; then
+  CONF=/etc/apache2/conf-available/zz-novashield-scraper.conf; DEB=1
+  a2enmod -q setenvif authz_core >/dev/null 2>&1
+else
+  CONF=/etc/httpd/conf.d/zz-novashield-scraper.conf; DEB=0
+fi
+B=/var/backups/novashield/scraper-$NS_TOKEN; mkdir -p $B
+[ -f "$CONF" ] && cp -a "$CONF" $B/conf
+UP=$(probe || true)
+cat > "$CONF" <<'NSEOF'
+{apache_conf}
+NSEOF
+[ $DEB = 1 ] && a2enconf -q zz-novashield-scraper >/dev/null
+restore() {{
+  if [ -f $B/conf ]; then cp -a $B/conf "$CONF"; else rm -f "$CONF"; [ $DEB = 1 ] && a2disconf -q zz-novashield-scraper >/dev/null 2>&1; fi
+}}
+if ! $APCTL configtest; then
+  log "apache configtest failed - restoring the previous state"
+  restore; $APCTL configtest; exit 1
+fi
+$APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd
+sleep 2
+if [ -n "$UP" ] && ! probe >/dev/null; then
+  log "Apache no longer answers after the change - restoring the previous state"
+  restore; $APCTL configtest && ($APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd); exit 1
+fi
+log "scraper block active on Apache ({what}): $CONF"
+"""
+    if server == "nginx":
+        return nginx
+    if server == "apache":
+        return apache
+    # auto: the web server that runs (nginx in front of Apache sees the same headers), nginx if both only exist
+    return PRELUDE + "\nAPCTL=$(command -v apache2ctl || command -v apachectl)\n" + \
+        "if has nginx && { pgrep -x nginx >/dev/null 2>&1 || [ -z \"$APCTL\" ]; }; then\n" + \
+        "cat > /run/novashield-scraper-$NS_TOKEN.sh <<'NSSCR'\n" + nginx + "\nNSSCR\nelse\n" + \
+        "cat > /run/novashield-scraper-$NS_TOKEN.sh <<'NSSCR'\n" + apache + "\nNSSCR\nfi\n" + \
+        "NS_TOKEN=$NS_TOKEN sh /run/novashield-scraper-$NS_TOKEN.sh; rc=$?; rm -f /run/novashield-scraper-$NS_TOKEN.sh; exit $rc\n"
+
+
 # --------------------------------------------------------------------------- incident response
 
 
@@ -1309,6 +1490,24 @@ PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
                      Param("security_headers", "Add security headers", "bool", True),
                      Param("hide_version", "Hide Apache version", "bool", True)],
              fixes=["EXP-004", "EXP-006", "EXP-008"]),
+    Playbook("web_scraper_block", "Block a distributed scraper",
+             "Answers the requests of a scraper that comes from thousands of addresses with one browser signature with 403 "
+             "at the web server: exact User-Agent, no Referer and (optionally) no cookie of your application - real visitors "
+             "of the site carry one. The application is never reached, so it opens no sessions. Firewall blocks cannot "
+             "help here: there are too many addresses and each is used only once or twice. Validated with configtest "
+             "before a graceful reload, restored automatically on error or if the web server stops answering. The Active "
+             "Shield proposes this with the values it saw when it detects such a scraper.",
+             "medium", "exposure", build_scraper, defaults=_defaults_scraper,
+             params=[Param("action", "Action", "choice", "install", ["install", "remove"]),
+                     Param("user_agents", "Exact User-Agent(s), one per line", "text", "",
+                           help="As the alarm shows them. Rules match the whole string, so other browser versions pass."),
+                     Param("require_no_referer", "Only requests without Referer", "bool", True,
+                           help="Visitors who follow a link or load page assets send one."),
+                     Param("cookie", "...and without a cookie containing", "str", "",
+                           help="Part of your application's cookie name, e.g. phpbb3_ (phpBB), wordpress_, PHPSESSID. "
+                                "Signed-in and returning visitors keep passing. Empty = do not look at cookies."),
+                     Param("server", "Web server", "choice", "auto", ["auto", "nginx", "apache"])],
+             timeout=300),
     Playbook("release_upgrade", "OS release upgrade (Ubuntu / Debian)",
              "Upgrades the system in place to the next distribution release (Ubuntu: do-release-upgrade non-interactive; "
              "Debian: next release in Debian's own sources, then a full upgrade keeping your configuration files). Pre-flight "

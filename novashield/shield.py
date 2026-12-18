@@ -325,7 +325,7 @@ def parse_waf_entry(d: dict[str, Any], now: datetime, host_tz: str = "+0000") ->
 def parse_web_line(line: str, now: datetime, host_tz: str = "+0000") -> tuple[LogEvent | None, dict[str, Any] | None]:
     """Return (attack event or None, request info for rate/404 accounting)."""
     ip = ts = None
-    method = path = ua = ""
+    method = path = ua = ref = ""
     status = 0
     if line.startswith('{"transaction"'):
         try:
@@ -341,6 +341,7 @@ def parse_web_line(line: str, now: datetime, host_tz: str = "+0000") -> tuple[Lo
             method = req.get("method", "")
             path = uri
             ua = ((req.get("headers") or {}).get("User-Agent") or [""])[0]
+            ref = ((req.get("headers") or {}).get("Referer") or [""])[0]
             status = int(d.get("status", 0))
             ts = datetime.fromtimestamp(float(d.get("ts", 0)), timezone.utc).replace(tzinfo=None)
         except (ValueError, TypeError, AttributeError):
@@ -359,12 +360,13 @@ def parse_web_line(line: str, now: datetime, host_tz: str = "+0000") -> tuple[Lo
         path = req[1] if len(req) > 1 else m.group(3)
         status = int(m.group(4))
         ua = m.group(7) or ""
+        ref = "" if m.group(6) in (None, "-") else m.group(6)
     if not ip:
         return None, None
     path, ua = (path or "")[:MAX_SCAN], ua[:MAX_SCAN]  # a log line cannot make the patterns work on megabytes
     decoded = unquote_plus(unquote_plus(path))[:MAX_SCAN]
     # rejected login *submissions* only: apps polling a session endpoint while logged out also get 401 on GET
-    info = {"ip": ip, "ts": ts, "status": status, "ua": ua,
+    info = {"ip": ip, "ts": ts, "status": status, "ua": ua, "ref": str(ref or "")[:300], "path": path[:300],
             "auth": method in ("POST", "PUT", "PATCH") and status in (401, 403) and bool(AUTH_PATHS.search(decoded.split("?")[0]))}
     sample = f'{method} {path[:200]} -> {status} "{ua[:80]}"'
     # binary / foreign protocol on the HTTP port (TLS ClientHello, SSH banner, RDP cookie ...), odd methods, open-proxy tests
@@ -389,13 +391,15 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
                     ssh_cursor: float, web_cursor: float, flood_threshold: int = 1500,
                     window_s: float = 300, cursors: dict[str, float] | None = None,
                     own_probe: Callable[[str, datetime, str], bool] | None = None,
-                    app_lines: Iterable[str] = ()) -> tuple[list[LogEvent], float, float]:
+                    app_lines: Iterable[str] = (),
+                    traffic: Callable[[dict[str, Any]], None] | None = None) -> tuple[list[LogEvent], float, float]:
     """Parse collected log tails. Returns (events, new_ssh_cursor, new_web_cursor).
 
     WAF audit entries have their own cursor (cursors["waf"], read and updated in place): they carry the same
     timestamps as the access log lines of the same requests, so a shared cursor would skip them.
     own_probe(ip, ts, user_agent): True for NovaShield's own scan requests - they count for nothing.
     app_lines: logins of self-hosted services (mail, Proxmox, Nextcloud ...) - own cursor cursors["app"].
+    traffic(info): called with every new access log request (the cross-address statistics of novashield.botnet).
     """
     events: list[LogEvent] = []
     floor = now - timedelta(hours=24)
@@ -446,6 +450,8 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
         if info.get("auth"):
             per_ip_auth[info["ip"]] += 1
         per_ip_req[info["ip"]].append(info["ts"])
+        if traffic is not None:
+            traffic(info)
     events += aggregate_web(per_ip_404, per_ip_req, flood_threshold, window_s, per_ip_err, per_ip_auth)
     to_epoch = lambda d: d.replace(tzinfo=timezone.utc).timestamp()  # noqa: E731
     app_cursor = float((cursors or {}).get("app", 0) or 0)

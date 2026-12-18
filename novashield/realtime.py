@@ -21,7 +21,7 @@ from .db import session_scope
 from .models import Host, utcnow
 from .notify import notify
 from .settings_store import all_settings
-from . import alarms, gate, selfaddr, shield
+from . import alarms, botnet, gate, selfaddr, shield
 
 log = logging.getLogger("novashield.realtime")
 
@@ -215,6 +215,7 @@ class Watcher:
                     events.append(ev)
                 if not info.get("waf"):  # the access log line of the same request already counts for rate limits
                     events += self._rate(info, flood)
+                    botnet.observe(self.host_id, info)  # cross-address statistics (distributed scrapers)
             max_app = 0.0
             for l in app_lines:
                 ev = shield.parse_app_line(l, tz, now)
@@ -233,6 +234,11 @@ class Watcher:
             if max_waf:
                 cur["waf"] = max(float(cur.get("waf", 0) or 0), max_waf)
             host.log_cursors = cur
+            if web_lines:
+                try:
+                    botnet.check(db, host, settings, now)  # at most every 30 s per server
+                except Exception:  # noqa: BLE001 - the statistics must never break the stream
+                    log.exception("distributed-scraper check of %s failed", host.name)
             newly = shield.evaluate(db, settings, res.touched)
             name = host.name
         if newly:
@@ -337,6 +343,7 @@ def reconcile() -> None:
 
 
 def forget(host_id: int) -> None:
+    botnet.forget(host_id)
     w = _watchers.pop(host_id, None)
     if w:
         w.stop()

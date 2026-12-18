@@ -31,6 +31,14 @@ DEFAULTS: dict[str, Any] = {
     "shield_block_ai_crawlers": True,
     "shield_web_flood_requests": 1500,  # requests per IP within 5 minutes
     "shield_single_host_block_limit": 200,
+    # distributed scrapers: one browser signature from thousands of addresses, a request or two each (botnet.py)
+    "shield_botnet_detection": True,
+    "shield_botnet_window_minutes": 10,
+    "shield_botnet_ua_share": 0.4,  # share of all requests one signature must reach
+    "shield_botnet_min_ips": 1000,  # distinct addresses of that signature within the window
+    "shield_botnet_min_requests": 600,  # requests per window below which nothing is judged (small sites)
+    "shield_botnet_spike_factor": 3.0,  # request rate vs. the median of the same hour on the last 7 days (0 = off)
+    "shield_botnet_outdated_versions": 6,  # Chrome/Firefox this many major versions behind counts as outdated
     "shield_ipv6_prefix": 64,  # IPv6 attackers are scored and blocked per /64 (48, 56, 64; 128 = per address)  # blocks per hour that one server's logs alone may justify (0 = no limit)
     "realtime_enabled": True,  # stream logs from servers for instant detection/blocking
     "honeypot_ports": [],  # decoy TCP ports opened on the NovaShield machine, e.g. [23, 2323, 3389, 5900]
