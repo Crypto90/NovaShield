@@ -66,6 +66,12 @@ async def lifespan(app: FastAPI):
             await ssh_honeypot.reconfigure(app_settings["honeypot_ssh_port"], app_settings.get("honeypot_ssh_shell", False))
         await asyncio.to_thread(geo.load_local)
     log.info("NovaShield %s started (data: %s)", __version__, settings.data_dir)
+    try:
+        from . import autoupdate
+
+        autoupdate.report(settings.data_dir)  # what deploy/novashield-autoupdate.sh did before this start
+    except Exception:  # noqa: BLE001 - never blocks the start
+        log.exception("auto-update report failed")
     yield
     if task:
         task.cancel()

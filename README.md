@@ -166,7 +166,16 @@ Uses host networking so NovaShield sees every device on your network (Linux host
 git pull && docker compose up -d --build         # docker-compose.yml / docker-compose.home.yml build from source
 ```
 
-Prebuilt image in Portainer: raise `NOVASHIELD_VERSION` in the stack's environment, then *Update the stack* with **Re-pull image and redeploy**. Update deliberately after reading the changes - do not point auto-updaters such as Watchtower at security tooling. Servers on the gate show *Gate update available* when a new collector ships: one click in the *manage* tier, otherwise the host page shows the checksum-verified command for the server's admin.
+Prebuilt image in Portainer: raise `NOVASHIELD_VERSION` in the stack's environment, then *Update the stack* with **Re-pull image and redeploy**. Update deliberately after reading the changes - do not point generic auto-updaters such as Watchtower at security tooling.
+
+**Automatic updates (opt-in)** - [`deploy/novashield-autoupdate.sh`](deploy/novashield-autoupdate.sh) follows `ghcr.io/crypto90/novashield:latest`, which CI publishes for the default branch only after the full test suite passed (signed build attestation). For every new image it backs up the data volume, keeps the running image as `novashield:rollback`, starts the new one with your compose file and waits for *healthy*; if it does not come up, the previous image runs again (with the data backup restored if needed) and that image is never retried. NovaShield reports each update and each rollback as a notification (*NovaShield updates*) and in the audit log. It runs outside the container - NovaShield never gets the Docker socket.
+
+```bash
+crontab -e   # as a user in the docker group:
+*/15 * * * * /opt/novashield/deploy/novashield-autoupdate.sh >> $HOME/novashield-autoupdate.log 2>&1
+```
+
+or the systemd timer in [`deploy/`](deploy/). Settings (image, compose folder and file, volume, backup folder and count) are environment variables, see the script. The trade-off: every change that passes CI reaches your installation within 15 minutes, without you reading it first. Servers on the gate show *Gate update available* when a new collector ships: one click in the *manage* tier, otherwise the host page shows the checksum-verified command for the server's admin.
 
 ## 🎬 Try the demo
 
