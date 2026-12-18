@@ -163,6 +163,55 @@ def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str,
     return [{"key": k, **v} for k, v in state.items() if v.get("level") in ("warn", "crit")]
 
 
+def resources(host: Host, settings: dict[str, Any], sample: Any = None, live: dict[str, Any] | None = None,
+              summary: dict[str, Any] | None = None, now: datetime | None = None) -> dict[str, Any] | None:
+    """What a server uses right now, for the overview of many servers: CPU, memory, swap, the fullest disk, load per
+    core and uptime, each with its level (ok / warn / crit) by the health thresholds.
+
+    ``live``: realtime.live() of the server (10-second samples while it streams); ``sample``: its latest stored
+    HealthSample (probe / scan) otherwise. None when nothing was ever measured."""
+    now = now or utcnow()
+    s, summary = settings, summary or {}
+    points = (live or {}).get("points") or []
+    out: dict[str, Any]
+    if points and (live or {}).get("connected", True):
+        p = points[-1]
+        disks = sorted((live or {}).get("disks") or [], key=lambda d: -float(d.get("pct") or 0))
+        out = {"source": "live", "ts": p.get("t"), "cpu": p.get("cpu"), "mem": p.get("mem"), "swap": p.get("swap"),
+               "disk": disks[0]["pct"] if disks else p.get("disk"), "disk_mount": disks[0]["mount"] if disks else "",
+               "load": p.get("load"), "cpus": (live or {}).get("cpus")}
+    elif sample is not None:
+        out = {"source": "probe", "ts": sample.ts.strftime("%Y-%m-%dT%H:%M:%SZ") if sample.ts else None,
+               "cpu": sample.cpu_pct, "mem": sample.mem_pct, "swap": sample.swap_pct, "disk": sample.disk_pct,
+               "disk_mount": "", "load": sample.load1, "cpus": sample.cpu_count}
+        out["stale"] = bool(sample.ts and now - sample.ts > timedelta(minutes=max(30, 3 * float(s.get("probe_interval_minutes", 5) or 5))))
+    else:
+        return None
+    if not out.get("disk_mount"):  # the fullest mount the disk alarms know of
+        mounts = [(v.get("value") or 0, k[5:]) for k, v in (host.alarm_state or {}).items() if k.startswith("disk:") and isinstance(v, dict)]
+        if mounts:
+            out["disk_mount"] = max(mounts)[1]
+    cpus = out.get("cpus") or summary.get("nproc")
+    out["cpus"] = cpus
+    out["load_per_core"] = round(out["load"] / max(1, cpus or 1), 2) if out.get("load") is not None else None
+    out["mem_total_mb"] = summary.get("mem_total_mb")
+    out["uptime_s"] = summary.get("uptime_s")
+    out["levels"] = {
+        "cpu": _level(out.get("cpu"), float(s.get("health_cpu_warn", 90)), float(s.get("health_cpu_crit", 98))),
+        "mem": _level(out.get("mem"), float(s.get("health_mem_warn", 90)), float(s.get("health_mem_crit", 97))),
+        "swap": _level(out.get("swap"), float(s.get("health_swap_warn", 50)), float(s.get("health_swap_crit", 90))),
+        "disk": _level(out.get("disk"), float(s.get("health_disk_warn", 85)), float(s.get("health_disk_crit", 95))),
+        "load": _level(out.get("load_per_core"), float(s.get("health_load_warn", 2.0)), float(s.get("health_load_crit", 4.0))),
+    }
+    # a sustained alarm that is on right now outranks a single sample below the threshold
+    for key in ("cpu", "mem", "swap", "load"):
+        lv = ((host.alarm_state or {}).get(key) or {}).get("level")
+        if lv in LEVELS and LEVELS[lv] > LEVELS[out["levels"][key]]:
+            out["levels"][key] = lv
+    out["worst"] = max(out["levels"].values(), key=lambda lv: LEVELS[lv])
+    return out
+
+
 def _since(entry: dict | None, now: datetime) -> str:
     try:
         start = datetime.strptime((entry or {}).get("since", ""), "%Y-%m-%dT%H:%M:%SZ")

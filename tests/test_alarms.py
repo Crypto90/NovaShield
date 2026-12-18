@@ -1,7 +1,7 @@
 # NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Per-metric resource alarms: disks, CPU, load, memory, swap and the disk-full forecast."""
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -82,3 +82,28 @@ def test_disk_forecast(sent):
         assert act["disk_forecast"]["level"] == "warn" and any("fills up" in t for _, t in sent)
         flat = [HealthSample(host_id=h.id, ts=now - timedelta(hours=x), disk_pct=50) for x in range(0, 48, 4)]
         assert alarms.disk_forecast(sorted(flat, key=lambda s: s.ts), now) is None
+
+
+def test_resources_overview_of_a_server():
+    from types import SimpleNamespace
+
+    from novashield.alarms import resources
+
+    now = datetime(2026, 12, 18, 12, 0)
+    s = {"health_cpu_warn": 90, "health_cpu_crit": 98, "health_mem_warn": 90, "health_mem_crit": 97,
+         "health_swap_warn": 50, "health_swap_crit": 90, "health_disk_warn": 85, "health_disk_crit": 95,
+         "health_load_warn": 2.0, "health_load_crit": 4.0, "probe_interval_minutes": 5}
+    host = Host(name="r1", address="192.0.2.1", alarm_state={"disk:/var": {"level": "warn", "value": 91}, "mem": {"level": "crit"}})
+    assert resources(host, s, now=now) is None  # never measured
+    sample = SimpleNamespace(ts=now - timedelta(minutes=4), cpu_pct=12.0, mem_pct=93.0, swap_pct=0.0, disk_pct=91.0, load1=2.6, cpu_count=1)
+    r = resources(host, s, sample=sample, summary={"mem_total_mb": 2048, "uptime_s": 3600}, now=now)
+    assert r["source"] == "probe" and not r["stale"] and r["disk_mount"] == "/var" and r["mem_total_mb"] == 2048
+    assert r["load_per_core"] == 2.6 and r["levels"] == {"cpu": "ok", "mem": "crit", "swap": "ok", "disk": "warn", "load": "warn"}
+    assert r["worst"] == "crit"  # the sustained memory alarm outranks the single sample
+    old = SimpleNamespace(**{**sample.__dict__, "ts": now - timedelta(hours=2)})
+    assert resources(Host(name="r2", address="x"), s, sample=old, now=now)["stale"]
+    live = {"connected": True, "cpus": 4, "points": [{"t": "2026-12-18T11:59:50Z", "cpu": 99.0, "mem": 40.0, "swap": 1.0, "load": 1.0, "disk": 50}],
+            "disks": [{"mount": "/", "pct": 50}, {"mount": "/srv", "pct": 96}]}
+    r = resources(Host(name="r3", address="x"), s, sample=sample, live=live, now=now)
+    assert r["source"] == "live" and r["cpu"] == 99.0 and r["disk"] == 96 and r["disk_mount"] == "/srv"
+    assert r["levels"]["cpu"] == "crit" and r["levels"]["disk"] == "crit" and r["load_per_core"] == 0.25
