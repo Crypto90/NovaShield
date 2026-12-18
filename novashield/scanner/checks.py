@@ -160,7 +160,10 @@ def novashield_access(ctx: Context) -> list[Result]:
         out.append(Result("NSA-004", "access", "Gate update available", "low", "warn",
                           f"The server runs gate {a.get('version')}, NovaShield ships {gate.version()}. New checks may need "
                           "the newer collector.",
-                          remediation="Host page -> Access shows the update command (or one click in the 'manage' tier)."))
+                          remediation="Host page -> Access -> Update gate: one click at any tier when the server has pinned "
+                                      "NovaShield's release key (push agents install it themselves within an hour); "
+                                      "without the key one click needs the 'manage' tier, otherwise the page shows the "
+                                      "update command for the server's admin."))
     from .. import release as release_mod
 
     rel = release_mod.load()

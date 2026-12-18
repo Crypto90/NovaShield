@@ -7,7 +7,8 @@ name: Container image
 # is never overwritten, so a stack pinned to it keeps getting the same image.
 # Every image carries an SBOM, BuildKit provenance and a signed GitHub build attestation:
 #   gh attestation verify oci://ghcr.io/<owner>/novashield:<version> --owner <owner>
-# Deployments should pin a version (or digest) and update deliberately - no auto-updaters.
+# Deployments should pin a version (or digest) and update deliberately - no generic auto-updaters. The only automatic
+# path is NovaShield's own opt-in, host-side deploy/novashield-autoupdate.sh (backup, health check, rollback) on :latest.
 on:
   push:
     branches: ["**"]
