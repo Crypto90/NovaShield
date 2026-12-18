@@ -115,7 +115,15 @@ Verified against a real sshd: shell commands, injected `;`, pty requests, port f
 
 ### 5. "Auto-updating Docker prevents detecting compromised containers - you may pull malware"
 
-*Assessment: agreed.* NovaShield does **not** auto-update containers (the roadmap item was dropped).
+*Assessment: agreed.* NovaShield never updates the containers it monitors by itself (Portainer "pull & redeploy"
+is a button an operator presses), and it does not update itself
+unless the admin opts in.
+* **NovaShield's own updates are opt-in and host-side**: `deploy/novashield-autoupdate.sh` (cron or systemd
+  timer, outside the container - NovaShield never gets the Docker socket) follows the image CI publishes for
+  the default branch after the full test suite passed. Every update starts with a backup of the data volume;
+  an image that does not become healthy is rolled back and never retried; each update and rollback is
+  notified and audit-logged. The trade-off is explicit in the README: a change that passes CI arrives
+  without anyone reading it first. Without the script, deployments pin a version and update deliberately.
 * **Runtime drift** (`docker diff` / Portainer changes API): new or changed binaries, libraries,
   account files, root's SSH keys, cron entries or hidden files in /tmp inside a running container are
   reported as a compromise indicator (CTR-015) with instructions to preserve evidence first.
