@@ -455,14 +455,15 @@ const TAB_VIEWS = {
 
   vulns(d) {
     const osv = (d.scan && d.scan.summary && d.scan.summary.osv_status) || "";
-    const cves = d.vulns.filter((v) => v.source === "osv").sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity] || (b.cvss || 0) - (a.cvss || 0));
+    const dsm = ((d.facts || {}).os || {}).id === "synology-dsm";
+    const cves = d.vulns.filter((v) => v.source === "osv" || v.source === "synology").sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity] || (b.cvss || 0) - (a.cvss || 0));
     const pend = d.vulns.filter((v) => v.source === "pkgmgr").sort((a, b) => Number(b.security_update) - Number(a.security_update));
     return html`<div class="grid g2" style="margin-bottom:16px">
       <div class="card kpi"><div class="label">Pending updates</div><div class="value">${pend.length}</div><div class="hint">${pend.filter((p) => p.security_update).length} security updates</div>
-        <div class="row" style="margin-top:10px"><button class="btn sm primary" data-action="fix" data-pb="security_updates">Install security updates</button><button class="btn sm" data-action="fix" data-pb="all_updates">Install all</button></div></div>
-      <div class="card kpi"><div class="label">Known CVEs (OSV.dev)</div><div class="value">${cves.length}</div><div class="hint">${osv === "ok" ? `${cves.filter((c) => c.fixed_version).length} with fixes available` : osv || "not checked"}</div></div></div>
+        ${dsm ? html`<div class="small muted" style="margin-top:10px">DSM: Control Panel → Update &amp; Restore</div>` : html`<div class="row" style="margin-top:10px"><button class="btn sm primary" data-action="fix" data-pb="security_updates">Install security updates</button><button class="btn sm" data-action="fix" data-pb="all_updates">Install all</button></div>`}</div>
+      <div class="card kpi"><div class="label">${dsm ? "Synology security advisories" : "Known CVEs (OSV.dev)"}</div><div class="value">${cves.length}</div><div class="hint">${osv === "ok" ? `${cves.filter((c) => c.fixed_version).length} with fixes available` : osv || "not checked"}</div></div></div>
       ${cves.length ? html`<div class="card" style="margin-bottom:16px"><h3>Vulnerabilities</h3><div class="table-wrap" data-keep-scroll><table><thead><tr><th>Severity</th><th>CVE / advisory</th><th>Package</th><th>Installed</th><th>Fixed in</th><th>CVSS</th><th>Summary</th></tr></thead><tbody>
-        ${cves.slice(0, 500).map((v) => html`<tr><td>${sevBadge(v.severity)}</td><td class="mono small nowrap">${v.vuln_id}</td><td>${v.package}</td><td class="mono small">${v.installed_version}</td>
+        ${cves.slice(0, 500).map((v) => html`<tr><td>${sevBadge(v.severity)}</td><td class="mono small nowrap" title="${(v.aliases || []).join(", ")}">${v.vuln_id}${v.source === "synology" && (v.aliases || []).length ? html`<div class="faint">${v.aliases.slice(0, 3).join(", ")}${v.aliases.length > 3 ? ` +${v.aliases.length - 3}` : ""}</div>` : ""}</td><td>${v.package}</td><td class="mono small">${v.installed_version}</td>
         <td class="mono small">${v.fixed_version || html`<span class="faint">no fix yet</span>`}</td><td>${v.cvss ?? "–"}</td><td class="small muted">${(v.summary || "").slice(0, 140)}</td></tr>`)}</tbody></table></div></div>` : ""}
       <div class="card"><h3>Pending package updates</h3>${pend.length ? html`<div class="table-wrap"><table><thead><tr><th>Package</th><th>Installed</th><th>Available</th><th>Type</th><th>Advisory</th></tr></thead><tbody>
         ${pend.map((v) => html`<tr><td>${v.package}</td><td class="mono small">${v.installed_version}</td><td class="mono small">${v.fixed_version}</td>

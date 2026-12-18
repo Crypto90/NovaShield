@@ -40,6 +40,18 @@ grep -qa 'container=' /proc/1/environ 2>/dev/null && echo "container=$(tr '\0' '
 sec os_release
 cat /etc/os-release 2>/dev/null || cat /usr/lib/os-release 2>/dev/null
 
+# Synology DSM: no os-release; the version lives in /etc.defaults/VERSION. Files only - no Synology tool is run.
+if [ -r /etc.defaults/VERSION ]; then
+  sec synology
+  grep -E '^(majorversion|minorversion|major|minor|micro|productversion|buildphase|buildnumber|smallfixnumber|nano|base|builddate|os_name|unique|packing)=' \
+    /etc.defaults/VERSION 2>/dev/null | head -20 | sed 's/^/ver_/'
+  [ -r /proc/sys/kernel/syno_hw_version ] && echo "hw_version=$(head -1 /proc/sys/kernel/syno_hw_version 2>/dev/null)"
+  grep -E '^(upnpmodelname|unique)=' /etc.defaults/synoinfo.conf 2>/dev/null | head -2 | sed 's/^/info_/'
+  # DSM's update setting (Control Panel > Update & Restore): DSM 7 keeps it in update.conf, older ones in synoinfo.conf
+  grep -iE '^[a-z_]*(autoupdate|auto_update)[a-z_]*=' /etc/synoinfo.conf 2>/dev/null | head -10 | sed 's/^/conf_/'
+  [ -r /usr/syno/etc/update.conf ] && echo "update_conf=$(tr -d '\n\r\t' < /usr/syno/etc/update.conf 2>/dev/null | head -c 1500)"
+fi
+
 # ------------------------------------------------------------------ health (scan + probe)
 sec health
 echo "loadavg=$(cat /proc/loadavg 2>/dev/null)"
@@ -51,7 +63,8 @@ awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal|SwapFree):/{gsub(
 echo "rootfs_opts=$(awk '$2=="/"{print $4}' /proc/mounts | tail -1)"
 rr=0; [ -f /var/run/reboot-required ] && rr=1
 if has needs-restarting; then needs-restarting -r >/dev/null 2>&1 || rr=1; fi
-km=$(ls -1 /lib/modules 2>/dev/null | sort -V | tail -1); [ -n "$km" ] && [ "$(uname -r)" != "$km" ] && rr=1
+# (only directories: DSM keeps its modules directly in /lib/modules, without a per-kernel directory)
+km=$(ls -1 /lib/modules 2>/dev/null | sort -V | tail -1); [ -n "$km" ] && [ -d "/lib/modules/$km" ] && [ "$(uname -r)" != "$km" ] && rr=1
 echo "reboot_required=$rr"
 if [ "$SYSTEMD" = 1 ]; then
   echo "failed_units=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
@@ -256,13 +269,22 @@ elif has rpm; then
 elif has apk; then
   echo "#fmt=apk"
   apk list -I 2>/dev/null
+elif [ -r /etc.defaults/VERSION ] && [ -d /var/packages ]; then
+  # Synology packages: id|version|display name from each package's INFO file
+  echo "#fmt=synopkg"
+  for f in /var/packages/*/INFO; do
+    [ -f "$f" ] && [ -r "$f" ] || continue
+    awk '/^(package|version|displayname)=/ { k = substr($0, 1, index($0, "=") - 1); v = substr($0, index($0, "=") + 1)
+      gsub(/^"|"$/, "", v); gsub(/[|\r]/, "", v); if (!(k in a)) a[k] = v }
+      END { if (a["package"] != "") print a["package"] "|" a["version"] "|" a["displayname"] }' "$f" 2>/dev/null
+  done | head -400
 fi
 
 sec reboot
 [ -f /var/run/reboot-required ] && echo "required_file=1" && cat /var/run/reboot-required.pkgs 2>/dev/null | head -20 | sed 's/^/pkg=/'
 if has needs-restarting; then needs-restarting -r >/dev/null 2>&1; echo "needs_restarting=$?"; fi
 echo "running=$(uname -r)"
-echo "newest_module=$(ls -1 /lib/modules 2>/dev/null | sort -V | tail -1)"
+km=$(ls -1 /lib/modules 2>/dev/null | sort -V | tail -1); [ -n "$km" ] && [ -d "/lib/modules/$km" ] && echo "newest_module=$km"
 
 sec autoupdates
 if has apt-config; then
@@ -361,7 +383,7 @@ echo "tainted=$(cat /proc/sys/kernel/tainted 2>/dev/null)"
 has canonical-livepatch && echo "livepatch=$(canonical-livepatch status 2>/dev/null | grep -m1 -E 'running|state' | tr -s ' ')"
 has kpatch && echo "kpatch=$(kpatch list 2>/dev/null | grep -c '\[enabled\]')"
 for f in /sys/devices/system/cpu/vulnerabilities/*; do [ -r "$f" ] && echo "cpuvuln=$(basename "$f")|$(cat "$f")"; done
-echo "installed=$(ls -1 /lib/modules 2>/dev/null | sort -V | tr '\n' ' ')"
+echo "installed=$(for d in /lib/modules/*/; do [ -d "$d" ] && basename "$d"; done 2>/dev/null | sort -V | tr '\n' ' ')"
 echo "cpu_model=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//')"
 
 # ------------------------------------------------------------------ persistence & drift (keys, cron, services, suid)
