@@ -192,6 +192,27 @@ def test_dedicated_user_setup_script_and_verified_fingerprints(client):
     assert client.post(f"/api/hosts/{h['id']}/switch-user", headers=H, json={"user": "root"}).status_code in (400, 422)
 
 
+def test_generate_post_quantum_ssh_key(client):
+    from novashield.connectors import ssh as ssh_mod
+
+    managed = next(c for c in client.get("/api/credentials").json() if c["name"] == "NovaShield key")
+    assert managed["key_type"] == "ssh-ed25519"  # the default stays the key every server accepts
+    assert client.post("/api/credentials/generate", headers=H, json={"name": "bad type", "key_type": "rsa"}).status_code == 400
+    if "mldsa44-ed25519" not in ssh_mod.key_types():
+        pytest.skip("the installed cryptography has no ML-DSA support")
+    r = client.post("/api/credentials/generate", headers=H, json={"name": "pq key", "key_type": "mldsa44-ed25519"})
+    assert r.status_code == 200, r.text
+    c = r.json()
+    assert c["key_type"] == "ssh-mldsa44-ed25519" and c["public_key"].startswith("ssh-mldsa44-ed25519 ") and c["managed"]
+    assert c["fingerprint"] == ssh_mod.fingerprint(c["public_key"])
+    inst = client.get(f"/api/credentials/{c['id']}/install?from_=192.0.2.5").json()
+    assert c["public_key"] in inst["command"] and c["public_key"] in inst["setup"] and c["public_key"] in inst["gate_setup"]
+    # a host can use the key like the NovaShield key
+    h = client.post("/api/hosts", headers=H, json={"name": "pq-host", "address": "192.0.2.78", "username": "novashield",
+                                                    "credential_id": c["id"]})
+    assert h.status_code == 200, h.text
+
+
 def test_waf_policy_api(client):
     w = client.get("/api/waf").json()
     assert w["policy"]["mode"] == "detect" and len(w["hash"]) == 12

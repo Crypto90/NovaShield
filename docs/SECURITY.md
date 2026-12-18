@@ -47,6 +47,12 @@ with `sudo` for everything, so NovaShield was a single key to the whole fleet.
   cannot lift its own restrictions. Key files are never written by root through paths the account
   controls (links are refused, the account edits its own files with its own rights).
 * **Server-side tiers** (`monitor` / `protect` / `manage`) as described above.
+* **Post-quantum SSH**: besides Ed25519, NovaShield can use `ssh-mldsa44-ed25519` keys (OpenSSH 10.6+) - every
+  signature is an ML-DSA-44 and an Ed25519 signature over the same data, so the key holds as long as one of the
+  two algorithms does. Such host keys are preferred for pinning; the key exchange is the ML-KEM hybrid
+  `mlkem768x25519-sha256` whenever the server offers it. Ed25519 stays the default for servers with an older
+  OpenSSH. The algorithm is implemented in `novashield/connectors/ssh_mldsa.py` on top of the `cryptography`
+  library (ML-DSA, Ed25519) and checked against OpenSSH test vectors.
 * **Push agent**: servers that should not accept any login from NovaShield report to it over HTTPS only
   (NovaShield's public https address, or NovaShield's own certificate pinned; per-server token stored
   only as a hash) and pull the blocklist as data. There is no API that sends commands to an agent, the

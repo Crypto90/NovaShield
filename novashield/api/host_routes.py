@@ -49,6 +49,7 @@ class CredentialIn(BaseModel):
 
 def _cred_out(c: Credential, db: Session) -> dict[str, Any]:
     return {"id": c.id, "name": c.name, "kind": c.kind, "public_key": c.public_key, "fingerprint": c.fingerprint,
+            "key_type": ssh_mod.key_type_of(c.public_key) if c.public_key else None,
             "managed": c.managed, "created_at": iso(c.created_at),
             "used_by": db.query(Host).filter(Host.credential_id == c.id).count()}
 
@@ -137,13 +138,17 @@ def create_credential(body: CredentialIn, p: Principal = Depends(require("admin"
 
 class GenIn(BaseModel):
     name: str = Field(min_length=1, max_length=128)
+    key_type: str = Field(default=ssh_mod.DEFAULT_KEY_TYPE, max_length=32)  # ed25519 | mldsa44-ed25519 (post-quantum)
 
 
 @router.post("/credentials/generate")
 def generate_credential(body: GenIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
     if db.query(Credential).filter(Credential.name == body.name).first():
         raise HTTPException(409, "name exists")
-    priv, pub = ssh_mod.generate_keypair(f"novashield:{body.name}")
+    try:
+        priv, pub = ssh_mod.generate_keypair(f"novashield:{body.name}", body.key_type)
+    except ssh_mod.SSHError as exc:
+        raise HTTPException(400, str(exc)) from exc
     c = Credential(name=body.name, kind="ssh_key", secret_enc=get_vault().encrypt(priv, "credential"),
                    public_key=pub, fingerprint=ssh_mod.fingerprint(pub), managed=True)
     db.add(c)

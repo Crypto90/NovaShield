@@ -13,7 +13,11 @@ from dataclasses import dataclass, field
 
 import asyncssh
 
+from . import ssh_mldsa
+
 log = logging.getLogger("novashield.ssh")
+
+ssh_mldsa.register()  # post-quantum ssh-mldsa44-ed25519 keys (OpenSSH 10.6+), if the crypto library supports ML-DSA
 
 SUDO_MARKER = "__NOVASHIELD_BEGIN__"
 
@@ -60,9 +64,32 @@ def fingerprint(public_key_openssh: str) -> str:
     return asyncssh.import_public_key(public_key_openssh).get_fingerprint("sha256")
 
 
-def generate_keypair(comment: str = "novashield") -> tuple[str, str]:
-    key = asyncssh.generate_private_key("ssh-ed25519", comment=comment)
+# key types NovaShield can generate -> SSH algorithm. Ed25519 stays the default: it works on every server, while
+# ssh-mldsa44-ed25519 (ML-DSA-44 + Ed25519, post-quantum) needs OpenSSH 10.6 or newer on the server.
+KEY_TYPES = {"ed25519": "ssh-ed25519", "mldsa44-ed25519": ssh_mldsa.ALGORITHM}
+DEFAULT_KEY_TYPE = "ed25519"
+
+
+def key_types() -> list[str]:
+    """The key types this installation can generate."""
+    return [t for t, alg in KEY_TYPES.items() if alg != ssh_mldsa.ALGORITHM or ssh_mldsa.available]
+
+
+def generate_keypair(comment: str = "novashield", key_type: str = DEFAULT_KEY_TYPE) -> tuple[str, str]:
+    if key_type not in KEY_TYPES:
+        raise SSHError(f"unknown key type {key_type!r}")
+    if key_type not in key_types():
+        raise SSHError(f"{key_type} keys are not available: the installed cryptography library has no ML-DSA support")
+    key = asyncssh.generate_private_key(KEY_TYPES[key_type], comment=comment)
     return key.export_private_key("openssh").decode(), key.export_public_key("openssh").decode().strip()
+
+
+def key_type_of(public_key_openssh: str) -> str:
+    """The SSH algorithm of a public key ("ssh-ed25519", "ssh-mldsa44-ed25519", ...), "" if it cannot be read."""
+    try:
+        return asyncssh.import_public_key(public_key_openssh).algorithm.decode()
+    except (asyncssh.KeyImportError, ValueError):
+        return ""
 
 
 def public_from_private(private_key: str, passphrase: str | None = None) -> str:
@@ -70,8 +97,11 @@ def public_from_private(private_key: str, passphrase: str | None = None) -> str:
     return key.export_public_key("openssh").decode().strip()
 
 
-PREFERRED_HOST_KEY_ALGS = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
-                           "rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"]
+# one entry per host key type, most preferred first: a server that has a post-quantum host key is pinned with that one
+HOST_KEY_ALG_GROUPS = ([[ssh_mldsa.ALGORITHM]] if ssh_mldsa.available else []) + [
+    ["ssh-ed25519"], ["ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"],
+    ["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"]]
+PREFERRED_HOST_KEY_ALGS = [alg for group in HOST_KEY_ALG_GROUPS for alg in group]
 FP_RE = re.compile(r"SHA256:[A-Za-z0-9+/]{43}=?")
 
 
@@ -86,7 +116,7 @@ def _algs_for(public_key_openssh: str) -> list[str]:
 
 
 async def fetch_host_key(address: str, port: int, timeout: float = 15, algs: list[str] | None = None) -> str:
-    """Return the server's host key without authenticating (Ed25519 preferred, or the pinned key's type)."""
+    """Return the server's host key without authenticating (ML-DSA, then Ed25519 preferred, or the pinned key's type)."""
     try:
         key = await asyncio.wait_for(asyncssh.get_server_host_key(
             address, port, server_host_key_algs=algs or PREFERRED_HOST_KEY_ALGS, config=[]), timeout)
@@ -216,7 +246,11 @@ async def connect(target: Target, timeout: float = 20) -> Connection:
         # NovaShield pinned the RSA key): the server must present one of the verified keys, which is then pinned
         presented = await fetch_host_key(target.address, target.port, timeout)
         if expected and fingerprint(presented).rstrip("=") not in expected:
-            raise HostKeyMismatch(target.expected_fps[0], fingerprint(presented), verified=True)
+            # a server has one host key per type and presents the most preferred one first; the admin may have
+            # verified another one (e.g. the Ed25519 key of a server that also has an ML-DSA key)
+            first, presented = presented, await _fetch_verified_host_key(target, timeout, expected, _algs_for(presented))
+            if presented is None:
+                raise HostKeyMismatch(target.expected_fps[0], fingerprint(first), verified=True)
     trusted = asyncssh.import_public_key(presented)
 
     kwargs: dict = dict(
@@ -244,6 +278,20 @@ async def connect(target: Target, timeout: float = 20) -> Connection:
     except (OSError, asyncssh.Error, asyncio.TimeoutError) as exc:
         raise SSHError(f"connection to {target.address}:{target.port} failed: {exc or type(exc).__name__}") from exc
     return Connection(target, conn, presented)
+
+
+async def _fetch_verified_host_key(target: Target, timeout: float, expected: set[str], seen: list[str]) -> str | None:
+    """Ask for the server's other host key types; return the first key whose fingerprint the admin verified."""
+    for algs in HOST_KEY_ALG_GROUPS:
+        if set(algs) & set(seen):
+            continue
+        try:
+            key = await fetch_host_key(target.address, target.port, timeout, algs)
+        except SSHError:  # the server has no host key of this type
+            continue
+        if fingerprint(key).rstrip("=") in expected:
+            return key
+    return None
 
 
 class RootShell:
