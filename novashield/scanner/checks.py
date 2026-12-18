@@ -463,8 +463,62 @@ def attack_activity(ctx: Context) -> list[Result]:
 # =========================================================================== updates
 
 
+def _dsm(ctx: Context) -> dict[str, Any] | None:
+    """Synology DSM facts (collector + what NovaShield read from synology.com) - None on any other system."""
+    if (ctx.facts.get("os") or {}).get("id") != "synology-dsm":
+        return None
+    syno = ctx.facts.get("synology") or {}
+    return {"os": ctx.facts["os"], "model": syno.get("model", ""), "online": syno.get("online") or {},
+            "releases": (syno.get("online") or {}).get("releases") or {}, "autoupdate": syno.get("autoupdate") or {}}
+
+
+DSM_UPDATE_HOWTO = ("DSM: Control Panel > Update & Restore > DSM Update - install the update there (DSM restarts by itself "
+                    "if the update needs it). Under Update Settings, let DSM install important (security) updates automatically.")
+
+
+def _dsm_updates(ctx: Context, d: dict[str, Any]) -> list[Result]:
+    from . import synology
+
+    rel, os_ = d["releases"], d["os"]
+    inst = synology.installed(os_) or ()
+    # advisories an update of the installed DSM build fixes (a fix in a newer DSM version is UPD-005/UPD-006's business)
+    fixable = [v for v in ctx.vulns if v.get("source") == "synology" and v.get("package") == "DSM" and v.get("fixed_version")
+               and (synology.vtuple(v["fixed_version"]) or ())[:4] == inst[:4]]
+    title = "Pending security updates"
+    out: list[Result] = []
+    if rel.get("update") and rel.get("update_security") or fixable:
+        sev = "critical" if any(v.get("severity") == "critical" for v in fixable) else "high"
+        if rel.get("update"):
+            detail = (f"{os_.get('pretty')} is {rel.get('updates_behind', 1)} update(s) behind: DSM {rel['update']} "
+                      f"({rel.get('update_date', '')}) is available" + (" - Synology marks it as a security release." if rel.get("update_security") else "."))
+        else:
+            detail = f"{os_.get('pretty')} misses security fixes that newer DSM releases contain."
+        if fixable:
+            detail += f" It fixes {len(fixable)} Synology security advisories ({', '.join(sorted(v['vuln_id'] for v in fixable)[:6])})."
+        out.append(Result("UPD-001", "updates", title, sev, "fail", detail,
+                          evidence=", ".join(f"{v['vuln_id']} fixed in {v['fixed_version']}" for v in fixable[:12]),
+                          remediation=DSM_UPDATE_HOWTO))
+    elif rel:
+        out.append(_pass("UPD-001", "updates", title, "high", f"{os_.get('pretty')} has every security update Synology published for it."))
+    else:
+        why = d["online"].get("releases_error") or ("the model could not be read" if not d["model"] else "not checked yet")
+        out.append(Result("UPD-001", "updates", title, "high", "info",
+                          f"Synology's release list for this NAS could not be read ({why}) - pending DSM updates unknown.",
+                          remediation=DSM_UPDATE_HOWTO))
+    if rel.get("update") and not rel.get("update_security") and not out[0].status == "fail":
+        out.append(Result("UPD-002", "updates", "Pending package updates", "low", "warn",
+                          f"DSM {rel['update']} ({rel.get('update_date', '')}) is available (bug fixes, no security release).",
+                          remediation=DSM_UPDATE_HOWTO))
+    elif rel:
+        out.append(_pass("UPD-002", "updates", "Pending package updates", "low", "DSM is up to date."))
+    return out
+
+
 @check()
 def pending_updates(ctx: Context) -> list[Result]:
+    d = _dsm(ctx)
+    if d:
+        return _dsm_updates(ctx, d)
     up = ctx.facts.get("updates", {})
     if not up.get("pm"):
         return [Result("UPD-001", "updates", "Pending security updates", "high", "na", "No supported package manager found.")]
@@ -503,6 +557,21 @@ def auto_updates(ctx: Context) -> list[Result]:
     au = ctx.facts.get("autoupdates", {})
     pm = ctx.facts.get("updates", {}).get("pm", "")
     title = "Automatic security updates"
+    d = _dsm(ctx)
+    if d:
+        a = d["autoupdate"]
+        how = ("DSM: Control Panel > Update & Restore > DSM Update > Update Settings - choose to install important updates "
+               "(security fixes) automatically. Package Center > Settings > Auto-updates does the same for packages.")
+        if a.get("state") == "on":
+            return [_pass("UPD-003", "updates", title, "medium", "DSM installs important (security) updates automatically.",
+                          evidence=f"autoupdate_type={a.get('type')}")]
+        if a.get("state") == "off":
+            return [Result("UPD-003", "updates", title, "medium", "fail",
+                           "DSM only notifies about updates - security fixes wait until someone installs them.",
+                           evidence=f"autoupdate_type={a.get('type')}", remediation=how)]
+        return [Result("UPD-003", "updates", title, "low", "warn",
+                       "DSM's update setting could not be read" + (f" ({a.get('type')})" if a.get("type") else "") + ".",
+                       remediation=how)]
     enabled = False
     evidence = ""
     if pm == "apt":
@@ -531,7 +600,8 @@ def reboot_required(ctx: Context) -> list[Result]:
     rb = ctx.facts.get("reboot", {})
     required = bool(rb.get("required_file")) or (rb.get("needs_restarting") or [""])[0] == "1"
     running, newest = (rb.get("running") or [""])[0], (rb.get("newest_module") or [""])[0]
-    kernel_mismatch = bool(running and newest and running != newest and not ctx.in_container)
+    dsm = _dsm(ctx) is not None  # DSM has no per-kernel module directories (older collectors read a file name)
+    kernel_mismatch = bool(running and newest and running != newest and not ctx.in_container and not dsm)
     if required or kernel_mismatch:
         pkgs = rb.get("pkg", [])
         return [Result("UPD-004", "updates", "Reboot required", "medium", "fail",
@@ -540,7 +610,8 @@ def reboot_required(ctx: Context) -> list[Result]:
                                 (f"packages: {', '.join(pkgs[:10])}" if pkgs else ""),
                        remediation="Reboot during a maintenance window (or enable auto-reboot in NovaShield).",
                        playbook="reboot")]
-    return [_pass("UPD-004", "updates", "Reboot required", "medium", "No pending reboot.")]
+    return [_pass("UPD-004", "updates", "Reboot required", "medium",
+                  "No pending reboot." + (" DSM restarts by itself when an installed update needs it." if dsm else ""))]
 
 
 @check()
@@ -548,8 +619,11 @@ def os_eol(ctx: Context) -> list[Result]:
     from .. import releases
 
     os_ = ctx.facts.get("os", {})
-    eol = releases.eol(os_.get("id", ""), os_.get("version_id", "")) or eol_date(os_.get("id", ""), os_.get("version_id", ""), os_.get("name", ""))
     title = "Operating system support status"
+    d = _dsm(ctx)
+    if d:
+        return _dsm_eol(ctx, d, title)
+    eol = releases.eol(os_.get("id", ""), os_.get("version_id", "")) or eol_date(os_.get("id", ""), os_.get("version_id", ""), os_.get("name", ""))
     if eol is None:
         return [Result("UPD-005", "updates", title, "high", "info", f"{os_.get('pretty', 'Unknown OS')}: support end date unknown.")]
     days = (eol - ctx.today).days
@@ -562,6 +636,50 @@ def os_eol(ctx: Context) -> list[Result]:
         return [Result("UPD-005", "updates", title, "medium", "warn",
                        f"{os_.get('pretty')} reaches end of life on {eol.isoformat()} ({days} days). Plan the upgrade.")]
     return [_pass("UPD-005", "updates", title, "high", f"{os_.get('pretty')} supported until {eol.isoformat()}.")]
+
+
+def _dsm_eol(ctx: Context, d: dict[str, Any], title: str) -> list[Result]:
+    from . import synology
+
+    os_, model, rel = d["os"], d["model"], d["releases"]
+    support = d["online"].get("model_support", "")
+    eol, phase = synology.lifecycle_end(os_.get("version_id", ""), model)
+    last = rel.get("series_last", "")
+    series = ".".join(os_.get("version_id", "").split(".")[:2])
+    try:
+        still = bool(last) and (ctx.today - date.fromisoformat(last)).days <= 200
+    except ValueError:
+        still = False
+    newest = f" DSM {rel['newest']} is available for this model." if rel.get("newest") else ""
+    upgrade = ("Upgrade DSM (Control Panel > Update & Restore) to a supported version." + newest) if rel.get("newest") else \
+        "This model gets no newer DSM: plan to replace it, and keep it off the internet (no port forwarding, QuickConnect off)."
+    mname = model or "this NAS"
+    if support == "suspended":
+        if still:
+            return [Result("UPD-005", "updates", title, "high", "warn",
+                           f"Synology lists {mname} as end of life (no more DSM updates), but still published a fix for DSM {series} "
+                           f"on {last}. Further fixes are not guaranteed.", remediation=upgrade)]
+        return [Result("UPD-005", "updates", title, "critical", "fail",
+                       f"Synology no longer provides DSM or security updates for {mname} (end of life on Synology's product "
+                       f"status page). {os_.get('pretty')} stays vulnerable to every new flaw.", remediation=upgrade)]
+    if eol is None:
+        return [Result("UPD-005", "updates", title, "high", "info", f"{os_.get('pretty') or 'Synology DSM'}: support end date unknown.")]
+    days = (eol - ctx.today).days
+    if days < 0:
+        if still:
+            return [Result("UPD-005", "updates", title, "medium", "warn",
+                           f"DSM {series} is past the end of its {phase} phase ({eol:%b %Y}) in Synology's life-cycle policy, "
+                           f"but Synology still published a fix for it on {last}. Plan the move to a supported DSM version.",
+                           remediation=upgrade)]
+        return [Result("UPD-005", "updates", title, "critical", "fail",
+                       f"DSM {series} reached end of life ({phase} phase ended {eol:%b %Y}). It no longer receives security fixes.",
+                       remediation=upgrade)]
+    if days < 120:
+        return [Result("UPD-005", "updates", title, "medium", "warn",
+                       f"DSM {series} reaches the end of its {phase} phase in {eol:%b %Y} ({days} days). Plan the upgrade.",
+                       remediation=upgrade)]
+    extra = " The model gets security updates only (limited support)." if support == "limited" else ""
+    return [_pass("UPD-005", "updates", title, "high", f"{os_.get('pretty')} supported until about {eol:%b %Y} ({phase} phase).{extra}")]
 
 
 UPGRADE_HOWTO = {
@@ -585,6 +703,22 @@ def os_release_upgrade(ctx: Context) -> list[Result]:
     os_id, ver = os_.get("id", ""), os_.get("version_id", "")
     if not os_id or not ver:
         return []
+    d = _dsm(ctx)
+    if d:
+        rel = d["releases"]
+        if not rel:
+            return []
+        if not rel.get("newest") or rel.get("newest") == rel.get("update"):
+            return [_pass("UPD-006", "updates", "Newer OS release", "low", f"{os_.get('pretty')} is the newest DSM for this model.")]
+        from . import synology
+
+        eol, _ = synology.lifecycle_end(ver, d["model"])
+        soon = eol is not None and (eol - ctx.today).days < 365
+        return [Result("UPD-006", "updates", "Newer OS release available", "medium" if soon else "low", "warn",
+                       f"DSM {rel['newest']} is available for {d['model'] or 'this NAS'} (installed: {os_.get('pretty')})."
+                       + (f" DSM {'.'.join(ver.split('.')[:2])} loses support around {eol:%b %Y}." if eol else ""),
+                       remediation="Control Panel > Update & Restore > DSM Update. Check package compatibility in Synology's "
+                                   "release notes first; a major upgrade cannot be rolled back.")]
     live = (ctx.facts.get("release") or {}).get("new", "")
     target = releases.newer_release(os_id, ver, live, ctx.today if isinstance(ctx.today, _date) else None)
     if not target:
@@ -608,6 +742,8 @@ def known_vulns(ctx: Context) -> list[Result]:
                        {"disabled": "CVE matching (OSV.dev) is disabled in settings.",
                         "unsupported": "CVE matching is not available for this distribution yet."}.get(
                            ctx.osv_status, f"CVE lookup unavailable: {ctx.osv_status}"))]
+    if _dsm(ctx):
+        return _dsm_vulns(ctx, _dsm(ctx))
     fixable = [v for v in ctx.vulns if v.get("fixed_version")]
     unfixed = [v for v in ctx.vulns if not v.get("fixed_version")]
     order = ["critical", "high", "medium", "low", "unknown"]
@@ -630,6 +766,41 @@ def known_vulns(ctx: Context) -> list[Result]:
         out.append(Result("VUL-002", "vulns", "Known vulnerabilities without fix yet", "info", "info",
                           f"{len(unfixed)} published CVEs have no fixed package yet (tracked; re-checked every scan).",
                           evidence=", ".join(v["vuln_id"] for v in unfixed[:15])))
+    return out
+
+
+def _dsm_vulns(ctx: Context, d: dict[str, Any]) -> list[Result]:
+    on = d["online"]
+    title = "Known vulnerabilities with available fixes"
+    if on.get("version_unknown"):
+        return [Result("VUL-001", "vulns", "Known vulnerabilities in installed packages", "high", "warn",
+                       "The DSM version/build could not be read from /etc.defaults/VERSION - Synology's advisories were not matched.")]
+    order = ["critical", "high", "medium", "low", "unknown"]
+    fixable = [v for v in ctx.vulns if v.get("fixed_version")]
+    unfixed = [v for v in ctx.vulns if not v.get("fixed_version")]
+    note = f" ({on['unreadable']} advisory pages could not be read.)" if on.get("unreadable") else ""
+    out = []
+    if fixable:
+        worst = min((v.get("severity", "unknown") for v in fixable), key=lambda s: order.index(s) if s in order else 4)
+        cves = sorted({c for v in fixable for c in v.get("aliases") or []})
+        top = sorted(fixable, key=lambda v: (order.index(v.get("severity")) if v.get("severity") in order else 4, v["vuln_id"]))
+        pkgs = sorted({v["package"] for v in fixable if v["package"] != "DSM"})
+        out.append(Result("VUL-001", "vulns", title, worst if worst in order[:4] else "medium", "fail",
+                          f"{len(fixable)} Synology security advisories affect this NAS and have fixes ({len(cves)} CVEs): "
+                          + ", ".join(f"{n} {s}" for s, n in ((s, sum(1 for v in fixable if v.get("severity") == s)) for s in order) if n)
+                          + "." + note,
+                          evidence="; ".join(f"{v['vuln_id']} [{v['severity']}] {v['package']} {v['installed_version']} -> "
+                                             f"{v['fixed_version']}: {', '.join((v.get('aliases') or [])[:4])}" for v in top[:12]),
+                          remediation=DSM_UPDATE_HOWTO + (f" Update these packages in Package Center: {', '.join(pkgs)}." if pkgs else "")))
+    else:
+        out.append(_pass("VUL-001", "vulns", title, "high",
+                         f"None of Synology's {on.get('advisories', 0)} security advisories checked affects this DSM version"
+                         " or its packages." + note))
+    if unfixed:
+        out.append(Result("VUL-002", "vulns", "Known vulnerabilities without fix yet", "info", "info",
+                          f"{len(unfixed)} Synology advisories affect this NAS and have no fix yet (status 'Ongoing').",
+                          evidence=", ".join(f"{v['vuln_id']} ({v['package']})" for v in unfixed[:15]),
+                          remediation="Follow the advisory's mitigation (often: do not expose the service to the internet)."))
     return out
 
 

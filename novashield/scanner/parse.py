@@ -6,6 +6,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from . import synology
+
 SECTION_RE = re.compile(r"^@@NS(?:-([0-9a-f]{8,32}))?:(\w+)\s*$")
 META_RE = re.compile(r"^@@NS(?:-[0-9a-f]{8,32})?:meta\s*$", re.M)
 WILDCARD_ADDRS = {"0.0.0.0", "::", "*", "[::]", ""}
@@ -457,6 +459,8 @@ def parse_packages(lines: list[str]) -> dict[str, Any]:
                 if fmt == "rpm" and ver.startswith("0:"):
                     ver = ver[2:]
                 pkgs[name] = ver
+        elif fmt == "synopkg":
+            continue  # parsed by parse_all (needs the display names too)
         elif fmt == "apk":
             # musl-1.2.4-r2 x86_64 {musl} (MIT) [installed]
             m = re.match(r"^(\S+)-(\d[^-\s]*-r\d+)\s+\S+\s+\{([^}]+)\}", line)
@@ -706,6 +710,16 @@ def parse_all(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
         "app_log": s.get("app_log", []),
         "packages": parse_packages(s.get("packages", [])) if "packages" in s else {"fmt": "", "packages": {}},
     }
+    if "synology" in s:
+        syno = synology.parse_section(s["synology"])
+        dsm = synology.os_facts(syno["version"])
+        if dsm:  # DSM has no os-release; its VERSION file is authoritative
+            facts["os"] = dsm
+        facts["synology"] = syno
+        if raw["packages"]["fmt"] == "synopkg":
+            vers, names = synology.parse_packages([l for l in s.get("packages", []) if not l.startswith("#")])
+            raw["packages"] = {"fmt": "synopkg", "packages": vers, "names": names}
+            syno["packages"] = [{"id": k, "name": names.get(k, k), "version": v} for k, v in sorted(vers.items())][:400]
     if "packages" in s:
         facts["package_count"] = len(raw["packages"]["packages"])
     return facts, raw

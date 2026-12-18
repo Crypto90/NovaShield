@@ -23,6 +23,7 @@ from .scanner import internetdb
 from .scanner.external import external_scan
 from .scanner.parse import has_meta, parse_all
 from .scanner.scoring import category_scores, grade, health_status, score
+from .scanner import synology
 from .scanner.vulns import ecosystem_for, lookup
 from .scanner import windows as win
 from .settings_store import all_settings
@@ -678,7 +679,17 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None) -> int | 
     vulns: list[dict[str, Any]] = []
     osv_status = "disabled"
     pkgs = raw.get("packages", {}).get("packages", {})
-    if kind == "linux" and settings.get("osv_enabled", True) and pkgs:
+    if kind == "linux" and settings.get("osv_enabled", True) and facts.get("os", {}).get("id") == synology.OS_ID:
+        # Synology DSM: Synology's own security advisories instead of OSV.dev (which does not cover DSM)
+        syno = facts.setdefault("synology", {})
+        try:
+            res = await synology.lookup(facts["os"], syno.get("model", ""), pkgs, raw.get("packages", {}).get("names", {}))
+            vulns, syno["online"] = res["vulns"], res["online"]
+            osv_status = "ok"
+        except Exception as exc:  # noqa: BLE001
+            osv_status = f"error ({type(exc).__name__}: {str(exc)[:120]})"
+            log.warning("Synology advisory lookup failed for %s: %s", name, exc)
+    elif kind == "linux" and settings.get("osv_enabled", True) and pkgs:
         eco = ecosystem_for(facts.get("os", {}))
         if not eco:
             osv_status = "unsupported"
@@ -769,7 +780,7 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None) -> int | 
         for f in findings:
             db.add(Finding(scan_id=scan_id, host_id=host_id, **f))
         for v in vulns:
-            db.add(Vulnerability(scan_id=scan_id, host_id=host_id, source="osv", **v))
+            db.add(Vulnerability(scan_id=scan_id, host_id=host_id, **{"source": "osv", **v}))
         for p in up.get("pending", [])[:2000]:
             db.add(Vulnerability(scan_id=scan_id, host_id=host_id, source="pkgmgr", package=p["name"][:255],
                                  installed_version=(p.get("current") or "")[:128], fixed_version=(p.get("new") or "")[:128],
@@ -855,7 +866,15 @@ def _scan_notifications(host_id: int, name: str, findings: list[dict], prev_fail
                f"Health problems on {name}", "\n".join(f"- {f['title']}: {f['detail'][:140]} {f['evidence'][:120]}" for f in hb),
                host=name, dedup_key=f"health:{host_id}:{','.join(sorted(f['check_id'] for f in hb))}", link_path=link)
     crit_v = [v for v in vulns if v["severity"] == "critical" and v["fixed_version"]]
-    if crit_v:
+    syno = [v for v in crit_v if v.get("source") == "synology"]
+    if syno:  # Synology DSM: one advisory bundles several CVEs - name the advisory, its CVEs and the fixed release
+        ids = sorted({v["vuln_id"] for v in syno})
+        notify("vulnerability", "critical", f"{len(ids)} critical Synology security advisories with fixes on {name}",
+               "\n".join(f"- {v['vuln_id']} ({v['package']} {v['installed_version']}, fixed in {v['fixed_version']}): "
+                         f"{', '.join((v.get('aliases') or [])[:6])}" for v in sorted(syno, key=lambda v: v["vuln_id"])[:10])
+               + "\nInstall the updates in DSM: Control Panel > Update & Restore (DSM), Package Center (packages).", host=name,
+               dedup_key=f"vuln:{host_id}:{','.join(ids)}", link_path=link)
+    elif crit_v:
         notify("vulnerability", "critical", f"{len(crit_v)} critical CVEs with fixes on {name}",
                ", ".join(sorted({v["vuln_id"] for v in crit_v})[:12]), host=name,
                dedup_key=f"vuln:{host_id}:{len(crit_v)}", link_path=link)
