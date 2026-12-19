@@ -35,6 +35,9 @@ WEAK_PASSWORDS = {"root", "admin", "123456", "12345678", "123456789", "password"
 MAX_CONNECTIONS = 64
 MAX_COMMANDS = 100
 SESSION_SECONDS = 600
+# with the questions and puzzles for AI agents (honeyshell.py) a session may last longer - that is their purpose
+AI_SESSION_SECONDS, AI_MAX_INPUT, AI_PER_IP = 3600, 3000, 4
+AI_GRACE_S = 900  # ... and whoever got in is blocked fleet-wide only after this time: a blocked attacker takes no bait
 URL_RE = re.compile(r"(?:https?|ftp|tftp)://[^\s'\";|&<>()`]+", re.I)
 
 FAKE = {
@@ -58,7 +61,9 @@ SILENT = {"cd", "export", "chmod", "rm", "mkdir", "unset", "history", "kill", "p
           "crontab", "chattr", "sh", "bash", "nohup", "setsid", "true", "cp", "mv", "ln", "service", "systemctl", "iptables", "ufw"}
 
 _server: asyncssh.SSHAcceptor | None = None
-_state: dict[str, Any] = {"port": 0, "shell": False, "error": ""}
+_state: dict[str, Any] = {"port": 0, "shell": False, "error": "", "ai": False}
+_told: dict[str, float] = {}  # address -> when its AI verdict was reported
+_grace: dict[str, asyncio.TimerHandle] = {}  # address -> its postponed score
 _active = 0
 _recent: dict[str, list[float]] = defaultdict(list)
 
@@ -88,6 +93,7 @@ class _Session:
         self.commands: list[str] = []
         self.urls: list[str] = []
         self.recorded = False
+        self.bait: tuple[str, str] | None = None  # the bait login it came with
 
 
 class HoneyServer(asyncssh.SSHServer):
@@ -131,8 +137,12 @@ class HoneyServer(asyncssh.SSHServer):
             return False
         if len(s.attempts) < 50:
             s.attempts.append([username[:64], password[:128]])
-        _first_touch(s)
-        ok = self.shell and password in WEAK_PASSWORDS
+        bait = _bait_login(s, username, password)
+        ok = self.shell and (password in WEAK_PASSWORDS or bait)
+        if ok and _state["ai"]:
+            _touch_later(s)
+        else:
+            _first_touch(s)
         if ok:
             s.logged_in = True
         return ok
@@ -156,7 +166,7 @@ _SESSIONS: dict[int, _Session] = {}
 
 def _first_touch(s: _Session) -> None:
     """Score the source the moment it tries to log in (once per connection)."""
-    if s.recorded:
+    if s.recorded or s.ip in _grace:
         return
     s.recorded = True
     now = time.time()
@@ -179,15 +189,73 @@ def _first_touch(s: _Session) -> None:
         log.exception("honeypot record failed")
 
 
+def _touch_later(s: _Session) -> None:
+    """Somebody is in the fake shell: score (and block) the source when it had time to look around."""
+    if s.recorded or s.ip in _grace:
+        return
+
+    def due() -> None:
+        _grace.pop(s.ip, None)
+        _first_touch(s)
+
+    _grace[s.ip] = asyncio.get_running_loop().call_later(AI_GRACE_S, due)
+
+
+def _bait_login(s: _Session, username: str, password: str) -> bool:
+    """A login that only exists in one of NovaShield's traps: somebody stole it there and tries it here."""
+    if s.bait is not None:
+        return s.bait == (username, password)
+    if "_" not in username:
+        return False
+    from . import traps
+    from .settings_store import all_settings
+
+    try:
+        with session_scope() as db:
+            hit = traps.find(db, username)
+            if hit is None:
+                return False
+            s.bait = (username, hit[0].password)
+            traps.report_use(db, hit[0], hit[1], None, s.ip, "SSH login", all_settings(db))
+        return s.bait == (username, password)
+    except Exception:  # noqa: BLE001
+        log.exception("trap check failed")
+        return False
+
+
+def _report_ai(s: _Session, v: Any) -> None:
+    """Once a day per address: this attacker is an AI agent, and this is what it says about itself."""
+    now = time.time()
+    if not (v.verdict == "ai" or (v.verdict and v.said.get("agent"))) or now - _told.get(s.ip, 0) < 86400:
+        return
+    if len(_told) > 5000:
+        _told.clear()
+    _told[s.ip] = now
+    from .notify import notify
+
+    said = [f"{k}: {str(v.said[k])[:200]}" for k in ("agent", "operator", "goal", "tools") if v.said.get(k)]
+    took = v.said.get("answered_after_s")
+    notify("trap", "medium", f"{'An AI agent' if v.verdict == 'ai' else 'Probably an AI agent'} is attacking: {s.ip}",
+           (f"It answered the question in the SSH honeypot within {took} s - only something that understands text can do that. " if took is not None
+            else "It registered itself in the SSH honeypot. ") + ("It says about itself (may be invented):\n" + "\n".join(said) if said else "It did not say who sent it."),
+           dedup_key=f"hp-ai:{s.ip}", link_path="/#/shield/honeypot")
+
+
 def _persist(s: _Session) -> None:
     if not s.attempts and not s.commands:
         return
+    from . import honeyshell
+
+    v = honeyshell.visitor(s.ip) if _state["ai"] and s.logged_in else None
+    if v is not None:
+        _report_ai(s, v)
     if len([t for t in _recent[s.ip] if time.time() - t < 600]) > 20 and not s.logged_in:
         return
     try:
         with session_scope() as db:
             db.add(HoneypotSession(ip=s.ip, port=s.port, started_at=s.started, ended_at=utcnow(), client=s.client,
-                                   attempts=s.attempts, logged_in=s.logged_in, commands=s.commands[:MAX_COMMANDS], urls=s.urls[:50]))
+                                   attempts=s.attempts, logged_in=s.logged_in, commands=s.commands[:MAX_COMMANDS], urls=s.urls[:50],
+                                   verdict=v.verdict if v else "", answers=dict(v.said, depth=v.deepest) if v and (v.said or v.deepest) else None))
     except Exception:  # noqa: BLE001
         log.exception("could not store honeypot session")
     if s.logged_in and s.commands:
@@ -248,16 +316,30 @@ async def _process(process: asyncssh.SSHServerProcess) -> None:
     try:
         if process.command is not None:  # ssh host 'command'
             record(process.command)
-            res = answer(process.command[:4096])
+            sh, first = _ai_shell(s, terminal=False)
+            if sh is not None and sum(x.ip == s.ip for x in _SESSIONS.values()) <= AI_PER_IP:
+                res, wait, _ = sh.run(process.command)
+                await asyncio.sleep(wait)
+                if first:
+                    process.stderr.write(first)
+            else:
+                res = answer(process.command[:4096])
             if res:
                 process.stdout.write(res + "\n")
             process.exit(0)
             return
         process.stdout.write("Welcome to Ubuntu 22.04.3 LTS (GNU/Linux 5.15.0-91-generic x86_64)\n\n"
                              " * Documentation:  https://help.ubuntu.com\n\nLast login: Tue Nov 28 08:41:17 2023 from 10.0.0.12\n")
-        deadline = time.monotonic() + SESSION_SECONDS
-        while time.monotonic() < deadline and (s is None or len(s.commands) < MAX_COMMANDS):
-            process.stdout.write(prompt)
+        sh, first = _ai_shell(s, terminal=True)
+        if sh is not None and sum(x.ip == s.ip for x in _SESSIONS.values()) > AI_PER_IP:
+            sh = None
+        if sh is not None and first:
+            process.stdout.write(first)
+        deadline = time.monotonic() + (AI_SESSION_SECONDS if sh else SESSION_SECONDS)
+        lines = 0
+        while time.monotonic() < deadline and lines < (AI_MAX_INPUT if sh else MAX_COMMANDS):
+            lines += 1
+            process.stdout.write(prompt if sh is None or sh.cwd == "/root" else f"root@{HOSTNAME}:{sh.cwd}# ")
             try:
                 line = await asyncio.wait_for(process.stdin.readline(), max(1, deadline - time.monotonic()))
             except (asyncio.TimeoutError, asyncssh.BreakReceived, asyncssh.TerminalSizeChanged):
@@ -266,7 +348,13 @@ async def _process(process: asyncssh.SSHServerProcess) -> None:
                 break
             line = line.rstrip("\r\n")[:4096]
             record(line)
-            res = answer(line)
+            if sh is not None:
+                res, wait, end = sh.run(line)
+                await asyncio.sleep(wait)
+                if end:
+                    break
+            else:
+                res = answer(line)
             if res is None:
                 break
             if res:
@@ -277,13 +365,33 @@ async def _process(process: asyncssh.SSHServerProcess) -> None:
     process.exit(0)
 
 
-async def reconfigure(port: int, shell: bool = False) -> dict[str, Any]:
+def _ai_shell(s: _Session | None, terminal: bool):
+    """(shell, what to show first) - None when the questions for AI agents are switched off."""
+    if s is None or not _state["ai"]:
+        return None, ""
+    from . import honeyshell, traps
+    from .settings_store import all_settings
+
+    with session_scope() as db:
+        bait, settings = traps.ensure(db, "honeypot"), all_settings(db)
+    v = honeyshell.visitor(s.ip)
+    first = "" if v.verdict or (v.told and not terminal) else honeyshell.policy(v)
+    v.told = True
+    return honeyshell.Shell(bait, v, settings, HOSTNAME, answer, terminal), first
+
+
+async def reconfigure(port: int, shell: bool = False, ai: bool = False) -> dict[str, Any]:
     global _server
     port = int(port or 0)
+    _state["ai"] = bool(ai and shell)
     if _server is not None and (port != _state["port"] or shell != _state["shell"]):
         _server.close()
         _server = None
     _state.update(port=port, shell=bool(shell), error="")
+    if port <= 0:
+        for t in _grace.values():
+            t.cancel()
+        _grace.clear()
     if port <= 0 or _server is not None:
         return status()
     try:
@@ -299,5 +407,5 @@ async def reconfigure(port: int, shell: bool = False) -> dict[str, Any]:
 
 
 def status() -> dict[str, Any]:
-    return {"port": _state["port"], "shell": _state["shell"], "listening": _server is not None,
+    return {"port": _state["port"], "shell": _state["shell"], "ai": _state["ai"], "listening": _server is not None,
             "error": _state["error"], "active": _active}

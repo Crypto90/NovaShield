@@ -130,17 +130,18 @@ def browser_age(ua: str, today: date) -> tuple[str, int, int] | None:
 class _Group:
     """One browser signature within one minute."""
 
-    __slots__ = ("req", "noref", "assets", "sid", "err5", "ips", "nets", "members", "paths")
+    __slots__ = ("req", "noref", "assets", "sid", "err5", "ips", "nets", "members", "paths", "trap")
 
     def __init__(self) -> None:
-        self.req = self.noref = self.assets = self.sid = self.err5 = 0
+        self.req = self.noref = self.assets = self.sid = self.err5 = self.trap = 0
         self.ips = Distinct()
         self.nets: Counter = Counter()
         self.members: Counter = Counter()
         self.paths: Counter = Counter()
 
-    def add(self, ip: str, ua: str, ref: str, path: str, status: int) -> None:
+    def add(self, ip: str, ua: str, ref: str, path: str, status: int, trap: bool = False) -> None:
         self.req += 1
+        self.trap += trap
         self.noref += not ref
         self.assets += bool(ASSET.search(path.split("#")[0]))
         self.sid += bool(SESSION_IN_URL.search(path))
@@ -161,6 +162,7 @@ class _Group:
         self.assets += o.assets
         self.sid += o.sid
         self.err5 += o.err5
+        self.trap += o.trap
         self.ips.update(o.ips)
         self.nets.update(o.nets)
         self.members.update(o.members)
@@ -218,7 +220,7 @@ class Traffic:
                     g = b.groups.get(fam)
                 if g is None:
                     g = b.groups[fam] = _Group()
-            g.add(info["ip"], ua, str(info.get("ref") or ""), str(info.get("path") or ""), status)
+            g.add(info["ip"], ua, str(info.get("ref") or ""), str(info.get("path") or ""), status, bool(info.get("trap")))
 
     def window(self, now: datetime, minutes: float) -> dict[str, Any]:
         """Everything seen in the last `minutes` before `now`, merged."""
@@ -330,6 +332,8 @@ def analyse(snap: dict[str, Any], settings: dict[str, Any], today: date, baselin
         if g.sid / g.req >= 0.3:
             signals.append(f"{g.sid / g.req:.0%} carry a session ID in the URL - the client keeps no cookies, "
                            "so every request opens a new session")
+        if g.trap >= 3:
+            signals.append(f"{g.trap} of its requests went to the trap path that robots.txt forbids")
         if ips and g.req / ips <= 2:
             signals.append(f"about {g.req / ips:.1f} requests per address")
         members = g.members.most_common()

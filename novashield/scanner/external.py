@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from .. import selfaddr
+from .. import selfaddr, traps
 
 SCAN_PORTS = sorted({
     21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 465, 587, 873, 993, 995, 1433, 1521, 2049, 2375,
@@ -260,6 +260,8 @@ async def probe_sensitive(client: httpx.AsyncClient, base: str) -> list[dict[str
                             break
                     ctype = r.headers.get("content-type", "")
                     if validator.search(body[:65536]) and not (b"<html" in body[:500].lower() and "html" in ctype and path not in ("/phpinfo.php", "/info.php", "/server-status")):
+                        if traps.is_bait_body(body):
+                            return  # NovaShield's own fake file
                         found.append({"url": base.rstrip("/") + path, "status": r.status_code, "size": len(body)})
             except Exception:  # noqa: BLE001
                 return
