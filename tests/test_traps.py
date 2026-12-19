@@ -577,6 +577,7 @@ def test_files_are_placed_watched_and_removed(host, tmp_path):
     assert mine.read_text() == "the administrator's own file" and not list((tmp_path / "root" / ".aws").iterdir())
     env, dump = Path(info["files"][0]["path"]), Path(info["files"][2]["path"])
     assert env.read_text() == info["files"][0]["body"] and oct(env.stat().st_mode)[-3:] == "644"
+    os.utime(env, (946684800, env.stat().st_mtime))  # this check was a read too: arm the alarm again
     if "alarm=1" in out:
         _check_watch(tmp_path, env, dump, env.parent / info["dull"])
     elif CI:
