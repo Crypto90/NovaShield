@@ -144,6 +144,11 @@ def could_be(username: str) -> bool:
     return bool(m and m.group(1) in idx)
 
 
+def mark(bait: Bait) -> str:
+    """What the fake website files of a bait contain, as an extended regex (the playbook checks its own answers with it)."""
+    return re.sub(r"[^A-Za-z0-9_]", lambda m: f"[{m.group(0)}]", bait.username) + f"[0-9]{{{SUFFIX}}}"  # the same in grep -E and Python
+
+
 def legacy(username: str) -> bool:
     return bool(BAIT_RE.fullmatch(username))
 
@@ -447,7 +452,8 @@ def playbook_info(db: "Session", host: Host, playbook: str) -> dict[str, Any]:
     place = PLAYBOOKS[playbook]
     bait, settings = ensure(db, place, host, fresh=True), all_settings(db)
     if place == "web":
-        return {"tag": bait.tag, "loc": names(bait)["loc"], "files": web_files(bait, settings), "slow": bool(settings.get("traps_web_slow"))}
+        return {"tag": bait.tag, "mark": mark(bait), "loc": names(bait)["loc"], "files": web_files(bait, settings),
+                "slow": bool(settings.get("traps_web_slow"))}
     return {"tag": bait.tag, "dull": "." + names(bait)["job"], "files": host_files(bait, settings)}
 
 
