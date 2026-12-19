@@ -19,22 +19,51 @@ log = logging.getLogger("novashield.honeypot")
 BANNERS = {21: b"220 FTP server ready\r\n", 22: b"SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.5\r\n", 23: b"\r\nlogin: ",
            2323: b"\r\nlogin: ", 25: b"220 mail ESMTP\r\n", 3306: b"\x4a\x00\x00\x00\x0a5.7.33\x00"}
 _servers: dict[int, asyncio.base_events.Server] = {}
+# tarpit (opt-in): instead of closing, keep the connection open and send a line now and then - a bot waits for minutes
+_tarpit = {"on": False, "active": 0}
+TARPIT_MAX, TARPIT_S, TARPIT_EVERY_S = 128, 3600, 10.0
+
+
+def set_tarpit(on: bool) -> None:
+    _tarpit["on"] = bool(on)
+
+
+async def _hold(writer: asyncio.StreamWriter, port: int) -> None:
+    """Endless, harmless lines until the other side gives up (or an hour is over). Costs us a sleeping coroutine."""
+    import secrets
+
+    end = asyncio.get_running_loop().time() + TARPIT_S
+    while asyncio.get_running_loop().time() < end:
+        await asyncio.sleep(TARPIT_EVERY_S)
+        line = secrets.token_hex(secrets.randbelow(24) + 4)  # SSH clients wait for a line that starts with "SSH-"
+        writer.write((("Please wait, " if port not in (22, 2222) else "") + line + "\r\n").encode())
+        await asyncio.wait_for(writer.drain(), 30)
 
 
 async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, port: int) -> None:
     peer = writer.get_extra_info("peername") or ("?", 0)
     ip = shield.valid_ip(str(peer[0])) or str(peer[0])
     sample = b""
+    hold = _tarpit["on"] and _tarpit["active"] < TARPIT_MAX
     try:
-        if port in BANNERS:
+        if port in BANNERS and not (hold and port in (22, 2222)):
             writer.write(BANNERS[port])
             await writer.drain()
         sample = await asyncio.wait_for(reader.read(256), 4)
     except Exception:  # noqa: BLE001
         pass
-    finally:
+    if not hold:
         writer.close()
     record(ip, port, sample.decode(errors="replace").strip()[:200])
+    if hold:
+        _tarpit["active"] += 1
+        try:
+            await _hold(writer, port)
+        except Exception:  # noqa: BLE001 - the other side gave up
+            pass
+        finally:
+            _tarpit["active"] -= 1
+            writer.close()
 
 
 def record(ip: str, port: int, sample: str, kind: str = "honeypot") -> None:

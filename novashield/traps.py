@@ -330,7 +330,7 @@ def playbook_info(db: "Session", host: Host, playbook: str) -> dict[str, Any]:
     place = PLAYBOOKS[playbook]
     bait, settings = ensure(db, place, host), all_settings(db)
     if place == "web":
-        return {"tag": bait.tag, "loc": names(bait)["loc"], "files": web_files(bait, settings)}
+        return {"tag": bait.tag, "loc": names(bait)["loc"], "files": web_files(bait, settings), "slow": bool(settings.get("traps_web_slow"))}
     return {"tag": bait.tag, "dull": "." + names(bait)["job"], "files": host_files(bait, settings)}
 
 
@@ -548,11 +548,12 @@ def nginx_conf(info: dict[str, Any]) -> tuple[str, str]:
     http += [f'    "/{loc}/{"p" if f["type"] == "html" else "t"}/{i}" {quote(f["body"])};' for i, f in bodies.items()]
     http += ["}"]
     html = "|".join(i for i, f in bodies.items() if f["type"] == "html")
+    slow = " limit_rate 40;" if info.get("slow") else ""  # a bot waits about half a minute for a fake .env
     server = ["# Managed by NovaShield (server context): traps",
               f'if ($ns_trap ~ "^({html})$") {{ rewrite ^ /{loc}/p/$ns_trap last; }}',
               f"if ($ns_trap) {{ rewrite ^ /{loc}/t/$ns_trap last; }}",
-              f"location ^~ /{loc}/t/ {{ internal; default_type text/plain; return 200 $ns_trap_body; }}",
-              f"location ^~ /{loc}/p/ {{ internal; default_type text/html; return 200 $ns_trap_body; }}"]
+              f"location ^~ /{loc}/t/ {{ internal; default_type text/plain;{slow} return 200 $ns_trap_body; }}",
+              f"location ^~ /{loc}/p/ {{ internal; default_type text/html;{slow} return 200 $ns_trap_body; }}"]
     return "\n".join(http) + "\n", "\n".join(server) + "\n"
 
 
@@ -571,8 +572,11 @@ def apache_conf(info: dict[str, Any], web_dir: str = WEB_DIR) -> tuple[str, dict
         conf.append(f'    AliasMatch "^{p}$" "{web_dir}/{f["id"]}.{"html" if f["type"] == "html" else "txt"}"')
     conf += ["</IfModule>", f'<Directory "{web_dir}">', "    AllowOverride None", "    Require all granted", "    Options None", "    AcceptPathInfo On",
              "    <IfModule mod_include.c>", "        Options IncludesNOEXEC", "        SetOutputFilter INCLUDES", "    </IfModule>",
-             '    <Files "*.txt">', "        ForceType text/plain", "    </Files>", '    <Files "*.html">', "        ForceType text/html", "    </Files>",
-             "</Directory>", "# these paths answer even where another rule (web protection) refuses them",
+             '    <Files "*.txt">', "        ForceType text/plain", "    </Files>", '    <Files "*.html">', "        ForceType text/html", "    </Files>"]
+    if info.get("slow"):  # 1 KB/s is the slowest mod_ratelimit allows
+        conf += ["    <IfModule mod_ratelimit.c>", "        SetEnv rate-limit 1", "        SetEnv rate-initial-burst 0",
+                 "        AddOutputFilter RATE_LIMIT .txt .html", "    </IfModule>"]
+    conf += ["</Directory>", "# these paths answer even where another rule (web protection) refuses them",
              f'<LocationMatch "^({"|".join(rx)})$">', "    AuthMerging Off", "    Require all granted", "</LocationMatch>"]
     return "\n".join(conf) + "\n", files
 

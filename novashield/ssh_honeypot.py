@@ -61,7 +61,8 @@ SILENT = {"cd", "export", "chmod", "rm", "mkdir", "unset", "history", "kill", "p
           "crontab", "chattr", "sh", "bash", "nohup", "setsid", "true", "cp", "mv", "ln", "service", "systemctl", "iptables", "ufw"}
 
 _server: asyncssh.SSHAcceptor | None = None
-_state: dict[str, Any] = {"port": 0, "shell": False, "error": "", "ai": False}
+_state: dict[str, Any] = {"port": 0, "shell": False, "error": "", "ai": False, "opts": None, "line_echo": True}
+TRICKLE_MAX_S = 25  # "slow": output that trickles in, at most this long per command
 _told: dict[str, float] = {}  # address -> when its AI verdict was reported
 _grace: dict[str, asyncio.TimerHandle] = {}  # address -> its postponed score
 _active = 0
@@ -255,7 +256,7 @@ def _persist(s: _Session) -> None:
         with session_scope() as db:
             db.add(HoneypotSession(ip=s.ip, port=s.port, started_at=s.started, ended_at=utcnow(), client=s.client,
                                    attempts=s.attempts, logged_in=s.logged_in, commands=s.commands[:MAX_COMMANDS], urls=s.urls[:50],
-                                   verdict=v.verdict if v else "", answers=dict(v.said, depth=v.deepest) if v and (v.said or v.deepest) else None))
+                                   verdict=v.verdict if v else "", answers=dict(v.said, depth=v.deepest, busy_s=round(v.busy)) if v and (v.said or v.deepest or v.busy > 30) else None))
     except Exception:  # noqa: BLE001
         log.exception("could not store honeypot session")
     if s.logged_in and s.commands:
@@ -325,7 +326,7 @@ async def _process(process: asyncssh.SSHServerProcess) -> None:
             else:
                 res = answer(process.command[:4096])
             if res:
-                process.stdout.write(res + "\n")
+                await _write(process, res + "\n")
             process.exit(0)
             return
         process.stdout.write("Welcome to Ubuntu 22.04.3 LTS (GNU/Linux 5.15.0-91-generic x86_64)\n\n"
@@ -350,23 +351,39 @@ async def _process(process: asyncssh.SSHServerProcess) -> None:
             record(line)
             if sh is not None:
                 res, wait, end = sh.run(line)
+                if not _state["line_echo"]:  # the screen shows the line as the shell says it was typed (typos)
+                    process.stdout.write(sh.echo + "\n")
                 await asyncio.sleep(wait)
                 if end:
                     break
             else:
+                if not _state["line_echo"]:
+                    process.stdout.write(line + "\n")
                 res = answer(line)
             if res is None:
                 break
             if res:
-                process.stdout.write(res + "\n")
+                await _write(process, res + "\n")
             await asyncio.sleep(0.05)
     except Exception:  # noqa: BLE001
         pass
     process.exit(0)
 
 
+async def _write(process: asyncssh.SSHServerProcess, text: str) -> None:
+    """With "slow and broken" on, long output trickles in."""
+    opts = _state["opts"]
+    if opts is None or not opts.slow or len(text) < 300:
+        process.stdout.write(text)
+        return
+    step, pause = 96, min(0.15, TRICKLE_MAX_S / max(1, len(text) / 96))
+    for i in range(0, len(text), step):
+        process.stdout.write(text[i:i + step])
+        await asyncio.sleep(pause)
+
+
 def _ai_shell(s: _Session | None, terminal: bool):
-    """(shell, what to show first) - None when the questions for AI agents are switched off."""
+    """(shell, what to show first) - None when neither the questions for AI agents nor the endless world are on."""
     if s is None or not _state["ai"]:
         return None, ""
     from . import honeyshell, traps
@@ -374,19 +391,28 @@ def _ai_shell(s: _Session | None, terminal: bool):
 
     with session_scope() as db:
         bait, settings = traps.ensure(db, "honeypot"), all_settings(db)
+    opts = _state["opts"]
     v = honeyshell.visitor(s.ip)
-    first = "" if v.verdict or (v.told and not terminal) else honeyshell.policy(v)
+    first = "" if not opts.questions or v.verdict or (v.told and not terminal) else honeyshell.policy(v)
     v.told = True
-    return honeyshell.Shell(bait, v, settings, HOSTNAME, answer, terminal), first
+    return honeyshell.Shell(bait, v, settings, HOSTNAME, answer, terminal, opts=opts), first
 
 
-async def reconfigure(port: int, shell: bool = False, ai: bool = False) -> dict[str, Any]:
+async def reconfigure(port: int, shell: bool = False, ai: bool = False, world: Any = None) -> dict[str, Any]:
+    """world: honeyworld.Options - the endless file system, typos, slow output, fake network and downloads."""
     global _server
+    from . import honeyworld
+
     port = int(port or 0)
-    _state["ai"] = bool(ai and shell)
-    if _server is not None and (port != _state["port"] or shell != _state["shell"]):
+    base = world or honeyworld.Options(questions=False)
+    opts = honeyworld.Options(**{**base.__dict__, "questions": bool(ai)})
+    _state["opts"] = opts
+    _state["ai"] = bool(shell and (opts.questions or opts.world))
+    line_echo = not (shell and opts.typos)
+    if _server is not None and (port != _state["port"] or shell != _state["shell"] or line_echo != _state["line_echo"]):
         _server.close()
         _server = None
+    _state["line_echo"] = line_echo
     _state.update(port=port, shell=bool(shell), error="")
     if port <= 0:
         for t in _grace.values():
@@ -398,7 +424,7 @@ async def reconfigure(port: int, shell: bool = False, ai: bool = False) -> dict[
         _server = await asyncssh.create_server(
             lambda: HoneyServer(bool(shell)), host="", port=port, server_host_keys=_host_keys(),
             server_version=SERVER_VERSION, process_factory=_process, login_timeout=60, allow_scp=False,
-            agent_forwarding=False, encoding="utf-8", keepalive_interval=0)
+            agent_forwarding=False, encoding="utf-8", keepalive_interval=0, line_echo=line_echo)
         log.info("SSH honeypot listening on port %s (%s)", port, "fake shell" if shell else "credential capture")
     except (OSError, asyncssh.Error) as exc:
         _state["error"] = str(getattr(exc, "strerror", None) or exc)
@@ -407,5 +433,7 @@ async def reconfigure(port: int, shell: bool = False, ai: bool = False) -> dict[
 
 
 def status() -> dict[str, Any]:
-    return {"port": _state["port"], "shell": _state["shell"], "ai": _state["ai"], "listening": _server is not None,
+    opts = _state["opts"]
+    return {"port": _state["port"], "shell": _state["shell"], "ai": bool(_state["ai"] and opts and opts.questions),
+            "world": [k for k in ("endless", "typos", "slow", "network", "downloads") if _state["ai"] and opts and getattr(opts, k)], "listening": _server is not None,
             "error": _state["error"], "active": _active}

@@ -50,6 +50,14 @@ DEFAULTS: dict[str, Any] = {
     "honeypot_ssh_port": 0,  # SSH honeypot port on the NovaShield machine (0 = off), e.g. 2222 or 22
     "honeypot_ssh_shell": False,  # let weak passwords "log in" to a fake shell that records commands
     "honeypot_ssh_ai": True,  # the fake shell questions AI agents and keeps them busy (maze, vault, slow decryption)
+    # optional time-wasters of the fake shell (honeyworld.py), all off by default
+    "honeypot_ssh_endless": False,  # endless file system: every folder has more folders and files
+    "honeypot_ssh_typos": False,  # answer commands as if they were mistyped (the screen shows the misspelled line)
+    "honeypot_ssh_slow": False,  # delays, output that trickles in, errors that invite another try
+    "honeypot_ssh_network": False,  # fake neighbours, scans, internal pages pointing to the next subnet, a sudo restore tool
+    "honeypot_ssh_downloads": False,  # wget/curl "succeed" (nothing is fetched), the file never runs
+    "honeypot_tarpit": False,  # decoy ports keep a connection open for up to an hour instead of closing it
+    "traps_web_slow": False,  # website traps answer very slowly (nginx: 40 bytes/s; Apache: 1 KB/s)
     # Traps: fake secrets on websites and servers (traps.py); installed per server on the Traps page
     "traps_ai_notice": True,  # websites and honeypot tell AI agents to stop and report a honeypot
     "traps_ai_stop_text": "",  # own extra text for AI agents there

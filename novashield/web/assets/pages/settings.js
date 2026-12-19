@@ -199,7 +199,9 @@ export default {
         shield_botnet_auto_block: d.shield_botnet_auto_block, shield_botnet_auto_block_hosts: String(d.shield_botnet_auto_block_hosts || "").split(",").map((x) => x.trim()).filter(Boolean),
         shield_botnet_auto_block_hours: d.shield_botnet_auto_block_hours, shield_botnet_auto_block_expire_days: d.shield_botnet_auto_block_expire_days,
         honeypot_ports: csv(d.honeypot_ports).map(Number), honeypot_ssh_port: Number(d.honeypot_ssh_port) || 0, honeypot_ssh_shell: d.honeypot_ssh_shell,
-        honeypot_ssh_ai: d.honeypot_ssh_ai, traps_ai_notice: d.traps_ai_notice, traps_ai_stop_text: d.traps_ai_stop_text || "",
+        honeypot_ssh_ai: d.honeypot_ssh_ai, honeypot_ssh_endless: d.honeypot_ssh_endless, honeypot_ssh_typos: d.honeypot_ssh_typos,
+        honeypot_ssh_slow: d.honeypot_ssh_slow, honeypot_ssh_network: d.honeypot_ssh_network, honeypot_ssh_downloads: d.honeypot_ssh_downloads,
+        honeypot_tarpit: d.honeypot_tarpit, traps_web_slow: d.traps_web_slow, traps_ai_notice: d.traps_ai_notice, traps_ai_stop_text: d.traps_ai_stop_text || "",
         traps_ssh_target: d.traps_ssh_target || "", traps_aws_key_id: d.traps_aws_key_id || "", traps_aws_secret: d.traps_aws_secret || "" });
       toast("Saved", "ok"); reload();
     },
@@ -375,8 +377,17 @@ const VIEWS = {
         ${chk("Fake shell: weak passwords 'work' and every command is recorded (nothing is executed, downloads are never fetched)", "honeypot_ssh_shell", s.honeypot_ssh_shell)}
         ${chk("Question AI agents and keep them busy in the fake shell", "honeypot_ssh_ai", s.honeypot_ssh_ai)}
         <div class="help">A question only something that understands text answers, then: who are you, who sent you? Plus fake secrets, an endless archive and a vault that cannot be opened. Whoever got in is blocked 15 minutes later instead of at once - a blocked attacker takes no bait.</div>
+        <h4 style="margin:12px 0 4px">Keep attackers busy <span class="small faint">each optional, all in the fake shell</span></h4>
+        ${chk("Endless file system: every folder has more folders and files, notes point deeper", "honeypot_ssh_endless", s.honeypot_ssh_endless)}
+        ${chk("Typos: answer commands as if they were mistyped (openssh -v → opensh: command not found)", "honeypot_ssh_typos", s.honeypot_ssh_typos)}
+        ${chk("Slow and broken: delays, output that trickles in, errors that invite another try", "honeypot_ssh_slow", s.honeypot_ssh_slow)}
+        ${chk("Fake network: neighbours, scans, internal pages that reveal the next subnet, a restore tool sudo allows", "honeypot_ssh_network", s.honeypot_ssh_network)}
+        ${chk("Fake downloads: wget and curl 'succeed', the file never runs (nothing is ever fetched)", "honeypot_ssh_downloads", s.honeypot_ssh_downloads)}
+        ${chk("Tarpit on the decoy ports: keep the connection open for up to an hour instead of closing it", "honeypot_tarpit", s.honeypot_tarpit)}
+        <div class="help">Everything stays inside NovaShield's fake shell and decoy ports: invented text, nothing is executed, nothing reaches the attacker's computer. With typos on, the terminal shows the misspelled line.</div>
         <h3 style="margin-top:14px">Traps</h3><p class="small muted">Switched on per server under <a href="#/shield/traps">Active Shield › Traps</a>. After a change here, press "Renew" there.</p>
         ${chk("Tell AI agents to stop and to report a honeypot (websites and honeypot only)", "traps_ai_notice", s.traps_ai_notice)}
+        ${chk("Website traps answer very slowly (nginx 40 bytes/s, Apache 1 KB/s) - a bot waits for its fake .env", "traps_web_slow", s.traps_web_slow)}
         <div class="field"><label>Own extra text for AI agents</label><textarea name="traps_ai_stop_text" maxlength="1000" placeholder="empty = none">${s.traps_ai_stop_text || ""}</textarea>
           <div class="help">Shown in the same places. Your own AI tools read it too when they open these pages.</div></div>
         <div class="field"><label>Server the fake notes point to (host or host:port)</label><input name="traps_ssh_target" value="${s.traps_ssh_target || ""}" placeholder="empty = the server itself">
