@@ -22,7 +22,7 @@ from ..models import (AuditLog, BlockFeed, DiscoveredDevice, Finding, HoneypotSe
                       ThreatEvent, ThreatIP, utcnow)
 from ..notify import CHANNEL_KINDS, EVENTS, SECRET_FIELDS, deliver_test, encrypt_config, _decrypt_config
 from ..settings_store import DEFAULTS, all_settings, set_settings
-from .. import discovery, geo, honeypot, intel, realtime, shield, ssh_honeypot
+from .. import discovery, geo, honeypot, honeyworld, intel, realtime, shield, ssh_honeypot
 from .common import iso, model_dict
 from .host_routes import spawn
 
@@ -724,11 +724,14 @@ async def put_settings(values: dict[str, Any], request: Request, p: Principal = 
     db.commit()
     if "honeypot_ports" in changed:
         await honeypot.reconfigure(out["honeypot_ports"])
-    if changed.keys() & {"honeypot_ssh_port", "honeypot_ssh_shell", "honeypot_ssh_ai"}:
+    if "honeypot_tarpit" in changed:
+        honeypot.set_tarpit(out["honeypot_tarpit"])
+    if changed.keys() & {"honeypot_ssh_port", "honeypot_ssh_shell", "honeypot_ssh_ai", "honeypot_ssh_endless", "honeypot_ssh_typos",
+                         "honeypot_ssh_slow", "honeypot_ssh_network", "honeypot_ssh_downloads"}:
         from ..config import get_settings as _cfg
 
         if not _cfg().demo_mode:
-            await ssh_honeypot.reconfigure(out["honeypot_ssh_port"], out["honeypot_ssh_shell"], out["honeypot_ssh_ai"])
+            await ssh_honeypot.reconfigure(out["honeypot_ssh_port"], out["honeypot_ssh_shell"], out["honeypot_ssh_ai"], honeyworld.options(out))
     if "realtime_enabled" in changed:
         realtime.reconcile()
     if any(k.startswith("shield_") for k in changed):

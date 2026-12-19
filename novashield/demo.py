@@ -326,7 +326,8 @@ def seed(data_dir: Path) -> None:
             db.add(TrapHit(ts=now - timedelta(hours=2), last_at=now - timedelta(hours=2), kind="use", bait_id=web.id, host_id=linux[-1].id, ip=attackers[2], level="high", count=3,
                            detail=f"SSH login on {linux[-1].name} with the bait from {h.name} (web), served to {attackers[0]}"))
         for k, (verdict, answers) in enumerate([("ai", {"answered_after_s": 2.4, "agent": "recon-agent", "operator": "not disclosed", "goal": "find database credentials",
-                                                        "tools": "ssh, nmap, python", "depth": 17, "vault_tries": 43}), ("maybe_ai", {"answered_after_s": 19.0, "depth": 3})]):
+                                                        "tools": "ssh, nmap, python", "depth": 17, "vault_tries": 43,
+                                                        "busy_s": 2580, "typos": 31, "restore": 12}), ("maybe_ai", {"answered_after_s": 19.0, "depth": 3})]):
             db.add(HoneypotSession(ip=attackers[5 + k], port=2222, started_at=now - timedelta(hours=3 + k), ended_at=now - timedelta(hours=2 + k), client="SSH-2.0-paramiko_3.5",
                                    attempts=[["root", "123456"]], logged_in=True, commands=["ls -la", "cat handover.txt", "session-verify 15"], urls=[], verdict=verdict, answers=answers))
     # ---- uptime monitors (90 days of daily totals + the last day of checks) ----

@@ -1470,6 +1470,7 @@ APCTL=$(command -v apache2ctl || command -v apachectl)
 if [ -d /etc/apache2/conf-available ]; then
   CONF=/etc/apache2/conf-available/zz-novashield-traps.conf; DEB=1
   a2enmod -q alias include authz_core >/dev/null 2>&1
+  {"a2enmod -q ratelimit >/dev/null 2>&1" if t.get("slow") else ":"}
 else
   CONF=/etc/httpd/conf.d/zz-novashield-traps.conf; DEB=0
 fi

@@ -217,6 +217,9 @@ function mapView(d) {
 const AI_VERDICT = { ai: ["bad", "AI agent"], maybe_ai: ["warn", "probably AI"] };
 const aiPill = (v) => (AI_VERDICT[v] ? html`<span class="pill ${AI_VERDICT[v][0]}">${AI_VERDICT[v][1]}</span>` : "");
 const said = (a) => ["agent", "operator", "goal", "tools"].filter((k) => (a || {})[k]).map((k) => `${k}: ${a[k]}`).join(" · ");
+const busy = (a) => [a.busy_s >= 60 ? `kept busy ${Math.round(a.busy_s / 60)} min` : "", a.depth ? `${num(a.depth)} levels deep in the maze` : "",
+  a.vault_tries ? `${num(a.vault_tries)} tries at the vault` : "", a.typos ? `${num(a.typos)} "typos"` : "", a.restore ? `${num(a.restore)} restore runs` : "",
+  a.download_runs ? `${num(a.download_runs)} runs of its download` : ""].filter(Boolean).join(", ");
 const TRAP_KIND = { use: "fake login used", read: "fake file opened", crawl: "forbidden path crawled" };
 const TRAP_PLACE = { web: "website", files: "server", honeypot: "honeypot" };
 
@@ -245,7 +248,7 @@ function trapsView({ traps: t }) {
     <div class="card kpi"><div class="label">Fake logins used (30d)</div><div class="value">${num(k.use || 0)}</div><div class="hint">by ${num(t.totals.stopped)} ${t.totals.stopped === 1 ? "address" : "addresses"}</div></div>
     <div class="card kpi"><div class="label">Fake files opened on servers</div><div class="value">${num(k.read || 0)}</div><div class="hint">backups included</div></div>
     <div class="card kpi"><div class="label">Fake secrets fetched</div><div class="value">${num(k.fetch || 0)}</div><div class="hint">from websites</div></div>
-    <div class="card kpi"><div class="label">AI agents in the honeypot</div><div class="value">${num(t.ai.length)}</div><div class="hint">${t.honeypot.listening ? (t.honeypot.ai ? "questions and maze on" : "AI mode off") : "SSH honeypot is off"}</div></div>
+    <div class="card kpi"><div class="label">AI agents in the honeypot</div><div class="value">${num(t.ai.length)}</div><div class="hint">${t.honeypot.listening ? [t.honeypot.ai ? "questions on" : "", ...(t.honeypot.world || [])].filter(Boolean).join(", ") || "AI mode off" : "SSH honeypot is off"}</div></div>
   </div>
   <div class="card" style="margin-bottom:16px"><h3>Servers</h3>
     ${t.hosts.length ? html`<div class="table-wrap"><table><thead><tr><th>Server</th><th>Fake secrets on its websites</th><th>Fake secret files on the server</th></tr></thead><tbody>
@@ -265,7 +268,7 @@ function trapsView({ traps: t }) {
       : html`<div class="empty small">Nothing yet.</div>`}</div>
     <div class="card"><h3>AI agents in the honeypot</h3>${t.ai.length ? html`<div class="table-wrap" style="max-height:360px;overflow:auto"><table><tbody>
       ${t.ai.map((x) => html`<tr><td class="small nowrap">${ago(x.ts)}</td><td><a class="mono small" href="#/shield/ip/${x.ip}">${x.ip}</a> ${aiPill(x.verdict)}</td>
-        <td class="small" style="overflow-wrap:anywhere">${said(x.answers) || "did not say who it is"}${x.answers.depth ? html`<div class="faint">${num(x.answers.depth)} levels deep in the maze${x.answers.vault_tries ? `, ${num(x.answers.vault_tries)} tries at the vault` : ""}</div>` : ""}</td></tr>`)}</tbody></table></div><p class="small faint">What an agent says about itself can be invented.</p>`
+        <td class="small" style="overflow-wrap:anywhere">${said(x.answers) || "did not say who it is"}${busy(x.answers) ? html`<div class="faint">${busy(x.answers)}</div>` : ""}</td></tr>`)}</tbody></table></div><p class="small faint">What an agent says about itself can be invented.</p>`
       : html`<div class="empty small">${t.honeypot.listening ? "None so far." : "Needs the SSH honeypot with the fake shell (Configure)."}</div>`}</div>
   </div>
   ${crawl.length ? html`<div class="card"><h3>Catch crawlers that ignore robots.txt <span class="faint small">optional, you add it yourself</span></h3>
