@@ -227,7 +227,10 @@ def test_collector_reads_a_dsm_system(tmp_path):
     for a, b in [("/etc.defaults/", f"{root}/etc.defaults/"), ("/etc/synoinfo.conf", f"{root}/etc/synoinfo.conf"),
                  ("/usr/syno/etc/update.conf", f"{root}/usr/syno/etc/update.conf"), ("/var/packages", f"{root}/var/packages"),
                  ("/proc/sys/kernel/syno_hw_version", f"{root}/hw"), ("/lib/modules", f"{root}/lib/modules"),
-                 ("/etc/os-release", f"{root}/none"), ("/usr/lib/os-release", f"{root}/none")]:
+                 ("/etc/os-release", f"{root}/none"), ("/usr/lib/os-release", f"{root}/none"),
+                 # the reboot check must not see the test machine: Debian/Ubuntu write this file when a newer kernel
+                 # is installed, Red Hat answers through needs-restarting
+                 ("/var/run/reboot-required", f"{root}/none-reboot-required"), ("has needs-restarting", "false")]:
         assert a in src, a
         src = src.replace(a, b)
     # the package section prefers dpkg/rpm/apk when the test machine has them: hide them
