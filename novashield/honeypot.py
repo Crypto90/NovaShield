@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+from typing import Any
 import logging
 
 from .db import session_scope
@@ -40,8 +41,9 @@ async def _hold(writer: asyncio.StreamWriter, port: int) -> None:
         await asyncio.wait_for(writer.drain(), 30)
 
 
-async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, port: int) -> None:
-    peer = writer.get_extra_info("peername") or ("?", 0)
+async def _handle(reader: Any, writer: Any, port: int, origin: str = "", sensor: int | None = None) -> None:
+    """One connection to a decoy port - NovaShield's own, or one a sensor server passed on (origin = attacker)."""
+    peer = (origin, 0) if origin else (writer.get_extra_info("peername") or ("?", 0))
     ip = shield.valid_ip(str(peer[0])) or str(peer[0])
     sample = b""
     hold = _tarpit["on"] and _tarpit["active"] < TARPIT_MAX
@@ -54,7 +56,7 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, po
         pass
     if not hold:
         writer.close()
-    record(ip, port, sample.decode(errors="replace").strip()[:200])
+    record(ip, port, sample.decode(errors="replace").strip()[:200], host_id=sensor)
     if hold:
         _tarpit["active"] += 1
         try:
@@ -66,14 +68,14 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, po
             writer.close()
 
 
-def record(ip: str, port: int, sample: str, kind: str = "honeypot") -> None:
+def record(ip: str, port: int, sample: str, kind: str = "honeypot", host_id: int | None = None) -> None:
     try:
         internal = ipaddress.ip_address(ip).is_private
     except ValueError:
         internal = False
     with session_scope() as db:
         settings = all_settings(db)
-        db.add(ThreatEvent(ip=ip, host_id=None, kind=kind, count=1, ts=utcnow(), sample=f"port {port}: {sample}"))
+        db.add(ThreatEvent(ip=ip, host_id=host_id, kind=kind, count=1, ts=utcnow(), sample=f"port {port}: {sample}"))
         key, prefix = shield.threat_key(ip, settings)  # IPv6 adds up per /64
         t = db.query(ThreatIP).filter(ThreatIP.ip == key).first()
         if t is None:

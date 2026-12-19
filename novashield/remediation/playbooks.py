@@ -1609,6 +1609,136 @@ echo "NS_TRAPS files=$N skipped=$SKIP alarm=$ALARM"
 """
 
 
+# --------------------------------------------------------------------------- honeypot sensor (novashield/sensors.py)
+
+SENSOR_COMMON = r"""
+DROP=/etc/ssh/sshd_config.d/50-novashield-sensor.conf
+ST=/var/lib/novashield-sensor
+SSHD=$(command -v sshd || echo /usr/sbin/sshd)
+H=$(awk -F: -v u="$U" '$1==u{print $6}' /etc/passwd)
+[ -n "$H" ] && [ "$H" != / ] || { log "$U has no home directory"; exit 1; }
+AK=$H/.ssh/authorized_keys
+for p in "$H" "$H/.ssh" "$AK"; do [ ! -L "$p" ] || { log "$p is a symbolic link - not touching it"; exit 1; }; done
+rootdir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -n "$(find "$1" -maxdepth 0 -user 0 ! -perm -0020 ! -perm -0002 2>/dev/null)" ]; }
+asuser() { (cd / && su -s /bin/sh -c "$1" "$U" sh "$AK"); }
+keys_read() { if rootdir "$H" && rootdir "$H/.ssh"; then [ -f "$AK" ] && cat "$AK"; else asuser '[ -f "$1" ] && cat "$1"' </dev/null; fi; }
+keys_write() {  # stdin -> the account's key file; root writes only where root owns every directory on the way
+  if rootdir "$H" && rootdir "$H/.ssh"; then cat > "$AK.ns" && cat "$AK.ns" > "$AK" && rm -f "$AK.ns"; else asuser 'umask 077; cat > "$1"'; fi
+}
+reload_sshd() { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || rc-service sshd reload 2>/dev/null || service ssh reload 2>/dev/null || kill -HUP $(cat /run/sshd.pid /var/run/sshd.pid 2>/dev/null | head -1) 2>/dev/null; }
+close_ports() {
+  [ -f $ST/opened ] || return 0
+  while read -r kind p; do
+    case $kind in
+      ufw) ufw delete allow "$p/tcp" >/dev/null 2>&1 ;;
+      firewalld) firewall-cmd --permanent --remove-port="$p/tcp" >/dev/null 2>&1; FWR=1 ;;
+    esac
+  done < $ST/opened
+  [ "${FWR:-0}" = 1 ] && firewall-cmd --reload >/dev/null 2>&1
+  rm -f $ST/opened
+}
+"""
+
+
+def b64(text: str) -> str:
+    import base64
+
+    return base64.b64encode(text.encode()).decode()
+
+
+def _sensor(info: dict[str, Any]) -> dict[str, Any]:
+    s = info.get("sensor")
+    if not s:
+        raise PlaybookError("set the sensor up under Active Shield - Honeypot (it needs the sensor key)")
+    if not re.fullmatch(r"[a-z_][a-z0-9_.-]{0,31}", str(s.get("user") or "")) or s["user"] == "root":
+        raise PlaybookError("the honeypot sensor needs NovaShield's own account on the server (the gate), not root")
+    if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]{60,80} novashield-honeypot-sensor", str(s.get("key") or "")):
+        raise PlaybookError("bad sensor key")
+    return s
+
+
+def sensor_dropin(user: str, ports: list[int]) -> str:
+    """sshd: NovaShield's account may listen on these ports for remote forwarding - and on nothing else."""
+    return "\n".join(["# Managed by NovaShield: honeypot sensor. Remove: playbook honeypot_sensor, action=remove",
+                      f"Match User {user}", "    AllowTcpForwarding remote", "    GatewayPorts clientspecified",
+                      "    PermitListen " + " ".join(f"*:{p}" for p in ports)]) + "\n"
+
+
+def sensor_key_line(key: str, ports: list[int], from_: str = "") -> str:
+    """The sensor key may only listen on the ports: no command (forced /bin/false), no shell, no pty, no gate."""
+    opts = ["restrict", "port-forwarding"] + [f'permitlisten="*:{p}"' for p in ports] + ['command="/bin/false"']
+    if from_:
+        opts.append(f'from="{from_}"')
+    return ",".join(opts) + " " + key
+
+
+def build_honeypot_sensor(info, p) -> str:
+    from .. import sensors
+
+    s = _sensor(info)
+    head = PRELUDE + f"U={q(s['user'])}\n" + SENSOR_COMMON
+    if str(p.get("action") or "install") == "remove":
+        return head + r"""
+B=/var/backups/novashield/sensor-$NS_TOKEN; mkdir -p $B
+[ -f $DROP ] && cp -a $DROP $B/drop
+keys_read > $B/keys 2>/dev/null
+if grep -q ' novashield-honeypot-sensor$' $B/keys; then grep -v ' novashield-honeypot-sensor$' $B/keys | keys_write; fi
+rm -f $DROP
+close_ports
+rmdir $ST 2>/dev/null
+if $SSHD -t; then reload_sshd; else log "sshd -t fails - check the sshd configuration"; exit 1; fi
+log "honeypot sensor removed"
+"""
+    try:
+        ssh, tcp = sensors.ports(p, info.get("ssh_ports"))
+    except ValueError as exc:
+        raise PlaybookError(str(exc)) from exc
+    ports = ([ssh] if ssh else []) + tcp
+    from_ = s.get("from") or ""
+    if from_ and not re.fullmatch(r"[0-9a-fA-F.:/]{2,64}", from_):
+        from_ = ""
+    line = sensor_key_line(s["key"], ports, from_)
+    return head + rf"""
+PORTS={q(" ".join(map(str, ports)))}
+v=$(ssh -V 2>&1 | sed -n 's/^OpenSSH_\([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+set -- $v
+[ "${{1:-0}}" -gt 7 ] || {{ [ "${{1:-0}}" -eq 7 ] && [ "${{2:-0}}" -ge 8 ]; }} || {{ log "OpenSSH 7.8 or newer is needed (permitlisten)"; exit 10; }}
+for p in $PORTS; do
+  if ss -ltnH 2>/dev/null | awk '{{print $4}}' | grep -qE "[:.]$p\$"; then log "port $p is in use on this server - choose another one"; exit 1; fi
+done
+B=/var/backups/novashield/sensor-$NS_TOKEN; mkdir -p $B
+[ -f $DROP ] && cp -a $DROP $B/drop
+keys_read > $B/keys 2>/dev/null || : > $B/keys
+restore() {{
+  if [ -f $B/drop ]; then cp -a $B/drop $DROP; else rm -f $DROP; fi
+  keys_write < $B/keys
+  close_ports
+}}
+mkdir -p /etc/ssh/sshd_config.d $ST
+echo {q(b64(sensor_dropin(s["user"], ports)))} | base64 -d > $DROP && chmod 600 $DROP
+{{ grep -v ' novashield-honeypot-sensor$' $B/keys; echo {q(line)}; }} | keys_write
+mkdir -p /run/sshd 2>/dev/null
+if ! $SSHD -t; then log "sshd -t rejected the configuration - restored"; restore; exit 1; fi
+EFF=$($SSHD -T -C "user=$U,host=sensor.invalid,addr=203.0.113.1" 2>/dev/null)
+if ! echo "$EFF" | grep -qi '^gatewayports clientspecified' || ! echo "$EFF" | grep -qiE '^allowtcpforwarding (remote|yes|all)'; then
+  log "sshd does not read /etc/ssh/sshd_config.d - add 'Include /etc/ssh/sshd_config.d/*.conf' at the top of /etc/ssh/sshd_config. Restored."
+  restore; exit 1
+fi
+for p in $PORTS; do echo "$EFF" | grep -i '^permitlisten' | grep -q ":$p" || {{ log "sshd does not allow port $p - restored"; restore; exit 1; }}; done
+reload_sshd || {{ log "sshd could not be reloaded - restored"; restore; reload_sshd; exit 1; }}
+: > $ST/opened
+if has ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
+  for p in $PORTS; do ufw allow "$p/tcp" comment 'novashield honeypot sensor' >/dev/null && echo "ufw $p" >> $ST/opened; done
+fi
+if has firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
+  for p in $PORTS; do firewall-cmd --permanent --add-port="$p/tcp" >/dev/null && echo "firewalld $p" >> $ST/opened; done
+  firewall-cmd --reload >/dev/null
+fi
+log "honeypot sensor ready: sshd lets NovaShield listen on $PORTS"
+echo "NS_SENSOR ports=$(echo $PORTS | tr ' ' ',')"
+"""
+
+
 # --------------------------------------------------------------------------- incident response
 
 
@@ -1819,6 +1949,16 @@ PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
              "overwrites a file, changes no configuration, installs nothing.",
              "low", "exposure", build_traps_files,
              params=[Param("action", "Action", "choice", "install", ["install", "remove"])], timeout=120),
+    Playbook("honeypot_sensor", "Honeypot sensor (attackers on this server's ports reach NovaShield's honeypot)",
+             "This server's own sshd listens on the chosen ports for NovaShield and passes every connection - with the "
+             "attacker's address - over NovaShield's outgoing SSH connection into NovaShield's SSH honeypot and decoy ports. "
+             "No honeypot code runs here and nothing is opened where NovaShield lives. A separate key may only listen on these "
+             "ports: no command, no shell, no gate. Ports from 1024 up. Validated with sshd -t, restored on error.",
+             "medium", "exposure", build_honeypot_sensor,
+             params=[Param("action", "Action", "choice", "install", ["install", "remove"]),
+                     Param("ssh_port", "SSH honeypot port (0 = none)", "int", 2222),
+                     Param("tcp_ports", "Decoy TCP ports", "str", "2323, 5900",
+                           help="Comma separated, 1024-65535. Nothing legitimate connects to them.")], timeout=180),
     Playbook("release_upgrade", "OS release upgrade (Ubuntu / Debian)",
              "Upgrades the system in place to the next distribution release (Ubuntu: do-release-upgrade non-interactive; "
              "Debian: next release in Debian's own sources, then a full upgrade keeping your configuration files). Pre-flight "

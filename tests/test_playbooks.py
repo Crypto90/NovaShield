@@ -12,12 +12,15 @@ INFO = {"ssh_ports": [22, 2222], "user": "root", "cred_kind": "ssh_key", "ns_ip"
                   "containers": {"daemon": {"log-driver": "json-file"}}}}
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 PARAMS = {"kill_process": {"pid": 4242}, "custom_command": {"script": "echo hi"}, "release_upgrade": {"confirm": "UPGRADE"},
-          "web_scraper_block": {"user_agents": UA, "cookie": "phpbb3_"}}
+          "web_scraper_block": {"user_agents": UA, "cookie": "phpbb3_"}, "honeypot_sensor": {"ssh_port": 2200, "tcp_ports": "2323, 5900"}}
+SENSOR = {"key": "ssh-ed25519 " + "A" * 68 + " novashield-honeypot-sensor", "user": "novashield", "from": "198.51.100.250"}
 
 
 @pytest.mark.parametrize("pid", sorted(pbs.PLAYBOOKS))
 def test_every_playbook_renders_valid_shell(pid):
     info = {**INFO, "os": {"id": "ubuntu", "version_id": "24.04"}} if pid == "release_upgrade" else INFO
+    if pid == "honeypot_sensor":
+        info = {**INFO, "sensor": SENSOR}
     if pid.startswith("traps_"):
         from novashield import traps
 

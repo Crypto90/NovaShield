@@ -400,6 +400,45 @@ async def block_network(body: NetBlockIn, p: Principal = Depends(require("admin"
     return {"ok": True, "prefixes": len(entries), "name": name}
 
 
+class SensorIn(BaseModel):
+    on: bool
+    ssh_port: int = 2222
+    tcp_ports: str = ""
+
+
+def _sensors_view(db: Session) -> list[dict[str, Any]]:
+    from .. import engine, gate, sensors
+
+    live = sensors.status()
+    out = []
+    for h in db.query(Host).filter(Host.kind == "linux").order_by(Host.name).all():
+        acc = engine.access_of(h)
+        out.append({"id": h.id, "name": h.name, "address": h.address, "config": sensors.state(h), "status": live.get(h.id),
+                    "can_run": gate.allows(acc, "run") and acc.get("mode") != "agent", "user": h.username or "",
+                    "suitable": bool(h.username) and h.username != "root" and acc.get("mode") == "gate"})
+    return out
+
+
+@router.post("/shield/honeypot/sensors/{host_id}")
+async def sensor_switch(host_id: int, body: SensorIn, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    """Make a server a honeypot sensor (or stop it) - as a job of the playbook honeypot_sensor."""
+    from ..remediation import playbooks as pbs
+    from ..remediation import runner
+
+    h = db.get(Host, host_id)
+    if h is None:
+        raise HTTPException(404, "unknown server")
+    params = {"action": "install" if body.on else "remove", "ssh_port": body.ssh_port, "tcp_ports": body.tcp_ports}
+    audit(db, p.username, f"honeypot.sensor.{'on' if body.on else 'off'}", h.name,
+          f"ssh {body.ssh_port}, tcp {body.tcp_ports}" if body.on else "", ip=p.ip)
+    db.commit()
+    try:
+        jid = runner.start_job(host_id, "honeypot_sensor", params, p.username)
+    except pbs.PlaybookError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"job": jid}
+
+
 @router.get("/shield/honeypot")
 def shield_honeypot(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     since = utcnow() - timedelta(days=30)
@@ -419,7 +458,7 @@ def shield_honeypot(p: Principal = Depends(current_principal), db: Session = Dep
             commands[c[:200]] += 1
         for u in r.urls or []:
             urls[u] += 1
-    return {"ssh": ssh_honeypot.status(), "tcp_ports": honeypot.status(), "sessions_30d": len(rows),
+    return {"ssh": ssh_honeypot.status(), "tcp_ports": honeypot.status(), "sensors": _sensors_view(db), "sessions_30d": len(rows),
             "ips_30d": len({r.ip for r in rows}), "logins_30d": sum(1 for r in rows if r.logged_in),
             "top_users": users.most_common(15), "top_passwords": passwords.most_common(15), "top_pairs": pairs.most_common(15),
             "top_commands": commands.most_common(20), "urls": urls.most_common(30),

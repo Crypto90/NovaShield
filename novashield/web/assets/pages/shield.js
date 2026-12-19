@@ -1,6 +1,6 @@
 // NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { html, raw, get, post, put, del, ago, dt, num, toast, formData, confirmDialog, csv, KIND_LABEL, flag, countryName, repPill } from "../lib.js";
+import { html, raw, get, post, put, del, ago, dt, num, toast, modal, formData, confirmDialog, csv, KIND_LABEL, flag, countryName, repPill } from "../lib.js";
 import { state, reload } from "../app.js";
 
 const MODES = [
@@ -120,6 +120,27 @@ export default {
       const rules = pol.rules.filter((_, i) => i !== Number(el.dataset.i));
       await put("/waf/policy", { ...pol, rules });
       toast("Exclusion removed - roll the policy out to apply it", "ok"); reload();
+    },
+    async sensorOn(el) {
+      const { id, name } = el.dataset;
+      const m = modal(html`<h2>Make ${name} a honeypot sensor</h2>
+        <p class="muted small">Its sshd will listen on these ports for NovaShield (a small sshd setting for NovaShield's account and a key that can only listen on them - no command, no shell). Attackers who connect end up in NovaShield's honeypot. The server's real SSH stays as it is.</p>
+        <div class="grid g2"><div class="field"><label>SSH honeypot port</label><input id="sn-ssh" type="number" min="0" max="65535" value="2222"><div class="help">0 = none</div></div>
+          <div class="field"><label>Decoy TCP ports</label><input id="sn-tcp" value="2323, 5900"><div class="help">comma separated, 1024-65535</div></div></div>
+        <div id="sn-out"></div>
+        <div class="foot"><button class="btn" data-action="close">Cancel</button><button class="btn primary" id="sn-go">Set up</button></div>`);
+      m.querySelector("#sn-go").onclick = async () => {
+        try {
+          const r = await post(`/shield/honeypot/sensors/${id}`, { on: true, ssh_port: Number(m.querySelector("#sn-ssh").value) || 0, tcp_ports: m.querySelector("#sn-tcp").value });
+          m.remove(); toast(`Job #${r.job} started on ${name}`, "ok"); setTimeout(reload, 1500);
+        } catch (e) { m.querySelector("#sn-out").innerHTML = html`<div class="notice bad">${e.message}</div>`.toString(); }
+      };
+    },
+    async sensorOff(el) {
+      const { id, name } = el.dataset;
+      if (!(await confirmDialog(`Stop the honeypot sensor on ${name}?`, "Removes the sshd setting, the sensor key and the firewall ports NovaShield opened there.", { ok: "Remove" }))) return;
+      const r = await post(`/shield/honeypot/sensors/${id}`, { on: false });
+      toast(`Job #${r.job} started on ${name}`, "ok"); setTimeout(reload, 1500);
     },
     async trapSwitch(el) {
       const { id, name, place, on } = el.dataset;
@@ -276,6 +297,24 @@ function trapsView({ traps: t }) {
     ${crawl.map((h) => html`<div style="margin-top:10px"><b>${h.name}</b><pre class="mono small" style="white-space:pre-wrap;overflow-wrap:anywhere">${h.crawl.robots}\n\n${h.crawl.link}</pre></div>`)}</div>` : ""}`;
 }
 
+function sensorsCard(hp) {
+  const rows = hp.sensors || [];
+  if (!rows.length) return "";
+  const st = (s) => !s.status ? "" : s.status.state === "listening" ? html`<span class="pill ok">listening</span> <span class="small muted">${num(s.status.connections)} connections</span>`
+    : html`<span class="pill warn" title="${s.status.error}">${s.status.state}</span> <span class="small muted" style="overflow-wrap:anywhere">${s.status.error}</span>`;
+  return html`<div class="card" style="margin-bottom:16px"><h3>Sensors <span class="small faint">the honeypot on your servers' ports</span></h3>
+    <p class="small muted">A sensor server's own SSH service listens on a few ports for NovaShield and passes every attacker connection - with the attacker's address - over NovaShield's outgoing connection into this honeypot. Nothing runs on the server and nothing is opened where NovaShield lives. Ports from 1024 up.</p>
+    <div class="table-wrap"><table><thead><tr><th>Server</th><th>Ports</th><th>Status</th><th></th></tr></thead><tbody>
+    ${rows.map((s) => html`<tr><td>${s.name} <span class="small faint">${s.address}</span></td>
+      <td class="small mono">${s.config.ssh ? `SSH ${s.config.ssh}` : ""}${(s.config.tcp || []).length ? `${s.config.ssh ? " · " : ""}TCP ${s.config.tcp.join(", ")}` : ""}</td>
+      <td>${s.config.ssh || (s.config.tcp || []).length ? st(s) : html`<span class="pill">off</span>`}</td>
+      <td class="nowrap">${!s.suitable ? html`<span class="small muted">needs the gate with NovaShield's own account</span>` : !s.can_run ? html`<span class="small muted">needs access tier 'manage'</span>`
+        : s.config.ssh || (s.config.tcp || []).length ? html`<button class="btn sm" data-action="sensorOff" data-id="${s.id}" data-name="${s.name}">Remove</button>`
+          : html`<button class="btn sm" data-action="sensorOn" data-id="${s.id}" data-name="${s.name}">Make sensor</button>`}</td></tr>`)}
+    </tbody></table></div>
+    ${hp.ssh.shell ? "" : html`<p class="small st-warn">The fake shell is off: attackers can only try passwords. Switch it on under Configure.</p>`}</div>`;
+}
+
 function honeypotView({ hp }) {
   const ssh = hp.ssh;
   const list = (rows, mono = true) => (rows.length ? html`<table><tbody>${rows.map(([k, v]) => html`<tr><td class="${mono ? "mono small" : "small"}" style="word-break:break-all">${k}</td><td class="nowrap" style="text-align:right">${num(v)}</td></tr>`)}</tbody></table>` : html`<div class="empty small">nothing yet</div>`);
@@ -294,6 +333,7 @@ function honeypotView({ hp }) {
     <div class="card"><h3>Passwords tried</h3>${list(hp.top_passwords)}<div class="small faint" style="margin-top:6px">If one of these is used anywhere in your network, change it now.</div></div>
     <div class="card"><h3>Commands run in the fake shell</h3>${list(hp.top_commands)}</div>
   </div>
+  ${sensorsCard(hp)}
   ${hp.urls.length ? html`<div class="card" style="margin-bottom:16px"><h3>Malware download URLs <span class="small faint">never fetched by NovaShield</span></h3>${list(hp.urls)}</div>` : ""}
   <div class="card"><h3>Recent sessions</h3>${hp.sessions.length ? html`<div class="table-wrap"><table><thead><tr><th>Time</th><th>Source</th><th>Client</th><th>Credentials</th><th>Commands</th></tr></thead><tbody>
     ${hp.sessions.map((x) => html`<tr><td class="small nowrap">${ago(x.started_at)}</td><td><a class="mono" href="#/shield/ip/${x.ip}">${x.ip}</a> ${flag(x.country)}</td><td class="small muted">${x.client}</td>

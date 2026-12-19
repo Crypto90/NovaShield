@@ -14,6 +14,7 @@ import asyncio
 import logging
 import re
 import shlex
+import socket
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -95,23 +96,26 @@ class _Session:
         self.urls: list[str] = []
         self.recorded = False
         self.bait: tuple[str, str] | None = None  # the bait login it came with
+        self.sensor: int | None = None  # the server whose port it came in on (None: NovaShield's own port)
 
 
 class HoneyServer(asyncssh.SSHServer):
-    def __init__(self, shell: bool) -> None:
+    def __init__(self, shell: bool, ip: str = "", port: int = 0, sensor: int | None = None) -> None:
         self.shell = shell
         self.s: _Session | None = None
         self.conn: asyncssh.SSHServerConnection | None = None
+        self.origin = (ip, port, sensor)  # a connection that arrived through a sensor server (sensors.py)
 
     def connection_made(self, conn: asyncssh.SSHServerConnection) -> None:
         global _active
         self.conn = conn
-        peer = conn.get_extra_info("peername") or ("?", 0)
+        peer = (self.origin[0], 0) if self.origin[0] else (conn.get_extra_info("peername") or ("?", 0))
         from . import shield
 
         ip = shield.valid_ip(str(peer[0])) or str(peer[0])
         _active += 1
-        self.s = _Session(ip, _state["port"], str(conn.get_extra_info("client_version") or "")[:255])
+        self.s = _Session(ip, self.origin[1] or _state["port"], str(conn.get_extra_info("client_version") or "")[:255])
+        self.s.sensor = self.origin[2]
         _SESSIONS[id(conn)] = self.s
         if _active > MAX_CONNECTIONS:
             conn.abort()
@@ -185,7 +189,7 @@ def _first_touch(s: _Session) -> None:
 
     user, secret = s.attempts[0] if s.attempts else ("", "")
     try:
-        honeypot.record(s.ip, s.port, f"ssh login {user!r} / {secret[:40]!r}", kind="ssh_honeypot")
+        honeypot.record(s.ip, s.port, f"ssh login {user!r} / {secret[:40]!r}", kind="ssh_honeypot", host_id=s.sensor)
     except Exception:  # noqa: BLE001
         log.exception("honeypot record failed")
 
@@ -398,6 +402,50 @@ def _ai_shell(s: _Session | None, terminal: bool):
     return honeyshell.Shell(bait, v, settings, HOSTNAME, answer, terminal, opts=opts), first
 
 
+def _server_options() -> dict[str, Any]:
+    return dict(server_host_keys=_host_keys(), server_version=SERVER_VERSION, process_factory=_process, login_timeout=60,
+                allow_scp=False, agent_forwarding=False, encoding="utf-8", keepalive_interval=0, line_echo=_state["line_echo"])
+
+
+async def serve_forwarded(reader: Any, writer: Any, ip: str, port: int, sensor: int) -> None:
+    """An attacker connection that a sensor server passed on (sensors.py): the honeypot speaks SSH over it.
+
+    The bytes of the forwarded channel are bridged into a socket pair; the SSH server runs on the other end."""
+    a, b = socket.socketpair()
+    task = asyncio.ensure_future(asyncssh.run_server(b, server_factory=lambda: HoneyServer(_state["shell"], ip, port, sensor),
+                                                     **_server_options()))
+    lr, lw = await asyncio.open_connection(sock=a)
+
+    async def pump(src, dst, close) -> None:
+        try:
+            while True:
+                data = await src.read(65536)
+                if not data:
+                    break
+                dst.write(data)
+                await dst.drain()
+        except Exception:  # noqa: BLE001 - either side went away
+            pass
+        finally:
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    try:
+        await asyncio.wait_for(asyncio.gather(pump(reader, lw, lw.write_eof), pump(lr, writer, writer.close)), AI_SESSION_SECONDS + 120)
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        lw.close()
+        task.cancel()
+        try:
+            conn = await task
+            conn.close()
+        except BaseException:  # noqa: BLE001 - cancelled or the handshake failed
+            pass
+
+
 async def reconfigure(port: int, shell: bool = False, ai: bool = False, world: Any = None) -> dict[str, Any]:
     """world: honeyworld.Options - the endless file system, typos, slow output, fake network and downloads."""
     global _server
@@ -421,10 +469,7 @@ async def reconfigure(port: int, shell: bool = False, ai: bool = False, world: A
     if port <= 0 or _server is not None:
         return status()
     try:
-        _server = await asyncssh.create_server(
-            lambda: HoneyServer(bool(shell)), host="", port=port, server_host_keys=_host_keys(),
-            server_version=SERVER_VERSION, process_factory=_process, login_timeout=60, allow_scp=False,
-            agent_forwarding=False, encoding="utf-8", keepalive_interval=0, line_echo=line_echo)
+        _server = await asyncssh.create_server(lambda: HoneyServer(bool(shell)), host="", port=port, **_server_options())
         log.info("SSH honeypot listening on port %s (%s)", port, "fake shell" if shell else "credential capture")
     except (OSError, asyncssh.Error) as exc:
         _state["error"] = str(getattr(exc, "strerror", None) or exc)

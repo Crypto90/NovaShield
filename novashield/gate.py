@@ -251,7 +251,7 @@ if [ -n "$NS_KEY" ]; then
   O="restrict,command=\"$L/gate\""
   [ -n "$NS_FROM" ] && O="$O,from=\"$NS_FROM\""
   { grep -vF "$B" "$T" || true; printf '%s %s\n' "$O" "$NS_KEY"; } > "$T.new"
-  OTHER=$(grep -vF "$B" "$T.new" | grep -cv '^[[:space:]]*\(#\|$\)' || true)
+  OTHER=$(grep -vF "$B" "$T.new" | grep -v ' novashield-honeypot-sensor$' | grep -cv '^[[:space:]]*\(#\|$\)' || true)
   if [ "$ROOTOWNED" = 1 ]; then cat "$T.new" > "$AK"; else asuser 'umask 077; cat > "$1"' < "$T.new"; fi
   rm -f "$T" "$T.new"
   if [ "${OTHER:-0}" = 0 ]; then

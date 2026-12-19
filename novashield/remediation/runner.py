@@ -20,7 +20,7 @@ log = logging.getLogger("novashield.runner")
 
 _tasks: set[asyncio.Task] = set()
 _host_locks: dict[int, asyncio.Lock] = {}
-NO_RESCAN = {"reboot", "isolate_host", "kill_process", "custom_command", "traps_web", "traps_files"}  # reboot: watch_reboot rescans once it is back
+NO_RESCAN = {"reboot", "isolate_host", "kill_process", "custom_command", "traps_web", "traps_files", "honeypot_sensor"}  # reboot: watch_reboot rescans once it is back
 
 
 def host_info(db, host: Host, playbook: str = "") -> dict[str, Any]:
@@ -32,7 +32,12 @@ def host_info(db, host: Host, playbook: str = "") -> dict[str, Any]:
     from .. import traps
     from ..settings_store import get_setting
 
-    return {"allowlist": list(get_setting(db, "shield_allowlist") or []),
+    sensor = None
+    if playbook == "honeypot_sensor":
+        from .. import sensors
+
+        sensor = {"key": sensors.key(db)[1], "user": host.username or "", "from": host.observed_source_ip or ""}
+    return {"sensor": sensor, "allowlist": list(get_setting(db, "shield_allowlist") or []),
             "traps": traps.playbook_info(db, host, playbook) if playbook in traps.PLAYBOOKS else None, "ssh_ports": sorted(set(ports or [22])), "user": host.username, "waf_policy": get_setting(db, "waf_policy"),
             "cred_kind": host.credential.kind if host.credential else None,
             "ns_ip": host.observed_source_ip or "", "facts": facts, "os": facts.get("os", {}),
@@ -173,7 +178,15 @@ async def run_job(job_id: int) -> None:
         with session_scope() as db:
             if pb.id in traps.PLAYBOOKS and db.get(Host, host_id) is not None:
                 traps.job_done(db, db.get(Host, host_id), pb.id, params, status, "".join(output))
+            if pb.id == "honeypot_sensor" and db.get(Host, host_id) is not None:
+                from .. import sensors
+
+                sensors.job_done(db, db.get(Host, host_id), params, status, "".join(output))
             audit(db, actor, "job.finish", name, f"{pb.id} #{job_id} -> {status} (exit {code})")
+        if pb.id == "honeypot_sensor" and status == "success":
+            from .. import sensors
+
+            sensors.restart(host_id)
         sev = "low" if status in ("success", "not_applicable") else "high"
         notify("job", sev, f"{pb.title} on {name}: {status}", "".join(output)[-600:], host=name,
                dedup_key=f"job:{job_id}", link_path=f"/#/jobs/{job_id}")
