@@ -1,6 +1,6 @@
 // NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { html, raw, get, post, patch, del, gauge, lineChart, gradeBadge, sevBadge, statusIcon, healthPill, statusDot, scoreBar,
+import { html, raw, get, post, put, patch, del, gauge, lineChart, gradeBadge, sevBadge, statusIcon, healthPill, statusDot, scoreBar,
   ago, dt, dur, num, pct, bytesMB, toast, modal, closeModal, confirmDialog, formData, csv, KIND_LABEL, CAT_ICON } from "../lib.js";
 import { state, reload } from "../app.js";
 import { hostFormView, hostFormActions, hostFormChanges, saveHostForm, openEditHost, showAgentSetup, HOST_KIND_LABEL } from "./hosts.js";
@@ -36,6 +36,7 @@ export default {
     const f = await get(`/hosts/${id}/findings`);
     out.findings = f.findings; out.scan = f.scan;
     if (tab === "overview") out.health = await get(`/hosts/${id}/health?hours=24`);
+    if (tab === "overview" && ["linux", "windows"].includes(host.kind)) out.disks = await get(`/hosts/${id}/disks`).catch(() => null);
     if (tab === "overview" && host.kind === "linux" && host.realtime && host.realtime.live_metrics) out.live = await get(`/hosts/${id}/live`).catch(() => null);
     if (tab === "vulns") out.vulns = await get(`/hosts/${id}/vulns`);
     if (["network", "containers", "overview", "inventory"].includes(tab) && f.scan) out.facts = (await get(`/scans/${f.scan.id}`)).facts;
@@ -187,6 +188,27 @@ export default {
       if (await confirmDialog("Trust a new host key?", "Only do this if you know the server was reinstalled or its SSH keys were regenerated. Otherwise someone may be intercepting the connection.", { danger: true, ok: "Trust new key" })) {
         await post(`/hosts/${state.data.host.id}/reset-hostkey`); toast("Pinned key removed - the next connection pins the new key", "ok"); reload();
       }
+    },
+    async diskRule(el) {
+      const { mount, mode, warn, crit } = el.dataset;
+      const m = modal(html`<h2>Alarm for ${mount}</h2>
+        <div class="field"><label>Alarm</label><select id="dk-mode">${Object.entries(DISK_MODE).map(([v, l]) => html`<option value="${v}" ${v === mode ? "selected" : ""}>${l}</option>`)}</select></div>
+        <div class="grid g2" id="dk-own"><div class="field"><label>Warning at (% used)</label><input id="dk-warn" type="number" min="1" max="100" step="0.1" value="${warn || 97}"></div>
+          <div class="field"><label>Critical at (% used)</label><input id="dk-crit" type="number" min="1" max="100" step="0.1" value="${crit || 99.5}"></div></div>
+        <p class="small muted">"No alarm": the drive stays in the list but never alerts, and an alarm that is on now ends without a message.</p>
+        <div id="dk-out"></div>
+        <div class="foot"><button class="btn" data-action="close">Cancel</button><button class="btn primary" id="dk-go">Save</button></div>`);
+      const own = m.querySelector("#dk-own"), sel = m.querySelector("#dk-mode");
+      const show = () => { own.style.display = sel.value === "custom" ? "" : "none"; };
+      sel.onchange = show; show();
+      m.querySelector("#dk-go").onclick = async () => {
+        try {
+          const body = { mount, mode: sel.value };
+          if (sel.value === "custom") { body.warn = Number(m.querySelector("#dk-warn").value); body.crit = Number(m.querySelector("#dk-crit").value); }
+          await put(`/hosts/${state.data.host.id}/disks`, body);
+          m.remove(); toast(`${mount}: ${DISK_MODE[sel.value].toLowerCase()}`, "ok"); reload();
+        } catch (e) { m.querySelector("#dk-out").innerHTML = html`<div class="notice bad">${e.message}</div>`.toString(); }
+      };
     },
     async runPlaybook(el) { await openPlaybookDialog(state.data.host, el.dataset.pb || ""); },
     async fix(el) { await openPlaybookDialog(state.data.host, el.dataset.pb); },
@@ -343,6 +365,22 @@ function accessCard(h) {
           : "Whoever controls NovaShield controls this server. With the gate, the key can only start one root-owned program that accepts fixed commands."}</div></div></div></div>`;
 }
 
+const DISK_MODE = { default: "Global thresholds", custom: "Own thresholds", off: "No alarm" };
+
+function disksCard(d) {
+  const rows = (d.disks && d.disks.disks) || [];
+  if (!rows.length) return "";
+  const rule = (r) => (r.rule.mode === "custom" ? `${r.rule.warn}% / ${r.rule.crit}%` : r.rule.mode === "off" ? "never alerts" : "");
+  return html`<div class="card" style="margin-bottom:16px"><div class="head"><h3>Disks</h3><span class="small muted">${d.disks.source === "live" ? "live" : "from the last scan"}</span></div>
+    <div class="table-wrap"><table><thead><tr><th>Mount</th><th>Used</th><th>Alarm</th><th></th></tr></thead><tbody>
+    ${rows.map((r) => html`<tr><td class="mono small" style="overflow-wrap:anywhere">${r.mount}${r.missing ? html` <span class="pill">not seen</span>` : ""}</td>
+      <td class="nowrap">${r.pct == null ? "–" : html`<span class="${r.alarm === "crit" ? "st-fail" : r.alarm === "warn" ? "st-warn" : ""}">${r.pct}%</span>`}</td>
+      <td class="small">${r.rule.mode === "off" ? html`<span class="pill">no alarm</span>` : DISK_MODE[r.rule.mode]} <span class="muted">${rule(r)}</span></td>
+      <td class="nowrap"><button class="btn sm" data-action="diskRule" data-mount="${r.mount}" data-mode="${r.rule.mode}" data-warn="${r.rule.warn || ""}" data-crit="${r.rule.crit || ""}">Change</button></td></tr>`)}
+    </tbody></table></div>
+    <p class="small faint">Drives that are full by design, such as cold storage, can get their own thresholds or no alarm. A drive without alarm is left out of "fullest disk" and the forecast.</p></div>`;
+}
+
 function liveHealth(d) {
   const lv = d.live;
   if (!lv || !(lv.points || []).length) return "";
@@ -412,6 +450,7 @@ const TAB_VIEWS = {
         <div>Memory</div><div>${pct(hn.mem_pct)} of ${f.mem_total_mb ? bytesMB(f.mem_total_mb) : "?"}</div>
         ${(f.failing_health || []).length ? html`<div>Problems</div><div>${f.failing_health.map((x) => html`<div>${sevBadge(x.severity)} ${x.title}: <span class="muted">${x.evidence || x.detail}</span></div>`)}</div>` : ""}</div></div>`}
     </div>
+    ${disksCard(d)}
     ${h.kind === "linux" ? accessCard(h) : ""}
     ${h.kind !== "linux" ? inventoryCards(d, 3) : html`<div class="grid g3">
       <div class="card"><h3>System</h3><div class="kv">

@@ -1049,6 +1049,80 @@ def portguard_info(hid: int, p: Principal = Depends(current_principal), db: Sess
             "counters": (h.facts or {}).get("shield_counters", [])}
 
 
+class DiskRuleIn(BaseModel):
+    mount: str = Field(min_length=1, max_length=256)
+    mode: str = "default"  # default | custom | off
+    warn: float | None = None
+    crit: float | None = None
+
+
+def _disks_view(db: Session, h: Host) -> dict[str, Any]:
+    from .. import alarms
+
+    live = realtime.live(h.id) if realtime.live_fresh(h.id) else None
+    if live and live.get("disks"):
+        disks, source = live["disks"], "live"
+    else:
+        s = _latest_scan(db, h.id)
+        disks, source = ((s.facts if s else {}) or {}).get("disks") or [], "scan"
+    state = h.alarm_state or {}
+    rows = []
+    for d in sorted((x for x in disks if isinstance(x, dict) and x.get("mount")), key=lambda x: str(x["mount"]))[:200]:
+        rows.append({"mount": d["mount"], "fs": d.get("fs", ""), "pct": d.get("pct"), "rule": alarms.disk_rule(h, d["mount"]),
+                     "alarm": (state.get(f"disk:{d['mount']}") or {}).get("level", "")})
+    present = {r["mount"] for r in rows}
+    gone = [{"mount": m, "rule": alarms.disk_rule(h, m), "missing": True}
+            for m in sorted(((h.options or {}).get("disk_alarms") or {})) if m not in present]
+    return {"source": source, "disks": rows + gone}
+
+
+@router.get("/hosts/{hid}/disks")
+def host_disks(hid: int, p: Principal = Depends(require("viewer")), db: Session = Depends(get_db)):
+    h = db.get(Host, hid)
+    if not h:
+        raise HTTPException(404, "not found")
+    return _disks_view(db, h)
+
+
+@router.put("/hosts/{hid}/disks")
+def set_disk_rule(hid: int, body: DiskRuleIn, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    """Per drive: the global thresholds, its own, or no alarm (a drive that is full by design)."""
+    from .. import alarms
+
+    h = db.get(Host, hid)
+    if not h:
+        raise HTTPException(404, "not found")
+    mount = body.mount.strip()
+    if not mount.startswith("/") or any(ord(c) < 32 for c in mount):
+        raise HTTPException(400, "a mount point such as /media/storage")
+    if body.mode not in alarms.DISK_MODES:
+        raise HTTPException(400, "mode must be default, custom or off")
+    opts = dict(h.options or {})
+    rules = dict(opts.get("disk_alarms") or {})
+    if body.mode == "default":
+        rules.pop(mount, None)
+    elif body.mode == "off":
+        rules[mount] = {"mode": "off"}
+    else:
+        if body.warn is None or body.crit is None or not 1 <= body.warn < body.crit <= 100:
+            raise HTTPException(400, "own thresholds: warning below critical, both between 1 and 100 %")
+        rules[mount] = {"mode": "custom", "warn": round(body.warn, 1), "crit": round(body.crit, 1)}
+    if len(rules) > alarms.MAX_DISK_RULES:
+        raise HTTPException(400, f"at most {alarms.MAX_DISK_RULES} drive rules per server")
+    opts["disk_alarms"] = rules
+    h.options = opts
+    if body.mode != "default":  # an alarm that is on now ends quietly; the next evaluation judges by the new rule
+        state = dict(h.alarm_state or {})
+        for key in (f"disk:{mount}", f"inode:{mount}") if body.mode == "off" else (f"disk:{mount}",):
+            state.pop(key, None)
+        h.alarm_state = state
+    what = ("global thresholds" if body.mode == "default" else "no alarm" if body.mode == "off"
+            else f"own thresholds {body.warn:g}/{body.crit:g} %")
+    audit(db, p.username, "host.disk_alarm", h.name, f"{mount}: {what}", ip=p.ip)
+    db.flush()
+    return _disks_view(db, h)
+
+
 @router.get("/hosts/{hid}/health")
 def host_health(hid: int, hours: int = 24, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     hours = max(1, min(hours, 24 * 30))

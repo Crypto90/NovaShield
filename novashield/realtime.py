@@ -269,6 +269,7 @@ class Watcher:
                 host = db.get(Host, self.host_id)
                 if host is None:
                     return
+                sample.disk_pct = alarms.fullest(host, sample.disks)  # drives without alarm stay out of "fullest disk"
                 alarms.evaluate(db, host, {"disks": sample.disks}, all_settings(db), samples=list(self.metrics),
                                 parts=alarms.LIVE_PARTS)
         except Exception as exc:  # noqa: BLE001 - a bad sample must not end the stream

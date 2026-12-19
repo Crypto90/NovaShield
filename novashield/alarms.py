@@ -8,6 +8,10 @@ level for 2 (both configurable); disks alarm at once. Servers that stream metric
 over the realtime connection) are evaluated as the samples arrive, the 5-minute probe covers the rest.
 Every change of level is notified once (escalation, de-escalation is silent) and the return to
 normal is notified too. A trend forecast warns days before a disk runs full.
+
+Each disk can have its own rule (host.options["disk_alarms"][mount]): the global thresholds, its own, or no alarm at
+all - for drives that are full by design, such as cold storage. A drive without alarm is also left out of the
+"fullest disk" and the forecast, so it cannot hide a system disk that fills up.
 """
 from __future__ import annotations
 
@@ -73,6 +77,30 @@ def disk_forecast(samples: list[HealthSample], now: datetime) -> float | None:
 
 
 MAX_MOUNTS = 50
+DISK_MODES = ("default", "custom", "off")
+MAX_DISK_RULES = 200
+
+
+def disk_rule(host: Host, mount: Any) -> dict[str, Any]:
+    """{mode: default|custom|off, warn, crit} for one mount of a server."""
+    r = ((host.options or {}).get("disk_alarms") or {}).get(str(mount or "")) or {}
+    if r.get("mode") == "off":
+        return {"mode": "off"}
+    if r.get("mode") == "custom":
+        try:
+            return {"mode": "custom", "warn": float(r["warn"]), "crit": float(r["crit"])}
+        except (KeyError, TypeError, ValueError):
+            pass
+    return {"mode": "default"}
+
+
+def watched(host: Host, disks: Any) -> list[dict]:
+    """The disks that follow the global thresholds - the ones "fullest disk" and the forecast look at."""
+    return [d for d in (disks or []) if isinstance(d, dict) and disk_rule(host, d.get("mount"))["mode"] == "default"]
+
+
+def fullest(host: Host, disks: Any) -> float:
+    return max([float(d.get("pct") or 0) for d in watched(host, disks)] or [0])
 
 
 def _top(items: Any) -> list[dict]:
@@ -105,12 +133,17 @@ def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str,
                                                  HealthSample.ts >= now - timedelta(days=7)).order_by(HealthSample.ts).all())
     found: dict[str, tuple[str, str, float | None, str]] = {}  # key -> (level, title, value, unit text)
     dw, dc = float(s.get("health_disk_warn", 85)), float(s.get("health_disk_crit", 95))
+    def armed(items: Any) -> list[dict]:  # drives without alarm never take one of the MAX_MOUNTS places
+        return _top([d for d in (items or []) if isinstance(d, dict) and disk_rule(host, d.get("mount"))["mode"] != "off"])
+
     if "disk" in parts:
-        for d in _top(facts.get("disks")):
+        for d in armed(facts.get("disks")):
             if d.get("mount"):
-                found[f"disk:{d['mount']}"] = (_level(float(d.get("pct") or 0), dw, dc), f"Disk {d['mount']}", d.get("pct"), "% used")
+                rule = disk_rule(host, d["mount"])
+                w, c = (rule["warn"], rule["crit"]) if rule["mode"] == "custom" else (dw, dc)
+                found[f"disk:{d['mount']}"] = (_level(float(d.get("pct") or 0), w, c), f"Disk {d['mount']}", d.get("pct"), "% used")
     if "inode" in parts:
-        for d in _top(facts.get("inodes")):
+        for d in armed(facts.get("inodes")):
             if d.get("mount") and d.get("size"):
                 found[f"inode:{d['mount']}"] = (_level(float(d.get("pct") or 0), dw, dc), f"Inodes {d['mount']}", d.get("pct"), "% used")
     recent = [x for x in samples if x.ts >= now - timedelta(minutes=max(minutes, 1) * 2)]
@@ -176,7 +209,7 @@ def resources(host: Host, settings: dict[str, Any], sample: Any = None, live: di
     out: dict[str, Any]
     if points and (live or {}).get("connected", True):
         p = points[-1]
-        disks = sorted((live or {}).get("disks") or [], key=lambda d: -float(d.get("pct") or 0))
+        disks = sorted(watched(host, (live or {}).get("disks")), key=lambda d: -float(d.get("pct") or 0))
         out = {"source": "live", "ts": p.get("t"), "cpu": p.get("cpu"), "mem": p.get("mem"), "swap": p.get("swap"),
                "disk": disks[0]["pct"] if disks else p.get("disk"), "disk_mount": disks[0]["mount"] if disks else "",
                "load": p.get("load"), "cpus": (live or {}).get("cpus")}
@@ -208,6 +241,9 @@ def resources(host: Host, settings: dict[str, Any], sample: Any = None, live: di
         lv = ((host.alarm_state or {}).get(key) or {}).get("level")
         if lv in LEVELS and LEVELS[lv] > LEVELS[out["levels"][key]]:
             out["levels"][key] = lv
+    for key, v in (host.alarm_state or {}).items():  # a drive with its own thresholds that is over them
+        if key.startswith("disk:") and isinstance(v, dict) and LEVELS.get(v.get("level"), 0) > LEVELS[out["levels"]["disk"]]:
+            out["levels"]["disk"] = v["level"]
     out["worst"] = max(out["levels"].values(), key=lambda lv: LEVELS[lv])
     return out
 
