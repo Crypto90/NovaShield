@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -73,10 +73,11 @@ def test_app_lines_have_their_own_cursor_and_block_after_about_ten_failures():
     stamp = lambda d: d.strftime("%Y-%m-%dT%H:%M:%S+0000")  # noqa: E731
     lines = [f"{stamp(now - timedelta(minutes=30 - i))} vw vaultwarden[7]: Username or password is incorrect. Try again. "
              f"IP: 198.51.100.77. Username: x." for i in range(11)]
-    cursors = {"app": (now - timedelta(minutes=25, seconds=30)).timestamp()}
+    epoch = lambda d: d.replace(tzinfo=timezone.utc).timestamp()  # noqa: E731 - utcnow() is naive UTC, not local time
+    cursors = {"app": epoch(now - timedelta(minutes=25, seconds=30))}
     events, _, _ = shield.parse_log_batch([], [], "+0000", now, 0, 0, cursors=cursors, app_lines=["#source=journal"] + lines)
     assert len(events) == 6  # the five older ones were read before
-    assert cursors["app"] > (now - timedelta(minutes=22)).timestamp()
+    assert cursors["app"] > epoch(now - timedelta(minutes=22))
     events, _, _ = shield.parse_log_batch([], [], "+0000", now, 0, 0, cursors={}, app_lines=lines)
     settings = {"shield_mode": "protect", "shield_threshold": 20, "shield_score_decay_hours": 24, "shield_ban_hours": [24],
                 "shield_allowlist": [], "shield_protect_private": True, "shield_single_host_block_limit": 0}
