@@ -244,7 +244,7 @@ class AllowIn(BaseModel):
 
 
 @router.post("/shield/allow")
-def allow(body: AllowIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+async def allow(body: AllowIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
     net = _clean_nets([body.cidr], "IP/CIDR")
     if not net:
         raise HTTPException(400, "invalid IP/CIDR")
@@ -257,8 +257,12 @@ def allow(body: AllowIn, p: Principal = Depends(require("admin")), db: Session =
         if shield.is_protected(shield.target(t), shield._nets([net])):
             t.status, t.blocked_until = "observed", None
     audit(db, p.username, "shield.allowlist_add", net, ip=p.ip)
+    db.commit()
     realtime.broadcast_block([])
-    return {"ok": True, "allowlist": cur}
+    from .. import allowsync
+
+    synced = allowsync.reapply(p.username)
+    return {"ok": True, "allowlist": cur, **synced}
 
 
 @router.get("/shield/events")
@@ -736,7 +740,12 @@ async def put_settings(values: dict[str, Any], request: Request, p: Principal = 
         realtime.reconcile()
     if any(k.startswith("shield_") for k in changed):
         realtime.broadcast_block([])
-    return {"values": out}
+    synced = {}
+    if "shield_allowlist" in changed:
+        from .. import allowsync
+
+        synced = allowsync.reapply(p.username)
+    return {"values": out, **({"allowlist_sync": synced} if synced else {})}
 
 
 @router.get("/audit")

@@ -32,7 +32,8 @@ def host_info(db, host: Host, playbook: str = "") -> dict[str, Any]:
     from .. import traps
     from ..settings_store import get_setting
 
-    return {"traps": traps.playbook_info(db, host, playbook) if playbook in traps.PLAYBOOKS else None, "ssh_ports": sorted(set(ports or [22])), "user": host.username, "waf_policy": get_setting(db, "waf_policy"),
+    return {"allowlist": list(get_setting(db, "shield_allowlist") or []),
+            "traps": traps.playbook_info(db, host, playbook) if playbook in traps.PLAYBOOKS else None, "ssh_ports": sorted(set(ports or [22])), "user": host.username, "waf_policy": get_setting(db, "waf_policy"),
             "cred_kind": host.credential.kind if host.credential else None,
             "ns_ip": host.observed_source_ip or "", "facts": facts, "os": facts.get("os", {}),
             "scraper": (host.alarm_state or {}).get("web_botnet") or {}}
