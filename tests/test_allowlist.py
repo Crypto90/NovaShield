@@ -146,7 +146,11 @@ def test_real_apache_lets_allowlisted_clients_through(tmp_path, allowed):
     load = "\n".join(f"LoadModule {m}_module {mods}/mod_{m}.so" for m in
                      ("mpm_prefork" if os.path.exists(f"{mods}/mod_mpm_prefork.so") else "mpm_event", "authz_core", "authz_host", "dir", "mime",
                       "setenvif", "headers", "reqtimeout", "unixd", "log_config") if os.path.exists(f"{mods}/mod_{m}.so"))
-    (tmp_path / "h.conf").write_text(f"ServerRoot {tmp_path}\nServerName localhost\nListen 127.0.0.1:{port}\nPidFile {tmp_path}/h.pid\n"
+    types = next((x for x in ("/etc/mime.types", "/etc/apache2/mime.types", "/private/etc/apache2/mime.types") if os.path.exists(x)), None)
+    if types is None:
+        (tmp_path / "mime.types").write_text("text/html html\n")
+        types = tmp_path / "mime.types"
+    (tmp_path / "h.conf").write_text(f"ServerRoot {tmp_path}\nServerName localhost\nListen 127.0.0.1:{port}\nPidFile {tmp_path}/h.pid\nTypesConfig {types}\n"
                                      f"ErrorLog {tmp_path}/err.log\nMutex file:{tmp_path}\n{load}\nDocumentRoot {tmp_path}/www\n"
                                      f"<Directory {tmp_path}/www>\n  Require all granted\n</Directory>\n{prot}\n{scr}\n")
     t = subprocess.run([httpd, "-t", "-f", str(tmp_path / "h.conf")], capture_output=True, text=True)
@@ -154,7 +158,8 @@ def test_real_apache_lets_allowlisted_clients_through(tmp_path, allowed):
     p = subprocess.Popen([httpd, "-D", "FOREGROUND", "-f", str(tmp_path / "h.conf")], stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         _wait(port)
-        assert _get(port) == 200
+        log = tmp_path / "err.log"
+        assert _get(port) == 200, (p.poll(), log.read_text()[-2000:] if log.exists() else "no error log")
         got = {"scanner": _get(port, ua="sqlmap/1.8"), "exploit": _get(port, "/.git/config"), "scraper": _get(port, ua=UA),
                "scraper_with_referer": _get(port, ua=UA, ref="https://a.example/")}
         if allowed:

@@ -732,6 +732,11 @@ def _nginx_q(rx: str) -> str:
     return '"~*' + rx.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _nginx_exact(text: str) -> str:
+    """A map key that matches exactly this string (case-sensitive), as a regex - never hashed."""
+    return '"~^' + re.escape(text).replace("\\", "\\\\").replace('"', '\\"') + '$"'
+
+
 def build_nginx(info, p) -> str:
     if str(p.get("action") or "install") == "remove":
         return PRELUDE + r"""
@@ -1265,7 +1270,9 @@ log "NovaShield scraper block removed"
         "        Require not env ns_scraper", "    </RequireAll>", "</Location>"])
     # nginx: maps in the http context, one "if" per server block
     maps = [f"# Managed by NovaShield: distributed scraper block ({what}). Lift it: playbook web_scraper_block, action=remove",
-            "map $http_user_agent $ns_scr_ua {", "    default 0;"] + [f'    "{ua}" 1;' for ua in uas] + ["}"]
+            # anchored regex keys: exact keys are hashed, and a whole User-Agent is longer than nginx's default
+            # map_hash_bucket_size (64) - the configtest refused the rule on every nginx
+            "map $http_user_agent $ns_scr_ua {", "    default 0;"] + [f"    {_nginx_exact(ua)} 1;" for ua in uas] + ["}"]
     last = "$ns_scr_ua"
     if no_ref:
         maps += ['map "$ns_scr_ua:$http_referer" $ns_scr_noref {', "    default 0;", '    "1:" 1;', "}"]

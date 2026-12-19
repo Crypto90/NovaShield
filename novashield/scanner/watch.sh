@@ -88,9 +88,9 @@ traps() {
         a=$((NOW - x)); [ $a -ge 0 ] && [ $a -lt "${NS_TRAPS_SETTLE:-8}" ] && continue  # is the neighbour read as well? look again
         w=direct; y=$(stat -c %X "$c" 2>/dev/null)
         if [ -n "$y" ] && [ "$y" != $OLD ]; then d=$((x - y)); [ ${d#-} -le 300 ] && w=bulk; fi
-        printf 'T %s %s %s\n' "$x" "$w" "$f" || exit 0
-        touch -a -d @$OLD "$f" "$c" 2>/dev/null
+        touch -a -d @$OLD "$f" "$c" 2>/dev/null  # armed again first: a read right after this one is not lost
         [ "$(stat -c %X "$f" 2>/dev/null)" = $OLD ] || BAD="$BAD$f|"  # cannot be set back (read-only disk): report it once
+        printf 'T %s %s %s\n' "$x" "$w" "$f" || exit 0
       done < "$L"
     fi
     sleep "${NS_TRAPS_EVERY:-10}"
