@@ -1402,6 +1402,7 @@ if has nginx && [ -f /etc/nginx/conf.d/novashield-traps.conf ]; then
   rm -f /etc/nginx/conf.d/novashield-traps.conf /etc/nginx/snippets/novashield-traps.conf
   nginx -t || exit 1
   systemctl reload nginx 2>/dev/null || nginx -s reload
+  sleep 2  # a reload only signals nginx: the old workers answer for a moment longer
 fi
 R=0
 if [ -f /etc/apache2/conf-available/zz-novashield-traps.conf ]; then a2disconf -q zz-novashield-traps >/dev/null 2>&1; rm -f /etc/apache2/conf-available/zz-novashield-traps.conf; R=1; fi
@@ -1410,6 +1411,7 @@ if [ $R = 1 ]; then
   APCTL=$(command -v apache2ctl || command -v apachectl)
   $APCTL configtest || exit 1
   $APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd
+  sleep 2
 fi
 rm -rf /var/lib/novashield-traps-web
 log "website traps removed"
