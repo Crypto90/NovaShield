@@ -1189,7 +1189,8 @@ def drift(ctx: Context) -> list[Result]:
     if not prev or "sshd" not in prev:
         return []
     out: list[Result] = []
-    cur_keys = {(k["user"], k["fingerprint"]): k for k in ctx.facts.get("ssh_keys", [])}
+    cur_keys = {(k["user"], k["fingerprint"]): k for k in ctx.facts.get("ssh_keys", [])
+                if not str(k.get("comment", "")).startswith("novashield-honeypot-sensor")}  # NovaShield's own sensor key
     old_keys = {(k["user"], k["fingerprint"]) for k in prev.get("ssh_keys", [])}
     new_keys = [cur_keys[k] for k in cur_keys if k not in old_keys]
     out.append(Result("CHG-001", "integrity", "New SSH keys since last scan", "high", "warn" if new_keys else "pass",

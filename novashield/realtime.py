@@ -356,6 +356,9 @@ def reconcile() -> None:
 
 def forget(host_id: int) -> None:
     botnet.forget(host_id)
+    from . import sensors
+
+    sensors.restart(host_id)  # a deleted or changed server stops being a sensor
     w = _watchers.pop(host_id, None)
     if w:
         w.stop()

@@ -1,0 +1,185 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Honeypot sensors: a server's sshd passes attackers on to NovaShield's honeypot (sensors.py)."""
+import asyncio
+import getpass
+import os
+import shutil
+import socket
+import subprocess
+import time
+
+import asyncssh
+import pytest
+
+from novashield import honeypot, realtime, sensors, ssh_honeypot
+from novashield.db import session_scope
+from novashield.models import HoneypotSession, Host, ThreatEvent
+from novashield.remediation import playbooks as pbs
+
+INFO = {"ssh_ports": [22], "sensor": {"key": "ssh-ed25519 " + "A" * 68 + " novashield-honeypot-sensor", "user": "novashield",
+                                      "from": "198.51.100.250"}}
+
+
+def test_ports_are_checked():
+    assert sensors.ports({"ssh_port": 2222, "tcp_ports": "5900, 2323 2323"}) == (2222, [2323, 5900])
+    assert sensors.ports({"ssh_port": 0, "tcp_ports": "8080"}) == (0, [8080])
+    for bad, msg in [({"ssh_port": 22}, "1024"), ({"ssh_port": 2222, "tcp_ports": "80"}, "1024"), ({"ssh_port": 0}, "at least"),
+                     ({"ssh_port": 2222, "tcp_ports": "2222"}, "twice"), ({"ssh_port": "x"}, "numbers"),
+                     ({"ssh_port": 0, "tcp_ports": ",".join(str(3000 + i) for i in range(9))}, "at most")]:
+        with pytest.raises(ValueError, match=msg):
+            sensors.ports(bad)
+    with pytest.raises(ValueError, match="real SSH"):
+        sensors.ports({"ssh_port": 2222}, [22, 2222])
+
+
+def test_the_key_can_only_listen():
+    line = pbs.sensor_key_line(INFO["sensor"]["key"], [2222, 5900], "198.51.100.250")
+    assert line.startswith('restrict,port-forwarding,permitlisten="*:2222",permitlisten="*:5900",command="/bin/false",from="198.51.100.250" ssh-ed25519 ')
+    d = pbs.sensor_dropin("novashield", [2222, 5900])
+    assert "Match User novashield" in d and "AllowTcpForwarding remote" in d and "PermitListen *:2222 *:5900" in d
+    s = pbs.render(pbs.get("honeypot_sensor"), INFO, {"ssh_port": 2222, "tcp_ports": "5900"}, "t1")
+    assert "$SSHD -t" in s and "restore" in s and "sshd_config.d" in s
+    r = pbs.render(pbs.get("honeypot_sensor"), INFO, {"action": "remove"}, "t1")
+    assert "rm -f $DROP" in r and "close_ports" in r
+    for bad_info, msg in [({**INFO["sensor"], "user": "root"}, "own account"), ({**INFO["sensor"], "user": "x;y"}, "own account"),
+                          ({**INFO["sensor"], "key": "ssh-rsa AAAA evil"}, "bad sensor key")]:
+        with pytest.raises(pbs.PlaybookError, match=msg):
+            pbs.render(pbs.get("honeypot_sensor"), {**INFO, "sensor": bad_info}, {"ssh_port": 2222}, "t1")
+    with pytest.raises(pbs.PlaybookError, match="sensor key"):
+        pbs.render(pbs.get("honeypot_sensor"), {"ssh_ports": [22]}, {"ssh_port": 2222}, "t1")
+    for script in (s, r):
+        subprocess.run(["sh", "-n"], input=script, text=True, check=True)
+
+
+def test_sensor_key_is_made_once_and_stays_secret():
+    with session_scope() as db:
+        priv, pub = sensors.key(db)
+        again = sensors.key(db)
+        from novashield.models import Setting
+
+        stored = db.get(Setting, sensors.KEY_SETTING).value
+    assert (priv, pub) == again and pub.startswith("ssh-ed25519 ") and pub.endswith(" novashield-honeypot-sensor")
+    assert "PRIVATE KEY" in priv and "PRIVATE KEY" not in str(stored)  # encrypted at rest
+
+
+# --------------------------------------------------------------------------- through a real sshd
+
+
+def _port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _sshd():
+    for p in ("/usr/sbin/sshd", "/usr/local/sbin/sshd"):
+        if os.path.exists(p):
+            return p
+    return None
+
+
+@pytest.fixture()
+def sshd(tmp_path, monkeypatch):
+    """A real sshd run by this user: it accepts only the sensor key, for the sensor's ports."""
+    exe = _sshd()
+    if not exe:
+        pytest.skip("no sshd")
+    user = getpass.getuser()
+    port, ssh_p, tcp_p, other = _port(), _port(), _port(), _port()
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(tmp_path / "hostkey")], check=True)
+    with session_scope() as db:
+        _, pub = sensors.key(db)
+    (tmp_path / "conf.d").mkdir()
+    (tmp_path / "conf.d" / "50-novashield-sensor.conf").write_text(pbs.sensor_dropin(user, [ssh_p, tcp_p]))
+    (tmp_path / "keys").write_text(pbs.sensor_key_line(pub, [ssh_p, tcp_p]) + "\n")
+    (tmp_path / "sshd_config").write_text(f"Include {tmp_path}/conf.d/*.conf\nPort {port}\nListenAddress 127.0.0.1\n"
+                                          f"HostKey {tmp_path}/hostkey\nPidFile {tmp_path}/sshd.pid\nAuthorizedKeysFile {tmp_path}/keys\n"
+                                          "StrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+                                          "AllowTcpForwarding no\nGatewayPorts no\n")
+    t = subprocess.run([exe, "-t", "-f", str(tmp_path / "sshd_config")], capture_output=True, text=True)
+    if t.returncode != 0:
+        pytest.skip("sshd refuses to run here: " + t.stderr[-200:])
+    proc = subprocess.Popen([exe, "-D", "-e", "-f", str(tmp_path / "sshd_config")], stderr=open(tmp_path / "sshd.log", "w"),
+                            start_new_session=True)
+    for _ in range(50):
+        try:
+            with socket.create_connection(("127.0.0.1", port), 0.2):
+                break
+        except OSError:
+            time.sleep(0.1)
+    with session_scope() as db:
+        h = Host(name=f"sensor-{time.time_ns()}", address="127.0.0.1", port=port, username=user, kind="linux",
+                 host_key=" ".join((tmp_path / "hostkey.pub").read_text().split()[:2]),  # pinned, as NovaShield stores it
+                 options={"honeypot_sensor": {"ssh": ssh_p, "tcp": [tcp_p]}})
+        db.add(h)
+        db.flush()
+        hid = h.id
+    monkeypatch.setattr(realtime, "broadcast_block", lambda ips: None)
+    monkeypatch.setattr(honeypot, "notify", lambda *a, **k: None)
+    yield SimpleNs(hid=hid, port=port, ssh_p=ssh_p, tcp_p=tcp_p, other=other, user=user, log=tmp_path / "sshd.log")
+    proc.terminate()
+    proc.wait(10)
+    with session_scope() as db:
+        db.query(ThreatEvent).filter(ThreatEvent.host_id == hid).delete()
+        db.query(HoneypotSession).filter(HoneypotSession.port.in_([ssh_p, tcp_p])).delete()
+        db.delete(db.get(Host, hid))
+
+
+class SimpleNs:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def test_attackers_on_the_sensor_reach_the_honeypot(sshd):
+    async def scenario():
+        await ssh_honeypot.reconfigure(0, shell=True, ai=False)
+        s = sensors.Sensor(sshd.hid)
+        s.start()
+        try:
+            for _ in range(100):
+                if s.status["state"] in ("listening", "error"):
+                    break
+                await asyncio.sleep(0.1)
+            assert s.status["state"] == "listening", (s.status, sshd.log.read_text()[-600:])
+            # an attacker logs in to the sensor's SSH honeypot port and runs a command in the fake shell
+            async with asyncssh.connect("127.0.0.1", sshd.ssh_p, username="root", password="123456", known_hosts=None, client_keys=None,
+                                        config=None, agent_path=None, preferred_auth="password") as c:
+                assert c.get_extra_info("server_version").startswith("SSH-2.0-OpenSSH_8.9p1 Ubuntu")
+                r = await c.run("uname -a", check=False)
+                assert "Linux srv-web01" in r.stdout
+            # a scanner touches a decoy port of the sensor
+            rd, wr = await asyncio.open_connection("127.0.0.1", sshd.tcp_p)
+            wr.write(b"GET / HTTP/1.0\r\n\r\n")
+            await wr.drain()
+            await asyncio.wait_for(rd.read(), 10)
+            wr.close()
+            await asyncio.sleep(0.5)
+            assert s.status["connections"] >= 2
+        finally:
+            s.stop()
+            await ssh_honeypot.reconfigure(0)
+
+    asyncio.run(scenario())
+    with session_scope() as db:
+        sess = db.query(HoneypotSession).filter(HoneypotSession.port == sshd.ssh_p).one()
+        assert sess.ip == "127.0.0.1" and sess.logged_in and sess.commands == ["uname -a"]
+        kinds = {e.kind for e in db.query(ThreatEvent).filter(ThreatEvent.host_id == sshd.hid)}
+        assert kinds == {"ssh_honeypot", "honeypot"}  # both counted for the sensor server
+
+
+def test_the_sensor_key_can_do_nothing_else(sshd):
+    async def scenario():
+        with session_scope() as db:
+            priv, _ = sensors.key(db)
+        k = asyncssh.import_private_key(priv)
+        async with asyncssh.connect("127.0.0.1", sshd.port, username=sshd.user, client_keys=[k], known_hosts=None, config=None,
+                                    agent_path=None) as c:
+            r = await asyncio.wait_for(c.run("id", check=False), 15)
+            assert "uid=" not in (r.stdout or "")  # the forced command ran, not "id"
+            with pytest.raises((asyncssh.ChannelListenError, asyncssh.Error)):
+                await c.forward_remote_port("", sshd.other, "127.0.0.1", 9)  # any other port is refused
+            with pytest.raises((asyncssh.ChannelOpenError, asyncssh.Error, OSError)):
+                await c.open_connection("127.0.0.1", sshd.port)  # no local forwarding either
+
+    asyncio.run(scenario())

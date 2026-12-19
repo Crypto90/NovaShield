@@ -16,7 +16,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, geo, honeypot, honeyworld, monitors, notify, realtime, scheduler, ssh_honeypot, telegram_bot
+from . import __version__, geo, honeypot, honeyworld, sensors, monitors, notify, realtime, scheduler, ssh_honeypot, telegram_bot
 from .api import act_routes, agent_routes, ai_routes, auth_routes, host_routes, monitor_routes, sso_routes, system_routes, trap_routes, waf_routes
 from .config import get_settings
 from .db import init_engine, session_scope
@@ -63,9 +63,10 @@ async def lifespan(app: FastAPI):
         honeypot.set_tarpit(app_settings.get("honeypot_tarpit", False))
         if app_settings.get("honeypot_ports"):
             await honeypot.reconfigure(app_settings["honeypot_ports"])
-        if app_settings.get("honeypot_ssh_port"):
-            await ssh_honeypot.reconfigure(app_settings["honeypot_ssh_port"], app_settings.get("honeypot_ssh_shell", False),
-                                           app_settings.get("honeypot_ssh_ai", True), honeyworld.options(app_settings))
+        # also without a port of its own: sensor servers pass their connections to it (sensors.py)
+        await ssh_honeypot.reconfigure(app_settings["honeypot_ssh_port"], app_settings.get("honeypot_ssh_shell", False),
+                                       app_settings.get("honeypot_ssh_ai", True), honeyworld.options(app_settings))
+        sensors.reconcile()
         await asyncio.to_thread(geo.load_local)
     log.info("NovaShield %s started (data: %s)", __version__, settings.data_dir)
     try:
@@ -81,6 +82,7 @@ async def lifespan(app: FastAPI):
         tg_task.cancel()
     realtime.stop_all()
     dog.stop()
+    sensors.stop_all()
     await honeypot.reconfigure([])
     await ssh_honeypot.reconfigure(0)
 
