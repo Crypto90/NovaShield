@@ -51,20 +51,20 @@ def overview(p: Principal = Depends(require("viewer")), db: Session = Depends(ge
     for h in db.query(Host).filter(Host.kind == "linux").order_by(Host.name).all():
         acc = engine.access_of(h)
         st = traps.state(h)
-        w = (h.facts or {}).get("websites") or {}
+        kinds = {str(s).split("|")[0] for s in (h.facts or {}).get("web_servers") or []}
         last = {j.playbook: j for j in db.query(Job).filter(Job.host_id == h.id, Job.playbook.in_(list(traps.PLAYBOOKS))).order_by(Job.id).all()}
         hosts.append({"id": h.id, "name": h.name, "web": st.get("web"), "files": st.get("files"), "can_run": gate.allows(acc, "run"),
-                      "access": acc.get("tier") if acc.get("mode") == "gate" else acc.get("mode"), "servers": w.get("servers") or [],
+                      "access": acc.get("tier") if acc.get("mode") == "gate" else acc.get("mode"), "web_server": bool(kinds & {"nginx", "apache2", "httpd"}),
                       "gate_current": acc.get("mode") != "gate" or acc.get("version") == gate.version(),
                       "jobs": {traps.PLAYBOOKS[k]: {"id": j.id, "status": j.status} for k, j in last.items()},
                       "crawl": traps.crawl_snippet(traps._bait(web[h.id])) if st.get("web") and h.id in web else None})
     hits = []
-    for r in db.query(TrapHit).filter(TrapHit.kind != "fetch").order_by(TrapHit.id.desc()).limit(100).all():
+    for r in db.query(TrapHit).filter(TrapHit.kind != "fetch").order_by(TrapHit.last_at.desc(), TrapHit.id.desc()).limit(100).all():
         b = baits.get(r.bait_id)
         hits.append({**model_dict(r, ["id", "ts", "last_at", "kind", "ip", "level", "detail", "count"]), "host": names.get(r.host_id, ""),
                      "place": b.place if b else "", "from": (names.get(b.host_id) or b.host_name) if b else ""})
     fetches = [{**model_dict(r, ["id", "ts", "ip", "detail"]), "host": names.get(r.host_id, "")}
-               for r in db.query(TrapHit).filter(TrapHit.kind == "fetch").order_by(TrapHit.id.desc()).limit(50).all()]
+               for r in db.query(TrapHit).filter(TrapHit.kind == "fetch").order_by(TrapHit.ts.desc()).limit(50).all()]
     ai = [{"ts": iso(s.started_at), "ip": s.ip, "verdict": s.verdict, "answers": s.answers or {}}
           for s in db.query(HoneypotSession).filter(HoneypotSession.verdict != "").order_by(HoneypotSession.id.desc()).limit(50).all()]
     return {"totals": traps.overview(db), "hosts": hosts, "hits": hits, "fetches": fetches, "ai": ai, "honeypot": ssh_honeypot.status()}

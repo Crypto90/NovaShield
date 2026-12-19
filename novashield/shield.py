@@ -43,7 +43,8 @@ WEIGHTS = {
     # logins of self-hosted services: about ten failures from one source within hours cross the default threshold
     "mail_auth": 2.0, "proxmox_auth": 2.0, "nextcloud_auth": 2.0, "vaultwarden_auth": 2.0, "homeassistant_auth": 2.0,
     # traps (traps.py): whoever uses a bait login is blocked at once, whatever the threshold (see ingest)
-    "trap_fetch": 10.0, "trap_crawl": 15.0, "trap_use": 30.0,
+    # a fetch counts like the probe it is: another site can make a visitor's browser request any path here
+    "trap_fetch": 5.0, "trap_crawl": 8.0, "trap_use": 30.0,
 }
 KIND_LABEL = {
     "ssh_failed": "SSH password guessing", "ssh_invalid_user": "SSH invalid users", "ssh_preauth": "SSH pre-auth drops",

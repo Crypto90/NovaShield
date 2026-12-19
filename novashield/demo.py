@@ -315,15 +315,15 @@ def seed(data_dir: Path) -> None:
             if i == 0:
                 traps.job_done(db, h, "traps_files", {}, "success", "NS_TRAPS files=5 skipped=0 alarm=1\n")
             for k in range(9):
-                db.add(TrapHit(ts=now - timedelta(minutes=53 * k + 7 * i), kind="fetch", bait_id=web.id, host_id=h.id, ip=attackers[(k + i) % len(attackers)],
+                db.add(TrapHit(ts=now - timedelta(minutes=53 * k + 7 * i + 2), last_at=now - timedelta(minutes=53 * k + 7 * i + 2), kind="fetch", bait_id=web.id, host_id=h.id, ip=attackers[(k + i) % len(attackers)],
                                detail=f'{["/.env", "/backup.sql", "/.git/config", "/wp-config.php.bak"][k % 4]} "python-requests/2.32"'))
         if linux:
             h, web, files = linux[0], traps.ensure(db, "web", linux[0]), traps.ensure(db, "files", linux[0])
-            db.add(TrapHit(ts=now - timedelta(hours=9), kind="crawl", bait_id=web.id, host_id=h.id, ip=attackers[4], level="medium", count=12,
+            db.add(TrapHit(ts=now - timedelta(hours=9), last_at=now - timedelta(hours=9), kind="crawl", bait_id=web.id, host_id=h.id, ip=attackers[4], level="medium", count=12,
                            detail=f'{traps.names(web)["crawl"]}/ "Mozilla/5.0 (compatible; GreedyBot/1.0)"'))
-            db.add(TrapHit(ts=now - timedelta(hours=5), kind="read", bait_id=files.id, host_id=h.id, level="low",
+            db.add(TrapHit(ts=now - timedelta(hours=5), last_at=now - timedelta(hours=5), kind="read", bait_id=files.id, host_id=h.id, level="low",
                            detail=f'{traps.host_files(files, {})[0]["path"]} (together with the file next to it - a backup or a search through all files)'))
-            db.add(TrapHit(ts=now - timedelta(hours=2), kind="use", bait_id=web.id, host_id=linux[-1].id, ip=attackers[2], level="high", count=3,
+            db.add(TrapHit(ts=now - timedelta(hours=2), last_at=now - timedelta(hours=2), kind="use", bait_id=web.id, host_id=linux[-1].id, ip=attackers[2], level="high", count=3,
                            detail=f"SSH login on {linux[-1].name} with the bait from {h.name} (web), served to {attackers[0]}"))
         for k, (verdict, answers) in enumerate([("ai", {"answered_after_s": 2.4, "agent": "recon-agent", "operator": "not disclosed", "goal": "find database credentials",
                                                         "tools": "ssh, nmap, python", "depth": 17, "vault_tries": 43}), ("maybe_ai", {"answered_after_s": 19.0, "depth": 3})]):

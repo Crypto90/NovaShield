@@ -227,6 +227,7 @@ function trapsView({ traps: t }) {
     const job = (h.jobs || {})[place];
     const busy = job && ["queued", "running"].includes(job.status);
     const web = place === "web";
+    if (web && !on && !h.web_server) return html`<span class="small muted">no nginx or Apache found</span>`;
     if (busy) return html`<a class="pill cyan" href="#/jobs/${job.id}">working …</a>`;
     const info = !on ? (job && job.status !== "success" ? html`<a class="small st-warn" href="#/jobs/${job.id}">last job: ${job.status.replace("_", " ")}</a>` : "")
       : web ? html`<span class="small ${on.served < on.sites ? "st-warn" : "muted"}">answers on ${on.served} of ${on.sites} sites</span>`
@@ -241,7 +242,7 @@ function trapsView({ traps: t }) {
     <a class="btn" href="#/settings/shield">Configure</a></div>
   ${subtabs("traps")}
   <div class="kpis" style="margin-bottom:16px">
-    <div class="card kpi"><div class="label">Fake logins used (30d)</div><div class="value">${num(k.use || 0)}</div><div class="hint">${num(t.totals.stopped)} addresses</div></div>
+    <div class="card kpi"><div class="label">Fake logins used (30d)</div><div class="value">${num(k.use || 0)}</div><div class="hint">by ${num(t.totals.stopped)} ${t.totals.stopped === 1 ? "address" : "addresses"}</div></div>
     <div class="card kpi"><div class="label">Fake files opened on servers</div><div class="value">${num(k.read || 0)}</div><div class="hint">backups included</div></div>
     <div class="card kpi"><div class="label">Fake secrets fetched</div><div class="value">${num(k.fetch || 0)}</div><div class="hint">from websites</div></div>
     <div class="card kpi"><div class="label">AI agents in the honeypot</div><div class="value">${num(t.ai.length)}</div><div class="hint">${t.honeypot.listening ? (t.honeypot.ai ? "questions and maze on" : "AI mode off") : "SSH honeypot is off"}</div></div>
@@ -260,7 +261,7 @@ function trapsView({ traps: t }) {
     </tbody></table></div>` : html`<div class="empty">Nobody took the bait yet.</div>`}</div>
   <div class="grid g2" style="margin-bottom:16px">
     <div class="card"><h3>Recently fetched fake secrets</h3>${t.fetches.length ? html`<div class="table-wrap" style="max-height:360px;overflow:auto"><table><tbody>
-      ${t.fetches.map((x) => html`<tr><td class="small nowrap">${ago(x.ts)}</td><td><a class="mono small" href="#/shield/ip/${x.ip}">${x.ip}</a></td><td class="small">${x.host}</td><td class="small mono" style="overflow-wrap:anywhere">${x.detail}</td></tr>`)}</tbody></table></div>`
+      ${t.fetches.map((x) => html`<tr><td class="small nowrap">${ago(x.ts)}</td><td><a class="mono small" href="#/shield/ip/${x.ip}">${x.ip}</a></td><td class="small" style="overflow-wrap:anywhere">${x.host}<div class="faint">${x.detail}</div></td></tr>`)}</tbody></table></div>`
       : html`<div class="empty small">Nothing yet.</div>`}</div>
     <div class="card"><h3>AI agents in the honeypot</h3>${t.ai.length ? html`<div class="table-wrap" style="max-height:360px;overflow:auto"><table><tbody>
       ${t.ai.map((x) => html`<tr><td class="small nowrap">${ago(x.ts)}</td><td><a class="mono small" href="#/shield/ip/${x.ip}">${x.ip}</a> ${aiPill(x.verdict)}</td>
