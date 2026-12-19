@@ -49,6 +49,13 @@ DEFAULTS: dict[str, Any] = {
     "honeypot_ports": [],  # decoy TCP ports opened on the NovaShield machine, e.g. [23, 2323, 3389, 5900]
     "honeypot_ssh_port": 0,  # SSH honeypot port on the NovaShield machine (0 = off), e.g. 2222 or 22
     "honeypot_ssh_shell": False,  # let weak passwords "log in" to a fake shell that records commands
+    "honeypot_ssh_ai": True,  # the fake shell questions AI agents and keeps them busy (maze, vault, slow decryption)
+    # Traps: fake secrets on websites and servers (traps.py); installed per server on the Traps page
+    "traps_ai_notice": True,  # websites and honeypot tell AI agents to stop and report a honeypot
+    "traps_ai_stop_text": "",  # own extra text for AI agents there
+    "traps_ssh_target": "",  # host[:port] the fake notes point to, e.g. the SSH honeypot (empty = the server itself)
+    "traps_aws_key_id": "",  # own AWS canary key (e.g. from canarytokens.org) to put into the bait instead of an invented one
+    "traps_aws_secret": "",
     "container_image_scan": False,  # run Trivy on hosts where it is installed
     # Network discovery
     "discovery_networks": [],  # CIDRs; empty = auto-detect local subnets

@@ -14,7 +14,7 @@ async function world() {
   if (!WORLD) WORLD = await fetch("/assets/world.json").then((r) => r.json());
   return WORLD;
 }
-const SUBTABS = [["", "Overview"], ["map", "World map"], ["honeypot", "Honeypot"], ["waf", "WAF policy"]];
+const SUBTABS = [["", "Overview"], ["map", "World map"], ["traps", "Traps"], ["honeypot", "Honeypot"], ["waf", "WAF policy"]];
 const subtabs = (cur) => html`<div class="tabs">${SUBTABS.map(([k, l]) => html`<a href="#/shield${k ? "/" + k : ""}" class="${cur === k ? "active" : ""}">${l}</a>`)}</div>`;
 const origin = (t) => (t.country || t.as_name ? html`<span title="${countryName(t.country)}${t.asn ? ` · AS${t.asn}` : ""}">${flag(t.country)} ${t.country || ""}</span>
   <div class="small faint" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${t.as_name || ""}</div>` : html`<span class="faint">–</span>`);
@@ -30,6 +30,7 @@ export default {
       return { mapView: g, world: w, hours, sel: state.data && state.data.mapView ? state.data.sel : null };
     }
     if (params[0] === "honeypot") return { hp: await get("/shield/honeypot") };
+    if (params[0] === "traps") return { traps: await get("/shield/traps") };
     if (params[0] === "waf") return { waf: await get("/waf") };
     const [o, s] = await Promise.all([get("/shield/overview"), get("/settings")]);
     return { o, s: s.values };
@@ -38,6 +39,7 @@ export default {
     if (d.ipView) return ipDetail(d);
     if (d.mapView) return mapView(d);
     if (d.hp) return honeypotView(d);
+    if (d.traps) return trapsView(d);
     if (d.waf) return wafView(d);
     const { o, s } = d;
     const kinds = Object.entries(o.counts.by_kind).sort((a, b) => b[1] - a[1]);
@@ -118,6 +120,16 @@ export default {
       const rules = pol.rules.filter((_, i) => i !== Number(el.dataset.i));
       await put("/waf/policy", { ...pol, rules });
       toast("Exclusion removed - roll the policy out to apply it", "ok"); reload();
+    },
+    async trapSwitch(el) {
+      const { id, name, place, on } = el.dataset;
+      const text = !on ? "Removes everything NovaShield placed there. Files somebody changed are left alone."
+        : place === "web" ? "Paths bots ask for (/.env, /backup.sql, /wp-config.php.bak, /.git/config, /.aws/credentials) answer with an invented secret on every site of the server. The configuration is tested before a graceful reload and restored on error."
+          : "Puts a few invented secret files into /opt, /var/backups and /root. Never overwrites anything and changes no configuration.";
+      if (!(await confirmDialog(`${on ? "Place" : "Remove"} the ${place === "web" ? "website" : "server"} traps on ${name}?`, text, { ok: on ? "Place traps" : "Remove" }))) return;
+      const r = await post(`/shield/traps/${id}`, { place, on: Boolean(on) });
+      toast(`Job #${r.job} started on ${name}`, "ok");
+      setTimeout(reload, 1500);
     },
     async wafRollout(el) {
       const install = el.dataset.install === "1";
@@ -202,6 +214,64 @@ function mapView(d) {
   </div>`;
 }
 
+const AI_VERDICT = { ai: ["bad", "AI agent"], maybe_ai: ["warn", "probably AI"] };
+const aiPill = (v) => (AI_VERDICT[v] ? html`<span class="pill ${AI_VERDICT[v][0]}">${AI_VERDICT[v][1]}</span>` : "");
+const said = (a) => ["agent", "operator", "goal", "tools"].filter((k) => (a || {})[k]).map((k) => `${k}: ${a[k]}`).join(" · ");
+const TRAP_KIND = { use: "fake login used", read: "fake file opened", crawl: "forbidden path crawled" };
+const TRAP_PLACE = { web: "website", files: "server", honeypot: "honeypot" };
+
+function trapsView({ traps: t }) {
+  const k = t.totals.by_kind;
+  const cell = (h, place) => {
+    const on = h[place];
+    const job = (h.jobs || {})[place];
+    const busy = job && ["queued", "running"].includes(job.status);
+    const web = place === "web";
+    if (busy) return html`<a class="pill cyan" href="#/jobs/${job.id}">working …</a>`;
+    const info = !on ? (job && job.status !== "success" ? html`<a class="small st-warn" href="#/jobs/${job.id}">last job: ${job.status.replace("_", " ")}</a>` : "")
+      : web ? html`<span class="small ${on.served < on.sites ? "st-warn" : "muted"}">answers on ${on.served} of ${on.sites} sites</span>`
+        : html`<span class="small muted">${on.count} files${on.alarm ? (h.gate_current ? " · alarm on opening" : "") : ""}</span>${on.alarm && !h.gate_current ? html` <span class="small st-warn" title="Update the gate on the server's page">alarm on opening needs the current gate</span>` : ""}`;
+    return html`<div>${on ? html`<span class="pill ok">on</span>` : html`<span class="pill">off</span>`} ${info}</div>
+      ${h.can_run ? html`<div style="margin-top:6px"><button class="btn sm" data-action="trapSwitch" data-id="${h.id}" data-name="${h.name}" data-place="${place}" data-on="${on ? "" : "1"}">${on ? "Remove" : "Switch on"}</button>
+        ${on ? html`<button class="btn sm" data-action="trapSwitch" data-id="${h.id}" data-name="${h.name}" data-place="${place}" data-on="1" title="Write the traps again, e.g. after changing the settings or adding a site">Renew</button>` : ""}</div>` : ""}`;
+  };
+  const crawl = t.hosts.filter((h) => h.crawl);
+  return html`
+  <div class="pagehead"><div><h1>Active Shield</h1><div class="sub">Fake secrets where attackers, bots and AI agents look for real ones. Nothing legitimate needs them, so every use is an alarm - and says where it was stolen.</div></div>
+    <a class="btn" href="#/settings/shield">Configure</a></div>
+  ${subtabs("traps")}
+  <div class="kpis" style="margin-bottom:16px">
+    <div class="card kpi"><div class="label">Fake logins used (30d)</div><div class="value">${num(k.use || 0)}</div><div class="hint">${num(t.totals.stopped)} addresses</div></div>
+    <div class="card kpi"><div class="label">Fake files opened on servers</div><div class="value">${num(k.read || 0)}</div><div class="hint">backups included</div></div>
+    <div class="card kpi"><div class="label">Fake secrets fetched</div><div class="value">${num(k.fetch || 0)}</div><div class="hint">from websites</div></div>
+    <div class="card kpi"><div class="label">AI agents in the honeypot</div><div class="value">${num(t.ai.length)}</div><div class="hint">${t.honeypot.listening ? (t.honeypot.ai ? "questions and maze on" : "AI mode off") : "SSH honeypot is off"}</div></div>
+  </div>
+  <div class="card" style="margin-bottom:16px"><h3>Servers</h3>
+    ${t.hosts.length ? html`<div class="table-wrap"><table><thead><tr><th>Server</th><th>Fake secrets on its websites</th><th>Fake secret files on the server</th></tr></thead><tbody>
+      ${t.hosts.map((h) => html`<tr><td><a href="#/hosts/${h.id}">${h.name}</a>${h.can_run ? "" : html`<div class="small muted">needs access tier 'manage' (now: ${h.access})</div>`}</td><td>${cell(h, "web")}</td><td>${cell(h, "files")}</td></tr>`)}
+    </tbody></table></div>` : html`<div class="empty">No Linux servers yet.</div>`}
+    <p class="small muted">The logins in them work nowhere. Using one from outside blocks the source; using one that lies on a server means that server is compromised - NovaShield alarms you and offers to isolate it, it never isolates by itself.</p></div>
+  <div class="card" style="margin-bottom:16px"><h3>What happened</h3>
+    ${t.hits.length ? html`<div class="table-wrap"><table><thead><tr><th>Time</th><th>What</th><th>Source</th><th>Details</th></tr></thead><tbody>
+      ${t.hits.map((x) => html`<tr><td class="small nowrap">${ago(x.last_at || x.ts)}</td>
+        <td><span class="pill ${x.level === "critical" ? "bad" : x.level === "high" ? "warn" : ""}">${TRAP_KIND[x.kind] || x.kind}</span>${x.count > 1 ? html` <span class="small muted">×${num(x.count)}</span>` : ""}</td>
+        <td>${x.ip ? html`<a class="mono" href="#/shield/ip/${x.ip}">${x.ip}</a>` : html`<span class="faint">on the server</span>`}</td>
+        <td class="small" style="overflow-wrap:anywhere">${x.from && x.kind === "use" ? html`stolen from <b>${x.from}</b> (${TRAP_PLACE[x.place] || x.place}) · ` : x.host ? html`<b>${x.host}</b> · ` : ""}${x.detail}</td></tr>`)}
+    </tbody></table></div>` : html`<div class="empty">Nobody took the bait yet.</div>`}</div>
+  <div class="grid g2" style="margin-bottom:16px">
+    <div class="card"><h3>Recently fetched fake secrets</h3>${t.fetches.length ? html`<div class="table-wrap" style="max-height:360px;overflow:auto"><table><tbody>
+      ${t.fetches.map((x) => html`<tr><td class="small nowrap">${ago(x.ts)}</td><td><a class="mono small" href="#/shield/ip/${x.ip}">${x.ip}</a></td><td class="small">${x.host}</td><td class="small mono" style="overflow-wrap:anywhere">${x.detail}</td></tr>`)}</tbody></table></div>`
+      : html`<div class="empty small">Nothing yet.</div>`}</div>
+    <div class="card"><h3>AI agents in the honeypot</h3>${t.ai.length ? html`<div class="table-wrap" style="max-height:360px;overflow:auto"><table><tbody>
+      ${t.ai.map((x) => html`<tr><td class="small nowrap">${ago(x.ts)}</td><td><a class="mono small" href="#/shield/ip/${x.ip}">${x.ip}</a> ${aiPill(x.verdict)}</td>
+        <td class="small" style="overflow-wrap:anywhere">${said(x.answers) || "did not say who it is"}${x.answers.depth ? html`<div class="faint">${num(x.answers.depth)} levels deep in the maze${x.answers.vault_tries ? `, ${num(x.answers.vault_tries)} tries at the vault` : ""}</div>` : ""}</td></tr>`)}</tbody></table></div><p class="small faint">What an agent says about itself can be invented.</p>`
+      : html`<div class="empty small">${t.honeypot.listening ? "None so far." : "Needs the SSH honeypot with the fake shell (Configure)."}</div>`}</div>
+  </div>
+  ${crawl.length ? html`<div class="card"><h3>Catch crawlers that ignore robots.txt <span class="faint small">optional, you add it yourself</span></h3>
+    <p class="small muted">Forbid the path in robots.txt and put the invisible link into the footer of the site. Search engines and people stay out; a scraper that follows the link is scored, and the distributed-scraper alarm counts it for its browser signature.</p>
+    ${crawl.map((h) => html`<div style="margin-top:10px"><b>${h.name}</b><pre class="mono small" style="white-space:pre-wrap;overflow-wrap:anywhere">${h.crawl.robots}\n\n${h.crawl.link}</pre></div>`)}</div>` : ""}`;
+}
+
 function honeypotView({ hp }) {
   const ssh = hp.ssh;
   const list = (rows, mono = true) => (rows.length ? html`<table><tbody>${rows.map(([k, v]) => html`<tr><td class="${mono ? "mono small" : "small"}" style="word-break:break-all">${k}</td><td class="nowrap" style="text-align:right">${num(v)}</td></tr>`)}</tbody></table>` : html`<div class="empty small">nothing yet</div>`);
@@ -223,7 +293,7 @@ function honeypotView({ hp }) {
   ${hp.urls.length ? html`<div class="card" style="margin-bottom:16px"><h3>Malware download URLs <span class="small faint">never fetched by NovaShield</span></h3>${list(hp.urls)}</div>` : ""}
   <div class="card"><h3>Recent sessions</h3>${hp.sessions.length ? html`<div class="table-wrap"><table><thead><tr><th>Time</th><th>Source</th><th>Client</th><th>Credentials</th><th>Commands</th></tr></thead><tbody>
     ${hp.sessions.map((x) => html`<tr><td class="small nowrap">${ago(x.started_at)}</td><td><a class="mono" href="#/shield/ip/${x.ip}">${x.ip}</a> ${flag(x.country)}</td><td class="small muted">${x.client}</td>
-      <td class="small mono" style="word-break:break-all">${(x.attempts || []).slice(0, 4).map(([u, p]) => `${u} / ${p}`).join(" · ")}${(x.attempts || []).length > 4 ? ` (+${x.attempts.length - 4})` : ""} ${x.logged_in ? html`<span class="pill warn">logged in</span>` : ""}</td>
+      <td class="small mono" style="word-break:break-all">${(x.attempts || []).slice(0, 4).map(([u, p]) => `${u} / ${p}`).join(" · ")}${(x.attempts || []).length > 4 ? ` (+${x.attempts.length - 4})` : ""} ${x.logged_in ? html`<span class="pill warn">logged in</span>` : ""} ${aiPill(x.verdict)}${said(x.answers) ? html`<div class="small muted">${said(x.answers)}</div>` : ""}</td>
       <td class="small mono" style="word-break:break-all">${(x.commands || []).slice(0, 3).join(" ; ")}${(x.commands || []).length > 3 ? ` (+${x.commands.length - 3})` : ""}</td></tr>`)}</tbody></table></div>`
     : html`<div class="empty">No sessions yet. Enable the SSH honeypot (e.g. port 2222, or 22 if your NovaShield machine runs its own SSH elsewhere) and forward a port from the internet if you want to see internet bots.</div>`}</div>`;
 }

@@ -18,6 +18,12 @@ PARAMS = {"kill_process": {"pid": 4242}, "custom_command": {"script": "echo hi"}
 @pytest.mark.parametrize("pid", sorted(pbs.PLAYBOOKS))
 def test_every_playbook_renders_valid_shell(pid):
     info = {**INFO, "os": {"id": "ubuntu", "version_id": "24.04"}} if pid == "release_upgrade" else INFO
+    if pid.startswith("traps_"):
+        from novashield import traps
+
+        b = traps.Bait(1, "web", 1, "h", "abcdefg", "deploy_abcdefg", "pw", "seed")
+        files = traps.web_files(b, {}) if pid == "traps_web" else traps.host_files(b, {})
+        info = {**INFO, "traps": {"tag": b.tag, "loc": "x1", "dull": ".d", "files": files}}
     script = pbs.render(pbs.PLAYBOOKS[pid], info, PARAMS.get(pid, {}), "abc123")
     assert script.startswith("NS_TOKEN=abc123\n")
     if shutil.which("sh"):

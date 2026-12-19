@@ -426,6 +426,39 @@ class HoneypotSession(Base):
     logged_in: Mapped[bool] = mapped_column(Boolean, default=False)
     commands: Mapped[list] = mapped_column(JSON, default=list)
     urls: Mapped[list] = mapped_column(JSON, default=list)
+    verdict: Mapped[str] = mapped_column(String(16), default="")  # "" | ai | maybe_ai (did it answer the question for AI agents?)
+    answers: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)  # what it told about itself (may be invented)
+
+
+class TrapBait(Base):
+    """A fake login and the place it was put (novashield/traps.py). Kept for good: stolen lists are used for years."""
+
+    __tablename__ = "trap_baits"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    place: Mapped[str] = mapped_column(String(16))  # web | files | honeypot
+    host_id: Mapped[Optional[int]] = mapped_column(ForeignKey("hosts.id", ondelete="SET NULL"), nullable=True, index=True)
+    host_name: Mapped[str] = mapped_column(String(128), default="")
+    tag: Mapped[str] = mapped_column(String(16), unique=True)
+    username: Mapped[str] = mapped_column(String(64))
+    password: Mapped[str] = mapped_column(String(64))  # works nowhere
+    seed: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class TrapHit(Base):
+    """Somebody fetched, read or used a trap."""
+
+    __tablename__ = "trap_hits"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ts: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    last_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    kind: Mapped[str] = mapped_column(String(16), index=True)  # fetch | crawl | read | use
+    bait_id: Mapped[Optional[int]] = mapped_column(ForeignKey("trap_baits.id", ondelete="SET NULL"), nullable=True, index=True)
+    host_id: Mapped[Optional[int]] = mapped_column(ForeignKey("hosts.id", ondelete="SET NULL"), nullable=True, index=True)  # where it was seen
+    ip: Mapped[str] = mapped_column(String(64), default="", index=True)
+    level: Mapped[str] = mapped_column(String(16), default="low")
+    detail: Mapped[str] = mapped_column(Text, default="")
+    count: Mapped[int] = mapped_column(Integer, default=1)
 
 
 class Monitor(Base):

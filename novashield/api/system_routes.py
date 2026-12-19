@@ -419,7 +419,7 @@ def shield_honeypot(p: Principal = Depends(current_principal), db: Session = Dep
             "ips_30d": len({r.ip for r in rows}), "logins_30d": sum(1 for r in rows if r.logged_in),
             "top_users": users.most_common(15), "top_passwords": passwords.most_common(15), "top_pairs": pairs.most_common(15),
             "top_commands": commands.most_common(20), "urls": urls.most_common(30),
-            "sessions": [{**model_dict(r, ["id", "ip", "port", "started_at", "ended_at", "client", "attempts", "logged_in", "commands", "urls"]),
+            "sessions": [{**model_dict(r, ["id", "ip", "port", "started_at", "ended_at", "client", "attempts", "logged_in", "commands", "urls", "verdict", "answers"]),
                           "country": (geo.lookup(r.ip) or {}).get("country", "")} for r in rows[:150]]}
 
 
@@ -703,6 +703,10 @@ async def put_settings(values: dict[str, Any], request: Request, p: Principal = 
             values["honeypot_ports"] = sorted({int(x) for x in values["honeypot_ports"] if 0 < int(x) < 65536})
         except (TypeError, ValueError) as exc:
             raise HTTPException(400, "honeypot ports must be numbers") from exc
+    if any(k.startswith("traps_") for k in values):
+        from .trap_routes import clean_settings
+
+        clean_settings(values)
     if "shield_ban_hours" in values:
         try:
             values["shield_ban_hours"] = [float(x) for x in values["shield_ban_hours"] if float(x) > 0][:6] or [24]
@@ -720,11 +724,11 @@ async def put_settings(values: dict[str, Any], request: Request, p: Principal = 
     db.commit()
     if "honeypot_ports" in changed:
         await honeypot.reconfigure(out["honeypot_ports"])
-    if "honeypot_ssh_port" in changed or "honeypot_ssh_shell" in changed:
+    if changed.keys() & {"honeypot_ssh_port", "honeypot_ssh_shell", "honeypot_ssh_ai"}:
         from ..config import get_settings as _cfg
 
         if not _cfg().demo_mode:
-            await ssh_honeypot.reconfigure(out["honeypot_ssh_port"], out["honeypot_ssh_shell"])
+            await ssh_honeypot.reconfigure(out["honeypot_ssh_port"], out["honeypot_ssh_shell"], out["honeypot_ssh_ai"])
     if "realtime_enabled" in changed:
         realtime.reconcile()
     if any(k.startswith("shield_") for k in changed):

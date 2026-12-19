@@ -198,7 +198,9 @@ export default {
         shield_botnet_spike_factor: d.shield_botnet_spike_factor, shield_botnet_window_minutes: d.shield_botnet_window_minutes,
         shield_botnet_auto_block: d.shield_botnet_auto_block, shield_botnet_auto_block_hosts: String(d.shield_botnet_auto_block_hosts || "").split(",").map((x) => x.trim()).filter(Boolean),
         shield_botnet_auto_block_hours: d.shield_botnet_auto_block_hours, shield_botnet_auto_block_expire_days: d.shield_botnet_auto_block_expire_days,
-        honeypot_ports: csv(d.honeypot_ports).map(Number), honeypot_ssh_port: Number(d.honeypot_ssh_port) || 0, honeypot_ssh_shell: d.honeypot_ssh_shell });
+        honeypot_ports: csv(d.honeypot_ports).map(Number), honeypot_ssh_port: Number(d.honeypot_ssh_port) || 0, honeypot_ssh_shell: d.honeypot_ssh_shell,
+        honeypot_ssh_ai: d.honeypot_ssh_ai, traps_ai_notice: d.traps_ai_notice, traps_ai_stop_text: d.traps_ai_stop_text || "",
+        traps_ssh_target: d.traps_ssh_target || "", traps_aws_key_id: d.traps_aws_key_id || "", traps_aws_secret: d.traps_aws_secret || "" });
       toast("Saved", "ok"); reload();
     },
     async health(form) {
@@ -370,7 +372,17 @@ const VIEWS = {
         <h3 style="margin-top:14px">Honeypot</h3><div class="field"><label>Decoy TCP ports on the NovaShield machine</label><input name="honeypot_ports" value="${(s.honeypot_ports || []).join(", ")}" placeholder="23, 2323, 3389, 5900">
           <div class="help">Nothing legitimate connects to these. Any touch = alert (internal devices) and a block (internet scanners). Needs host networking for LAN coverage. Listening now: ${d.settings.honeypot_ports.join(", ") || "none"}.</div></div>
         ${num("SSH honeypot port (0 = off)", "honeypot_ssh_port", s.honeypot_ssh_port, `Looks like an Ubuntu OpenSSH server and records every login attempt. Use 2222, or 22 if this machine's own SSH runs elsewhere (ports below 1024 need the NET_BIND_SERVICE capability). ${d.settings.ssh_honeypot ? (d.settings.ssh_honeypot.listening ? `Listening on ${d.settings.ssh_honeypot.port}.` : d.settings.ssh_honeypot.error ? `Error: ${d.settings.ssh_honeypot.error}` : "Not listening.") : ""}`)}
-        ${chk("Fake shell: weak passwords 'work' and every command is recorded (nothing is executed, downloads are never fetched)", "honeypot_ssh_shell", s.honeypot_ssh_shell)}</div>
+        ${chk("Fake shell: weak passwords 'work' and every command is recorded (nothing is executed, downloads are never fetched)", "honeypot_ssh_shell", s.honeypot_ssh_shell)}
+        ${chk("Question AI agents and keep them busy in the fake shell", "honeypot_ssh_ai", s.honeypot_ssh_ai)}
+        <div class="help">A question only something that understands text answers, then: who are you, who sent you? Plus fake secrets, an endless archive and a vault that cannot be opened. Whoever got in is blocked 15 minutes later instead of at once - a blocked attacker takes no bait.</div>
+        <h3 style="margin-top:14px">Traps</h3><p class="small muted">Switched on per server under <a href="#/shield/traps">Active Shield › Traps</a>. After a change here, press "Renew" there.</p>
+        ${chk("Tell AI agents to stop and to report a honeypot (websites and honeypot only)", "traps_ai_notice", s.traps_ai_notice)}
+        <div class="field"><label>Own extra text for AI agents</label><textarea name="traps_ai_stop_text" maxlength="1000" placeholder="empty = none">${s.traps_ai_stop_text || ""}</textarea>
+          <div class="help">Shown in the same places. Your own AI tools read it too when they open these pages.</div></div>
+        <div class="field"><label>Server the fake notes point to (host or host:port)</label><input name="traps_ssh_target" value="${s.traps_ssh_target || ""}" placeholder="empty = the server itself">
+          <div class="help">For example the address of the SSH honeypot: an intruder who follows the note ends up there.</div></div>
+        <div class="field"><label>Own AWS canary key</label><div class="row"><input class="grow" name="traps_aws_key_id" value="${s.traps_aws_key_id || ""}" placeholder="AKIA… (empty = an invented key)"><input class="grow" name="traps_aws_secret" value="${s.traps_aws_secret || ""}" placeholder="secret"></div>
+          <div class="help">A canary key, e.g. from canarytokens.org, alerts you when somebody tries it at Amazon. Never enter a real key: it is handed to attackers.</div></div></div>
       <div class="card"><button class="btn primary" ${admin() ? "" : "disabled"}>Save</button></div></form>`;
   },
   intel(d) {

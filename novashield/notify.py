@@ -52,6 +52,7 @@ EVENTS: dict[str, str] = {
     "change": "System changes (new SSH keys, ports, services, SUID files)",
     "new_device": "New device on the local network",
     "honeypot": "Honeypot port touched",
+    "trap": "Traps (a fake secret was read or used)",
     "ai": "AI Autopilot incident reports",
     "ai_briefing": "AI daily security briefing",
     "update": "New NovaShield version available",

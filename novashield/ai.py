@@ -67,7 +67,7 @@ CHAT_PLAYBOOKS_BLOCKED = {"custom_command"}
 # what the chat may propose (a human approves): fixes, not removals or upgrades of whole systems
 CHAT_PLAYBOOKS = AUTOPILOT_PLAYBOOKS | {"all_updates", "ssh_hardening", "firewall_policy", "nginx_protection", "apache_protection",
                                         "waf_modsecurity", "docker_hardening", "reboot", "isolate_host", "kill_process"}
-TRIAGE_EVENTS = {"attack_detected", "attack_blocked", "login", "hostkey_mismatch", "finding", "account", "honeypot",
+TRIAGE_EVENTS = {"attack_detected", "attack_blocked", "login", "hostkey_mismatch", "finding", "account", "honeypot", "trap",
                  "health", "change", "vulnerability", "host_down"}
 MAX_ROUNDS = 14
 

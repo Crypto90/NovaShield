@@ -21,7 +21,7 @@ from .db import session_scope
 from .models import Host, utcnow
 from .notify import notify
 from .settings_store import all_settings
-from . import alarms, botnet, gate, selfaddr, shield
+from . import alarms, botnet, gate, selfaddr, shield, traps
 
 log = logging.getLogger("novashield.realtime")
 
@@ -177,7 +177,7 @@ class Watcher:
 
     def _process(self, lines: list[str]) -> None:
         now = utcnow()
-        ssh_lines, web_lines, app_lines, other = [], [], [], []
+        ssh_lines, web_lines, app_lines, other, trap_lines = [], [], [], [], []
         for l in lines:
             if l.startswith("S "):
                 body = l[2:]
@@ -186,6 +186,8 @@ class Watcher:
                 web_lines.append(l[2:])
             elif l.startswith("A "):  # logins of self-hosted services (mail, Proxmox, Nextcloud ...)
                 app_lines.append(l[2:])
+            elif l.startswith("T "):  # a fake secret file was opened on the server
+                trap_lines.append(l[2:])
         with session_scope() as db:
             host = db.get(Host, self.host_id)
             if host is None:
@@ -193,7 +195,13 @@ class Watcher:
             settings = all_settings(db)
             self.ipv6_prefix = shield.ipv6_prefix(settings)
             tz = (host.facts or {}).get("tz", "+0000")
-            events = [e for e in (shield.parse_ssh_line(l, tz, now) for l in ssh_lines) if e]
+            trap = traps.Lookup(db, host)
+            events = []
+            for l in ssh_lines:
+                ev = shield.parse_ssh_line(l, tz, now)
+                events += [e for e in (ev, trap.line(ev, l, "SSH login")) if e]
+            for l in trap_lines[:100]:
+                traps.read_line(db, host, l, now)
             flood = int(settings.get("shield_web_flood_requests", 1500) or 1500)
             max_web = max_waf = 0.0
             for l in web_lines:
@@ -214,13 +222,16 @@ class Watcher:
                 if ev:
                     events.append(ev)
                 if not info.get("waf"):  # the access log line of the same request already counts for rate limits
+                    hit = trap.web(info)
+                    if hit:
+                        events.append(hit)
                     events += self._rate(info, flood)
                     botnet.observe(self.host_id, info)  # cross-address statistics (distributed scrapers)
             max_app = 0.0
             for l in app_lines:
                 ev = shield.parse_app_line(l, tz, now)
                 if ev:
-                    events.append(ev)
+                    events += [e for e in (ev, trap.line(ev, l, "login to a service")) if e]
                     max_app = max(max_app, ev.ts.replace(tzinfo=timezone.utc).timestamp())
             res = shield.ingest(db, host, events, settings, now)
             cur = dict(host.log_cursors or {})

@@ -1348,6 +1348,229 @@ log "scraper block active on Apache ({what}): $CONF"
         "NS_TOKEN=$NS_TOKEN sh /run/novashield-scraper-$NS_TOKEN.sh; rc=$?; rm -f /run/novashield-scraper-$NS_TOKEN.sh; exit $rc\n"
 
 
+# --------------------------------------------------------------------------- traps (novashield/traps.py)
+
+TRAP_CHECK = r"""
+answers() {  # $1 host name, $2 path, $3 text: does this site of the server answer the path with that text?
+  for ip in 127.0.0.1 $MYIP; do
+    curl -sk -m 5 -A ns-trap-check --resolve "$1:443:$ip" "https://$1$2" 2>/dev/null | grep -qE -- "$3" && return 0
+    curl -s -m 5 -A ns-trap-check --resolve "$1:80:$ip" "http://$1$2" 2>/dev/null | grep -qE -- "$3" && return 0
+  done
+  return 1
+}
+MYIP=$(hostname -I 2>/dev/null | awk '{print $1}')
+NAMES=$(sites | tr ' ' '\n' | grep -E '^[A-Za-z0-9.-]+\.[A-Za-z0-9-]+$' | sort -u | head -25)
+[ -n "$NAMES" ] || NAMES=localhost
+REAL=0
+for n in $NAMES; do  # a real secret file that is public right now?
+  for p in /.env /.env.bak /.env.production /backup.sql /wp-config.php.bak /.aws/credentials; do
+    if answers "$n" "$p" '^[A-Z][A-Z0-9_]+=|CREATE TABLE|DB_PASSWORD|aws_secret_access_key' && ! answers "$n" "$p" "_$TAG"; then
+      log "WARNING: $n$p is a REAL file anybody can download - change what is in it and move it away"; REAL=$((REAL+1))
+    fi
+  done
+done
+"""
+
+TRAP_RESULT = r"""
+SITES=0; SERVED=0
+for n in $NAMES; do
+  SITES=$((SITES+1))
+  if answers "$n" /.env "_$TAG"; then SERVED=$((SERVED+1)); else log "note: $n does not answer /.env with the trap (another rule, a redirect or a proxy comes first)"; fi
+done
+has curl || log "curl is missing - not checked whether the sites answer"
+log "traps answer on $SERVED of $SITES site(s)"
+echo "NS_TRAPS sites=$SITES served=$SERVED real=$REAL"
+"""
+
+
+def _traps(info: dict[str, Any]) -> dict[str, Any]:
+    t = info.get("traps")
+    if not t:
+        raise PlaybookError("switch the traps on under Active Shield - Traps (they need the bait of the server)")
+    return t
+
+
+def build_traps_web(info, p) -> str:
+    if str(p.get("action") or "install") == "remove":
+        return PRELUDE + r"""
+if has nginx && [ -f /etc/nginx/conf.d/novashield-traps.conf ]; then
+  for f in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
+    [ -f "$f" ] || continue
+    grep -q 'snippets/novashield-traps' "$f" || continue
+    t=$(readlink -f "$f"); sed '/novashield-traps\.conf;/d' "$t" > "$t.ns" && cat "$t.ns" > "$t" && rm -f "$t.ns"
+  done
+  rm -f /etc/nginx/conf.d/novashield-traps.conf /etc/nginx/snippets/novashield-traps.conf
+  nginx -t || exit 1
+  systemctl reload nginx 2>/dev/null || nginx -s reload
+fi
+R=0
+if [ -f /etc/apache2/conf-available/zz-novashield-traps.conf ]; then a2disconf -q zz-novashield-traps >/dev/null 2>&1; rm -f /etc/apache2/conf-available/zz-novashield-traps.conf; R=1; fi
+if [ -f /etc/httpd/conf.d/zz-novashield-traps.conf ]; then rm -f /etc/httpd/conf.d/zz-novashield-traps.conf; R=1; fi
+if [ $R = 1 ]; then
+  APCTL=$(command -v apache2ctl || command -v apachectl)
+  $APCTL configtest || exit 1
+  $APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd
+fi
+rm -rf /var/lib/novashield-traps-web
+log "website traps removed"
+"""
+    from .. import traps
+
+    t = _traps(info)
+    http, server = traps.nginx_conf(t)
+    nginx = PRELUDE + f"TAG={q(t['tag'])}\n" + SCRAPER_PROBE + rf"""
+NS_NORMAL_UA={q(normal_ua())}
+has nginx || {{ log "nginx is not installed on this host"; exit 10; }}
+B=/var/backups/novashield/traps-$NS_TOKEN; mkdir -p $B
+CONF=/etc/nginx/conf.d/novashield-traps.conf
+SNIP=/etc/nginx/snippets/novashield-traps.conf
+mkdir -p /etc/nginx/conf.d /etc/nginx/snippets
+[ -f $CONF ] && cp -a $CONF $B/conf; [ -f $SNIP ] && cp -a $SNIP $B/snip
+: > $B/edited
+sites() {{ nginx -T 2>/dev/null | sed -n 's/^[[:space:]]*server_name[[:space:]]\+\(.*\);.*/\1/p'; }}
+""" + TRAP_CHECK + rf"""
+UP=$(probe || true); NB=$(normal)
+echo {q(traps.b64(http))} | base64 -d > $CONF && chmod 600 $CONF
+echo {q(traps.b64(server))} | base64 -d > $SNIP && chmod 600 $SNIP
+n=0
+for f in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
+  [ -f "$f" ] || continue
+  t=$(readlink -f "$f")
+  [ "$t" = "$CONF" ] && continue
+  grep -qxF "$t" $B/edited && continue
+  grep -qE '^[[:space:]]*server_name[[:space:]].*;' "$t" || continue
+  cp -a "$t" "$B/$(echo "$t" | tr / _)"; echo "$t" >> $B/edited
+  # always the first include after server_name: the web protection would close the connection before the trap answers
+  sed '/novashield-traps\.conf;/d' "$t" | awk '{{print}} /^[ \t]*server_name[ \t].*;[ \t]*(#.*)?$/ {{match($0,/^[ \t]*/); print substr($0,1,RLENGTH) "include /etc/nginx/snippets/novashield-traps.conf;"}}' > "$t.ns" && cat "$t.ns" > "$t"; rm -f "$t.ns"
+  n=$((n+1))
+done
+restore() {{
+  while IFS= read -r t; do [ -n "$t" ] && cp -a "$B/$(echo "$t" | tr / _)" "$t"; done < $B/edited
+  if [ -f $B/conf ]; then cp -a $B/conf $CONF; else rm -f $CONF; fi
+  if [ -f $B/snip ]; then cp -a $B/snip $SNIP; else rm -f $SNIP; fi
+}}
+reload() {{ systemctl reload nginx 2>/dev/null || nginx -s reload; }}
+[ $n -gt 0 ] || {{ log "no site with a server_name found - nothing to protect"; restore; exit 10; }}
+if ! nginx -t; then log "nginx -t failed - all changes restored"; restore; nginx -t; exit 1; fi
+reload || {{ restore; exit 1; }}
+sleep 2
+if [ -n "$UP" ] && ! probe >/dev/null; then log "nginx no longer answers after the change - restoring the previous state"; restore; nginx -t && reload; exit 1; fi
+NA=$(normal)
+if normal_broken "$NB" "$NA"; then log "an ordinary browser got HTTP $NA after the change (before: $NB) - restoring the previous state"; restore; nginx -t && reload; exit 1; fi
+log "website traps active on nginx, added to $n config file(s)"
+""" + TRAP_RESULT
+    conf, files = traps.apache_conf(t)
+    write = "\n".join(f"echo {q(traps.b64(body))} | base64 -d > $NEW/{name}" for name, body in files.items())
+    apache = PRELUDE + f"TAG={q(t['tag'])}\n" + SCRAPER_PROBE + rf"""
+NS_NORMAL_UA={q(normal_ua())}
+APCTL=$(command -v apache2ctl || command -v apachectl)
+[ -n "$APCTL" ] || {{ log "Apache is not installed on this host"; exit 10; }}
+if [ -d /etc/apache2/conf-available ]; then
+  CONF=/etc/apache2/conf-available/zz-novashield-traps.conf; DEB=1
+  a2enmod -q alias include authz_core >/dev/null 2>&1
+else
+  CONF=/etc/httpd/conf.d/zz-novashield-traps.conf; DEB=0
+fi
+B=/var/backups/novashield/traps-$NS_TOKEN; mkdir -p $B
+WEB={traps.WEB_DIR}
+[ -f "$CONF" ] && cp -a "$CONF" $B/conf; [ -d $WEB ] && cp -a $WEB $B/web
+sites() {{ $APCTL -S 2>/dev/null | grep -oE '(namevhost|alias|[0-9*\]]:?[0-9]*) +[A-Za-z0-9.-]+\.[A-Za-z0-9-]+' | awk '{{print $NF}}'; }}
+""" + TRAP_CHECK + rf"""
+UP=$(probe || true); NB=$(normal)
+NEW=$WEB.new; rm -rf $NEW; mkdir -p $NEW
+{write}
+if ! $APCTL -M 2>/dev/null | grep -q include_module; then  # without mod_include the second of the request is unknown
+  for f in $NEW/*; do sed 's/<!--#config timefmt="%s" --><!--#echo var="DATE_LOCAL" -->/'"$(date +%s)"'/g' "$f" > "$f.ns" && mv "$f.ns" "$f"; done
+  log "mod_include is not loaded: the fake login is the same for every visitor"
+fi
+chmod 755 $NEW; chmod 644 $NEW/*; rm -rf $WEB; mv $NEW $WEB
+has chcon && chcon -R -t httpd_sys_content_t $WEB 2>/dev/null
+echo {q(traps.b64(conf))} | base64 -d > "$CONF" && chmod 600 "$CONF"
+[ $DEB = 1 ] && a2enconf -q zz-novashield-traps >/dev/null
+restore() {{
+  if [ -f $B/conf ]; then cp -a $B/conf "$CONF"; else rm -f "$CONF"; [ $DEB = 1 ] && a2disconf -q zz-novashield-traps >/dev/null 2>&1; fi
+  rm -rf $WEB; [ -d $B/web ] && cp -a $B/web $WEB
+  return 0
+}}
+reload() {{ $APCTL graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd; }}
+if ! $APCTL configtest; then log "apache configtest failed - restoring the previous state"; restore; $APCTL configtest; exit 1; fi
+reload
+sleep 2
+if [ -n "$UP" ] && ! probe >/dev/null; then log "Apache no longer answers after the change - restoring the previous state"; restore; $APCTL configtest && reload; exit 1; fi
+NA=$(normal)
+if normal_broken "$NB" "$NA"; then log "an ordinary browser got HTTP $NA after the change (before: $NB) - restoring the previous state"; restore; $APCTL configtest && reload; exit 1; fi
+log "website traps active on Apache: $CONF"
+""" + TRAP_RESULT
+    server_kind = str(p.get("server") or "auto")
+    if server_kind in ("nginx", "apache"):
+        return nginx if server_kind == "nginx" else apache
+    return PRELUDE + "\nAPCTL=$(command -v apache2ctl || command -v apachectl)\n" + \
+        "if has nginx && { pgrep -x nginx >/dev/null 2>&1 || [ -z \"$APCTL\" ]; }; then\n" + \
+        "cat > /run/novashield-traps-$NS_TOKEN.sh <<'NSTRAP'\n" + nginx + "\nNSTRAP\nelse\n" + \
+        "cat > /run/novashield-traps-$NS_TOKEN.sh <<'NSTRAP'\n" + apache + "\nNSTRAP\nfi\n" + \
+        "NS_TOKEN=$NS_TOKEN sh /run/novashield-traps-$NS_TOKEN.sh; rc=$?; rm -f /run/novashield-traps-$NS_TOKEN.sh; exit $rc\n"
+
+
+TRAP_FILES_REMOVE = r"""
+D=${NS_TRAPS_DIR:-/var/lib/novashield-traps}
+if [ -f $D/files.list ]; then  # "<sha256>  <path>": only what is still exactly as NovaShield wrote it
+  while IFS= read -r l; do
+    h=${l%%  *}; f=${l#*  }
+    { [ -f "$f" ] && [ ! -L "$f" ]; } || continue
+    if [ "$(sha256sum < "$f" | cut -d' ' -f1)" = "$h" ]; then rm -f "$f"; else log "left alone, it was changed: $f"; fi
+  done < $D/files.list
+  [ -f $D/dirs.list ] && while IFS= read -r d; do rmdir "$d" 2>/dev/null; done < $D/dirs.list
+fi
+rm -rf "$D"
+"""
+
+
+def build_traps_files(info, p) -> str:
+    if str(p.get("action") or "install") == "remove":
+        return PRELUDE + TRAP_FILES_REMOVE + '\nlog "fake secret files removed"\n'
+    from .. import traps
+
+    t = _traps(info)
+    lines = [f"put {q(f['path'])} {f['mode']} {1 if f['watch'] else 0} {1 if f.get('only_new_dir') else 0} {q(traps.b64(f['body']))}" for f in t["files"]]
+    return PRELUDE + TRAP_FILES_REMOVE + rf"""
+DULL={q(t['dull'])}
+umask 077; mkdir -p "$D"
+: > $D/files.list; : > $D/dirs.list; : > $D/watch.list
+OLD=946684800  # an access time long ago: the next time somebody reads the file, it changes (needs no extra software)
+N=0; SKIP=0; ALARM=1
+put() {{  # path mode watch only-in-a-new-directory content
+  dir=$(dirname "$1")
+  if [ -e "$1" ] || [ -L "$1" ]; then log "exists already, left alone: $1"; SKIP=$((SKIP+1)); return; fi
+  if [ -d "$dir" ]; then
+    [ "$4" = 1 ] && ! grep -qxF "$dir" $D/dirs.list && {{ log "in use, left alone: $dir"; SKIP=$((SKIP+1)); return; }}
+  else
+    mkdir -p "$dir" || {{ SKIP=$((SKIP+1)); return; }}
+    case "$dir" in /root/*) chmod 700 "$dir" ;; *) chmod 755 "$dir" ;; esac
+    echo "$dir" >> $D/dirs.list
+  fi
+  printf '%s' "$5" | base64 -d > "$1" || {{ rm -f "$1"; SKIP=$((SKIP+1)); return; }}
+  chmod "$2" "$1"; touch -m -d "${{AGE:-97}} days ago" "$1" 2>/dev/null
+  printf '%s  %s\n' "$(sha256sum < "$1" | cut -d' ' -f1)" "$1" >> $D/files.list
+  N=$((N+1)); log "placed: $1"
+  [ "$3" = 1 ] || return 0
+  c="$dir/$DULL"  # a dull neighbour: a backup reads both, somebody who looks for secrets only the fake one
+  if [ ! -e "$c" ]; then
+    echo "$(basename "$dir")" > "$c"; chmod "$2" "$c"; touch -m -d "${{AGE:-97}} days ago" "$c" 2>/dev/null
+    printf '%s  %s\n' "$(sha256sum < "$c" | cut -d' ' -f1)" "$c" >> $D/files.list
+  fi
+  touch -a -d @$OLD "$1" "$c" 2>/dev/null
+  cat "$1" >/dev/null
+  if [ "$(stat -c %X "$1" 2>/dev/null)" = $OLD ]; then ALARM=0; log "no read alarm for $1: this file system does not record access times (noatime)"; return 0; fi
+  touch -a -d @$OLD "$1"
+  printf '%s|%s\n' "$1" "$c" >> $D/watch.list
+}}
+{chr(10).join(lines)}
+[ -s $D/watch.list ] || ALARM=0
+log "$N fake secret file(s) placed"
+echo "NS_TRAPS files=$N skipped=$SKIP alarm=$ALARM"
+"""
+
+
 # --------------------------------------------------------------------------- incident response
 
 
@@ -1544,6 +1767,20 @@ PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
                                 "Signed-in and returning visitors keep passing. Empty = do not look at cookies."),
                      Param("server", "Web server", "choice", "auto", ["auto", "nginx", "apache"])],
              timeout=300),
+    Playbook("traps_web", "Traps on websites (fake secrets for bots)",
+             "Files that bots ask every web server for (/.env, /backup.sql, /wp-config.php.bak, /.git/config, /.aws/credentials) answer with an "
+             "invented one. The login in it works nowhere; a login attempt with it blocks the source and tells you where it was stolen. Also "
+             "warns you if one of these files is REAL and public. Nothing else on the site changes; validated with configtest, graceful reload, "
+             "restored on error.",
+             "medium", "exposure", build_traps_web,
+             params=[Param("action", "Action", "choice", "install", ["install", "remove"]),
+                     Param("server", "Web server", "choice", "auto", ["auto", "nginx", "apache"])], timeout=600),
+    Playbook("traps_files", "Traps on the server (fake secret files)",
+             "Puts a few invented secrets where an intruder looks (/opt, /var/backups, /root) and a fake security review that says everything "
+             "here is monitored. Opening one raises an alarm (current gate needed), using the login in it means the server is compromised. Never "
+             "overwrites a file, changes no configuration, installs nothing.",
+             "low", "exposure", build_traps_files,
+             params=[Param("action", "Action", "choice", "install", ["install", "remove"])], timeout=120),
     Playbook("release_upgrade", "OS release upgrade (Ubuntu / Debian)",
              "Upgrades the system in place to the next distribution release (Ubuntu: do-release-upgrade non-interactive; "
              "Debian: next release in Debian's own sources, then a full upgrade keeping your configuration files). Pre-flight "

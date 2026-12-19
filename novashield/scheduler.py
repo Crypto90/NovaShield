@@ -307,9 +307,10 @@ def retention(settings: dict[str, Any]) -> None:
                 db.delete(s)
         db.query(HealthSample).filter(HealthSample.ts < utcnow() - timedelta(days=min(days, 30))).delete()
         db.query(ThreatEvent).filter(ThreatEvent.ts < utcnow() - timedelta(days=min(days, 30))).delete()
-        from . import monitors
+        from . import monitors, traps
 
         monitors.retention(db)
+        traps.cleanup(db, max(days, 90))
         db.query(ThreatIP).filter(ThreatIP.status == "observed", ThreatIP.last_seen < utcnow() - timedelta(days=30)).delete()
         db.query(AuditLog).filter(AuditLog.ts < utcnow() - timedelta(days=max(days, 365))).delete()
     from . import actions

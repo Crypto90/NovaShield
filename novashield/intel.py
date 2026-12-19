@@ -44,6 +44,7 @@ ABUSE_CATEGORIES = {
     "web_scanner": [21, 19], "web_ai_crawler": [19], "web_404": [21], "web_flood": [4], "web_bruteforce": [18, 21],
     "honeypot": [14], "mail_auth": [18], "proxmox_auth": [18], "nextcloud_auth": [18, 21], "vaultwarden_auth": [18, 21],
     "homeassistant_auth": [18, 21],
+    "trap_fetch": [21, 15], "trap_crawl": [19], "trap_use": [18, 15],
 }
 TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests inject a mock transport
 _budget = {"day": "", "used": 0}

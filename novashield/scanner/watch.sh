@@ -3,7 +3,7 @@
 # NovaShield realtime stream. Read-only: follows the attack-relevant logs and reports health metrics
 # every 10 seconds, so alarms fire within seconds instead of at the next 5-minute probe.
 # Output lines:  W <web log line>   S <auth/kernel log line>   A <failed login of a self-hosted service>
-#                M <metrics>   H (heartbeat)
+#                M <metrics>   H (heartbeat)   T <epoch> direct|bulk <path>  (a trap file was opened)
 export LC_ALL=C
 has() { command -v "$1" >/dev/null 2>&1; }
 # Line-by-line prefixing in plain sh: awk/mawk would block-buffer piped input.
@@ -73,6 +73,30 @@ metrics() {
   done
 }
 metrics &
+# Traps: fake secret files NovaShield placed (opt-in, root-owned list "path|neighbour"). Their access time is set far back,
+# so a read shows without any extra software. Read together with the dull file next to it: a backup or a search
+# through everything ("bulk"); read alone: somebody looked for secrets. The list is read again every time.
+traps() {
+  L=${NS_TRAPS_DIR:-/var/lib/novashield-traps}/watch.list; OLD=946684800; BAD="|"
+  while :; do
+    if [ -f "$L" ] && [ ! -L "$L" ]; then
+      NOW=$(date +%s)
+      while IFS='|' read -r f c; do
+        { [ -f "$f" ] && [ ! -L "$f" ]; } || continue
+        x=$(stat -c %X "$f" 2>/dev/null); [ -n "$x" ] && [ "$x" != $OLD ] || continue
+        case "$BAD" in *"|$f|"*) continue ;; esac
+        a=$((NOW - x)); [ $a -ge 0 ] && [ $a -lt "${NS_TRAPS_SETTLE:-8}" ] && continue  # is the neighbour read as well? look again
+        w=direct; y=$(stat -c %X "$c" 2>/dev/null)
+        if [ -n "$y" ] && [ "$y" != $OLD ]; then d=$((x - y)); [ ${d#-} -le 300 ] && w=bulk; fi
+        printf 'T %s %s %s\n' "$x" "$w" "$f" || exit 0
+        touch -a -d @$OLD "$f" "$c" 2>/dev/null
+        [ "$(stat -c %X "$f" 2>/dev/null)" = $OLD ] || BAD="$BAD$f|"  # cannot be set back (read-only disk): report it once
+      done < "$L"
+    fi
+    sleep "${NS_TRAPS_EVERY:-10}"
+  done
+}
+traps &
 # Heartbeat: when NovaShield disconnects the write fails and every follower of this group is stopped.
 ( trap '' PIPE; while printf 'H\n' 2>/dev/null; do sleep 20; done; kill 0 ) &
 echo "READY"

@@ -42,6 +42,8 @@ WEIGHTS = {
     "waf_block": 6.0, "waf_alert": 3.0,
     # logins of self-hosted services: about ten failures from one source within hours cross the default threshold
     "mail_auth": 2.0, "proxmox_auth": 2.0, "nextcloud_auth": 2.0, "vaultwarden_auth": 2.0, "homeassistant_auth": 2.0,
+    # traps (traps.py): whoever uses a bait login is blocked at once, whatever the threshold (see ingest)
+    "trap_fetch": 10.0, "trap_crawl": 15.0, "trap_use": 30.0,
 }
 KIND_LABEL = {
     "ssh_failed": "SSH password guessing", "ssh_invalid_user": "SSH invalid users", "ssh_preauth": "SSH pre-auth drops",
@@ -55,6 +57,7 @@ KIND_LABEL = {
     "mail_auth": "mail login failures (SMTP / IMAP)", "proxmox_auth": "Proxmox login failures",
     "nextcloud_auth": "Nextcloud login failures", "vaultwarden_auth": "Vaultwarden login failures",
     "homeassistant_auth": "Home Assistant login failures",
+    "trap_fetch": "fetched a fake secret", "trap_crawl": "crawled a forbidden trap path", "trap_use": "used a fake login",
 }
 
 
@@ -266,7 +269,7 @@ WEB_LOGIN_PATHS = re.compile(r"(/wp-login\.php|/xmlrpc\.php|/user/login|/adminis
 # any application's login/auth endpoint: repeated 401/403 answers there are password guessing / credential stuffing
 AUTH_PATHS = re.compile(r"(login|log-in|signin|sign-in|sign_in|auth|session|token|oauth|account|password|/admin)", re.I)
 BAD_METHODS = {"TRACE", "TRACK", "CONNECT", "DEBUG", "PROPPATCH", "SEARCH"}
-COMBINED = re.compile(r'(\S+) \S+ \S+ \[([^\]]+)\] "([^"]*)" (\d{3}) (\S+)(?: "([^"]*)" "([^"]*)")?')
+COMBINED = re.compile(r'(\S+) \S+ (?P<user>\S+) \[([^\]]+)\] "([^"]*)" (\d{3}) (\S+)(?: "([^"]*)" "([^"]*)")?')
 
 
 WAF_SCORE_RULES = {"949110", "980130", "980170", "959100"}  # CRS anomaly evaluation / correlation rules
@@ -342,6 +345,7 @@ def parse_web_line(line: str, now: datetime, host_tz: str = "+0000") -> tuple[Lo
             path = uri
             ua = ((req.get("headers") or {}).get("User-Agent") or [""])[0]
             ref = ((req.get("headers") or {}).get("Referer") or [""])[0]
+            user = str(d.get("user_id") or "")
             status = int(d.get("status", 0))
             ts = datetime.fromtimestamp(float(d.get("ts", 0)), timezone.utc).replace(tzinfo=None)
         except (ValueError, TypeError, AttributeError):
@@ -351,22 +355,23 @@ def parse_web_line(line: str, now: datetime, host_tz: str = "+0000") -> tuple[Lo
         if not m:
             return None, None
         ip = valid_ip(m.group(1))
+        user = "" if m.group("user") == "-" else m.group("user")
         try:
-            ts = datetime.strptime(m.group(2), "%d/%b/%Y:%H:%M:%S %z").astimezone(timezone.utc).replace(tzinfo=None)
+            ts = datetime.strptime(m.group(3), "%d/%b/%Y:%H:%M:%S %z").astimezone(timezone.utc).replace(tzinfo=None)
         except ValueError:
             ts = now
-        req = m.group(3).split(" ")
+        req = m.group(4).split(" ")
         method = req[0] if req else ""
-        path = req[1] if len(req) > 1 else m.group(3)
-        status = int(m.group(4))
-        ua = m.group(7) or ""
-        ref = "" if m.group(6) in (None, "-") else m.group(6)
+        path = req[1] if len(req) > 1 else m.group(4)
+        status = int(m.group(5))
+        ua = m.group(8) or ""
+        ref = "" if m.group(7) in (None, "-") else m.group(7)
     if not ip:
         return None, None
     path, ua = (path or "")[:MAX_SCAN], ua[:MAX_SCAN]  # a log line cannot make the patterns work on megabytes
     decoded = unquote_plus(unquote_plus(path))[:MAX_SCAN]
     # rejected login *submissions* only: apps polling a session endpoint while logged out also get 401 on GET
-    info = {"ip": ip, "ts": ts, "status": status, "ua": ua, "ref": str(ref or "")[:300], "path": path[:300],
+    info = {"ip": ip, "ts": ts, "status": status, "ua": ua, "ref": str(ref or "")[:300], "path": path[:300], "user": user[:128],
             "auth": method in ("POST", "PUT", "PATCH") and status in (401, 403) and bool(AUTH_PATHS.search(decoded.split("?")[0]))}
     sample = f'{method} {path[:200]} -> {status} "{ua[:80]}"'
     # binary / foreign protocol on the HTTP port (TLS ClientHello, SSH banner, RDP cookie ...), odd methods, open-proxy tests
@@ -392,7 +397,8 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
                     window_s: float = 300, cursors: dict[str, float] | None = None,
                     own_probe: Callable[[str, datetime, str], bool] | None = None,
                     app_lines: Iterable[str] = (),
-                    traffic: Callable[[dict[str, Any]], None] | None = None) -> tuple[list[LogEvent], float, float]:
+                    traffic: Callable[[dict[str, Any]], None] | None = None,
+                    trap: Any = None) -> tuple[list[LogEvent], float, float]:
     """Parse collected log tails. Returns (events, new_ssh_cursor, new_web_cursor).
 
     WAF audit entries have their own cursor (cursors["waf"], read and updated in place): they carry the same
@@ -400,6 +406,7 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
     own_probe(ip, ts, user_agent): True for NovaShield's own scan requests - they count for nothing.
     app_lines: logins of self-hosted services (mail, Proxmox, Nextcloud ...) - own cursor cursors["app"].
     traffic(info): called with every new access log request (the cross-address statistics of novashield.botnet).
+    trap: a traps.Lookup that recognizes bait logins and fake files.
     """
     events: list[LogEvent] = []
     floor = now - timedelta(hours=24)
@@ -416,6 +423,9 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
         if ev and ev.ts > ssh_after:
             events.append(ev)
             max_ssh = max(max_ssh, ev.ts)
+            hit = trap.line(ev, line, "SSH login") if trap is not None else None
+            if hit:
+                events.append(hit)
     per_ip_404: dict[str, int] = defaultdict(int)
     per_ip_err: dict[str, int] = defaultdict(int)
     per_ip_auth: dict[str, int] = defaultdict(int)
@@ -443,6 +453,9 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
         max_web = max(max_web, info["ts"])
         if ev:
             events.append(ev)
+        hit = trap.web(info) if trap is not None else None
+        if hit:
+            events.append(hit)
         if info["status"] == 404:
             per_ip_404[info["ip"]] += 1
         elif info["status"] in (400, 403, 405) and not info.get("auth"):
@@ -464,6 +477,9 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
         if ev and ev.ts > app_after:
             events.append(ev)
             max_app = max(max_app, ev.ts)
+            hit = trap.line(ev, line, "login to a service") if trap is not None else None
+            if hit:
+                events.append(hit)
     if cursors is not None:
         cursors["waf"] = to_epoch(max_waf)
         cursors["app"] = to_epoch(max_app)
@@ -635,6 +651,7 @@ def ingest(db: Session, host: Host, events: list[LogEvent], settings: dict[str, 
     weights = dict(WEIGHTS)
     if not settings.get("shield_block_ai_crawlers", True):
         weights["web_ai_crawler"] = 0.0
+    weights["trap_use"] = max(weights["trap_use"], float(settings.get("shield_threshold", 20) or 20) + 5)
     half_life = float(settings.get("shield_score_decay_hours", 24) or 24)
     grouped: dict[tuple[str, str], list[LogEvent]] = defaultdict(list)
     from . import selfaddr
@@ -674,6 +691,9 @@ def ingest(db: Session, host: Host, events: list[LogEvent], settings: dict[str, 
         res.attack_events += count
     db.flush()
     _handle_logins(db, host, res, now)
+    from . import traps
+
+    traps.record(db, host, events, settings, now)
     return res
 
 
