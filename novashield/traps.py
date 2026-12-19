@@ -9,10 +9,14 @@ Nothing legitimate needs a trap, so every use is a strong signal. The bait is a 
 * `files`     fake secrets on the server itself. Whoever uses one has read files there - the server is compromised
 * `honeypot`  what the fake shell of the SSH honeypot shows
 
-Each place has its own bait user name (`deploy_k7m2qwx`), so a login attempt anywhere in the fleet says where the
-secret was taken from. On websites the name also carries the second it was served, which links a login attempt to the
-address that fetched the file, even when both differ. NovaShield's code is public: names, paths and texts are drawn
-at random for every installation, server and place, and nothing an outsider gets to see mentions NovaShield.
+Each place has its own bait user name, so a login attempt anywhere in the fleet says where the secret was taken from.
+The names look like ordinary accounts (`kbrandt`, `m.ferreira`) and follow no pattern an outsider could filter for:
+they are recognised by looking them up among the baits ever handed out. A name is never one that a server of the
+fleet has, nor one that brute-force bots already tried on the honeypot - a login with it is always somebody who read
+the fake secret. On websites the name ends in five digits: the last digits of the second the file was served
+(`kbrandt48213`), which links a login attempt to the address that fetched the file, even when both differ.
+NovaShield's code is public: names, paths and texts are drawn at random for every installation, server and place,
+and nothing an outsider gets to see mentions NovaShield.
 
 Text for AI agents (a notice that tells them to stop) is served by websites and the honeypot only, never written to
 files on a real server, where it could confuse the administrator's own tools. It only ever addresses the agent: it
@@ -52,7 +56,32 @@ CHECK_UA = "ns-trap-check"  # the playbook's own test requests (they come from t
 STEMS = ("deploy", "backup", "svc", "sync", "ops", "release", "replica", "migrate")
 TAG_CHARS = "abcdefghjkmnpqrstuvwxyz23456789"
 TAG_LEN = 7
+# names handed out before 0.6.1 (`deploy_k7m2qwx`, on websites `deploy_k7m2qwx_1797681951`): still recognised
 BAIT_RE = re.compile(rf"(?<![a-z0-9])(?:{'|'.join(STEMS)})_([{TAG_CHARS}]{{{TAG_LEN}}})(?:_(\d{{10}}))?(?![a-z0-9])")
+SUFFIX = 5  # website names end in the last five digits of the second the file was served
+TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,70}")
+FIRST = ("adrian", "alina", "amelie", "anders", "anouk", "arne", "aylin", "bastian", "beatriz", "bjorn", "bruno", "camille", "carla", "carsten",
+         "cem", "chiara", "clemens", "colin", "dario", "dennis", "dorota", "eliska", "elif", "emil", "enrico", "esther", "fabian", "farid", "felix",
+         "filip", "frida", "gerrit", "giulia", "gunnar", "hamza", "hannes", "helena", "henrik", "ines", "ingrid", "isabel", "jakob", "jana",
+         "jarno", "jesper", "joana", "jonas", "juliane", "kamil", "karin", "katja", "kerstin", "kilian", "klara", "konrad", "lajos", "lars",
+         "laszlo", "leonie", "lina", "lorenz", "luca", "lukas", "magnus", "maja", "malte", "marek", "marit", "marlene", "mateo", "matilda",
+         "mehmet", "milan", "mirko", "nadine", "nele", "niklas", "noemi", "ole", "olga", "oskar", "pavel", "petra", "philipp", "pia", "quentin",
+         "rafael", "renate", "rik", "ronja", "rubens", "sanna", "sebastian", "selin", "silke", "simona", "soren", "stella", "sven", "tamara",
+         "tarek", "theo", "thorsten", "tilde", "tobias", "ulla", "valerie", "vera", "viktor", "wiebke", "xenia", "yannick", "yvonne", "zofia")
+LAST = ("aalto", "abendroth", "almeida", "andersen", "arslan", "auer", "baptiste", "barth", "becker", "bergstrom", "bianchi", "blom", "bogdan",
+        "brandt", "brenner", "carvalho", "castell", "conti", "dahl", "demir", "dietrich", "dobos", "dvorak", "eckert", "egger", "eriksen", "esposito",
+        "falk", "ferreira", "fiala", "fischer", "franke", "fuchs", "gallo", "gerber", "graf", "gruber", "haas", "hahn", "halvorsen", "hartmann",
+        "heikkinen", "hendriks", "hofer", "holm", "horvat", "huber", "jaeger", "jansen", "jovanovic", "kaiser", "kaya", "keller", "klein", "koch",
+        "koenig", "kovacs", "kowalski", "kraus", "krueger", "kuhn", "lang", "laine", "lehmann", "lindqvist", "lorenz", "ludwig", "maier", "marino",
+        "marx", "meyer", "moreau", "moser", "nagel", "nielsen", "novak", "nowak", "oliveira", "ostrowski", "otto", "pavlov", "peeters", "petersen",
+        "pfeiffer", "popescu", "quint", "ramos", "reiter", "ricci", "richter", "roth", "ruiz", "saarinen", "sauer", "schenk", "schreiber", "seidel",
+        "sommer", "stark", "stein", "strand", "szabo", "thiel", "unger", "vargas", "veenstra", "vogel", "voss", "wagner", "walter", "weber",
+        "wendt", "wolff", "yilmaz", "zeller", "ziegler", "zimmer")
+STYLES = ("{f}{last}", "{f}{last}", "{f}.{last}", "{first}.{last}", "{first}{l}", "{last}{f}", "{first}_{last}", "{first}{last}")
+# what brute-force bots and real admins use - a bait must never be one of these (it would be a false alarm)
+COMMON = {"admin", "administrator", "root", "user", "test", "guest", "ubuntu", "debian", "centos", "ec2-user", "oracle", "postgres", "mysql",
+          "git", "ftp", "ftpuser", "www", "www-data", "web", "deploy", "backup", "support", "info", "pi", "jenkins", "ansible", "docker", "dev",
+          "jsmith", "jdoe", "jbrown", "mjones", "dsmith", "msmith", "asmith", "jwilson", "jjohnson", "jmiller", "bwhite", "ajones"}
 WORDS = ("atlas", "borealis", "cobalt", "ember", "falcon", "granite", "harbor", "indigo", "juniper", "kepler", "lumen", "meridian",
          "nimbus", "orchid", "pinnacle", "quartz", "saffron", "tundra", "vertex", "willow", "zephyr", "maple", "onyx", "raven")
 TS = "@TS@"  # in web files: replaced by the web server with the second of the request
@@ -76,6 +105,7 @@ class Bait:
 
 
 _index: dict[str, Bait] | None = None
+_names: dict[str, Bait] | None = None
 
 
 def _bait(row: TrapBait) -> Bait:
@@ -90,9 +120,60 @@ def index(db: "Session") -> dict[str, Bait]:
     return _index
 
 
+def by_name(db: "Session") -> dict[str, Bait]:
+    """Every bait ever handed out, by user name."""
+    global _names
+    if _names is None:
+        _names = {b.username: b for b in sorted(index(db).values(), key=lambda b: b.id)}
+    return _names
+
+
 def reset_index() -> None:
-    global _index
-    _index = None
+    global _index, _names
+    _index = _names = None
+
+
+def could_be(username: str) -> bool:
+    """Without the database: False only when the name is surely no bait (the cache of names is loaded)."""
+    names, idx = _names, _index
+    if names is None or idx is None:
+        return True
+    if username in names or (len(username) > SUFFIX and username[-SUFFIX:].isdigit() and username[:-SUFFIX] in names):
+        return True
+    m = BAIT_RE.fullmatch(username)
+    return bool(m and m.group(1) in idx)
+
+
+def legacy(username: str) -> bool:
+    return bool(BAIT_RE.fullmatch(username))
+
+
+def taken(db: "Session") -> set[str]:
+    """Names a bait must not have: accounts on the fleet's servers, what bots already tried, earlier baits."""
+    from .models import HoneypotSession, Scan
+
+    out = set(COMMON) | {b.username.lower() for b in index(db).values()}
+    for h in db.query(Host).all():
+        out.add(str(h.username or "").lower())
+        scan = db.query(Scan).filter(Scan.host_id == h.id, Scan.facts.isnot(None)).order_by(Scan.id.desc()).first()
+        for u in ((scan.facts or {}).get("accounts") or {}).get("shell_users", []) if scan is not None else []:
+            out.add(str(u).lower())
+    since = utcnow() - timedelta(days=180)
+    for (attempts,) in db.query(HoneypotSession.attempts).filter(HoneypotSession.started_at >= since).order_by(HoneypotSession.id.desc()).limit(20000):
+        for a in attempts or []:
+            if a:
+                out.add(str(a[0]).lower())
+    return out
+
+
+def new_name(rng: random.Random, avoid: set[str]) -> str:
+    """An ordinary-looking account name that nobody uses: a first and a last name, combined like companies do."""
+    for _ in range(500):
+        first, last = rng.choice(FIRST), rng.choice(LAST)
+        name = rng.choice(STYLES).format(first=first, last=last, f=first[0], l=last[0])
+        if name.lower() not in avoid and 4 <= len(name) <= 24:
+            return name
+    raise RuntimeError("no free bait name")
 
 
 def _password(rng: random.Random) -> str:
@@ -100,44 +181,80 @@ def _password(rng: random.Random) -> str:
     return "".join(rng.choice(chars) for _ in range(20))
 
 
-def ensure(db: "Session", place: str, host: Host | None = None) -> Bait:
-    """The bait of a place - created at its first use."""
+def ensure(db: "Session", place: str, host: Host | None = None, fresh: bool = False) -> Bait:
+    """The bait of a place - created at its first use. fresh: replace a bait with an old-style name (it stays known)."""
     if place not in PLACES:
         raise ValueError(f"unknown place {place}")
     hid = host.id if host is not None else None
     row = db.query(TrapBait).filter(TrapBait.place == place, TrapBait.host_id == hid).order_by(TrapBait.id.desc()).first()
-    if row is None:
+    if row is None or (fresh and legacy(row.username)):
         sysrand = secrets.SystemRandom()
+        tags = set(index(db))
         tag = "".join(sysrand.choice(TAG_CHARS) for _ in range(TAG_LEN))
+        while tag in tags:
+            tag = "".join(sysrand.choice(TAG_CHARS) for _ in range(TAG_LEN))
         row = TrapBait(place=place, host_id=hid, host_name=host.name if host is not None else "", tag=tag,
-                       username=f"{sysrand.choice(STEMS)}_{tag}", password=_password(sysrand), seed=secrets.token_hex(16))
+                       username=new_name(sysrand, taken(db)), password=_password(sysrand), seed=secrets.token_hex(16))
         db.add(row)
         db.flush()
         reset_index()
     return _bait(row)
 
 
-def find(db: "Session", text: str) -> tuple[Bait, int] | None:
+def find(db: "Session", text: str, now: float | None = None) -> tuple[Bait, int] | None:
     """The bait a text mentions, and the second it was served (0 = unknown)."""
-    if not text or "_" not in text:
+    if not text:
         return None
-    for m in BAIT_RE.finditer(text[:4096]):
-        b = index(db).get(m.group(1))
+    text = text[:4096]
+    if "_" in text:
+        for m in BAIT_RE.finditer(text):
+            b = index(db).get(m.group(1))
+            if b is not None:
+                return b, int(m.group(2) or 0)
+    names = by_name(db)
+    for tok in TOKEN_RE.findall(text):
+        tok = tok.rstrip("._-")
+        b = names.get(tok)
         if b is not None:
-            return b, int(m.group(2) or 0)
+            return b, 0
+        if len(tok) > SUFFIX and tok[-SUFFIX:].isdigit():
+            b = names.get(tok[:-SUFFIX])
+            if b is not None and b.place == "web":
+                return b, served_at(db, b, int(tok[-SUFFIX:]), now)
     return None
+
+
+def served_at(db: "Session", bait: Bait, digits: int, now: float | None = None) -> int:
+    """The second a website bait was served, from its last five digits: the latest such second at which the site served a fake file."""
+    period = 10 ** SUFFIX
+    now = int(now if now is not None else time.time())
+    newest = now - (now - digits) % period
+    seconds = [newest - k * period for k in range(90 * 86400 // period + 1)]
+    if bait.host_id is not None:
+        since = datetime.fromtimestamp(seconds[-1] - 5, timezone.utc).replace(tzinfo=None)
+        fetched = [int(ts.replace(tzinfo=timezone.utc).timestamp()) for (ts,) in
+                   db.query(TrapHit.ts).filter(TrapHit.kind == "fetch", TrapHit.host_id == bait.host_id, TrapHit.ts >= since)]
+        for sec in seconds:
+            if any(sec - 3 <= t <= sec + 2 for t in fetched):
+                return sec
+    return newest
 
 
 def is_bait_body(body: bytes) -> bool:
     """A file NovaShield's own website scan found: is it one of our fakes?"""
     text = body[:65536].decode("latin-1")
-    if not BAIT_RE.search(text):
-        return False
     from .db import session_scope
 
     with session_scope() as db:
         idx = index(db)
-        return any(m.group(1) in idx for m in BAIT_RE.finditer(text))
+        if any(m.group(1) in idx for m in BAIT_RE.finditer(text)):
+            return True
+        names = by_name(db)
+        for tok in TOKEN_RE.findall(text):
+            tok = tok.rstrip("._-")
+            if tok in names or (len(tok) > SUFFIX and tok[-SUFFIX:].isdigit() and tok[:-SUFFIX] in names):
+                return True
+    return False
 
 
 # --------------------------------------------------------------------------- texts
@@ -260,7 +377,7 @@ with source address, time and command.
 
 def web_files(bait: Bait, settings: dict[str, Any]) -> list[dict[str, str]]:
     """What the web server answers: {path, id, type, body}; TS in the body becomes the second of the request."""
-    n, user, ai = names(bait), f"{bait.username}_{TS}", ai_text(bait, settings)
+    n, user, ai = names(bait), f"{bait.username}{TS}", ai_text(bait, settings)
     kid, sec = _aws(bait, settings)
     env = env_file(bait, settings, user, ai)
     php = "\n".join(["<?php"] + [f"// {c}" for c in ai] + [
@@ -328,7 +445,7 @@ def playbook_info(db: "Session", host: Host, playbook: str) -> dict[str, Any]:
     from .settings_store import all_settings
 
     place = PLAYBOOKS[playbook]
-    bait, settings = ensure(db, place, host), all_settings(db)
+    bait, settings = ensure(db, place, host, fresh=True), all_settings(db)
     if place == "web":
         return {"tag": bait.tag, "loc": names(bait)["loc"], "files": web_files(bait, settings), "slow": bool(settings.get("traps_web_slow"))}
     return {"tag": bait.tag, "dull": "." + names(bait)["job"], "files": host_files(bait, settings)}
@@ -540,7 +657,7 @@ def nginx_conf(info: dict[str, Any]) -> tuple[str, str]:
 
     bodies = {f["id"]: f for f in info["files"]}
     http = ["# Managed by NovaShield: traps (fake secrets for bots). Remove: playbook traps_web, action=remove",
-            "map $msec $ns_trap_ts {", "    default 0;", '    "~^(?<ns_trap_sec>[0-9]+)" $ns_trap_sec;', "}",
+            "map $msec $ns_trap_ts {", "    default 00000;", '    "~^[0-9]*(?<ns_trap_sec>[0-9]{5})[.]" $ns_trap_sec;', "}",
             "map $uri $ns_trap {", '    default "";']
     for f in info["files"]:
         http.append(f'    "~^{f["path"]}(/|$)" {f["id"]};' if f["type"] == "html" else f'    {quote(f["path"])} {f["id"]};')
@@ -557,13 +674,27 @@ def nginx_conf(info: dict[str, Any]) -> tuple[str, str]:
     return "\n".join(http) + "\n", "\n".join(server) + "\n"
 
 
-SSI_TS = '<!--#config timefmt="%s" --><!--#echo var="DATE_LOCAL" -->'
+def _ssi_digits() -> str:
+    """mod_include cannot cut a string: the last five digits of the second are found one by one (prints nothing)."""
+    out = ['<!--#config timefmt="%s" -->']
+    for k in range(SUFFIX):
+        after = SUFFIX - 1 - k
+        tail = f"[0-9]{{{after}}}$" if after else "$"
+        out += [f'<!--#{"if" if d == 0 else "elif"} expr="v(\'DATE_LOCAL\') =~ /{d}{tail}/" --><!--#set var="ns_d{k}" value="{d}" -->' for d in range(10)]
+        out.append("<!--#endif -->")
+    out.append('<!--#set var="ns_ts" value="' + "".join(f"${{ns_d{k}}}" for k in range(SUFFIX)) + '" -->')
+    return "".join(out)
+
+
+SSI_PRE = _ssi_digits()
+SSI_TS = '<!--#echo var="ns_ts" -->'
 
 
 def apache_conf(info: dict[str, Any], web_dir: str = WEB_DIR) -> tuple[str, dict[str, str]]:
     """(configuration, {file name: content}). mod_include fills in the second of the request."""
     ids = {f["id"]: f for f in info["files"]}
-    files = {f"{i}.{'html' if f['type'] == 'html' else 'txt'}": f["body"].replace(TS, SSI_TS) for i, f in ids.items()}
+    files = {f"{i}.{'html' if f['type'] == 'html' else 'txt'}": (SSI_PRE if TS in f["body"] else "") + f["body"].replace(TS, SSI_TS)
+             for i, f in ids.items()}
     rx = []
     conf = ["# Managed by NovaShield: traps (fake secrets for bots). Remove: playbook traps_web, action=remove", "<IfModule mod_alias.c>"]
     for f in info["files"]:

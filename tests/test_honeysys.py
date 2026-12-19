@@ -1,0 +1,113 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The invented server of the SSH honeypot (honeysys.py): limits, safety and the shell's grammar."""
+import ast
+import time
+from pathlib import Path
+
+import pytest
+
+from novashield import honeysys
+
+
+def system(seed="unit", ip="198.51.100.20", now=None, terminal=True):
+    ident = honeysys.identity(seed)
+    return honeysys.System(ident, honeysys.overlay(seed, ip), peer=ip, terminal=terminal, now=now or time.time)
+
+
+def test_nothing_is_ever_executed():
+    """The module maps text to text: no process, no file, no network, no eval."""
+    tree = ast.parse(Path(honeysys.__file__).read_text())
+    imported = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+    imported |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
+    assert not imported & {"os", "subprocess", "socket", "shutil", "pathlib", "urllib", "requests", "httpx", "asyncio", "ctypes", "pty"}
+    calls = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    assert not calls & {"eval", "exec", "compile", "open", "__import__"}
+    s = system()
+    assert s.run("python3 -c 'import os; os.system(\"id\")'").startswith("Command 'python3' not found")
+    assert s.run("perl -e 'print 6*7'") == "" and s.run("bash -c 'echo $((6*7))'") == "42"
+
+
+def test_what_a_visitor_writes_is_limited_and_its_own():
+    a, b = system(ip="198.51.100.21"), system(ip="198.51.100.22")
+    assert a.run("echo secret > /tmp/mine; cat /tmp/mine") == "secret"
+    assert "No such file" in b.run("cat /tmp/mine")  # another address
+    assert system(ip="198.51.100.21").run("cat /tmp/mine") == "secret"  # the same one, reconnected
+    assert "No such file" in system(seed="other", ip="198.51.100.21").run("cat /tmp/mine")  # another installation
+    big = "x" * 3000
+    assert "No space left on device" in a.run(f"yes {'y' * 100} > /tmp/big")  # one file: 200 lines of 101 bytes
+    for k in range(25):
+        a.run(f"echo {big} > /tmp/f{k}")
+    assert "No space left on device" in a.run(f"echo {big} > /tmp/f99") and a.ov.size <= honeysys.MAX_TOTAL
+    c = system(ip="198.51.100.23")
+    out = c.run("for i in " + " ".join(str(k) for k in range(100)) + "; do touch /tmp/t$i; done")
+    assert "No space left on device" in out and len(c.ov.files) + len(c.ov.dirs) <= honeysys.MAX_ENTRIES
+    assert "Permission denied" not in c.run("rm -rf /tmp/t1") and "No such file" in c.run("ls /tmp/t1")
+    assert "Device or resource busy" in c.run("rm -rf /etc") and c.run("cat /etc/hostname").strip() == c.hostname
+    assert "dangerous" in c.run("rm -rf /")
+    for i in range(honeysys.MAX_VISITORS + 5):  # never more than this many visitors in memory
+        honeysys.overlay("crowd", f"10.9.{i // 250}.{i % 250}")
+    assert len(honeysys._overlays) <= honeysys.MAX_VISITORS
+
+
+def test_the_shell_grammar_bots_use():
+    s = system(ip="198.51.100.30")
+    assert s.run("echo '$HOME' \"$HOME\" $HOME") == "$HOME /root /root"
+    assert s.run("cat /nope 2>/dev/null; echo rc=$?") == "rc=1"
+    assert s.run("ls /nope 2>&1 | wc -l") == "1"
+    assert s.run("echo a; echo b && echo c || echo d") == "a\nb\nc" and s.run("false && echo x || echo y") == "y"
+    assert s.run("X=5; echo $((X*2+1)) ${X} ${NOPE:-dflt} ${#X}") == "11 5 dflt 1"
+    assert s.run("echo $((2**64)) $((2**200000000)) $((7/2)) $((-7%3))").split() == ["0", "0", "3", "-1"]
+    assert "division by 0" in s.run("echo $((1%0))") and "syntax error" in s.run("echo $((1+))")
+    assert s.run("echo $(echo $(whoami))") == "root" and s.run("cd /tmp; echo $(cd /; pwd) $(pwd)") == "/ /tmp"
+    assert s.run("n=0; while true; do n=$((n+1)); echo $n; done | tail -1") == "20"  # loops end soon
+    assert s.run("for x in $(seq 1 500); do echo $x; done | wc -l") == "100"
+    assert s.run("cd /etc && ls *release") == "lsb-release\nos-release" and s.run("echo /etc/host*") == "/etc/hostname /etc/hosts"
+    assert "unexpected EOF" in s.run("echo 'open") and "syntax error" in s.run("| ls")
+    assert s.run("echo hi > /tmp/a b") == "" and s.run("cat /tmp/a") == "hi b"
+    assert s.run("printf '%s-%05d\\n' a 42") == "a-00042" and s.run("printf '%999999999s' x") == "x".rjust(999)
+    assert s.run("exit") is None
+
+
+def test_the_clock_runs_and_the_machine_reboots():
+    t = [1_800_000_000.0]
+    s = system(seed="clock", now=lambda: t[0])
+    ident = s.ident
+    seen = []
+    for _ in range(400):  # a year and a bit
+        t[0] += 86400 + 37
+        up = ident.uptime(t[0])
+        assert 0 < up <= ident.period + 6 * 3600
+        seen.append(up)
+    assert sum(1 for a, b in zip(seen, seen[1:]) if b < a) >= 3  # it was rebooted
+    l1 = [ident.load(t[0] + k * 600)[0] for k in range(30)]
+    assert len(set(l1)) > 10 and all(x >= 0 for x in l1)
+    m1, m2 = ident.mem(t[0]), ident.mem(t[0] + 5000)
+    assert m1["total"] == m2["total"] and m1["used"] != m2["used"]
+    assert s.run("date +%s") == str(int(t[0]))
+
+
+@pytest.mark.parametrize("seed", [f"s{i}" for i in range(30)])
+def test_every_invented_machine_is_consistent(seed):
+    s = system(seed=seed, ip="198.51.100.40")
+    i = s.ident
+    assert i.kernel_release.startswith({"20.04": "5.4.", "22.04": "5.15.", "24.04": "6.8."}[i.version_id])
+    assert i.ssh_version.split("_")[1][:3] == {"20.04": "8.2", "22.04": "8.9", "24.04": "9.6"}[i.version_id]
+    assert i.kernel_built < time.time() and i.installed < i.kernel_built
+    assert s.run("hostname -I").split()[0] == i.ip and i.ip.startswith(i.subnet + ".0.")
+    if i.hostname.startswith("ip-"):
+        assert i.hostname == "ip-" + i.ip.replace(".", "-")
+    size, used = i.disk_bytes(time.time())
+    assert 0 < used < size
+    assert len({honeysys.identity(f"s{k}").hostname for k in range(30)}) > 20
+
+
+def test_decoy_ports_speak_for_the_same_machine():
+    from novashield import honeypot, ssh_honeypot
+
+    a, b = honeysys.identity("decoy-a"), honeysys.identity("decoy-b")
+    assert a.banner(22) == f"SSH-2.0-{a.ssh_version}\r\n".encode() and a.banner(2222) == a.banner(22)
+    assert a.banner(25) != b.banner(25) and a.hostname.encode() in a.banner(23) and a.pretty.encode() in a.banner(2323)
+    pkt = a.banner(3306)
+    assert int.from_bytes(pkt[:3], "little") == len(pkt) - 4 and pkt[4] == 10 and b"-0ubuntu0." + a.version_id.encode() in pkt
+    assert honeypot.banner(22) == ssh_honeypot.identity().banner(22) and honeypot.banner(8080) is None

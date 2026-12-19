@@ -2,18 +2,18 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """SSH honeypot on the NovaShield machine.
 
-It looks like a stock Ubuntu OpenSSH server. Every username/password (and public key) an attacker
-tries is recorded and the source is scored like any other attack, so it gets blocked on all your
-shielded servers. In optional shell mode, common weak passwords "work" and the attacker lands in a
-fake shell: nothing is ever executed - commands are recorded, download URLs are extracted (the
-files are never fetched) and canned answers are returned.
+It looks like a stock Ubuntu OpenSSH server - a different one for every installation and every sensor
+server (honeysys.py). Every username/password (and public key) an attacker tries is recorded and the
+source is scored like any other attack, so it gets blocked on all your shielded servers. In optional
+shell mode, common weak passwords "work" and the attacker lands in a fake shell: nothing is ever
+executed - commands are recorded, download URLs are extracted (the files are never fetched) and the
+invented machine answers.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import re
-import shlex
 import socket
 import time
 from collections import defaultdict
@@ -22,14 +22,13 @@ from typing import Any
 
 import asyncssh
 
+from . import honeysys
 from .config import get_settings
 from .db import session_scope
 from .models import HoneypotSession, utcnow
 
 log = logging.getLogger("novashield.ssh_honeypot")
 
-SERVER_VERSION = "OpenSSH_8.9p1 Ubuntu-3ubuntu0.10"
-HOSTNAME = "srv-web01"
 WEAK_PASSWORDS = {"root", "admin", "123456", "12345678", "123456789", "password", "1234", "12345", "toor", "qwerty",
                   "admin123", "root123", "1qaz2wsx", "P@ssw0rd", "passw0rd", "ubuntu", "test", "guest", "default",
                   "changeme", "abc123", "111111", "000000", "raspberry", "user", "pass", "Password1", "welcome"}
@@ -41,26 +40,6 @@ AI_SESSION_SECONDS, AI_MAX_INPUT, AI_PER_IP = 3600, 3000, 4
 AI_GRACE_S = 900  # ... and whoever got in is blocked fleet-wide only after this time: a blocked attacker takes no bait
 URL_RE = re.compile(r"(?:https?|ftp|tftp)://[^\s'\";|&<>()`]+", re.I)
 
-FAKE = {
-    "uname": "Linux", "uname -a": f"Linux {HOSTNAME} 5.15.0-91-generic #101-Ubuntu SMP Tue Nov 14 13:30:08 UTC 2023 x86_64 x86_64 x86_64 GNU/Linux",
-    "uname -m": "x86_64", "uname -r": "5.15.0-91-generic", "uname -s -v -n -r -m": f"Linux {HOSTNAME} 5.15.0-91-generic #101-Ubuntu SMP x86_64",
-    "whoami": "root", "id": "uid=0(root) gid=0(root) groups=0(root)", "pwd": "/root", "hostname": HOSTNAME,
-    "nproc": "4", "arch": "x86_64", "uptime": " 14:02:11 up 41 days,  3:12,  1 user,  load average: 0.08, 0.11, 0.09",
-    "w": " 14:02:11 up 41 days,  3:12,  1 user,  load average: 0.08, 0.11, 0.09\nUSER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT",
-    "ls": "", "ls -la": "total 28\ndrwx------  4 root root 4096 Nov 20 09:14 .\ndrwxr-xr-x 19 root root 4096 Oct  2 11:03 ..\n"
-                         "-rw-------  1 root root  412 Nov 20 09:14 .bash_history\n-rw-r--r--  1 root root 3106 Oct 15  2021 .bashrc\n"
-                         "drwx------  2 root root 4096 Oct  2 11:05 .ssh",
-    "cat /etc/passwd": "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"
-                       "www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\nubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash",
-    "cat /etc/issue": "Ubuntu 22.04.3 LTS \\n \\l", "cat /etc/os-release": 'PRETTY_NAME="Ubuntu 22.04.3 LTS"\nNAME="Ubuntu"\nVERSION_ID="22.04"\nID=ubuntu',
-    "cat /proc/cpuinfo | grep name | wc -l": "4", "cat /proc/cpuinfo | grep name | head -n 1 | awk '{print $4,$5,$6,$7,$8,$9;}'": "Intel(R) Xeon(R) CPU E5-2680 v4 @",
-    "free -m": "               total        used        free      shared  buff/cache   available\nMem:            7951        1204        4870          12        1876        6461\nSwap:           2047           0        2047",
-    "df -h": "Filesystem      Size  Used Avail Use% Mounted on\n/dev/sda1        79G   12G   64G  16% /",
-    "lscpu | grep Model": "Model name:                      Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz",
-}
-SILENT = {"cd", "export", "chmod", "rm", "mkdir", "unset", "history", "kill", "pkill", "killall", "touch", "sleep", "ulimit",
-          "crontab", "chattr", "sh", "bash", "nohup", "setsid", "true", "cp", "mv", "ln", "service", "systemctl", "iptables", "ufw"}
-
 _server: asyncssh.SSHAcceptor | None = None
 _state: dict[str, Any] = {"port": 0, "shell": False, "error": "", "ai": False, "opts": None, "line_echo": True}
 TRICKLE_MAX_S = 25  # "slow": output that trickles in, at most this long per command
@@ -70,8 +49,16 @@ _active = 0
 _recent: dict[str, list[float]] = defaultdict(list)
 
 
-def _host_keys() -> list[asyncssh.SSHKey]:
+_keys: dict[int | None, list[asyncssh.SSHKey]] = {}
+
+
+def _host_keys(sensor: int | None = None) -> list[asyncssh.SSHKey]:
+    """The honeypot's host keys - its own for every sensor server, so their fingerprints do not link them."""
+    if sensor in _keys:
+        return _keys[sensor]
     d = get_settings().data_dir / "honeypot"
+    if sensor:
+        d = d / f"sensor-{int(sensor)}"
     d.mkdir(parents=True, exist_ok=True)
     keys = []
     for alg, name, extra in (("ssh-ed25519", "ssh_host_ed25519_key", {}), ("ssh-rsa", "ssh_host_rsa_key", {"key_size": 2048})):
@@ -83,7 +70,13 @@ def _host_keys() -> list[asyncssh.SSHKey]:
             k.write_private_key(str(p))
             p.chmod(0o600)
             keys.append(k)
+    _keys[sensor] = keys
     return keys
+
+
+def identity(sensor: int | None = None) -> honeysys.Identity:
+    """The invented server of this installation (or sensor): derived from its host key, the same after every restart."""
+    return honeysys.identity(honeysys.seed_of(_host_keys(sensor)[0].export_public_key(), sensor))
 
 
 class _Session:
@@ -97,6 +90,7 @@ class _Session:
         self.recorded = False
         self.bait: tuple[str, str] | None = None  # the bait login it came with
         self.sensor: int | None = None  # the server whose port it came in on (None: NovaShield's own port)
+        self.peer_port = 0
 
 
 class HoneyServer(asyncssh.SSHServer):
@@ -116,6 +110,7 @@ class HoneyServer(asyncssh.SSHServer):
         _active += 1
         self.s = _Session(ip, self.origin[1] or _state["port"], str(conn.get_extra_info("client_version") or "")[:255])
         self.s.sensor = self.origin[2]
+        self.s.peer_port = int(peer[1] or 0) if not self.origin[0] else 40000 + hash(ip) % 20000
         _SESSIONS[id(conn)] = self.s
         if _active > MAX_CONNECTIONS:
             conn.abort()
@@ -210,10 +205,11 @@ def _bait_login(s: _Session, username: str, password: str) -> bool:
     """A login that only exists in one of NovaShield's traps: somebody stole it there and tries it here."""
     if s.bait is not None:
         return s.bait == (username, password)
-    if "_" not in username:
-        return False
     from . import traps
     from .settings_store import all_settings
+
+    if not traps.could_be(username):  # most attempts: no database session for them
+        return False
 
     try:
         with session_scope() as db:
@@ -271,45 +267,34 @@ def _persist(s: _Session) -> None:
                dedup_key=f"hpssh:{s.ip}", link_path="/#/shield/honeypot")
 
 
-def answer(line: str) -> str | None:
-    """Canned response for one command line. None means 'close the session'."""
-    line = line.strip()
-    if not line:
-        return ""
-    out = []
-    for part in re.split(r"\s*(?:;|&&|\|\|)\s*", line):
-        part = part.strip()
-        if not part:
-            continue
-        if part in ("exit", "logout", "quit"):
-            return None
-        if part in FAKE:
-            out.append(FAKE[part])
-            continue
-        try:
-            argv = shlex.split(part)
-        except ValueError:
-            argv = part.split()
-        cmd = argv[0].rsplit("/", 1)[-1] if argv else ""
-        if cmd == "echo":
-            out.append(" ".join(a for a in argv[1:] if not a.startswith("-")))
-        elif cmd in ("wget", "curl", "tftp", "ftpget"):
-            url = next((u for u in URL_RE.findall(part)), "")
-            host = re.sub(r"^\w+://", "", url).split("/")[0] if url else "?"
-            out.append(f"Connecting to {host}... failed: Connection timed out." if cmd == "wget" else
-                       f"curl: (28) Failed to connect to {host} port 80 after 130412 ms: Connection timed out")
-        elif cmd in SILENT or cmd.startswith("./") or argv and argv[0].startswith("./"):
-            continue
-        elif cmd in ("cat", "head", "tail", "grep"):
-            out.append(f"{cmd}: {argv[-1] if len(argv) > 1 else ''}: No such file or directory")
-        elif cmd:
-            out.append(f"-bash: {cmd}: command not found")
-    return "\n".join(o for o in out if o)
+_default: honeysys.System | None = None
+
+
+def answer(line: str, system: honeysys.System | None = None) -> str | None:
+    """The answer of the plain fake shell to one command line. None means 'close the session'."""
+    global _default
+    if system is None:
+        if _default is None:
+            _default = honeysys.System(honeysys.identity("novashield-default"), honeysys.Overlay())
+        system = _default
+    return system.run(line)
+
+
+def _system(s: "_Session | None", terminal: bool) -> honeysys.System:
+    ident = identity(s.sensor if s else None)
+    ip = s.ip if s else "127.0.0.1"
+    return honeysys.System(ident, honeysys.overlay(ident.seed, ip), peer=ip, peer_port=s.peer_port if s else 0,
+                           port=(s.port if s else 22) or 22, terminal=terminal)
+
+
+def _prompt(sh: honeysys.System) -> str:
+    cwd = sh.cwd
+    where = "~" if cwd == "/root" else "~" + cwd[5:] if cwd.startswith("/root/") else cwd
+    return f"root@{sh.hostname}:{where}# "
 
 
 async def _process(process: asyncssh.SSHServerProcess) -> None:
     s = _SESSIONS.get(id(process.get_extra_info("connection")))
-    prompt = "root@" + HOSTNAME + ":~# "
 
     def record(line: str) -> None:
         if s is not None and len(s.commands) < MAX_COMMANDS:
@@ -328,23 +313,25 @@ async def _process(process: asyncssh.SSHServerProcess) -> None:
                 if first:
                     process.stderr.write(first)
             else:
-                res = answer(process.command[:4096])
+                plain = _system(s, terminal=False)
+                res = plain.run(process.command[:4096])
+                await asyncio.sleep(min(plain.delay, 10))
             if res:
                 await _write(process, res + "\n")
             process.exit(0)
             return
-        process.stdout.write("Welcome to Ubuntu 22.04.3 LTS (GNU/Linux 5.15.0-91-generic x86_64)\n\n"
-                             " * Documentation:  https://help.ubuntu.com\n\nLast login: Tue Nov 28 08:41:17 2023 from 10.0.0.12\n")
         sh, first = _ai_shell(s, terminal=True)
         if sh is not None and sum(x.ip == s.ip for x in _SESSIONS.values()) > AI_PER_IP:
             sh = None
+        plain = _system(s, terminal=True) if sh is None else None
+        process.stdout.write((sh or plain).motd())
         if sh is not None and first:
             process.stdout.write(first)
         deadline = time.monotonic() + (AI_SESSION_SECONDS if sh else SESSION_SECONDS)
         lines = 0
         while time.monotonic() < deadline and lines < (AI_MAX_INPUT if sh else MAX_COMMANDS):
             lines += 1
-            process.stdout.write(prompt if sh is None or sh.cwd == "/root" else f"root@{HOSTNAME}:{sh.cwd}# ")
+            process.stdout.write(_prompt(sh or plain))
             try:
                 line = await asyncio.wait_for(process.stdin.readline(), max(1, deadline - time.monotonic()))
             except (asyncio.TimeoutError, asyncssh.BreakReceived, asyncssh.TerminalSizeChanged):
@@ -363,7 +350,8 @@ async def _process(process: asyncssh.SSHServerProcess) -> None:
             else:
                 if not _state["line_echo"]:
                     process.stdout.write(line + "\n")
-                res = answer(line)
+                res = plain.run(line)
+                await asyncio.sleep(min(plain.delay, 10))
             if res is None:
                 break
             if res:
@@ -394,16 +382,19 @@ def _ai_shell(s: _Session | None, terminal: bool):
     from .settings_store import all_settings
 
     with session_scope() as db:
-        bait, settings = traps.ensure(db, "honeypot"), all_settings(db)
+        bait, settings = traps.ensure(db, "honeypot", fresh=True), all_settings(db)
     opts = _state["opts"]
     v = honeyshell.visitor(s.ip)
-    first = "" if not opts.questions or v.verdict or (v.told and not terminal) else honeyshell.policy(v)
+    ident = identity(s.sensor)
+    sh = honeyshell.Shell(bait, v, settings, ident, None, terminal, opts=opts, files=honeysys.overlay(ident.seed, s.ip), peer=s.ip,
+                          peer_port=s.peer_port, port=s.port or 22)
+    first = "" if not opts.questions or v.verdict or (v.told and not terminal) else honeyshell.policy(v, archive=sh.archive)
     v.told = True
-    return honeyshell.Shell(bait, v, settings, HOSTNAME, answer, terminal, opts=opts), first
+    return sh, first
 
 
-def _server_options() -> dict[str, Any]:
-    return dict(server_host_keys=_host_keys(), server_version=SERVER_VERSION, process_factory=_process, login_timeout=60,
+def _server_options(sensor: int | None = None) -> dict[str, Any]:
+    return dict(server_host_keys=_host_keys(sensor), server_version=identity(sensor).ssh_version, process_factory=_process, login_timeout=60,
                 allow_scp=False, agent_forwarding=False, encoding="utf-8", keepalive_interval=0, line_echo=_state["line_echo"])
 
 
@@ -413,7 +404,7 @@ async def serve_forwarded(reader: Any, writer: Any, ip: str, port: int, sensor: 
     The bytes of the forwarded channel are bridged into a socket pair; the SSH server runs on the other end."""
     a, b = socket.socketpair()
     task = asyncio.ensure_future(asyncssh.run_server(b, server_factory=lambda: HoneyServer(_state["shell"], ip, port, sensor),
-                                                     **_server_options()))
+                                                     **_server_options(sensor)))
     lr, lw = await asyncio.open_connection(sock=a)
 
     async def pump(src, dst, close) -> None:

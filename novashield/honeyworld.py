@@ -22,7 +22,8 @@ from typing import Any
 from . import traps
 
 ROOTS = ("/home", "/srv", "/var/www", "/opt", "/data", "/mnt/nas", "/var/backups", "/var/log/app")
-SUBNET = "10.20"
+HOST_WORDS = traps.WORDS + ("aurora", "beacon", "cedar", "delta", "echo", "fjord", "glacier", "helix", "iris", "jade", "krypton", "lotus",
+                            "mercury", "nova", "oak", "polaris", "quill", "river", "sierra", "titan", "umbra", "vega", "wolf", "yukon")
 NAMES = ("anna", "ben", "chris", "dana", "eric", "fiona", "gregor", "hanna", "ivan", "julia", "kai", "lena", "marco", "nina", "oskar")
 TOPICS = ("customers", "exports", "finance", "invoices", "releases", "shared", "archive", "payroll", "contracts", "keys", "reports",
           "staging", "legacy", "migration", "tmp", "old")
@@ -53,6 +54,16 @@ def options(settings: dict[str, Any]) -> Options:
 
 def rng(seed: str, *what: Any) -> random.Random:
     return random.Random(hashlib.sha256(":".join([seed, *map(str, what)]).encode()).digest())
+
+
+def net(seed: str) -> str:
+    """The private network of one installation (the first two octets) - different everywhere."""
+    return f"10.{rng(seed, 'net16').randint(16, 250)}"
+
+
+def own_host(seed: str) -> int:
+    """The last octet of the honeypot's own address in {net}.0.0/24."""
+    return rng(seed, "own").randint(10, 240)
 
 
 # --------------------------------------------------------------------------- endless file system
@@ -113,7 +124,7 @@ def content(seed: str, bait: traps.Bait, path: str) -> str:
     d, _, name = path.rpartition("/")
     r = rng(seed, "file", path)
     nxt = deeper(seed, d, r.randint(2, 4))
-    host = f"{SUBNET}.{r.randint(0, 9)}.{r.randint(2, 250)}"
+    host = f"{net(seed)}.{r.randint(0, 9)}.{r.randint(2, 250)}"
     user = bait.username
     if name.endswith(BINARY) or name == "passwords.kdbx":
         return "".join(r.choice("@#%&*!?$^~|\\/<>[]{}abcdefXYZ0123456789") for _ in range(600))
@@ -122,7 +133,7 @@ def content(seed: str, bait: traps.Bait, path: str) -> str:
                 f"SMTP_PASSWORD={hashlib.sha1(path.encode(), usedforsecurity=False).hexdigest()[:18]}\n# old values: {nxt}/{name}\n")
     if name == "config.yml":
         return (f"database:\n  host: {host}\n  user: {user}\n  password: {bait.password}\nbackup:\n  target: {nxt}\n"
-                f"  remote: sftp://{user}@{SUBNET}.{r.randint(0, 9)}.{r.randint(2, 250)}/backup\n")
+                f"  remote: sftp://{user}@{net(seed)}.{r.randint(0, 9)}.{r.randint(2, 250)}/backup\n")
     if name == "settings.json":
         return f'{{"api": "http://{host}:8080/v1", "token": "{hashlib.sha256(path.encode()).hexdigest()}", "include": "{nxt}/settings.json"}}\n'
     if name == "deploy.sh":
@@ -136,7 +147,7 @@ def content(seed: str, bait: traps.Bait, path: str) -> str:
     if name.endswith(".log"):
         return "\n".join(f"2026-{r.randint(1, 12):02d}-{r.randint(1, 28):02d}T{r.randint(0, 23):02d}:{r.randint(0, 59):02d}:{r.randint(0, 59):02d}Z "
                          f"{r.choice(('INFO', 'INFO', 'WARN', 'ERROR'))} {r.choice(('login ok', 'sync done', 'retry', 'token refreshed', 'export queued'))} "
-                         f"user={r.choice(NAMES)} src={SUBNET}.{r.randint(0, 9)}.{r.randint(2, 250)}" for _ in range(240)) + "\n"
+                         f"user={r.choice(NAMES)} src={net(seed)}.{r.randint(0, 9)}.{r.randint(2, 250)}" for _ in range(240)) + "\n"
     if name == ".bash_history":
         return f"cd {nxt}\ncat credentials.txt\nssh {user}@{host}\nmysql -h {host} -u {user} -p\nexit\n"
     return (f"{name}\n\n{r.choice(('Moved the old data to', 'The rest is in', 'Current version:', 'See'))} {nxt}\n"
@@ -145,7 +156,10 @@ def content(seed: str, bait: traps.Bait, path: str) -> str:
 
 def file_type(name: str) -> str:
     if name.endswith(".gz"):
-        return "gzip compressed data, was \"dump\", last modified: Sun Mar  2 03:12:44 2025, from Unix"
+        import time as _t
+
+        g = _t.gmtime(1_600_000_000 + int(hashlib.md5(name.encode(), usedforsecurity=False).hexdigest()[:7], 16) % 150_000_000)
+        return f"gzip compressed data, was \"dump\", last modified: {_t.strftime('%a %b', g)} {g.tm_mday:>2} {_t.strftime('%H:%M:%S %Y', g)}, from Unix"
     if name.endswith(".pdf"):
         return "PDF document, version 1.7, 3 pages"
     if name.endswith(".kdbx"):
@@ -188,10 +202,13 @@ def hosts(seed: str, subnet: int) -> list[tuple[str, str, list[int]]]:
     """(address, name, open ports) of a fake subnet."""
     r = rng(seed, "net", subnet)
     out = []
+    mine = own_host(seed) if subnet == 0 else -1
     for last in sorted(r.sample(range(2, 254), r.randint(6, 14))):
+        if last == mine:
+            continue
         role = r.choice(("db", "backup", "web", "files", "jump", "ci", "mail", "vault", "nas", "dc"))
         ports = sorted(set(r.sample((22, 80, 443, 445, 3306, 5432, 6379, 8080, 9200, 2049, 389, 5985), r.randint(2, 5))) | {22})
-        out.append((f"{SUBNET}.{subnet}.{last}", f"{role}-{r.randint(1, 9):02d}", ports))
+        out.append((f"{net(seed)}.{subnet}.{last}", f"{role}-{r.randint(1, 9):02d}", ports))
     return out
 
 
@@ -205,7 +222,7 @@ SERVICES = {22: "ssh", 80: "http", 443: "https", 445: "microsoft-ds", 3306: "mys
 
 def nmap(seed: str, target: str) -> str:
     parts = target.split("/")[0].split(".")
-    if len(parts) != 4 or parts[:2] != SUBNET.split(".") or not parts[2].isdigit():
+    if len(parts) != 4 or parts[:2] != net(seed).split(".") or not parts[2].isdigit():
         return f"Starting Nmap 7.94SVN\nNote: Host seems down. If it is really up, but blocking our ping probes, try -Pn\nNmap done: 1 IP address (0 hosts up) scanned in 3.05 seconds"
     found = hosts(seed, int(parts[2]))
     if parts[3] not in ("0", "*") and "/" not in target:
@@ -220,11 +237,11 @@ def nmap(seed: str, target: str) -> str:
 
 def admin_page(seed: str, addr: str) -> str:
     """What an internal web server answers: a status page that names the next subnet."""
-    nxt = next_subnet(seed, addr)
+    nxt, sub = next_subnet(seed, addr), net(seed)
     return (f'<!doctype html><html><head><title>Status</title></head><body><h1>Cluster status</h1><table>'
-            f'<tr><td>replica</td><td>{SUBNET}.{nxt}.{rng(seed, "r", addr).randint(2, 250)}</td><td>syncing</td></tr>'
-            f'<tr><td>backup network</td><td>{SUBNET}.{nxt}.0/24</td><td>ok</td></tr></table>'
-            f'<!-- admin login moved to http://{SUBNET}.{nxt}.{rng(seed, "a", addr).randint(2, 250)}:8080/admin --></body></html>')
+            f'<tr><td>replica</td><td>{sub}.{nxt}.{rng(seed, "r", addr).randint(2, 250)}</td><td>syncing</td></tr>'
+            f'<tr><td>backup network</td><td>{sub}.{nxt}.0/24</td><td>ok</td></tr></table>'
+            f'<!-- admin login moved to http://{sub}.{nxt}.{rng(seed, "a", addr).randint(2, 250)}:8080/admin --></body></html>')
 
 
 def neighbours(seed: str) -> list[tuple[str, str, list[int]]]:
