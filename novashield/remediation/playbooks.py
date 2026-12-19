@@ -1399,7 +1399,7 @@ NAMES=$(sites | tr ' ' '\n' | grep -E '^[A-Za-z0-9.-]+\.[A-Za-z0-9-]+$' | sort -
 REAL=0
 for n in $NAMES; do  # a real secret file that is public right now?
   for p in /.env /.env.bak /.env.production /backup.sql /wp-config.php.bak /.aws/credentials; do
-    if answers "$n" "$p" '^[A-Z][A-Z0-9_]+=|CREATE TABLE|DB_PASSWORD|aws_secret_access_key' && ! answers "$n" "$p" "_$TAG"; then
+    if answers "$n" "$p" '^[A-Z][A-Z0-9_]+=|CREATE TABLE|DB_PASSWORD|aws_secret_access_key' && ! answers "$n" "$p" "$MARK"; then
       log "WARNING: $n$p is a REAL file anybody can download - change what is in it and move it away"; REAL=$((REAL+1))
     fi
   done
@@ -1410,7 +1410,7 @@ TRAP_RESULT = r"""
 SITES=0; SERVED=0
 for n in $NAMES; do
   SITES=$((SITES+1))
-  if answers "$n" /.env "_$TAG"; then SERVED=$((SERVED+1)); else log "note: $n does not answer /.env with the trap (another rule, a redirect or a proxy comes first)"; fi
+  if answers "$n" /.env "$MARK"; then SERVED=$((SERVED+1)); else log "note: $n does not answer /.env with the trap (another rule, a redirect or a proxy comes first)"; fi
 done
 has curl || log "curl is missing - not checked whether the sites answer"
 log "traps answer on $SERVED of $SITES site(s)"
@@ -1455,7 +1455,7 @@ log "website traps removed"
 
     t = _traps(info)
     http, server = traps.nginx_conf(t)
-    nginx = PRELUDE + f"TAG={q(t['tag'])}\n" + SCRAPER_PROBE + rf"""
+    nginx = PRELUDE + f"TAG={q(t['tag'])}\nMARK={q(t.get('mark') or '_' + t['tag'])}\n" + SCRAPER_PROBE + rf"""
 NS_NORMAL_UA={q(normal_ua())}
 has nginx || {{ log "nginx is not installed on this host"; exit 10; }}
 B=/var/backups/novashield/traps-$NS_TOKEN; mkdir -p $B
@@ -1498,7 +1498,7 @@ log "website traps active on nginx, added to $n config file(s)"
 """ + TRAP_RESULT
     conf, files = traps.apache_conf(t)
     write = "\n".join(f"echo {q(traps.b64(body))} | base64 -d > $NEW/{name}" for name, body in files.items())
-    apache = PRELUDE + f"TAG={q(t['tag'])}\n" + SCRAPER_PROBE + rf"""
+    apache = PRELUDE + f"TAG={q(t['tag'])}\nMARK={q(t.get('mark') or '_' + t['tag'])}\n" + SCRAPER_PROBE + rf"""
 NS_NORMAL_UA={q(normal_ua())}
 APCTL=$(command -v apache2ctl || command -v apachectl)
 [ -n "$APCTL" ] || {{ log "Apache is not installed on this host"; exit 10; }}
