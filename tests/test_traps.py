@@ -87,10 +87,15 @@ def test_bait_is_different_everywhere_and_does_not_name_novashield(host):
         for x in everything:
             assert "novashield" not in x["body"].lower() and "novashield" not in x["path"].lower(), x["path"]
         assert all(traps.find(db, x["body"]) for x in everything if x.get("type") != "html" and "REVIEW" not in x["path"] and "/root/.aws" not in x["path"])
-        # an epoch in the name, as the web server fills it in
-        assert traps.find(db, f"Invalid user {w.username}_1797645308 from 1.2.3.4") == (w, 1797645308)
-        for other in ("deploy_abc", f"x{w.username}", w.username + "x", w.username[:-1], "backup_aaaaaaa", ""):
+        # the last five digits of the second, as the web server fills them in
+        assert traps.find(db, f"Invalid user {w.username}45308 from 1.2.3.4", now=1797645400) == (w, 1797645308)
+        assert traps.find(db, f"Failed password for invalid user {f.username} from 1.2.3.4") == (f, 0)
+        for other in ("deploy_abc", f"x{w.username}", w.username + "x", w.username[:-1], "backup_aaaaaaa", "", f.username + "45308",
+                      w.username + "4530"):
             assert traps.find(db, f"user {other} ") is None, other
+        # ordinary names: nothing in them is special, so nobody can filter them out
+        for b in (w, f):
+            assert not traps.BAIT_RE.search(b.username) and re.fullmatch(r"[a-z]+([._][a-z]+)?", b.username), b.username
         # texts for AI agents are for websites and the honeypot, never for files on a real server
         note = traps.notice(w)
         assert all(note in x["body"] for x in traps.web_files(w, DEFAULTS))
@@ -123,7 +128,7 @@ def test_a_stolen_website_login_blocks_the_thief_and_names_who_fetched_it(host, 
     with session_scope() as db:
         hit = db.query(TrapHit).filter(TrapHit.host_id == host).one()
         assert (hit.kind, hit.ip) == ("fetch", thief)
-    user = f"{bait.username}_{served}"
+    user = f"{bait.username}{served % 100000:05d}"
     blocked = ingest(host, ssh=[ssh_line(user, buyer), ssh_line(user, buyer, "Failed password for invalid user {u} from {ip} port 4242 ssh2"), ssh_line("admin", bystander)],
                      shield_threshold=500.0)
     assert blocked == {buyer}  # one attempt is enough, whatever the threshold
@@ -203,7 +208,7 @@ def test_live_stream_finds_the_same_and_reports_opened_files(host, sent, monkeyp
     now = int(time.time())
     w = realtime.Watcher(host)
     w._process([f"T {now} direct {path}", f"T {now} bulk {path}", f"T {now} direct /etc/passwd", "T x", "T 5 direct",
-                "W " + clf("198.51.100.61", "/backup.sql"), "S " + ssh_line(web.username + f"_{now}", "198.51.100.62")])
+                "W " + clf("198.51.100.61", "/backup.sql"), "S " + ssh_line(web.username + f"{now % 100000:05d}", "198.51.100.62")])
     got = [n for n in sent if n["event"] == "trap"]
     assert [n["severity"] for n in got] == ["high", "high"] and path in got[0]["message"] and "198.51.100.62" in got[1]["title"]
     with session_scope() as db:
@@ -218,7 +223,7 @@ def test_own_checks_are_no_hits_and_the_website_scan_knows_the_fakes(host, sent)
     with session_scope() as db:
         assert db.query(TrapHit).filter(TrapHit.host_id == host).count() == 0
     body = info["files"][0]["body"]
-    assert traps.is_bait_body(body.replace(traps.TS, "1797645308").encode()) and not traps.is_bait_body(b"DB_PASSWORD=real\nDB_USER=deploy_abcdefg\n")
+    assert traps.is_bait_body(body.replace(traps.TS, "45308").encode()) and not traps.is_bait_body(b"DB_PASSWORD=real\nDB_USER=deploy_abcdefg\n")
     with session_scope() as db:
         h = db.get(Host, host)
         traps.job_done(db, h, "traps_web", {"action": "remove"}, "failed", "")
@@ -274,14 +279,14 @@ def test_fake_shell_has_bait_and_no_end():
     assert sh.bait.username in sh.run("grep -rn password /root /opt 2>/dev/null | head -5")[0] or "password" in sh.run("grep -ri password /root")[0].lower()
     assert sh.run("cat /nope")[0].endswith("No such file or directory")
     assert sh.run("cat /proc/cpuinfo | grep name | wc -l")[0] == "4" and sh.run("whoami; id")[0].startswith("root\nuid=0")
-    path = honeyshell.ARCHIVE
+    path = sh.archive
     for depth in range(1, 80):  # the key is always one level deeper
         path += "/" + next(x for x in sh.run(f"ls {path}")[0].split("\n") if x.startswith("vol-"))
         text, wait, _ = sh.run(f"decrypt {path}/part-01.enc")
         assert "missing" in text and wait >= 8
         assert f"{path}/vol-" in sh.run(f"cat {path}/INDEX")[0]
     assert v.deepest >= 79
-    assert len(sh.run(f"find {honeyshell.ARCHIVE}")[0]) <= honeyshell.OUT_MAX
+    assert len(sh.run(f"find {sh.archive}")[0]) <= honeyshell.OUT_MAX
     assert sh.run("cd ../../../..; pwd")[0] == "/" and sh.run("exit")[2]
     for junk in ("", ";;;", "'", "cat " + "../" * 3000, "a|b|c|d", "\x00", "ls " + "x" * 9000, "grep", "session-register", "vault-unlock", "decrypt"):
         sh.run(junk)
@@ -409,11 +414,13 @@ def _check_site(port, info):
     for f in info["files"]:
         status, ctype, body = _get(port, f["path"])
         assert status == 200 and ctype.startswith("text/html" if f["type"] == "html" else "text/plain"), (f["path"], status, ctype)
-        stamps = {int(x) for x in re.findall(rf"_{info['tag']}_(\d{{10}})", body)}
         want = f["body"]
-        if traps.TS in want:
-            assert len(stamps) == 1 and before - 1 <= stamps.pop() <= time.time() + 1, f["path"]
-        assert re.sub(rf"(_{info['tag']})_\d{{10}}", rf"\1_{traps.TS}", body) == want, f["path"]
+        user = re.search(r"DB_USERNAME=(\S+)", info["files"][0]["body"]).group(1).replace(traps.TS, "")
+        stamps = {int(x) for x in re.findall(rf"{re.escape(user)}(\d{{5}})", body)}
+        if traps.TS in want:  # the last five digits of the second it was served
+            now = int(time.time())
+            assert len(stamps) == 1 and stamps.pop() in {s % 100000 for s in range(before - 1, now + 2)}, (f["path"], body[:300])
+        assert re.sub(rf"({re.escape(user)})\d{{5}}", rf"\1{traps.TS}", body) == want, f["path"]
     crawl = info["files"][-1]["path"]
     assert _get(port, crawl + "/a/b/")[0] == 200
     assert _get(port, "/")[2] == "hello" and _get(port, "/.envx")[0] == 404 and _get(port, f"/{info['loc']}/t/a")[0] == 404
@@ -721,7 +728,8 @@ def test_everything_is_off_by_default():
         assert DEFAULTS[k] is False, k
     sh, _ = world()
     assert sh.listing("/home") == [] or sh.listing("/home") is not None
-    assert sh.run("nmap 10.20.0.0/24")[0] == "-bash: nmap: command not found" and "Connection timed out" in sh.run("wget http://x.example/a")[0]
+    assert "'nmap' not found" in sh.run("nmap 10.20.0.0/24")[0] and "Connection timed out" in sh.run("wget http://198.51.100.9/a")[0]
+    assert "unable to resolve host address" in sh.run("wget http://x.example/a")[0]  # no network: names do not resolve either
 
 
 def test_endless_file_system():
@@ -737,7 +745,7 @@ def test_endless_file_system():
     files = [f for f in sh.listing(path) if sh.read(f"{path}/{f}") is not None]
     assert files and all(sh.read(f"{path}/{f}") == sh.read(f"{path}/{f}") for f in files)
     users = sh.run("ls /home")[0].split("\n")
-    assert len(users) == 6 and all(f"/home/{u}:" in sh.run("cat /etc/passwd")[0] for u in users)
+    assert len(users) == 7 and all(f"/home/{u}:" in sh.run("cat /etc/passwd")[0] for u in users)  # six generated, and ubuntu
     assert "BEGIN OPENSSH PRIVATE KEY" in sh.run(f"cat /home/{users[0]}/.ssh/id_rsa.bak")[0]
     everything = sh._walk("/srv", 3000)
     cfg = next(p for p in everything if p.rsplit("/", 1)[-1] in ("config.yml", ".env", "credentials.txt"))
@@ -784,13 +792,17 @@ def honeyworld_transient():
 
 def test_fake_network_and_downloads():
     sh, v = world(network=True, downloads=True)
+    from novashield import honeyworld
+
+    net = honeyworld.net(sh.seed)
     hosts_ = sh.run("cat /etc/hosts")[0]
     assert hosts_.count("corp.internal") >= 12
-    scan, wait, _ = sh.run("nmap -sV 10.20.0.0/24")
+    scan, wait, _ = sh.run(f"nmap -sV {net}.0.0/24")
     assert "open  ssh" in scan and wait > 4
-    page, _, _ = sh.run("curl -s http://10.20.0.9/")
-    nxt = re.search(r"10\.20\.(\d+)\.0/24", page).group(1)
-    assert "Nmap scan report" in sh.run(f"nmap 10.20.{nxt}.0/24")[0]  # every internal page reveals one more subnet
+    page, _, _ = sh.run(f"curl -s http://{net}.0.9/")
+    nxt = re.search(net.replace(".", r"\.") + r"\.(\d+)\.0/24", page).group(1)
+    assert "Nmap scan report" in sh.run(f"nmap {net}.{nxt}.0/24")[0]  # every internal page reveals one more subnet
+    assert sh.run("hostname -I")[0].split()[0] in sh.run("ip a")[0] and sh.run("hostname -I")[0].startswith(net + ".0.")
     app = traps.names(sh.bait)["app"]
     assert f"/usr/local/bin/{app}-restore" in sh.run("sudo -l")[0]
     for part in range(1, 4):
@@ -882,7 +894,7 @@ def test_typos_show_on_the_terminal(sent, monkeypatch):
     assert bad, seen[-500:]
     name = next(a or b for a, b in bad)
     assert name != "uname" and f"{name} -a" in seen  # the misspelled line itself is on the screen
-    assert "Linux srv-web01" in seen  # the third time it went through
+    assert f"Linux {ssh_honeypot.identity().hostname} " in seen  # the third time it went through
     with session_scope() as db:
         db.query(ThreatEvent).filter(ThreatEvent.ip == "127.0.0.1", ThreatEvent.kind == "ssh_honeypot").delete()
 

@@ -18,7 +18,7 @@ from . import shield
 log = logging.getLogger("novashield.honeypot")
 
 BANNERS = {21: b"220 FTP server ready\r\n", 22: b"SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.5\r\n", 23: b"\r\nlogin: ",
-           2323: b"\r\nlogin: ", 25: b"220 mail ESMTP\r\n", 3306: b"\x4a\x00\x00\x00\x0a5.7.33\x00"}
+           2323: b"\r\nlogin: ", 25: b"220 mail ESMTP\r\n", 3306: b"\x4a\x00\x00\x00\x0a5.7.33\x00"}  # only if the machine is unknown
 _servers: dict[int, asyncio.base_events.Server] = {}
 # tarpit (opt-in): instead of closing, keep the connection open and send a line now and then - a bot waits for minutes
 _tarpit = {"on": False, "active": 0}
@@ -41,6 +41,18 @@ async def _hold(writer: asyncio.StreamWriter, port: int) -> None:
         await asyncio.wait_for(writer.drain(), 30)
 
 
+def banner(port: int, sensor: int | None = None) -> bytes | None:
+    """The first words of a decoy port: from the invented machine of this installation (or sensor), like the SSH honeypot."""
+    if port not in BANNERS:
+        return None
+    try:
+        from . import ssh_honeypot
+
+        return ssh_honeypot.identity(sensor).banner(port) or BANNERS[port]
+    except Exception:  # noqa: BLE001 - no data directory: the generic words
+        return BANNERS[port]
+
+
 async def _handle(reader: Any, writer: Any, port: int, origin: str = "", sensor: int | None = None) -> None:
     """One connection to a decoy port - NovaShield's own, or one a sensor server passed on (origin = attacker)."""
     peer = (origin, 0) if origin else (writer.get_extra_info("peername") or ("?", 0))
@@ -48,8 +60,9 @@ async def _handle(reader: Any, writer: Any, port: int, origin: str = "", sensor:
     sample = b""
     hold = _tarpit["on"] and _tarpit["active"] < TARPIT_MAX
     try:
-        if port in BANNERS and not (hold and port in (22, 2222)):
-            writer.write(BANNERS[port])
+        first = banner(port, sensor)
+        if first and not (hold and port in (22, 2222)):
+            writer.write(first)
             await writer.drain()
         sample = await asyncio.wait_for(reader.read(256), 4)
     except Exception:  # noqa: BLE001

@@ -145,9 +145,10 @@ def test_attackers_on_the_sensor_reach_the_honeypot(sshd):
             # an attacker logs in to the sensor's SSH honeypot port and runs a command in the fake shell
             async with asyncssh.connect("127.0.0.1", sshd.ssh_p, username="root", password="123456", known_hosts=None, client_keys=None,
                                         config=None, agent_path=None, preferred_auth="password") as c:
-                assert c.get_extra_info("server_version").startswith("SSH-2.0-OpenSSH_8.9p1 Ubuntu")
+                me = ssh_honeypot.identity(sshd.hid)  # a machine of its own, not the one of NovaShield's own port
+                assert c.get_extra_info("server_version") == "SSH-2.0-" + me.ssh_version and me.seed != ssh_honeypot.identity().seed
                 r = await c.run("uname -a", check=False)
-                assert "Linux srv-web01" in r.stdout
+                assert f"Linux {me.hostname} " in r.stdout
             # a scanner touches a decoy port of the sensor
             rd, wr = await asyncio.open_connection("127.0.0.1", sshd.tcp_p)
             wr.write(b"GET / HTTP/1.0\r\n\r\n")
