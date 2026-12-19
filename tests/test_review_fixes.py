@@ -3,6 +3,7 @@
 """Regression tests for the findings of the external security review (0.4.0)."""
 import asyncio
 import os
+import shutil
 import subprocess
 import time
 from shutil import which as shutil_which
@@ -800,6 +801,60 @@ def test_the_gate_installs_only_signed_newer_releases(tmp_path):
     newest, _ = _release_tree(tmp_path, "r3", priv, 300, marker="release 3", base=base)
     assert run("update", data_file=newest).returncode == 77
     assert "updates=off" in run("version").stdout
+
+
+def test_the_gate_checks_signatures_without_openssl_3(tmp_path):
+    """OpenSSL 1.1.1 (Ubuntu 20.04, Debian 11, RHEL 8, Synology DSM 7) has no command to check Ed25519: python3 does it."""
+    lib, etc, shim = tmp_path / "lib", tmp_path / "etc", tmp_path / "shim"
+    for d in (lib, etc, shim):
+        d.mkdir()
+    real = shutil.which("openssl")
+    (shim / "id").write_text('#!/bin/sh\n[ "$1" = -u ] && { echo 0; exit 0; }\nexec /usr/bin/id "$@"\n')
+    # like OpenSSL 1.1.1: no -rawin, pkeyutl cannot use Ed25519 keys at all
+    (shim / "openssl").write_text(f'#!/bin/sh\ncase " $* " in *" -rawin "*) echo "pkeyutl: Option unknown option -rawin" >&2; exit 1 ;; esac\n'
+                                  f'[ "$1 $2" = "pkeyutl -help" ] && {{ echo "Usage: pkeyutl [options]" >&2; exit 1; }}\n'
+                                  f'[ "$1" = version ] && {{ echo "OpenSSL 1.1.1t  7 Feb 2023"; exit 0; }}\nexec {real} "$@"\n')
+    for tool in ("chown", "logger"):
+        (shim / tool).write_text("#!/bin/sh\nexit 0\n")
+    for f in shim.iterdir():
+        f.chmod(0o755)
+    py = shutil.which("python3")
+    (shim / "python3").symlink_to(py)
+
+    def gate_src(python=True):
+        src = gate.files()["gate"].replace("LIB=/usr/local/lib/novashield", f"LIB={lib}").replace("ETC=/etc/novashield", f"ETC={etc}")
+        src = src.replace("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", f"PATH={shim}:/usr/bin:/bin", 1)
+        return src if python else src.replace("for p in python3 /usr/libexec/platform-python;", "for p in no-python3;", 1)
+
+    base = {**gate.files(), "gate": gate_src()}
+    for name, body in base.items():
+        (lib / name).write_text(body)
+    priv, pub = _ed25519_pem()
+    other_priv, _ = _ed25519_pem()
+    (etc / "release.pub").write_bytes(pub)
+    (etc / "release.seq").write_text("100\n")
+
+    def run(*args, data_file=None):
+        return subprocess.run(["sh", str(lib / "gate"), *args], stdin=open(data_file) if data_file else subprocess.DEVNULL,
+                              capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"})
+
+    assert "updates=signed" in run("version").stdout
+    forged, _ = _release_tree(tmp_path, "forged", other_priv, 300, marker="evil", base=base)
+    r = run("update", data_file=forged)
+    assert r.returncode == 4 and "signature does not match" in r.stderr and "evil" not in (lib / "collect.sh").read_text()
+    newer, _ = _release_tree(tmp_path, "r2", priv, 200, marker="release 2", base=base)
+    r = run("update", data_file=newer)
+    assert r.returncode == 0, r.stderr
+    assert "release 2" in (lib / "collect.sh").read_text() and (etc / "release.seq").read_text().strip() == "200"
+    # neither OpenSSL 3 nor python3: nothing is installed, and the gate says so (NovaShield then offers the installer)
+    (lib / "gate").write_text(gate_src(python=False))
+    assert "updates=nocheck" in run("version").stdout
+    newest, _ = _release_tree(tmp_path, "r3", priv, 300, marker="release 3", base={**base, "gate": gate_src(python=False)})
+    r = run("update", data_file=newest)
+    assert r.returncode == 3 and "OpenSSL 1.1.1t is older than 3.0 and python3 is missing" in r.stderr
+    assert "release 3" not in (lib / "collect.sh").read_text()
+    info = gate.parse_version(run("version").stdout)
+    assert info["updates"] == "nocheck"
 
 
 def test_release_signing_and_installer_pinning(tmp_path, monkeypatch):

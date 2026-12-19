@@ -308,6 +308,8 @@ PIN=%s
   else
     echo "NOTE: no systemd - start the agent at boot yourself: $L/gate agent"
   fi
+elif [ -f /etc/systemd/system/novashield-agent.service ] && [ -d /run/systemd/system ]; then
+  systemctl restart novashield-agent.service && echo "NovaShield agent restarted with the new files"
 fi
 echo "NovaShield gate @@VERSION@@ installed - access tier: $(sed -n 's/^TIER=//p' "$E/gate.conf" | tail -1)"
 """
@@ -496,7 +498,8 @@ def parse_version(text: str) -> dict[str, Any] | None:
             # pinned release key (signed updates), installed release sequence, whether the server accepts signed updates
             "release": kv["release"] if re.fullmatch(r"[0-9a-f]{16}", kv.get("release", "")) else "",
             "seq": int(kv["seq"]) if kv.get("seq", "").isdigit() else 0,
-            "updates": "off" if kv.get("updates") == "off" else "signed" if "updates" in kv else ""}
+            # off: switched off on the server; nocheck: it cannot check signatures (OpenSSL < 3 and no python3)
+            "updates": kv["updates"] if kv.get("updates") in ("off", "nocheck") else "signed" if "updates" in kv else ""}
 
 
 def _cover(value: str) -> list[int]:

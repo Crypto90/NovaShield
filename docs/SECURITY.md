@@ -259,6 +259,11 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   the repository secret `NOVASHIELD_RELEASE_KEY` and publish its fingerprint (`python -m novashield.release show`
   in a signed image). Builds without the secret carry no signed release; servers then keep updating with the
   installer as before.
+* **Checking the signature on the server**: the gate checks the Ed25519 signature with OpenSSL 3. OpenSSL 1.1.1
+  (Ubuntu 20.04, Debian 11, RHEL 8, Synology DSM 7) has no command for it; there the gate checks it with python3
+  (RFC 8032 verification built into the gate, no modules). A server with neither reports `updates=nocheck`, installs
+  nothing, and NovaShield offers the installer instead. A push agent whose update fails reports the reason; the
+  server's page and the fleet view show it, and you are notified once per reason.
 
 ## Hardening in 0.4.7
 

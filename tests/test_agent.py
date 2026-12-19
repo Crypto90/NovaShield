@@ -14,7 +14,7 @@ def _kv(text: str) -> dict:
     return dict(line.split("=", 1) for line in text.split())
 
 
-def test_push_agent_endpoints():
+def test_push_agent_endpoints(monkeypatch):
     tok, th = agent_routes.new_token()
     with session_scope() as db:
         h = Host(name="agent-unit", address="192.0.2.70", kind="linux", shield_enabled=True, username="", sudo_mode="none",
@@ -31,6 +31,19 @@ def test_push_agent_endpoints():
         with session_scope() as db:
             acc = db.get(Host, hid).options["access"]
         assert acc["mode"] == "agent" and acc["tier"] == "protect" and acc["state"] == "current"
+        # a failed signed update is reported once per reason, and cleared by the next normal hello
+        sent = []
+        monkeypatch.setattr(agent_routes, "notify", lambda *a, **k: sent.append(a[2]))
+        failed = hello + "NOVASHIELD-UPDATE-FAILED NOVASHIELD-GATE: cannot check the signature here\n"
+        for _ in range(2):
+            assert c.post("/api/agent/v1/hello", headers=auth, content=failed).status_code == 200
+        with session_scope() as db:
+            acc = db.get(Host, hid).options["access"]
+        assert acc["update_error"] == "NOVASHIELD-GATE: cannot check the signature here" and acc["update_error_at"]
+        assert len(sent) == 1 and "Gate update failed" in sent[0]
+        assert c.post("/api/agent/v1/hello", headers=auth, content=hello).status_code == 200
+        with session_scope() as db:
+            assert "update_error" not in db.get(Host, hid).options["access"]
 
         r = c.post("/api/agent/v1/stream", headers=auth, content="M 1796472170 0.50 2 10.0 40.0 0.0|/dev/sda1 50% /\n")
         kv = _kv(r.text)

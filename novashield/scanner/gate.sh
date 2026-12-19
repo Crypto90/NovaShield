@@ -85,6 +85,7 @@ cmd_version() {
   if [ -s "$ETC/shield.gate" ]; then sg=$(tr -cd 'a-z0-9' < "$ETC/shield.gate" | cut -c1-32); elif [ -s "$ETC/shield.nft" ]; then sg=old; fi
   rs=$(cat "$ETC/release.seq" 2>/dev/null); isint "${rs:-x}" || rs=-
   up=$(conf UPDATES); [ "$up" = off ] || up=signed
+  [ "$up" = signed ] && [ -s "$ETC/release.pub" ] && [ "$(sig_tool)" = none ] && up=nocheck  # cannot check signatures
   say "NOVASHIELD-GATE version=$GATE_VERSION tier=$TIER forced=$forced user=$(id -un 2>/dev/null) from=${fr:--} files=$(files_hash) cover=$COVER4,$COVER6 shield=${sg:--} release=$(release_id) seq=$rs updates=$up"
   if [ "$(id -u)" = 0 ]; then say "root=ok"; else
     sudo -n "$LIB/gate" __root - ping 2>&1 | head -3
@@ -342,6 +343,71 @@ cmd_cleanup() {
 
 # ------------------------------------------------------------------------------------------ signed updates
 # id of the pinned release key: first 16 hex digits of the SHA-256 of the key (DER)
+# Ed25519 signatures: OpenSSL 3 checks them itself. OpenSSL 1.1.1 (Ubuntu 20.04, Debian 11, RHEL 8, Synology DSM 7)
+# has no command for it - there python3 checks them, with the verification of RFC 8032 (section 5.1.7) below.
+py3() { for p in python3 /usr/libexec/platform-python; do command -v "$p" 2>/dev/null && return 0; done; return 1; }
+sig_tool() {  # openssl | python | none
+  if openssl pkeyutl -help 2>&1 | grep -q -- -rawin; then echo openssl; elif py3 >/dev/null; then echo python; else echo none; fi
+}
+sig_ok() {  # PUBLIC-KEY-PEM FILE SIGNATURE -> 0 valid, 1 not valid, 2 nothing here can check it
+  case "$(sig_tool)" in
+    openssl) openssl pkeyutl -verify -pubin -inkey "$1" -rawin -in "$2" -sigfile "$3" >/dev/null 2>&1 || return 1 ;;
+    python) "$(py3)" -I -S - "$1" "$2" "$3" >/dev/null 2>&1 <<'NSPY' || return 1
+import base64, hashlib, sys
+p = 2 ** 255 - 19
+L = 2 ** 252 + 27742317777372353535851937790883648493
+d = -121665 * pow(121666, p - 2, p) % p
+I = pow(2, (p - 1) // 4, p)
+def x_of(y, sign):
+    if y >= p:
+        return None
+    x2 = (y * y - 1) * pow(d * y * y + 1, p - 2, p) % p
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (p + 3) // 8, p)
+    if (x * x - x2) % p:
+        x = x * I % p
+    if (x * x - x2) % p:
+        return None
+    return p - x if (x & 1) != sign else x
+def add(P, Q):
+    a = (P[1] - P[0]) * (Q[1] - Q[0]) % p
+    b = (P[1] + P[0]) * (Q[1] + Q[0]) % p
+    c = 2 * P[3] * Q[3] * d % p
+    e = 2 * P[2] * Q[2] % p
+    E, F, G, H = b - a, e - c, e + c, b + a
+    return (E * F % p, G * H % p, F * G % p, E * H % p)
+def mul(s, P):
+    Q = (0, 1, 1, 0)
+    while s:
+        if s & 1:
+            Q = add(Q, P)
+        P = add(P, P)
+        s >>= 1
+    return Q
+def point(b):
+    y = int.from_bytes(b, "little")
+    x = x_of(y & (1 << 255) - 1, y >> 255)
+    return None if x is None else (x, y & (1 << 255) - 1, 1, x * (y & (1 << 255) - 1) % p)
+def same(P, Q):
+    return (P[0] * Q[2] - Q[0] * P[2]) % p == 0 and (P[1] * Q[2] - Q[1] * P[2]) % p == 0
+gy = 4 * pow(5, p - 2, p) % p
+B = (x_of(gy, 0), gy, 1, x_of(gy, 0) * gy % p)
+pem, msg, sig = (open(f, "rb").read() for f in sys.argv[1:4])
+der = base64.b64decode(b"".join(l.strip() for l in pem.splitlines() if l.strip() and not l.startswith(b"-----")), validate=True)
+if len(der) != 44 or der[:12] != bytes.fromhex("302a300506032b6570032100") or len(sig) != 64:
+    sys.exit(1)
+A, R, s = point(der[12:]), point(sig[:32]), int.from_bytes(sig[32:], "little")
+if A is None or R is None or s >= L:
+    sys.exit(1)
+h = int.from_bytes(hashlib.sha512(sig[:32] + der[12:] + msg).digest(), "little") % L
+sys.exit(0 if same(mul(s, B), add(R, mul(h, A))) else 1)
+NSPY
+      ;;
+    *) return 2 ;;
+  esac
+}
+
 release_id() {
   r=""
   [ -s "$ETC/release.pub" ] && command -v openssl >/dev/null 2>&1 && \
@@ -371,7 +437,9 @@ cmd_update() {  # FILE: signed release bundle - manifest, Ed25519 signature, fil
     END { if (bad) exit 1; if (!done || !m || !s) { print "NOVASHIELD-GATE: refused update: incomplete bundle" > "/dev/stderr"; exit 1 } }
   ' "$1" || die "refused update: not a valid release bundle" 4
   openssl base64 -d -A -in "$W/sig.b64" -out "$W/sig" 2>/dev/null || die "refused update: unreadable signature" 4
-  if ! openssl pkeyutl -verify -pubin -inkey "$ETC/release.pub" -rawin -in "$W/manifest" -sigfile "$W/sig" >/dev/null 2>&1; then
+  sig_ok "$ETC/release.pub" "$W/manifest" "$W/sig"; rc=$?
+  [ "$rc" = 2 ] && die "cannot check the signature here: $(openssl version 2>/dev/null | cut -d' ' -f1-2) is older than 3.0 and python3 is missing - install python3, or update with the installer as root" 3
+  if [ "$rc" != 0 ]; then
     log "refused an update whose signature does not match the pinned release key (from ${CLIENT:-root on this server})"
     die "refused update: the signature does not match this server's release key $(release_id)" 4
   fi

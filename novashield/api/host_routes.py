@@ -663,6 +663,10 @@ def fleet_row(h: Host, rel: dict | None, rt: dict, now, realtime_on: bool = True
                 issues.append(("low", "release key not pinned - updates not signature-checked"))
             elif rel and a.get("release") and a.get("release") != rel["key_id"]:
                 issues.append(("medium", "server pins another release key"))
+            if a.get("update_error") and a.get("version") != gate.version():
+                issues.append(("medium", f"gate update failed: {str(a['update_error'])[:120]}"))
+            elif a.get("updates") == "nocheck":
+                issues.append(("medium", "cannot check signed gate updates (OpenSSL older than 3.0, no python3)"))
         if h.shield_enabled and gate.stale_ruleset(a):
             issues.append(("medium", "loaded firewall rules come from an older gate"))
         if h.shield_enabled and str(h.shield_status or "").startswith("error"):

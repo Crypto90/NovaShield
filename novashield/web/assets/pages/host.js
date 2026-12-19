@@ -122,7 +122,8 @@ export default {
         if (e.status === 409 || /needs (the 'manage' tier|a signed release)|push agent/.test(e.message)) {
           const info = await get("/gate/info");
           const a = accessOf(h);
-          const signed = info.signed && a.release;
+          // a server that cannot check the signature (or failed to) gets the installer, which needs no signature check
+          const signed = info.signed && a.release && a.updates !== "nocheck" && !a.update_error;
           const cmd = signed ? info.self_update_command : info.update_command;
           modal(html`<h2>Update the gate on ${h.name}</h2><p class="muted">${signed
             ? html`Run this as root on the server. The installed gate downloads NovaShield's release and installs it only if it is signed with the release key pinned on the server (${a.release}) - NovaShield cannot slip in code of its own.`
@@ -335,12 +336,16 @@ function accessCard(h) {
   if (a.mode === "agent") {
     const live = h.realtime && h.realtime.connected;
     return html`<div class="card" style="margin-bottom:16px"><div class="head"><h3>📡 NovaShield's access to this server</h3>
-      <button class="btn sm" data-action="agentToken">New agent token</button></div>
+      <span class="row">${a.state === "outdated" ? html`<button class="btn sm primary" data-action="gateUpdate">Update gate</button>` : ""}
+        <button class="btn sm" data-action="agentToken">New agent token</button></span></div>
       <div class="grid g2"><div class="kv">
         <div>Mode</div><div><b>Push agent</b> - NovaShield has <b>no access</b>; the server reports and pulls data</div>
         <div>Accepts</div><div>tier <b>${a.tier}</b> ${a.tier === "monitor" ? "(reports only)" : "(reports + loads the blocklist)"}</div>
         <div>Agent</div><div>${live ? html`<span class="pill cyan">● reporting</span>` : a.state === "waiting" ? html`<span class="pill warn">waiting for the first report</span>` : html`<span class="pill bad">not reporting</span>`}
           <span class="mono small">${a.version || ""}</span> ${a.state === "outdated" ? html`<span class="pill warn">update available</span>` : a.state === "modified" ? html`<span class="pill bad">MODIFIED on the server</span>` : ""}</div>
+        ${a.update_error ? html`<div>Gate update</div><div><span class="pill bad">failed</span> <span class="small">${a.update_error}</span>
+          <div class="small muted">${ago(a.update_error_at)} - the agent tries again every hour. "Update gate" shows how to update it by hand.</div></div>` : ""}
+        ${a.updates === "nocheck" ? html`<div>Signed updates</div><div class="small st-warn">this server cannot check signatures (OpenSSL older than 3.0 and no python3) - install python3, or update with the installer</div>` : ""}
         <div>Checked</div><div class="small muted">${a.checked ? ago(a.checked) : "-"}</div></div>
       <div class="small muted">The agent (<span class="mono">novashield-agent.service</span>, runs <span class="mono">novashield-gate agent</span>) sends log lines every 3 s, health every 10 s
         and the read-only collector output every probe/scan interval. It accepts only data - never commands. Tier on the server:
