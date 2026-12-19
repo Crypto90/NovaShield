@@ -134,6 +134,25 @@ def _cidrs(value: Any, min_prefix4: int = 8, min_prefix6: int = 16) -> list[str]
     return out
 
 
+def _allow(info: dict[str, Any]) -> list[str]:
+    """The Active Shield allowlist: it has the last word in every rule NovaShield writes, not only in the firewall."""
+    return _cidrs(" ".join(info.get("allowlist") or []), 8, 16)[:2000]
+
+
+def _nginx_allow(var: str, nets: list[str]) -> list[str]:
+    """`geo` on the client address (after real_ip, where the site sets it up): 1 = allowlisted."""
+    return [f"geo ${var} {{", "    default 0;"] + [f"    {n} 1;" for n in nets] + ["}"]
+
+
+def _apache_allow(env: str, nets: list[str]) -> list[str]:
+    """Lines that clear `env` again for allowlisted clients - they come after the lines that set it."""
+    if not nets:
+        return []
+    expr = " || ".join(f"-R '{n}'" for n in nets)
+    return ["# the Active Shield allowlist has the last word", "<IfModule mod_setenvif.c>", f'    SetEnvIfExpr "{expr}" ns_allow=1',
+            f"    SetEnvIf ns_allow ^1$ !{env}", "</IfModule>"]
+
+
 def _b(v: Any) -> bool:
     return v in (True, 1, "1", "true", "yes", "on")
 
@@ -309,7 +328,8 @@ esac
 def build_fail2ban(info, p) -> str:
     ports = ",".join(str(x) for x in (info.get("ssh_ports") or [22]))
     # canonical networks only, nothing broader than /16 (IPv4) or /48 (IPv6) - an allow-everything list is refused
-    ignore = " ".join(_cidrs(" ".join(filter(None, [info.get("ns_ip", ""), p.get("ignore_ips", "")])), 16, 48))
+    ignore = " ".join(dict.fromkeys(_cidrs(" ".join(filter(None, [info.get("ns_ip", ""), p.get("ignore_ips", "")])), 16, 48)
+                                    + _allow(info)))  # + the Active Shield allowlist
     try:
         maxretry = int(p.get("maxretry") or 5)
     except (TypeError, ValueError) as exc:
@@ -731,20 +751,24 @@ nginx -t && (systemctl reload nginx 2>/dev/null || nginx -s reload) && log "Nova
     if _b(p.get("block_ai_crawlers", True)):
         ua.append(NGINX_AI_UA)
     http_conf = ["# Managed by NovaShield - re-run the playbook to change, or run it with action=remove",
-                 "map $http_user_agent $ns_bad_ua {", "    default 0;"]
+                 *_nginx_allow("ns_allow_p", _allow(info)),
+                 "map $http_user_agent $ns_bad_ua_r {", "    default 0;"]
     for rx in ua:
         http_conf.append(f"    {_nginx_q('(' + rx + ')')} 1;")
     if _b(p.get("block_empty_ua", False)):
         http_conf.append('    "" 1;')
-    http_conf += ["}", "map $uri $ns_bad_path {", "    default 0;"]
+    http_conf += ["}", "map $uri $ns_bad_path_r {", "    default 0;"]
     if _b(p.get("block_exploit_paths", True)):
         http_conf += [f"    {_nginx_q(rx)} 1;" for rx in NGINX_BAD_PATHS]
-    http_conf += ["}", "map $request_uri $ns_inject {", "    default 0;"]
+    http_conf += ["}", "map $request_uri $ns_inject_r {", "    default 0;"]
     if _b(p.get("block_injections", True)):
         http_conf += [f"    {_nginx_q(rx)} 1;" for rx in NGINX_INJECTION]
-    http_conf += ["}",
-                  f"limit_req_zone $binary_remote_addr zone=ns_req:20m rate={rate}r/s;",
-                  "limit_conn_zone $binary_remote_addr zone=ns_conn:20m;"]
+    http_conf += ["}"]
+    for v in ("ns_bad_ua", "ns_bad_path", "ns_inject"):  # allowlisted clients are never refused ...
+        http_conf += [f'map "$ns_allow_p${v}_r" ${v} {{', "    default 0;", '    "01" 1;', "}"]
+    http_conf += ["map $ns_allow_p $ns_limit_key {", "    default $binary_remote_addr;", '    1 "";', "}",  # ... nor rate limited
+                  f"limit_req_zone $ns_limit_key zone=ns_req:20m rate={rate}r/s;",
+                  "limit_conn_zone $ns_limit_key zone=ns_conn:20m;"]
     snippet = ["# Managed by NovaShield (server context)",
                "if ($ns_bad_ua) { return 444; }",
                "if ($ns_bad_path) { return 444; }",
@@ -829,6 +853,7 @@ $APCTL configtest && ($APCTL graceful || systemctl reload apache2 || systemctl r
         for rx in NGINX_INJECTION:
             lines.append(f'    SetEnvIfExpr "%{{THE_REQUEST}} =~ m#{_apache_re(rx).replace("#", "")}#i" ns_block')
         lines.append("</IfModule>")
+    lines += _apache_allow("ns_block", _allow(info))
     lines += [
         "# AuthMerging And: only ever ADDS a restriction - existing Require rules of your sites keep applying.",
         '<Location "/">',
@@ -941,7 +966,7 @@ def _waf_settings(p: dict[str, Any]) -> tuple[str, int, int, list[str]]:
 
 
 def _waf_base(mode: str, pl: int, threshold: int, excl: list[str], rules: list[dict] | None = None,
-              policy_hash: str = "", first: bool = False) -> str:
+              policy_hash: str = "", first: bool = False, allow: list[str] | None = None) -> str:
     """Engine settings + CRS tuning + rule exclusions. Rule ids 109000-109999 are NovaShield's.
 
     The header names the policy and the SHA-256 of everything below it, so the collector can tell a hand edit
@@ -981,6 +1006,8 @@ def _waf_base(mode: str, pl: int, threshold: int, excl: list[str], rules: list[d
         "SecCookieFormat 0",
         "SecStatusEngine Off",
         f'SecAction "id:109000,phase:1,nolog,pass,t:none,{",".join(setvars)}"',
+        # the Active Shield allowlist has the last word: no WAF rule runs for these clients
+        *([f'SecRule REMOTE_ADDR "@ipMatch {",".join(allow)}" "id:109003,phase:1,pass,nolog,t:none,ctl:ruleEngine=Off"'] if allow else []),
         *excl_lines,
     ]) + "\n"
     head = ["# Managed by NovaShield (playbook waf_modsecurity) - re-run the playbook to change it"]
@@ -1013,10 +1040,10 @@ log "NovaShield WAF removed (packages stay installed)"
         p = {**p, "mode": pol["mode"], "paranoia": pol["paranoia"], "threshold": pol["threshold"], "exclusions": pol["exclusions"]}
         rules, phash = pol["rules"], waf_policy_hash(pol)
     mode, pl, threshold, excl = _waf_settings(p)
-    base = _waf_base(mode, pl, threshold, excl, rules, phash)
+    base = _waf_base(mode, pl, threshold, excl, rules, phash, allow=_allow(info))
     # the very first installation only detects (a rule set that blocks the apps must not take every site down);
     # blocking follows with the next roll-out, after the hits were reviewed
-    first = _waf_base(mode, pl, threshold, excl, rules, phash, first=True) if mode == "On" else base
+    first = _waf_base(mode, pl, threshold, excl, rules, phash, first=True, allow=_allow(info)) if mode == "On" else base
     probe = r"""
 probe() {  # does the web server still answer (any HTTP status)?
   for u in http://127.0.0.1/ https://127.0.0.1/; do
@@ -1232,7 +1259,7 @@ log "NovaShield scraper block removed"
         f"# Managed by NovaShield: distributed scraper block ({what}). Lift it: playbook web_scraper_block, action=remove",
         "<IfModule mod_setenvif.c>",
         f'    SetEnvIfExpr "{cond}" ns_scraper',
-        "</IfModule>",
+        "</IfModule>", *_apache_allow("ns_scraper", _allow(info)),
         "# AuthMerging And: only ever ADDS a restriction - existing Require rules of your sites keep applying.",
         '<Location "/">', "    AuthMerging And", "    <RequireAll>", "        Require all granted",
         "        Require not env ns_scraper", "    </RequireAll>", "</Location>"])
@@ -1245,9 +1272,10 @@ log "NovaShield scraper block removed"
         last = "$ns_scr_noref"
     if cookie:
         maps += ["map $http_cookie $ns_scr_cookie {", "    default 0;", f'    "~{cookie}" 1;', "}",
-                 f'map "{last}$ns_scr_cookie" $ns_scraper {{', "    default 0;", '    "10" 1;', "}"]
+                 f'map "{last}$ns_scr_cookie" $ns_scraper_r {{', "    default 0;", '    "10" 1;', "}"]
     else:
-        maps += [f"map {last} $ns_scraper {{", "    default 0;", '    "1" 1;', "}"]
+        maps += [f"map {last} $ns_scraper_r {{", "    default 0;", '    "1" 1;', "}"]
+    maps += _nginx_allow("ns_allow_s", _allow(info)) + ['map "$ns_allow_s$ns_scraper_r" $ns_scraper {', "    default 0;", '    "01" 1;', "}"]
     normal_env = f"NS_NORMAL_UA='{normal_ua()}'\n"
     nginx = PRELUDE + normal_env + SCRAPER_PROBE + rf"""
 has nginx || {{ log "nginx is not installed on this host"; exit 10; }}

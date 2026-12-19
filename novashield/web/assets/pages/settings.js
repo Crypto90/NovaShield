@@ -367,7 +367,8 @@ const VIEWS = {
         ${num("At most one automatic block per server within (hours)", "shield_botnet_auto_block_hours", s.shield_botnet_auto_block_hours)}
         ${num("Remove the rule after days without the signature (0 = keep)", "shield_botnet_auto_block_expire_days", s.shield_botnet_auto_block_expire_days)}</div>
       <div class="card"><h3>Never block</h3>
-        <div class="field"><label>Allowlist (IPs / CIDRs)</label><textarea name="shield_allowlist" placeholder="one IP or CIDR per line">${(s.shield_allowlist || []).join("\n")}</textarea></div>
+        <div class="field"><label>Allowlist (IPs / CIDRs)</label><textarea name="shield_allowlist" placeholder="one IP or CIDR per line">${(s.shield_allowlist || []).join("\n")}</textarea>
+          <div class="help">Has the last word everywhere: the firewall, web protection, the WAF, the scraper rule and fail2ban never block these addresses. After a change NovaShield writes those rules again on every server where it installed them. Behind a proxy or CDN the web server must see the visitor's real address (real_ip / mod_remoteip).</div></div>
         ${chk("Private / reserved ranges (LAN, VPN, CGNAT)", "shield_protect_private", s.shield_protect_private)}
         ${chk("IP addresses admins logged in from (last 30 days)", "shield_allowlist_admin_ips", s.shield_allowlist_admin_ips)}
         <p class="small faint">Always protected: your managed systems, NovaShield's own address and Cloudflare's edge network.</p>
