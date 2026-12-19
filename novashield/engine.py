@@ -1203,7 +1203,8 @@ def signed_update_possible(access: dict[str, Any] | None) -> bool:
 
     access = access or {}
     rel = release.load()
-    return bool(rel and access.get("release") and access.get("release") == rel["key_id"] and access.get("updates") != "off")
+    return bool(rel and access.get("release") and access.get("release") == rel["key_id"]
+                and access.get("updates") not in ("off", "nocheck"))
 
 
 async def update_gate(host_id: int, actor: str, url: str = "") -> dict[str, Any]:

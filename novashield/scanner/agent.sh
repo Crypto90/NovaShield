@@ -111,12 +111,17 @@ while :; do
   t=$(cat "$SPOOL/update.tried" 2>/dev/null); case "$t" in ''|*[!0-9]*) t=0 ;; esac
   if [ "$(kv update "$R")" = 1 ] && [ $((now - t)) -ge 3600 ]; then
     echo "$now" > "$SPOOL/update.tried"  # at most one attempt an hour
+    : > "$SPOOL/update.out"
     if call GET /api/agent/v1/bundle > "$SPOOL/bundle" && gate update < "$SPOOL/bundle" > "$SPOOL/update.out" 2>&1; then
       rm -f "$SPOOL/bundle"
       command -v logger >/dev/null 2>&1 && logger -t novashield-agent "gate updated: $(tail -1 "$SPOOL/update.out")" 2>/dev/null
       exit 0  # systemd starts the new agent
     fi
     rm -f "$SPOOL/bundle"
+    # tell NovaShield why - it shows the reason on the server's page
+    why=$(grep -v '^ *$' "$SPOOL/update.out" | tail -1 | tr -cd '[:print:]' | cut -c1-300)
+    { gate version 2>&1; echo "NOVASHIELD-UPDATE-FAILED ${why:-the signed release could not be downloaded}"; } > "$SPOOL/hello"
+    call POST /api/agent/v1/hello "$SPOOL/hello" >/dev/null
   fi
   if [ "$(kv scan "$R")" = 1 ] || [ $((now - LAST_SCAN)) -ge "$SCAN_S" ]; then
     LAST_SCAN=$now; LAST_PROBE=$now; report scan &

@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import re
 import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -21,6 +22,7 @@ from .. import engine, gate, realtime
 from ..audit import audit
 from ..db import session_scope
 from ..models import Host, utcnow
+from ..notify import notify
 
 log = logging.getLogger("novashield.agent")
 router = APIRouter(prefix="/api/agent/v1", include_in_schema=False)
@@ -104,6 +106,17 @@ async def hello(request: Request, hid: int = Depends(agent_host)):
                    state=gate.state_of(info), shield_disabled=info.get("shield_disabled", False),
                    cover=info.get("cover") or list(gate.DEFAULT_COVER), shield_gate=info.get("shield_gate"),
                    release=info.get("release", ""), seq=info.get("seq", 0), updates=info.get("updates", ""))
+    failed = re.search(r"^NOVASHIELD-UPDATE-FAILED (.{1,300})$", text, re.M)
+    if failed:
+        prev = engine.access_of_id(hid)
+        rec.update(update_error=failed.group(1).strip(), update_error_at=rec["checked"])
+        if prev.get("update_error") != rec["update_error"]:  # once per new reason, not at every hourly attempt
+            with session_scope() as db:
+                name = db.get(Host, hid).name
+                audit(db, "system", "gate.update_failed", name, rec["update_error"])
+            notify("gate", "medium", f"Gate update failed on {name}",
+                   f"The push agent could not install the signed gate release: {rec['update_error']}. "
+                   "The server keeps its current gate; its page shows how to update it by hand.", host=name)
     engine._store_access(hid, rec)
     return _kv({"ok": 1})
 

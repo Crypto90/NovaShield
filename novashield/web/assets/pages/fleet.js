@@ -20,7 +20,7 @@ function gateCell(r, d) {
   if (!["gate", "agent"].includes(r.mode)) return html`<span class="muted">-</span>`;
   const st = r.gate_state === "modified" ? html`<span class="pill bad">modified</span>` : r.gate_state === "broken" ? html`<span class="pill bad">broken</span>`
     : r.gate_current ? html`<span class="pill ok">current</span>` : html`<span class="pill warn">update</span>`;
-  const key = !d.release_key ? "" : r.release_ok ? html`<div class="small muted" title="updates are signature-checked by the server">🔏 key ${r.release_key.slice(0, 8)} · seq ${r.release_seq}${r.updates === "off" ? " · updates off" : ""}</div>`
+  const key = !d.release_key ? "" : r.release_ok ? html`<div class="small muted" title="updates are signature-checked by the server">🔏 key ${r.release_key.slice(0, 8)} · seq ${r.release_seq}${r.updates === "off" ? " · updates off" : r.updates === "nocheck" ? " · cannot check signatures" : ""}</div>`
     : r.release_key ? html`<div class="small"><span class="pill bad">other key</span></div>` : html`<div class="small muted">no release key</div>`;
   return html`${st} <span class="mono small">${r.gate_version || "?"}</span>${key}`;
 }
