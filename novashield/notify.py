@@ -5,15 +5,19 @@
 Supported channels: ntfy, Gotify, Pushover, Telegram, Discord, Slack, generic
 webhook (HMAC signed) and e-mail (SMTP). Channel configs (tokens, URLs) are
 encrypted in the vault. Identical alerts are suppressed for a cooldown period so
-an attack wave does not flood your phone.
+an attack wave does not flood your phone. A service that is busy or unreachable is
+tried again for a while; an alert that still cannot be delivered is named in the log.
 """
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import hmac
 import json
 import logging
+import math
+import random
 import re
 import smtplib
 import ssl
@@ -111,6 +115,18 @@ _summary: dict[str, list[Notification]] = {}
 _summary_since: dict[str, float] = {}
 _sent: dict[int, list[float]] = {}  # channel -> send times (last hour) for the per-channel cap
 _held: dict[int, int] = {}  # channel -> notifications held back by the cap since its last message
+RETRY_DELAYS_S = (5, 30, 120, 600)  # waits before the 2nd, 3rd ... attempt on one channel
+RETRY_AFTER_MAX_S = 900  # a longer wait asked for by the service is cut to this
+LATE_S = 60  # an alert delivered later than this says so
+
+
+class DeliveryError(RuntimeError):
+    """The service answered, but did not take the message."""
+
+    def __init__(self, status: int, detail: str = "", retry_after: float = 0) -> None:
+        super().__init__(f"HTTP {status}: {detail}" if detail else f"HTTP {status}")
+        self.status = status
+        self.retry_after = retry_after
 
 
 def set_loop(loop: asyncio.AbstractEventLoop) -> None:
@@ -275,26 +291,109 @@ async def _deliver(n: Notification, dedup_key: str | None, link_path: str) -> No
             held = _held.pop(cid, 0)
             if not held:
                 return n
-            import copy
-
             m = copy.copy(n)
             m.message = (n.message + "\n\n" if n.message else "") + \
                 f"({held} more notification{'s' if held > 1 else ''} held back by the hourly limit - see NovaShield)"
             return m
 
-        results = await asyncio.gather(*(send(kind, cfg, for_channel(cid)) for cid, kind, _, cfg in channels),
-                                       return_exceptions=True)
-        with session_scope() as db:
-            for (cid, _kind, name, _cfg), res in zip(channels, results):
-                ch = db.get(NotificationChannel, cid)
-                if ch is None:
-                    continue
-                ch.last_sent = utcnow()
-                ch.last_status = "ok" if res is None else f"error: {res}"[:500]
-                if res is not None:
-                    log.warning("notification channel %s failed: %s", name, res)
+        # each channel on its own: one that is down does not delay the others
+        results = await asyncio.gather(*(_deliver_channel(cid, kind, name, cfg, for_channel(cid))
+                                         for cid, kind, name, cfg in channels), return_exceptions=True)
+        for (_cid, _kind, name, _cfg), res in zip(channels, results):
+            if isinstance(res, Exception):
+                log.error("notification channel %s: delivery of %r failed", name, n.title, exc_info=res)
     except Exception:  # never let alerting break the caller
         log.exception("notification delivery failed")
+
+
+def _retry_wait(exc: BaseException) -> float | None:
+    """None: trying again cannot help (wrong token, bad address ...). Otherwise the least number of seconds to wait."""
+    if isinstance(exc, DeliveryError):
+        if exc.status in (408, 425, 429) or exc.status >= 500:
+            return min(exc.retry_after, RETRY_AFTER_MAX_S)
+        return None
+    if isinstance(exc, httpx.TransportError):
+        return None if isinstance(exc, httpx.UnsupportedProtocol) else 0.0
+    # e-mail; SMTPException is an OSError too, so it comes first. 4xx means "try again later" (greylisting), 5xx is final
+    if isinstance(exc, smtplib.SMTPRecipientsRefused):
+        return 0.0 if all(400 <= code < 500 for code, _ in exc.recipients.values()) else None
+    if isinstance(exc, smtplib.SMTPResponseException):
+        return 0.0 if exc.smtp_code < 500 else None
+    if isinstance(exc, smtplib.SMTPException):
+        return 0.0 if isinstance(exc, smtplib.SMTPServerDisconnected) else None
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return None
+    return 0.0 if isinstance(exc, OSError) else None
+
+
+def _retry_after(r: httpx.Response) -> float:
+    """Seconds the service asks us to wait: the Retry-After header, or Telegram's and Discord's JSON field."""
+    values: list[Any] = [r.headers.get("retry-after")]
+    try:
+        body = r.json()
+        if isinstance(body, dict):
+            params = body.get("parameters")
+            values += [body.get("retry_after"), params.get("retry_after") if isinstance(params, dict) else None]
+    except ValueError:
+        pass
+    waits = [_num(v, 0) for v in values]
+    return max([w for w in waits if math.isfinite(w)] + [0.0])
+
+
+def _set_status(cid: int, status: str) -> None:
+    try:
+        with session_scope() as db:
+            ch = db.get(NotificationChannel, cid)
+            if ch is not None:
+                ch.last_sent = utcnow()
+                ch.last_status = status[:500]
+    except Exception:  # only the status shown in the settings - never a reason to drop or repeat an alert
+        log.exception("notification channel status not saved")
+
+
+async def _deliver_channel(cid: int, kind: str, name: str, cfg: dict, n: Notification) -> None:
+    """Send to one channel, again after a wait while the service is busy or unreachable."""
+    started = time.monotonic()
+    attempt = 0
+    while True:
+        attempt += 1
+        late = time.monotonic() - started
+        msg = n
+        if late >= LATE_S:
+            msg = copy.copy(n)
+            msg.message = f"(delivered {round(late / 60)} min late - the first attempt failed)" + \
+                ("\n" + n.message if n.message else "")
+        try:
+            await send(kind, cfg, msg)
+        except Exception as exc:  # noqa: BLE001
+            error = str(exc) or type(exc).__name__
+            wait = _retry_wait(exc)
+        else:
+            _set_status(cid, "ok")
+            if attempt > 1:
+                log.info("notification channel %s: delivered at attempt %d: %r", name, attempt, n.title)
+            return
+        if wait is None or attempt > len(RETRY_DELAYS_S):
+            _set_status(cid, f"error: {error}")
+            log.warning("notification channel %s failed: %s - not delivered after %d attempt%s: %r",
+                        name, error, attempt, "" if attempt == 1 else "s", n.title)
+            return
+        # a little random, so alerts refused together do not come back together
+        wait = max(wait, RETRY_DELAYS_S[attempt - 1]) * random.uniform(1, 1.25)
+        _set_status(cid, f"error: {error} - trying again")
+        log.info("notification channel %s: %s - trying again in %.0f s: %r", name, error, wait, n.title)
+        try:
+            await asyncio.sleep(wait)
+        except asyncio.CancelledError:
+            log.warning("notification channel %s: NovaShield stopped before this was delivered: %r", name, n.title)
+            raise
+        with session_scope() as db:  # changed, switched off or deleted in the meantime?
+            ch = db.get(NotificationChannel, cid)
+            current = _decrypt_config(ch) if ch is not None and ch.enabled and ch.kind == kind else None
+        if current is None:
+            log.warning("notification channel %s was switched off or deleted - not delivered: %r", name, n.title)
+            return
+        cfg = current
 
 
 async def deliver_test(kind: str, cfg: dict) -> str | None:
@@ -393,7 +492,7 @@ async def send(kind: str, cfg: dict, n: Notification) -> None:
         else:
             raise ValueError(f"unknown channel kind {kind}")
     if r.status_code >= 300:
-        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+        raise DeliveryError(r.status_code, " ".join(r.text.split())[:200], _retry_after(r))
 
 
 def _send_email(cfg: dict, n: Notification) -> None:
