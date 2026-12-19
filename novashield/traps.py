@@ -389,13 +389,15 @@ class Lookup:
         return LogEvent(ts, ip, "trap_use", sample[:300], extra={"tag": hit[0].tag, "served": hit[1], "how": how})
 
     def web(self, info: dict[str, Any]) -> "LogEvent | None":
-        """An access log request: bait in the login or the URL, a fake file served, or the forbidden path."""
+        """An access log request: a bait login (HTTP authentication), a fake file served, or the forbidden path.
+
+        A bait name in the URL does not count: whoever knows it could make other people's browsers send it."""
         from .shield import LogEvent
 
         ip, ts, path = info["ip"], info["ts"], str(info.get("path") or "")
         if ip in ("127.0.0.1", "::1"):
             return None
-        ev = self._use(f"{info.get('user') or ''} {unquote(path)}", ip, ts, "web login" if info.get("user") else "web request", f"{path[:200]}")
+        ev = self._use(str(info["user"]), ip, ts, "web login", path) if info.get("user") else None
         if ev is not None:
             return ev
         if not self.paths or info.get("status") not in (200, 206, 304):

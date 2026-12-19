@@ -148,6 +148,15 @@ def test_a_login_from_a_server_file_means_the_server_is_compromised(host, sent):
     assert "never blocked" in n["message"] and [a["action"] for a in n["actions"]] == ["isolate_host"]
 
 
+def test_other_sites_cannot_get_visitors_blocked(host, sent):
+    """An <img> on a foreign page can request any path with the visitor's address: that must not be worth a block."""
+    _, bait = install(host, "web", "NS_TRAPS sites=1 served=1 real=0\n")
+    visitor = "198.51.100.71"
+    assert ingest(host, web=[clf(visitor, "/.env"), clf(visitor, f"/?u={bait.username}_1797645308"), clf(visitor, f"/{bait.username}.png")]) == set()
+    assert not [n for n in sent if n["event"] == "trap"]
+    assert shield.WEIGHTS["trap_fetch"] <= shield.WEIGHTS["web_exploit"]
+
+
 def test_bait_in_service_logins_and_after_the_server_is_gone(host, sent):
     _, bait = install(host, "files", "")
     line = f"{utcnow():%b %d %H:%M:%S} srv dovecot[1]: imap-login: Disconnected (auth failed, 1 attempts): user=<{bait.username}>, method=PLAIN, rip=198.51.100.40, lip=192.0.2.1"
@@ -171,7 +180,7 @@ def test_crawlers_that_ignore_robots_txt(host, sent):
     assert f"Disallow: {path}/" in snip["robots"] and f'href="{path}/"' in snip["link"]
     ip = "198.51.100.52"
     assert ingest(host, web=[clf(ip, path + "/")]) == set()
-    assert ip in ingest(host, web=[clf(ip, f"{path}/deeper/", at=utcnow() + timedelta(seconds=2))])
+    assert ip in ingest(host, web=[clf(ip, f"{path}/{i}/", at=utcnow() + timedelta(seconds=2 + i)) for i in range(3)])
     # the distributed-scraper detector counts it for the signature
     from novashield import botnet
 
@@ -354,9 +363,11 @@ def test_api_switches_and_settings(host, monkeypatch):
         assert [(a[1], a[2]["action"]) for a in started] == [("traps_web", "install"), ("traps_files", "remove")]
     install(host, "web", "NS_TRAPS sites=2 served=2 real=0\n")
     with session_scope() as db:
+        db.get(Host, host).facts = {"websites": ["shop.example.com"], "web_servers": ["nginx|nginx version: nginx/1.24.0"]}  # as a scan stores them
+    with session_scope() as db:
         d = trap_routes.overview(P(), db)
         row = next(h for h in d["hosts"] if h["id"] == host)
-        assert row["web"]["served"] == 2 and "Disallow" in row["crawl"]["robots"] and row["files"] is None
+        assert row["web"]["served"] == 2 and row["web_server"] and "Disallow" in row["crawl"]["robots"] and row["files"] is None
     ok = {"traps_ssh_target": " honey.example.org:2222 ", "traps_aws_key_id": "AKIAABC", "traps_ai_stop_text": "a $b\nc"}
     trap_routes.clean_settings(ok)
     assert ok == {"traps_ssh_target": "honey.example.org:2222", "traps_aws_key_id": "AKIAABC", "traps_ai_stop_text": "a b c"}
