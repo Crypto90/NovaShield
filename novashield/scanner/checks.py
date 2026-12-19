@@ -1588,9 +1588,24 @@ def health_results(facts: dict[str, Any], settings: dict[str, Any]) -> list[Resu
     dw, dc = s.get("health_disk_warn", 85), s.get("health_disk_crit", 95)
     out: list[Result] = []
 
+    rules = s.get("_disk_alarms") or {}  # per drive (Host.options["disk_alarms"]): own thresholds or no alarm
+
+    def limits(mount: str, space: bool) -> tuple[float, float] | None:
+        r = rules.get(mount) or {}
+        if r.get("mode") == "off":
+            return None
+        if space and r.get("mode") == "custom":
+            try:
+                return float(r["warn"]), float(r["crit"])
+            except (KeyError, TypeError, ValueError):
+                pass
+        return float(dw), float(dc)
+
     def disk_check(cid: str, title: str, rows: list[dict]) -> None:
-        crit = [d for d in rows if d["pct"] >= dc]
-        warn = [d for d in rows if dw <= d["pct"] < dc]
+        rows = [(d, lim) for d in rows for lim in [limits(str(d.get("mount", "")), cid == "HLT-001")] if lim is not None]
+        crit = [d for d, (w, c) in rows if d["pct"] >= c]
+        warn = [d for d, (w, c) in rows if w <= d["pct"] < c]
+        rows = [d for d, _ in rows]
         if crit or warn:
             out.append(Result(cid, "health", title, "high" if crit else "medium", "fail",
                               "Full filesystems crash databases, block logins and stop logging.",

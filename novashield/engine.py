@@ -735,7 +735,8 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None) -> int | 
             log.warning("internet exposure lookup failed for %s: %s", name, exc)
 
     with session_scope() as db:
-        settings = {**settings, "_port_guard": list(db.get(Host, host_id).port_guard or [])}
+        hrow = db.get(Host, host_id)
+        settings = {**settings, "_port_guard": list(hrow.port_guard or []), "_disk_alarms": dict((hrow.options or {}).get("disk_alarms") or {})}
     ctx = checks_mod.Context(kind=kind, facts=facts, settings=settings, threat_stats=stats, vulns=vulns,
                              osv_status=osv_status, external=external, shield_enabled=shield_enabled,
                              connect_user=username, previous=prev_facts)
@@ -795,7 +796,7 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None) -> int | 
         if h:
             db.add(HealthSample(host_id=host_id, online=True, load1=h.get("load1"), cpu_count=h.get("nproc"),
                                 cpu_pct=h.get("cpu_pct"), mem_pct=h.get("mem_pct"), swap_pct=h.get("swap_pct"),
-                                disk_pct=max([d["pct"] for d in facts.get("disks", [])] or [0]),
+                                disk_pct=alarms.fullest(db.get(Host, host_id), facts.get("disks", [])),
                                 failed_units=len(h.get("failed_units", [])), attacks=stats.get("ssh_failures_24h", 0)))
             db.flush()
             alarms.evaluate(db, host, facts, settings, parts=_alarm_parts(host_id))
@@ -962,7 +963,7 @@ async def _probe(host_id: int, pushed: str | None = None) -> None:
         h = facts.get("health", {})
         db.add(HealthSample(host_id=host_id, online=True, load1=h.get("load1"), cpu_count=h.get("nproc"),
                             cpu_pct=h.get("cpu_pct"), mem_pct=h.get("mem_pct"), swap_pct=h.get("swap_pct"),
-                            disk_pct=max([d["pct"] for d in facts.get("disks", [])] or [0]),
+                            disk_pct=alarms.fullest(db.get(Host, host_id), facts.get("disks", [])),
                             failed_units=len(h.get("failed_units", [])), attacks=ires.attack_events,
                             latency_ms=round(latency, 1) if latency is not None else None))
         db.flush()
