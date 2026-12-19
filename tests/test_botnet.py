@@ -224,7 +224,7 @@ def test_scraper_playbook_renders_rules_and_refuses_unsafe_input():
     assert f"%{{HTTP_USER_AGENT}} in {{ '{BOT_UA}', '{BOT_UA_2}' }} && -z %{{HTTP_REFERER}} && %{{HTTP_COOKIE}} !~ /phpbb3_/" in script
     assert "Require not env ns_scraper" in script and "configtest" in script and "graceful" in script and "restore" in script
     script = pbs.render(pbs.PLAYBOOKS["web_scraper_block"], {}, {"user_agents": BOT_UA, "server": "nginx"}, "t9")
-    assert f'"{BOT_UA}" 1;' in script and '"1:" 1;' in script and "return 403" in script and "nginx -t" in script
+    assert f"{pbs._nginx_exact(BOT_UA)} 1;" in script and '"1:" 1;' in script and "return 403" in script and "nginx -t" in script
     assert "ns_scr_cookie" not in script
     script = pbs.render(pbs.PLAYBOOKS["web_scraper_block"], {}, {"user_agents": BOT_UA, "require_no_referer": False}, "t9")
     assert "HTTP_REFERER" not in script.split("cat > \"$CONF\"")[1].split("NSEOF")[1]
