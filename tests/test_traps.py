@@ -661,3 +661,35 @@ def test_playbook_on_a_real_system(host, server):
         assert fetch("/") != ""
     finally:
         _root(f"rm -f {site[0]}; systemctl restart {svc}")
+
+
+def test_settings_are_saved_checked_and_reach_the_honeypot(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from novashield.api import system_routes
+
+    calls = []
+
+    async def reconfigure(*a):
+        calls.append(a)
+
+    monkeypatch.setattr(system_routes.ssh_honeypot, "reconfigure", reconfigure)
+    p, req = SimpleNamespace(username="admin", ip="192.0.2.1"), SimpleNamespace(headers={}, client=None)
+
+    def put(**values):
+        with session_scope() as db:
+            return asyncio.run(system_routes.put_settings(values, req, p, db))["values"]
+
+    try:
+        out = put(traps_ssh_target="honey.example.org:2222", traps_ai_stop_text="stop $now", honeypot_ssh_ai=False)
+        assert out["traps_ssh_target"] == "honey.example.org:2222" and out["traps_ai_stop_text"] == "stop now" and calls[-1][2] is False
+        with pytest.raises(HTTPException):
+            put(traps_ssh_target="host; reboot")
+        with session_scope() as db:
+            b = traps.ensure(db, "honeypot")
+            assert "honey.example.org" in traps.env_file(b, all_settings(db), b.username)
+    finally:
+        put(traps_ssh_target="", traps_ai_stop_text="", honeypot_ssh_ai=True)
