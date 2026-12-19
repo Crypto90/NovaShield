@@ -650,13 +650,15 @@ def test_playbook_on_a_real_system(host, server):
     try:
         play("nginx_protection" if server == "nginx" else "apache_protection", {}, {})  # closes /.env - the trap has to come first
         r = play("traps_web", {"traps": info}, {"action": "install", "server": server})
-        assert r.returncode == 0 and "NS_TRAPS sites=1 served=1 real=0" in r.stdout, r.stdout + r.stderr
+        m = re.search(r"NS_TRAPS sites=(\d+) served=(\d+) real=0", r.stdout)
+        assert r.returncode == 0 and m and int(m.group(1)) >= 1 and m.group(1) == m.group(2), r.stdout + r.stderr  # the runner's own name counts too
         assert info["tag"] in fetch("/.env") and info["tag"] in fetch("/backup.sql")
         assert play("traps_web", {"traps": info}, {"action": "install"}).returncode == 0
         conf = _root(f"cat {site[0]}").stdout
         assert conf.count("novashield-traps") == (1 if server == "nginx" else 0)
         r = play("traps_web", {"traps": info}, {"action": "remove"})
-        assert r.returncode == 0 and info["tag"] not in fetch("/.env"), r.stdout + r.stderr
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert info["tag"] not in fetch("/.env"), "the trap still answers after the removal"
         assert "novashield-traps" not in _root("grep -rs novashield-traps /etc/nginx /etc/apache2").stdout
         assert fetch("/") != ""
     finally:
