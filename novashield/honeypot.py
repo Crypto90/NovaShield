@@ -19,6 +19,7 @@ log = logging.getLogger("novashield.honeypot")
 
 BANNERS = {21: b"220 FTP server ready\r\n", 22: b"SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.5\r\n", 23: b"\r\nlogin: ",
            2323: b"\r\nlogin: ", 25: b"220 mail ESMTP\r\n", 3306: b"\x4a\x00\x00\x00\x0a5.7.33\x00"}  # only if the machine is unknown
+BANNERS[2222] = BANNERS[22]  # the SSH honeypot's usual port, when it is a plain decoy instead
 _servers: dict[int, asyncio.base_events.Server] = {}
 # tarpit (opt-in): instead of closing, keep the connection open and send a line now and then - a bot waits for minutes
 _tarpit = {"on": False, "active": 0}

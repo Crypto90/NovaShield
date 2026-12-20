@@ -111,3 +111,13 @@ def test_decoy_ports_speak_for_the_same_machine():
     pkt = a.banner(3306)
     assert int.from_bytes(pkt[:3], "little") == len(pkt) - 4 and pkt[4] == 10 and b"-0ubuntu0." + a.version_id.encode() in pkt
     assert honeypot.banner(22) == ssh_honeypot.identity().banner(22) and honeypot.banner(8080) is None
+
+
+def test_every_port_the_machine_speaks_on_gets_its_words():
+    """A decoy port says what the machine would say - 2222 too, like 22 (it used to stay silent)."""
+    from novashield import honeypot, ssh_honeypot
+
+    speaking = {p for p in range(1, 65536) if honeysys.identity("decoy-a").banner(p)}
+    assert speaking <= set(honeypot.BANNERS)
+    assert honeypot.banner(2222) == ssh_honeypot.identity().banner(22) == honeypot.banner(22)
+    assert honeypot.banner(5900) is None and honeypot.banner(3389) is None
