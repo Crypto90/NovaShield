@@ -21,6 +21,7 @@ import fnmatch
 import hashlib
 import math
 import re
+import secrets
 import time
 from collections import OrderedDict
 from typing import Any, Callable
@@ -124,6 +125,8 @@ class Identity:
         self.mem_used = r.uniform(0.11, 0.38)
         self.disk_used = r.uniform(0.09, 0.47)
         self.disk_growth = r.uniform(2, 60) * 1024 ** 2  # bytes a day
+        self.mysql_rate = _r(seed, "mysql").uniform(0.2, 20) / 60  # the other clients' connections a second (own stream: the rest stays)
+        self._mysql_boot, self._mysql_id = 0.0, 0
 
     # ------------------------------------------------------------- what changes with time
 
@@ -208,7 +211,7 @@ class Identity:
                     ("root", "/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock", 82000, 0.001, "docker")]
         return out
 
-    def banner(self, port: int) -> bytes | None:
+    def banner(self, port: int, now: float | None = None) -> bytes | None:
         """What a decoy port of this machine says first - the same software the rest of the machine shows."""
         v = self.version_id
         if port in (22, 2222):
@@ -220,13 +223,20 @@ class Identity:
         if port == 25:
             return f"220 {self.hostname} ESMTP Postfix (Ubuntu)\r\n".encode()
         if port == 3306:
-            r = _r(self.seed, "mysql")
             version = {"20.04": "8.0.36-0ubuntu0.20.04.1", "22.04": "8.0.40-0ubuntu0.22.04.1", "24.04": "8.0.40-0ubuntu0.24.04.1"}[v]
-            salt = bytes(r.randrange(33, 127) for _ in range(20))
-            payload = (b"\x0a" + version.encode() + b"\x00" + r.randint(8, 90000).to_bytes(4, "little") + salt[:8] + b"\x00" + b"\xff\xff"
+            salt = _mysql_scramble()  # like mysqld: a new one for every connection
+            payload = (b"\x0a" + version.encode() + b"\x00" + self._mysql_connection_id(time.time() if now is None else now).to_bytes(4, "little") + salt[:8] + b"\x00" + b"\xff\xff"
                        + b"\xff" + b"\x02\x00" + b"\xff\xdf" + b"\x15" + b"\x00" * 10 + salt[8:] + b"\x00" + b"caching_sha2_password\x00")
             return len(payload).to_bytes(3, "little") + b"\x00" + payload
         return None
+
+    def _mysql_connection_id(self, now: float) -> int:
+        """mysqld numbers its connections from its start: the other clients' since the machine booted, then the next one."""
+        boot = self.boot(now)
+        if boot != self._mysql_boot:  # first greeting since our own start, or the machine rebooted
+            self._mysql_boot, self._mysql_id = boot, 0
+        self._mysql_id = max(self._mysql_id + 1, 8 + int((now - boot) * self.mysql_rate))
+        return self._mysql_id
 
     def kthreads(self) -> list[str]:
         k = ["kthreadd", "pool_workqueue_release" if self.rel["id"] == "24.04" else "rcu_gp", "rcu_par_gp", "slub_flushwq", "netns",
@@ -243,6 +253,11 @@ class Identity:
 
 
 _ids: "OrderedDict[str, Identity]" = OrderedDict()
+
+
+def _mysql_scramble() -> bytes:
+    """20 random bytes the way mysqld picks them: 7 bits each, never NUL or '$'."""
+    return bytes({0: 1, 36: 37}.get(b, b) for b in (x & 0x7F for x in secrets.token_bytes(20)))
 
 
 def identity(seed: str) -> Identity:

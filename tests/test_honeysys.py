@@ -121,3 +121,40 @@ def test_every_port_the_machine_speaks_on_gets_its_words():
     assert speaking <= set(honeypot.BANNERS)
     assert honeypot.banner(2222) == ssh_honeypot.identity().banner(22) == honeypot.banner(22)
     assert honeypot.banner(5900) is None and honeypot.banner(3389) is None
+
+
+def _mysql_greeting(pkt: bytes) -> tuple[bytes, int, bytes]:
+    body = pkt[4:]
+    end = body.index(b"\x00", 1)  # after the version
+    return body[1:end], int.from_bytes(body[end + 1:end + 5], "little"), body[end + 5:end + 13] + body[end + 32:end + 44]
+
+
+def test_mysql_greets_every_connection_anew():
+    """mysqld sends a new scramble and the next connection id each time: two connections must not look alike."""
+    a, now = honeysys.identity("decoy-mysql"), time.time()
+    greetings = [_mysql_greeting(a.banner(3306, now)) for _ in range(50)]
+    assert len({g[0] for g in greetings}) == 1  # the version stays
+    ids = [g[1] for g in greetings]
+    assert ids == list(range(ids[0], ids[0] + 50))  # one connection after the other: the next id each
+    salts = [g[2] for g in greetings]
+    assert len(set(salts)) == len(salts) and all(len(s) == 20 for s in salts)
+    assert all(0 < b < 128 and b != ord("$") for s in salts for b in s)
+    pkt = a.banner(3306)
+    assert int.from_bytes(pkt[:3], "little") == len(pkt) - 4 and pkt.endswith(b"\x00caching_sha2_password\x00")
+
+
+def test_mysql_connection_ids_follow_the_machines_uptime():
+    """The id grows with the uptime even without visitors, starts low after a reboot, and does not repeat after our restart."""
+    seed = "decoy-mysql-clock"
+    a = honeysys.Identity(seed)
+    t = a.boot(time.time()) + 3 * honeysys.DAY
+    first = _mysql_greeting(a.banner(3306, t))[1]
+    assert first == 8 + int(3 * honeysys.DAY * a.mysql_rate)
+    later = _mysql_greeting(a.banner(3306, t + 3600))[1]
+    assert later - first == int((3 * honeysys.DAY + 3600) * a.mysql_rate) - int(3 * honeysys.DAY * a.mysql_rate)
+    restarted = honeysys.Identity(seed)  # NovaShield restarted: the machine has been up all along
+    assert _mysql_greeting(restarted.banner(3306, t + 3600))[1] == later
+    reboot = a.boot(t + a.period * 2)
+    assert reboot > t
+    assert _mysql_greeting(a.banner(3306, reboot + 600))[1] == 8 + int(600 * a.mysql_rate)  # boot() counts from 5 min on
+    assert honeysys.Identity(seed).mysql_rate == a.mysql_rate and honeysys.Identity("other").mysql_rate != a.mysql_rate
