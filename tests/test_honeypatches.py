@@ -20,8 +20,8 @@ def level(rid, day="2026-11-01", abi="100"):
     return {"date": day, "pretty": f"Ubuntu {rid}.1 LTS", "kernel": kernel, "kernel_built": "2026-10-20T08:00:00+00:00", "packages": pk}
 
 
-def document(generated="2026-12-01"):
-    return {"format": 1, "generated": generated,
+def document(version=2026120100):
+    return {"format": 1, "version": version, "generated": "2026-12-01",
             "releases": {rid: [level(rid, "2026-10-25", "99"), level(rid)] for rid in honeypatches.EXPECT}}
 
 
@@ -63,6 +63,10 @@ def test_a_good_document_is_read_with_its_dates():
     lambda d: d["releases"].update({"22.04": []}),
     lambda d: d.update({"format": 2}),
     lambda d: d.update({"generated": None}),
+    lambda d: d.pop("version"),
+    lambda d: d.update({"version": "2026120100"}),
+    lambda d: d.update({"version": True}),
+    lambda d: d.update({"version": 0}),
 ])
 def test_a_spoilt_document_is_refused_whole(spoil):
     d = copy.deepcopy(document())
@@ -79,22 +83,22 @@ def test_releases_the_machines_do_not_know_are_ignored():
 
 def test_a_newer_valid_update_replaces_the_builtin_list(lists):
     builtin, update = lists
-    builtin.write_text(json.dumps(document("2026-12-01")))
+    builtin.write_text(json.dumps(document(2026120100)))
     assert honeypatches.levels()["22.04"][1]["packages"]["vsftpd"] == "1.0-1"
-    newer = document("2026-12-15")
+    newer = document(2026121500)
     newer["releases"]["22.04"][1]["packages"]["vsftpd"] = "3.0.5-0ubuntu1.1"
     honeypatches.install(json.dumps(newer).encode())
     assert update.exists() and not update.with_suffix(".tmp").exists()
-    assert honeypatches.levels()["22.04"][1]["packages"]["vsftpd"] == "3.0.5-0ubuntu1.1"
+    assert honeypatches.levels()["22.04"][1]["packages"]["vsftpd"] == "3.0.5-0ubuntu1.1" and honeypatches.version() == 2026121500
     honeypatches.reload()  # also after a restart
     assert honeypatches.levels()["22.04"][1]["packages"]["vsftpd"] == "3.0.5-0ubuntu1.1"
 
 
 def test_an_older_or_broken_update_leaves_the_builtin_list(lists):
     builtin, update = lists
-    builtin.write_text(json.dumps(document("2026-12-15")))
+    builtin.write_text(json.dumps(document(2026121500)))
     update.parent.mkdir(parents=True)
-    older = document("2026-12-01")
+    older = document(2026120100)
     older["releases"]["22.04"][1]["packages"]["vsftpd"] = "9.9-9"
     update.write_text(json.dumps(older))
     assert honeypatches.levels()["22.04"][1]["packages"]["vsftpd"] == "1.0-1"
@@ -105,7 +109,7 @@ def test_an_older_or_broken_update_leaves_the_builtin_list(lists):
 
 def test_install_refuses_what_it_cannot_use(lists):
     _, update = lists
-    bad = document("2026-12-15")
+    bad = document(2026121500)
     bad["releases"]["24.04"][0]["packages"]["nginx"] = "1.24\n"
     with pytest.raises(ValueError):
         honeypatches.install(json.dumps(bad).encode())
@@ -116,3 +120,14 @@ def test_install_refuses_what_it_cannot_use(lists):
 
 def test_without_any_list_there_are_no_patch_levels(lists):
     assert honeypatches.levels() == {}
+
+
+def test_an_old_list_cannot_be_played_back(lists):
+    """A validly signed but older list (or the same one again) must not replace the one in use."""
+    builtin, update = lists
+    builtin.write_text(json.dumps(document(2026120100)))
+    honeypatches.install(json.dumps(document(2026121500)).encode())
+    for v in (2026121500, 2026121000, 2026120100):
+        with pytest.raises(ValueError, match="not higher"):
+            honeypatches.install(json.dumps(document(v)).encode())
+    assert honeypatches.version() == 2026121500
