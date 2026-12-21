@@ -133,26 +133,26 @@ class Identity:
         self._software(time.time() if now is None else now, drawn)
 
     def _software(self, now: float, drawn: dict[str, Any]) -> None:
-        """Kernel, OpenSSH, point release and every package version: one patch level, the newest the admin had installed
-        before the machine's last reboot. A machine is updated now and then (`apt upgrade`), the reboot makes the new kernel run."""
-        self.booted = self.boot(now)  # the boot this software runs since: identity() builds the machine again after the next one
-        levels = honeypatches.levels().get(self.version_id)
+        """Kernel, OpenSSH, point release and every package version: one patch level, the one the admin's last `apt upgrade`
+        before the machine's last reboot brought. The reboot makes the new kernel run."""
+        self.booted = boot = self.boot(now)  # the boot this software runs since: identity() builds the machine again after the next one
+        levels = sorted(honeypatches.levels().get(self.version_id) or (), key=lambda x: x["date"])
         if not levels:  # no usable list at all: the values drawn on their own, as before the patch levels
             return self._drawn(drawn)
         own = _r(self.seed, "patch")
-        lag = own.randint(DAY, 45 * DAY)  # how long before that reboot the update was installed (to the second, not to the boot's time of day)
-        late = own.randint(2 * 3600, 21 * DAY)  # how soon after a patch level came out the admin got to it at the latest
-        boot = self.boot(now)
-        # the newest level before the update; a list whose levels are all newer than the boot: its oldest that still fits before the boot
-        p = next((x for x in reversed(levels) if x["date"] <= boot - lag), None) or next((x for x in levels if x["date"] + 7200 <= boot), None)
-        if p is None:  # nothing in the list is older than this boot: treat it like no list
-            return self._drawn(drawn)
+        ran = [e for e in self._upgrades(levels, own.randint(2 * 3600, 13 * DAY)) if e[0] < boot]
+        if ran:
+            p = ran[-1][1]
+            first = next(n for n, e in enumerate(ran) if e[1] is p)  # the upgrade that brought it; later ones found nothing new
+            self.upgraded = ran[first][0]
+            k = levels.index(p)
+            self.previous = ran[first - 1][1] if first else levels[k - 1] if k else None  # before the first upgrade: the level installed with
+        else:  # a list whose levels all came out shortly before the boot: its oldest that still fits, as installed with the machine
+            p = next((x for x in levels if x["date"] + 7200 <= boot), None)
+            if p is None:  # nothing in the list is older than this boot: treat it like no list
+                return self._drawn(drawn)
+            self.previous, self.upgraded = None, min(float(p["date"]) + 3600, boot - 3600)
         self.patch = p
-        k = levels.index(p)
-        self.previous = levels[k - 1] if k else None
-        # `apt upgrade` that brought it: after the level came out, before the reboot - and not years after the level (a stale list)
-        self.upgraded = max(float(p["date"]) + 3600, min(boot - lag, float(p["date"]) + late))
-        self.upgraded = min(self.upgraded, boot - 600)
         pk = p["packages"]
         self.pretty = p["pretty"]
         upstream, _, debian = pk["openssh-server"].split(":", 1)[1].partition("-")
@@ -186,13 +186,31 @@ class Identity:
 
     # ------------------------------------------------------------- what changes with time
 
+    def _boot_at(self, k: int) -> float:
+        """The k-th boot of the machine's rhythm (one a period, at some hour of the period's first day)."""
+        return float(self.phase + k * self.period + _r(self.seed, "boot", k).randint(0, 5 * 3600))
+
     def boot(self, now: float) -> float:
         k = int((now - self.phase) // self.period)
         for kk in (k, k - 1, k - 2):
-            t = self.phase + kk * self.period + _r(self.seed, "boot", kk).randint(0, 5 * 3600)
+            t = self._boot_at(kk)
             if t <= now - 300:
-                return float(t)
+                return t
         return now - 3600.0
+
+    def _upgrades(self, levels: list[dict[str, Any]], delay: int) -> list[tuple[float, dict[str, Any]]]:
+        """Every `apt upgrade` the admin ran, oldest first: (when, the patch level it brought). One for each level, `delay`
+        (the admin's own) and a few days more after it came out; it brings the newest level out by then, so the levels only
+        go up. Fixed in time, whatever the clock: what one boot ran, the next one still shows as having been installed."""
+        out = []
+        for x in levels:
+            t = float(x["date"] + delay + _r(self.seed, "install", x["date"]).randint(0, 7 * DAY))
+            k = int((t - self.phase) // self.period)
+            for b in (self._boot_at(k), self._boot_at(k + 1)):
+                if b - 3600 <= t < b + 600:  # not in the hour before a reboot (installed, yet not running after it): just after it
+                    t += 4200
+            out.append((t, [y for y in levels if y["date"] + 3600 <= t][-1]))
+        return sorted(out, key=lambda e: e[0])
 
     def uptime(self, now: float) -> float:
         return now - self.boot(now)

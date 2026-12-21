@@ -9,6 +9,7 @@ checks run over a thousand seeds.
 The software of a machine comes from one patch level - a snapshot of a real Ubuntu installation on one day
 (`honeypatches.levels()`, the one a machine runs is `Identity.patch`). Nothing is drawn on its own.
 """
+import calendar
 import hashlib
 import json
 import re
@@ -140,6 +141,41 @@ def test_a_stale_list_makes_no_upgrade_from_the_future():
             return f"upgraded {time.strftime('%Y-%m-%d', time.gmtime(i.upgraded))} for the level of {time.strftime('%Y-%m-%d', time.gmtime(i.patch['date']))}"
         return None
     check(SEEDS[:200], problem)
+
+
+def test_boot_after_boot_the_upgrades_stay_where_they_were():
+    """Who comes back after the next reboot finds the same past: an upgrade shown once keeps its time, a new level was
+    installed after the boot that did not run it yet, and every upgrade was done before the reboot that runs it."""
+    def at(s: honeysys.System, field: str) -> float:
+        m = re.search(field + r": (\d{4}-\d\d-\d\d) +(\d\d:\d\d:\d\d)", run(s, "cat /var/log/apt/history.log"))
+        return calendar.timegm(time.strptime(f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M:%S"))
+
+    def problem(seed):
+        i = honeysys.Identity(seed, now=NOW)
+        levels = honeypatches.levels()[i.version_id]
+        first, last = int((levels[0]["date"] - i.phase) // i.period), int((NOW - i.phase) // i.period)
+        before = None
+        for k in range(first, last + 1):
+            b = i._boot_at(k)
+            j = honeysys.Identity(seed, now=b + 3600)
+            day = time.strftime("%Y-%m-%d", time.gmtime(b))
+            if j.booted != b:
+                return f"boot of {day} not found"
+            if j.patch and j.previous:
+                s = honeysys.System(j, now=lambda b=b: b + 3600)
+                if not j.patch["date"] + 3600 <= j.upgraded == at(s, "Start-Date") < at(s, "End-Date") <= b - 600:
+                    return f"boot of {day}: upgrade {j.upgraded} for a level of {j.patch['date']}, history {at(s, 'Start-Date')}-{at(s, 'End-Date')}"
+            if before and before.patch and j.patch:
+                if j.patch["date"] == before.patch["date"]:
+                    shown = lambda x: x.previous and (x.previous["date"], x.upgraded)  # noqa: E731 - without a previous level no upgrade is shown
+                    if shown(j) != shown(before):
+                        return f"boot of {day}: the same level, yet another upgrade or previous level"
+                elif not (j.patch["date"] > before.patch["date"] and j.upgraded > before.booted and j.previous
+                          and j.previous["date"] >= before.patch["date"]):
+                    return f"boot of {day}: level of {j.patch['date']} after {before.patch['date']}, upgraded {j.upgraded}, booted before {before.booted}"
+            before = j
+        return None
+    check(SEEDS[:60], problem)
 
 
 def test_a_list_newer_than_the_boot_is_not_used(monkeypatch):
