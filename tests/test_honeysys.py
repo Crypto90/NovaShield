@@ -305,3 +305,15 @@ def test_programs_show_when_their_package_was_built(monkeypatch):
     assert re.search(r"Built:\s+" + re.escape(time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime(made))), docker.run("docker version"))
     assert php._boot_stat(f"/boot/vmlinuz-{php.ident.kernel_release}")[2] == kernel_file
     assert "Cloud-init v. 99.1-0ubuntu1 running" in php.run("cat /var/log/cloud-init.log")
+
+
+def test_the_next_reboot_is_known_to_the_second():
+    """next_boot(): the moment boot() names the next boot - the SSH banner changes then, not up to a minute later."""
+    import random
+
+    r = random.Random(7)
+    for n in range(200):
+        i = honeysys.Identity(f"nb{n}", 1_790_000_000)
+        now = 1_760_000_000 + r.uniform(0, 60_000_000)
+        nb = i.next_boot(now)
+        assert now < nb and i.boot(nb - 0.5) == i.boot(now) != i.boot(nb), (n, now)

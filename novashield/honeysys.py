@@ -219,6 +219,13 @@ class Identity:
             out.append((t, [y for y in levels if y["date"] + 3600 <= t][-1]))
         return sorted(out, key=lambda e: e[0])
 
+    def next_boot(self, now: float) -> float:
+        """When boot() next names another boot: 300 s after the next boot of the rhythm (it counts once it is that old)."""
+        b = self.boot(now)
+        k = int((b - self.phase) // self.period)
+        nxt = next(t for t in (self._boot_at(k + 1), self._boot_at(k + 2)) if t > b)
+        return nxt + 300
+
     def uptime(self, now: float) -> float:
         return now - self.boot(now)
 

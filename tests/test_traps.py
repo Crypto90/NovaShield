@@ -964,3 +964,17 @@ def test_the_host_key_files_are_the_keys_the_honeypot_presents():
     for kind, (typ, blob) in seen.items():
         line = machine.read(f"/etc/ssh/ssh_host_{kind}_key.pub")
         assert line.split() == [typ, blob, f"root@{ident.hostname}"], kind
+
+
+def test_the_banner_watch_wakes_at_the_invented_reboot(monkeypatch):
+    import types
+
+    now = time.time()
+    monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: types.SimpleNamespace(next_boot=lambda t: now + 5))
+    assert 4 < ssh_honeypot._until_reboot(60) <= 5.1
+    monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: types.SimpleNamespace(next_boot=lambda t: now + 3600))
+    assert ssh_honeypot._until_reboot(60) == 60
+    monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: types.SimpleNamespace(next_boot=lambda t: now - 10))
+    assert ssh_honeypot._until_reboot(60) == 0.05  # already due: look at once, but never spin
+    monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: types.SimpleNamespace())
+    assert ssh_honeypot._until_reboot(60) == 60

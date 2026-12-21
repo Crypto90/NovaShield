@@ -489,6 +489,16 @@ def _sync_version() -> None:
         _state["version"] = v
 
 
+def _until_reboot(every: float) -> float:
+    """Seconds to wait for the next look: up to the invented reboot, so new connections meet the new OpenSSH from its
+    first second on - and at most `every`."""
+    try:
+        now = time.time()
+        return max(0.05, min(every, identity().next_boot(now) - now + 0.05))
+    except Exception:  # noqa: BLE001 - a machine without a rhythm: the plain interval
+        return every
+
+
 def _follow_reboots(every: float = 60.0) -> None:
     global _version_task
     _state["version"] = identity().ssh_version
@@ -497,7 +507,7 @@ def _follow_reboots(every: float = 60.0) -> None:
 
     async def loop() -> None:
         while _server is not None:
-            await asyncio.sleep(every)
+            await asyncio.sleep(_until_reboot(every))
             try:
                 _sync_version()
             except Exception:  # noqa: BLE001 - never let this end the honeypot
