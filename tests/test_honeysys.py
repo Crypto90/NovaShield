@@ -277,3 +277,8 @@ def test_nginx_names_how_it_was_built():
         build = re.search(r"/build/nginx-(\w{6})/nginx-", conf)
         assert build and conf.count(build.group(0)) == len(re.findall(r"/build/nginx-\w+/", conf))  # one build directory throughout
         assert (f"/usr/src/nginx-{full} " in conf) == (release == "24.04")
+
+
+def test_apt_cache_search_takes_words():
+    s = _machine_of("22.04")
+    assert s.run("apt-cache search SSH server").startswith("openssh-server - ")
