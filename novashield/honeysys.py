@@ -578,6 +578,62 @@ PACKAGE_INFO = {  # name: (section, architecture, description) - what `dpkg -l` 
     "util-linux": ("utils", "amd64", "miscellaneous system utilities"), "vim": ("editors", "amd64", "Vi IMproved - enhanced vi editor"),
     "vsftpd": ("net", "amd64", "lightweight, efficient FTP server written for security"), "wget": ("web", "amd64", "retrieves files from the web"),
 }
+_NGINX_PATHS = ("--prefix=/usr/share/nginx --conf-path=/etc/nginx/nginx.conf --http-log-path=/var/log/nginx/access.log "
+                "--error-log-path=/var/log/nginx/error.log --lock-path=/var/lock/nginx.lock --pid-path=/run/nginx.pid --modules-path=/usr/lib/nginx/modules "
+                "--http-client-body-temp-path=/var/lib/nginx/body --http-fastcgi-temp-path=/var/lib/nginx/fastcgi --http-proxy-temp-path=/var/lib/nginx/proxy "
+                "--http-scgi-temp-path=/var/lib/nginx/scgi --http-uwsgi-temp-path=/var/lib/nginx/uwsgi")
+_NGINX_HTTP = ("--with-pcre-jit --with-http_ssl_module --with-http_stub_status_module --with-http_realip_module --with-http_auth_request_module "
+               "--with-http_v2_module --with-http_dav_module --with-http_slice_module --with-threads")
+NGINX_CONFIGURE = {  # how Ubuntu built nginx: {d} the build directory, {v} the upstream version, {full} the package version
+    "20.04": ("--with-cc-opt='-g -O2 -fdebug-prefix-map={d}/nginx-{v}=. -fstack-protector-strong -Wformat -Werror=format-security -fPIC -Wdate-time "
+              "-D_FORTIFY_SOURCE=2' --with-ld-opt='-Wl,-Bsymbolic-functions -Wl,-z,relro -Wl,-z,now -fPIC' " + _NGINX_PATHS + " --with-debug --with-compat "
+              + _NGINX_HTTP + " --with-http_addition_module --with-http_gunzip_module --with-http_gzip_static_module --with-http_image_filter_module=dynamic "
+              "--with-http_sub_module --with-http_xslt_module=dynamic --with-stream=dynamic --with-stream_ssl_module --with-mail=dynamic --with-mail_ssl_module"),
+    "22.04": ("--with-cc-opt='-g -O2 -ffile-prefix-map={d}/nginx-{v}=. -flto=auto -ffat-lto-objects -flto=auto -ffat-lto-objects -fstack-protector-strong "
+              "-Wformat -Werror=format-security -fPIC -Wdate-time -D_FORTIFY_SOURCE=2' --with-ld-opt='-Wl,-Bsymbolic-functions -flto=auto -ffat-lto-objects "
+              "-flto=auto -Wl,-z,relro -Wl,-z,now -fPIC' " + _NGINX_PATHS + " --with-compat --with-debug " + _NGINX_HTTP
+              + " --add-dynamic-module={d}/nginx-{v}/debian/modules/http-geoip2 --with-http_addition_module --with-http_gunzip_module "
+              "--with-http_gzip_static_module --with-http_sub_module"),
+    "24.04": ("--with-cc-opt='-g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map={d}/nginx-{v}=. -flto=auto -ffat-lto-objects "
+              "-fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map={d}/nginx-{v}=/usr/src/"
+              "nginx-{full} -fPIC -Wdate-time -D_FORTIFY_SOURCE=3' --with-ld-opt='-Wl,-Bsymbolic-functions -flto=auto -ffat-lto-objects -Wl,-z,relro "
+              "-Wl,-z,now -fPIC' " + _NGINX_PATHS + " --with-compat --with-debug " + _NGINX_HTTP + " --with-http_addition_module --with-http_flv_module "
+              "--with-http_gunzip_module --with-http_gzip_static_module --with-http_mp4_module --with-http_random_index_module --with-http_secure_link_module "
+              "--with-http_sub_module --with-mail_ssl_module --with-stream_ssl_module --with-stream_ssl_preread_module --with-stream_realip_module "
+              "--with-http_geoip_module=dynamic --with-http_image_filter_module=dynamic --with-http_perl_module=dynamic --with-http_xslt_module=dynamic "
+              "--with-mail=dynamic --with-stream=dynamic --with-stream_geoip_module=dynamic"),
+}
+UNIVERSE = {"docker.io", "redis-server", "redis-tools", "nmap", "masscan", "zmap"}  # packages from universe, the rest is main
+SOURCE = {"openssh-server": "openssh", "openssh-client": "openssh", "nginx-core": "nginx", "redis-server": "redis", "redis-tools": "redis",
+          "mysql-server-8.0": "mysql-8.0", "mysql-client-8.0": "mysql-8.0", "mysql-client-core-8.0": "mysql-8.0", "perl-base": "perl",
+          "libssl3": "openssl", "libssl3t64": "openssl", "libssl1.1": "openssl", "snapd": "snapd", "procps": "procps"}  # source package, if other
+
+
+def sources_list(codename: str, version_id: str) -> dict[str, str]:
+    """/etc/apt/sources.list as cloud-init writes it on a cloud image; 24.04 keeps its sources in deb822 form."""
+    if version_id == "24.04":
+        part = lambda uri, suites: (f"Types: deb\nURIs: {uri}\nSuites: {suites}\nComponents: main universe restricted multiverse\n"  # noqa: E731
+                                    "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n")
+        return {"/etc/apt/sources.list": "# Ubuntu sources have moved to /etc/apt/sources.list.d/ubuntu.sources\n",
+                "/etc/apt/sources.list.d/ubuntu.sources": part("http://archive.ubuntu.com/ubuntu/", f"{codename} {codename}-updates {codename}-backports")
+                + "\n" + part("http://security.ubuntu.com/ubuntu/", f"{codename}-security")}
+    a, c = "http://archive.ubuntu.com/ubuntu", codename
+    return {"/etc/apt/sources.list": (
+        "## Note, this file is written by cloud-init on first boot of an instance\n## modifications made here will not survive a re-bundle.\n"
+        "## if you wish to make changes you can:\n## a.) add 'apt_preserve_sources_list: true' to /etc/cloud/cloud.cfg\n##     or do the same in user-data\n"
+        "## b.) add sources in /etc/apt/sources.list.d\n## c.) make changes to template file /etc/cloud/templates/sources.list.tmpl\n\n"
+        "# See http://help.ubuntu.com/community/UpgradeNotes for how to upgrade to\n# newer versions of the distribution.\n"
+        f"deb {a} {c} main restricted\n# deb-src {a} {c} main restricted\n\n"
+        "## Major bug fix updates produced after the final release of the\n## distribution.\n"
+        f"deb {a} {c}-updates main restricted\n# deb-src {a} {c}-updates main restricted\n\n"
+        f"deb {a} {c} universe\n# deb-src {a} {c} universe\ndeb {a} {c}-updates universe\n# deb-src {a} {c}-updates universe\n\n"
+        f"deb {a} {c} multiverse\n# deb-src {a} {c} multiverse\ndeb {a} {c}-updates multiverse\n# deb-src {a} {c}-updates multiverse\n\n"
+        f"deb {a} {c}-backports main restricted universe multiverse\n# deb-src {a} {c}-backports main restricted universe multiverse\n\n"
+        f"deb http://security.ubuntu.com/ubuntu {c}-security main restricted\n# deb-src http://security.ubuntu.com/ubuntu {c}-security main restricted\n"
+        f"deb http://security.ubuntu.com/ubuntu {c}-security universe\n# deb-src http://security.ubuntu.com/ubuntu {c}-security universe\n"
+        f"deb http://security.ubuntu.com/ubuntu {c}-security multiverse\n# deb-src http://security.ubuntu.com/ubuntu {c}-security multiverse\n")}
+
+
 REQUIRED = {"base-files", "bash", "coreutils", "dash", "dpkg", "grep", "gzip", "perl-base", "sed", "tar", "util-linux"}
 # commands Ubuntu keeps in /usr/sbin (the rest are in /usr/bin)
 SBIN = frozenset({"sshd", "nginx", "mysqld", "apache2", "apache2ctl", "netplan", "iptables", "ufw", "useradd", "usermod", "userdel", "adduser",
@@ -724,6 +780,10 @@ class System:
                                                                                                              if any(s.startswith(x[:5]) for x in i.stack)],
              "/etc/ssh": ["moduli", "ssh_config", "ssh_config.d", "ssh_host_ecdsa_key.pub", "ssh_host_ed25519_key.pub", "ssh_host_rsa_key.pub",
                           "sshd_config", "sshd_config.d"],
+             "/etc/apt": ["apt.conf.d", "auth.conf.d"] + ([] if i.version_id == "20.04" else ["keyrings"])
+             + ["preferences.d", "sources.list", "sources.list.d", "trusted.gpg.d"],
+             "/etc/apt/sources.list.d": ["ubuntu.sources"] if i.version_id == "24.04" else [], "/etc/apt/apt.conf.d": [], "/etc/apt/auth.conf.d": [],
+             "/etc/apt/keyrings": [], "/etc/apt/preferences.d": [], "/etc/apt/trusted.gpg.d": [],
              "/etc/ssh/sshd_config.d": [], "/etc/ssh/ssh_config.d": [], "/etc/cron.d": ["e2scrub_all"], "/etc/sudoers.d": ["README"],
              "/home": ["ubuntu"], "/home/ubuntu": [".bash_logout", ".bashrc", ".profile", ".ssh"], "/home/ubuntu/.ssh": ["authorized_keys"],
              "/root": [".bashrc", ".profile", ".bash_history", ".ssh", ".cache"], "/root/.ssh": ["authorized_keys"], "/root/.cache": [],
@@ -785,7 +845,7 @@ class System:
     def _build_texts(self) -> dict[str, Any]:
         """Every file with content: fixed texts once, what changes with time as a function."""
         i, now = self.ident, self.now()
-        return {
+        return sources_list(i.codename, i.version_id) | {
             "/etc/hostname": i.hostname + "\n", "/etc/timezone": "Etc/UTC\n", "/etc/machine-id": i.machine_id + "\n",
             "/etc/hosts": f"127.0.0.1 localhost\n127.0.1.1 {i.hostname}\n\n# The following lines are desirable for IPv6 capable hosts\n::1 ip6-localhost ip6-loopback\n"
                           "fe00::0 ip6-localnet\nff00::0 ip6-mcastprefix\nff02::1 ip6-allnodes\nff02::2 ip6-allrouters\n",
@@ -2633,11 +2693,13 @@ class System:
 
     c_nslookup = c_host
 
+    def _apt_version(self) -> str:
+        apt = (self._pv("apt") or ({"20.04": "2.0.10", "22.04": "2.4.13", "24.04": "2.7.14"}[self.ident.version_id],))[0]
+        return re.match(r"[\d.]*\d", apt).group(0)  # type: ignore[union-attr]  # 2.4.15ubuntu0.1: apt names the upstream number only
+
     def c_apt(self, a, i):
         args = [x for x in a[1:] if not x.startswith("-")]
-        c = self.ident.codename
-        apt = (self._pv("apt") or ({"20.04": "2.0.10", "22.04": "2.4.13", "24.04": "2.7.14"}[self.ident.version_id],))[0]
-        apt = re.match(r"[\d.]*\d", apt).group(0)  # 2.7.14build2, 2.4.15ubuntu0.1: apt names the upstream number only
+        c, apt = self.ident.codename, self._apt_version()
         if "--version" in a or "-v" in a:
             return f"apt {apt} (amd64)\n", "", 0
         if not args:
@@ -2653,7 +2715,12 @@ class System:
             pkgs = args[1:]
             head = "Reading package lists... Done\nBuilding dependency tree... Done\nReading state information... Done\n"
             if args[0] == "install" and pkgs:
-                return head, "".join(f"E: Unable to locate package {p}\n" for p in pkgs[:5]), 100
+                pk = self.packages()
+                if all(p in pk for p in pkgs):  # all there: the newest version, since the lists know nothing newer
+                    return head + "".join(f"{p} is already the newest version ({pk[p]}).\n" for p in pkgs[:20]) + (
+                        "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n"), "", 0
+                self._late = True  # the error after the reading
+                return head, "".join(f"E: Unable to locate package {p}\n" for p in pkgs[:5] if p not in pk), 100
             return head + "Calculating upgrade... Done\n0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n", "", 0
         if args[0] == "list":
             if not ({"--installed", "--upgradable", "--upgradeable"} & set(a)):
@@ -2877,19 +2944,73 @@ class System:
         out = "".join(re.sub(r"\$\{([\w:-]+)\}", lambda m: fields(n, v).get(m.group(1), ""), fmt) for n, v in pk.items())
         return out, "".join(f"dpkg-query: no packages found matching {p}\n" for p in missing), 1 if missing else 0
 
+    def _pool(self, n: str, v: str) -> tuple[str, str]:
+        """(component, pool file name) of an installed package as the archive has it."""
+        comp, src = "universe" if n in UNIVERSE else "main", SOURCE.get(n, n)
+        if n.startswith(("linux-image-", "linux-modules-")):
+            src = "linux-signed" if n.startswith("linux-image-") else "linux"
+        if n.startswith("php") and "-" in n:
+            src = n.split("-")[0]
+        return comp, f"pool/{comp}/{src[:4] if src.startswith('lib') else src[0]}/{src}/{n}_{v.split(':', 1)[-1]}_{self._info(n)[1]}.deb"
+
+    def _policy_files(self) -> str:
+        """apt-cache policy without a package: the package lists from the sources, newest pocket first."""
+        c, vid = self.ident.codename, self.ident.version_id
+        archs = ["amd64", "i386"] if vid == "20.04" else ["amd64"]  # 20.04 cloud images still have i386 as a foreign architecture
+        out = " 100 /var/lib/dpkg/status\n     release a=now\n"
+        for host, pocket, prio in (("security", f"{c}-security", 500), ("archive", f"{c}-backports", 100), ("archive", f"{c}-updates", 500), ("archive", c, 500)):
+            for comp in ("multiverse", "universe", "restricted", "main"):
+                for arch in archs:
+                    out += (f" {prio} http://{host}.ubuntu.com/ubuntu {pocket}/{comp} {arch} Packages\n"
+                            f"     release v={vid},o=Ubuntu,a={pocket},n={c},l=Ubuntu,c={comp},b={arch}\n     origin {host}.ubuntu.com\n")
+        return "Package files:\n" + out + "Pinned packages:\n"
+
     def c_apt_cache(self, a, i):
         args = [x for x in a[1:] if not x.startswith("-")]
-        if not args or args[0] != "policy":
-            return "", f"E: Invalid operation {args[0]}\n" if args else "", 100 if args else 0
-        pk, c, out, err = self.packages(), self.ident.codename, "", ""
-        for n in args[1:]:
-            if n not in pk:
-                err += f"N: Unable to locate package {n}\n"
-                continue
-            v = pk[n]
-            out += (f"{n}:\n  Installed: {v}\n  Candidate: {v}\n  Version table:\n *** {v} 500\n        500 http://archive.ubuntu.com/ubuntu "
-                    f"{c}-updates/main amd64 Packages\n        100 /var/lib/dpkg/status\n")
-        return out, err, 0
+        if "--version" in a or "-v" in a:
+            return f"apt {self._apt_version()} (amd64)\n", "", 0
+        if not args:
+            return f"apt {self._apt_version()} (amd64)\nUsage: apt-cache [options] command\n", "", 1
+        op, names, pk, c = args[0], args[1:], self.packages(), self.ident.codename
+        missing = "".join(f"N: Unable to locate package {n}\n" for n in names if n not in pk)
+        if op == "policy":
+            if not names:
+                return self._policy_files(), "", 0
+            out = ""
+            for n in (x for x in names if x in pk):
+                v, comp = pk[n], self._pool(n, pk[n])[0]
+                out += (f"{n}:\n  Installed: {v}\n  Candidate: {v}\n  Version table:\n *** {v} 500\n"
+                        f"        500 http://archive.ubuntu.com/ubuntu {c}-updates/{comp} amd64 Packages\n"
+                        f"        500 http://security.ubuntu.com/ubuntu {c}-security/{comp} amd64 Packages\n        100 /var/lib/dpkg/status\n")
+            return out, missing, 0
+        if op in ("show", "showpkg"):
+            if not names:
+                return "", "E: No packages found\n", 100
+            out = []
+            for n in (x for x in names if x in pk):
+                v, (section, arch, desc) = pk[n], self._info(n)
+                comp, pool = self._pool(n, v)
+                h = {k: hashlib.new(k, f"{n}:{v}:{k}".encode()).hexdigest() for k in ("md5", "sha1", "sha256", "sha512")}  # each its own
+                size = 64 + int(hashlib.md5(f"{n}:{v}".encode(), usedforsecurity=False).hexdigest()[:4], 16) % 4000  # as dpkg -s says
+                src = pool.split("/")[3]
+                out.append(f"Package: {n}\nArchitecture: {arch}\nVersion: {v}\nPriority: {'required' if n in REQUIRED else 'optional'}\n"
+                           f"Section: {section if comp == 'main' else 'universe/' + section}\n" + (f"Source: {src}\n" if src != n else "")
+                           + "Origin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n"
+                           f"Bugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: {size}\nFilename: {pool}\n"
+                           f"Size: {size * 1024 // 3 + int(h['md5'][:3], 16)}\nMD5sum: {h['md5']}\nSHA1: {h['sha1']}\nSHA256: {h['sha256']}\n"
+                           f"SHA512: {h['sha512']}\nDescription: {desc}\n"
+                           f"Description-md5: {hashlib.md5((desc + chr(10)).encode(), usedforsecurity=False).hexdigest()}\n")
+            if missing and not out:
+                return "", missing + "E: No packages found\n", 100
+            return "\n".join(out) + ("\n" if out else ""), missing, 0
+        if op == "search":
+            if not names:
+                return "", "E: You must give at least one search pattern\n", 100
+            words = [x.lower()[:200] for x in names[:20]]  # words, as people search
+            rows = [f"{n} - {self._info(n)[2]}" for n in sorted(pk)  # the machine knows no other package (apt install says so too)
+                    if all(w in n or w in self._info(n)[2].lower() for w in words)]
+            return "".join(r + "\n" for r in rows), "", 0
+        return "", f"E: Invalid operation {op}\n", 100
 
     def c_sshd(self, a, i):
         i_ = self.ident
@@ -2908,9 +3029,13 @@ class System:
         return "", "Bind to port 22 on 0.0.0.0 failed: Address already in use.\nBind to port 22 on :: failed: Address already in use.\nCannot bind any address.\n", 255
 
     def c_nginx(self, a, i):
-        v = (self.packages().get("nginx") or "1.18.0-").split("-")[0]
+        full = self.packages().get("nginx") or "1.18.0-6ubuntu14"
+        v, vid = full.split("-")[0], self.ident.version_id
         if "-v" in a or "-V" in a:
-            more = f"built with {OPENSSL[self.ident.version_id]}\nTLS SNI support enabled\n" if "-V" in a else ""
+            build = "/build/nginx-" + "".join("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[b % 62]
+                                              for b in hashlib.sha256(f"nginx:{full}".encode()).digest()[:6])  # one directory per build
+            conf = NGINX_CONFIGURE[vid].format(d=build, v=v, full=full)
+            more = f"built with {OPENSSL[vid]}\nTLS SNI support enabled\nconfigure arguments: {conf}\n" if "-V" in a else ""
             return "", f"nginx version: nginx/{v} (Ubuntu)\n" + more, 0
         if "-t" in a or "-T" in a:
             return "", ("nginx: the configuration file /etc/nginx/nginx.conf syntax is ok\n"

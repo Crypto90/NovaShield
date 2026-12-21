@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The invented server of the SSH honeypot (honeysys.py): limits, safety and the shell's grammar."""
 import ast
+import re
 import time
 from pathlib import Path
 
@@ -237,3 +238,42 @@ def test_a_package_keeps_its_build_date_from_boot_to_boot():
             seen.setdefault(v, set()).add(pick(m.run(cmd)))
             t += 20 * honeysys.DAY
         assert len(seen) > 1 and all(len(x) == 1 for x in seen.values()), seen
+
+
+def test_apt_knows_the_installed_packages_and_their_sources():
+    for release in ("20.04", "22.04", "24.04"):
+        s = _machine_of(release, "docker")
+        c = s.ident.codename
+        sources = s.run("cat /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null")
+        assert f"{c}-security" in sources and ("Types: deb" in sources) == (release == "24.04")
+        assert ("keyrings" in s.run("ls /etc/apt").split()) == (release != "20.04")
+        docker, sshd = (s.run(f"dpkg-query -W -f '${{Version}}' {n}") for n in ("docker.io", "openssh-server"))
+        policy = s.run("apt-cache policy docker.io openssh-server")
+        assert f"docker.io:\n  Installed: {docker}\n  Candidate: {docker}\n" in policy and f" *** {sshd} 500\n" in policy
+        assert f"{c}-updates/universe amd64 Packages" in policy and f"{c}-security/main amd64 Packages" in policy
+        files = s.run("apt-cache policy")
+        assert files.startswith("Package files:\n 100 /var/lib/dpkg/status\n") and files.endswith("Pinned packages:")
+        assert (" i386 Packages" in files) == (release == "20.04")  # what dpkg --print-foreign-architectures says
+        show = s.run("apt-cache show openssh-server")
+        assert f"Version: {sshd}\n" in show and "Source: openssh\n" in show and f"_{sshd.split(':')[1]}_amd64.deb\n" in show
+        assert show.split("Installed-Size: ")[1].split()[0] == s.run("dpkg -s openssh-server").split("Installed-Size: ")[1].split()[0]
+        sums = [show.split(f"{k}: ")[1].split()[0] for k in ("MD5sum", "SHA1", "SHA256", "SHA512")]
+        assert [len(x) for x in sums] == [32, 40, 64, 128] and not any(sums[-1].startswith(x) or x.startswith(sums[0]) for x in sums[1:-1])
+        assert s.run("apt-cache show nmap 2>&1") == "N: Unable to locate package nmap\nE: No packages found" and s.status == 100
+        assert s.run("apt-cache search openssh").splitlines()[0].startswith("openssh-client - ")
+        assert s.run("apt-cache search nmap") == ""  # the same packages apt install finds
+        assert s.run("apt install nmap").splitlines()[-1] == "E: Unable to locate package nmap"
+        assert s.run("apt install openssh-server").splitlines()[3] == f"openssh-server is already the newest version ({sshd})." and s.status == 0
+
+
+def test_nginx_names_how_it_was_built():
+    for release in ("20.04", "22.04", "24.04"):
+        s = _machine_of(release, "nginx")
+        full = s.run("dpkg-query -W -f '${Version}' nginx")
+        out = s.run("nginx -V 2>&1").splitlines()
+        assert out[0] == f"nginx version: nginx/{full.split('-')[0]} (Ubuntu)" and out[1] == f"built with {honeysys.OPENSSL[release]}"
+        conf = out[3]
+        assert conf.startswith("configure arguments: --with-cc-opt='-g -O2 ") and "--conf-path=/etc/nginx/nginx.conf" in conf
+        build = re.search(r"/build/nginx-(\w{6})/nginx-", conf)
+        assert build and conf.count(build.group(0)) == len(re.findall(r"/build/nginx-\w+/", conf))  # one build directory throughout
+        assert (f"/usr/src/nginx-{full} " in conf) == (release == "24.04")
