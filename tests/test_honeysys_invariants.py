@@ -156,7 +156,6 @@ def test_what_is_listed_can_be_read():
     check(SEEDS[:100], problem)  # the same tree on every machine: a hundred suffice
 
 
-@PENDING
 def test_the_patch_levels_are_real_and_safe():
     """Ten patch levels a release, oldest first; none with the OpenSSH hole that lets anyone in (CVE-2024-6387)."""
     first_fixed = {"22.04": (0, 10), "24.04": (13, 3)}  # 1:8.9p1-3ubuntu0.10, 1:9.6p1-3ubuntu13.3; 20.04's 8.2p1 was never affected
