@@ -1,6 +1,6 @@
 {
  "format": 1,
- "version": 2026122101,
+ "version": 2026122102,
  "generated": "2026-12-21",
  "source": "Ubuntu cloud image manifests (cloud-images.ubuntu.com) and the Launchpad publishing history",
  "releases": {
@@ -9,7 +9,8 @@
     "date": "2024-07-10",
     "pretty": "Ubuntu 20.04.6 LTS",
     "kernel": "5.4.0-189",
-    "kernel_built": "2024-06-07T13:07:46+00:00",
+    "banner": "5.4.0-189-generic (buildd@lcy02-amd64-023) #209-Ubuntu SMP Fri Jun 7 14:05:13 UTC 2024",
+    "gcc": "9.4.0-1ubuntu1~20.04.2",
     "packages": {
      "apache2": "2.4.41-4ubuntu3.19",
      "apt": "2.0.10",
@@ -69,7 +70,8 @@
     "date": "2024-07-31",
     "pretty": "Ubuntu 20.04.6 LTS",
     "kernel": "5.4.0-190",
-    "kernel_built": "2024-07-05T15:04:36+00:00",
+    "banner": "5.4.0-190-generic (buildd@lcy02-amd64-039) #210-Ubuntu SMP Fri Jul 5 17:03:38 UTC 2024",
+    "gcc": "9.4.0-1ubuntu1~20.04.2",
     "packages": {
      "apache2": "2.4.41-4ubuntu3.21",
      "apt": "2.0.10",
@@ -129,7 +131,8 @@
     "date": "2024-08-21",
     "pretty": "Ubuntu 20.04.6 LTS",
     "kernel": "5.4.0-193",
-    "kernel_built": "2024-08-02T16:04:24+00:00",
+    "banner": "5.4.0-193-generic (buildd@lcy02-amd64-026) #213-Ubuntu SMP Fri Aug 2 19:14:16 UTC 2024",
+    "gcc": "9.4.0-1ubuntu1~20.04.2",
     "packages": {
      "apache2": "2.4.41-4ubuntu3.21",
      "apt": "2.0.10",
@@ -189,7 +192,8 @@
     "date": "2024-11-12",
     "pretty": "Ubuntu 20.04.6 LTS",
     "kernel": "5.4.0-200",
-    "kernel_built": "2024-09-27T12:40:47+00:00",
+    "banner": "5.4.0-200-generic (buildd@lcy02-amd64-023) #220-Ubuntu SMP Fri Sep 27 13:19:16 UTC 2024",
+    "gcc": "9.4.0-1ubuntu1~20.04.2",
     "packages": {
      "apache2": "2.4.41-4ubuntu3.21",
      "apt": "2.0.10",
@@ -249,7 +253,8 @@
     "date": "2024-12-16",
     "pretty": "Ubuntu 20.04.6 LTS",
     "kernel": "5.4.0-204",
-    "kernel_built": "2024-12-05T11:35:34+00:00",
+    "banner": "5.4.0-204-generic (buildd@lcy02-amd64-079) #224-Ubuntu SMP Thu Dec 5 13:38:28 UTC 2024",
+    "gcc": "9.4.0-1ubuntu1~20.04.2",
     "packages": {
      "apache2": "2.4.41-4ubuntu3.21",
      "apt": "2.0.10",
@@ -309,7 +314,8 @@
     "date": "2025-01-27",
     "pretty": "Ubuntu 20.04.6 LTS",
     "kernel": "5.4.0-205",
-    "kernel_built": "2025-01-10T21:28:21+00:00",
+    "banner": "5.4.0-205-generic (buildd@lcy02-amd64-055) #225-Ubuntu SMP Fri Jan 10 22:23:35 UTC 2025",
+    "gcc": "9.4.0-1ubuntu1~20.04.2",
     "packages": {
      "apache2": "2.4.41-4ubuntu3.21",
      "apt": "2.0.10",
@@ -369,7 +375,8 @@
     "date": "2025-03-03",
     "pretty": "Ubuntu 20.04.6 LTS",
     "kernel": "5.4.0-208",
-    "kernel_built": "2025-02-07T17:31:32+00:00",
+    "banner": "5.4.0-208-generic (buildd@lcy02-amd64-101) #228-Ubuntu SMP Fri Feb 7 19:41:33 UTC 2025",
+    "gcc": "9.4.0-1ubuntu1~20.04.2",
     "packages": {
      "apache2": "2.4.41-4ubuntu3.21",
      "apt": "2.0.10",
@@ -429,7 +436,8 @@
     "date": "2025-04-01",
     "pretty": "Ubuntu 20.04.6 LTS",
     "kernel": "5.4.0-212",
-    "kernel_built": "2025-03-14T17:48:36+00:00",
+    "banner": "5.4.0-212-generic (buildd@lcy02-amd64-085) #232-Ubuntu SMP Sat Mar 15 15:34:35 UTC 2025",
+    "gcc": "9.4.0-1ubuntu1~20.04.2",
     "packages": {
      "apache2": "2.4.41-4ubuntu3.21",
      "apt": "2.0.10",
@@ -489,7 +497,8 @@
     "date": "2025-05-16",
     "pretty": "Ubuntu 20.04.6 LTS",
     "kernel": "5.4.0-216",
-    "kernel_built": "2025-04-11T19:12:36+00:00",
+    "banner": "5.4.0-216-generic (buildd@lcy02-amd64-014) #236-Ubuntu SMP Fri Apr 11 19:53:21 UTC 2025",
+    "gcc": "9.4.0-1ubuntu1~20.04.2",
     "packages": {
      "apache2": "2.4.41-4ubuntu3.23",
      "apt": "2.0.10",
@@ -549,7 +558,8 @@
     "date": "2025-06-24",
     "pretty": "Ubuntu 20.04.6 LTS",
     "kernel": "5.4.0-216",
-    "kernel_built": "2025-04-11T19:12:36+00:00",
+    "banner": "5.4.0-216-generic (buildd@lcy02-amd64-014) #236-Ubuntu SMP Fri Apr 11 19:53:21 UTC 2025",
+    "gcc": "9.4.0-1ubuntu1~20.04.2",
     "packages": {
      "apache2": "2.4.41-4ubuntu3.23",
      "apt": "2.0.11",
@@ -611,7 +621,8 @@
     "date": "2026-01-19",
     "pretty": "Ubuntu 22.04.5 LTS",
     "kernel": "5.15.0-164",
-    "kernel_built": "2025-11-14T16:49:39+00:00",
+    "banner": "5.15.0-164-generic (buildd@lcy02-amd64-114) #174-Ubuntu SMP Fri Nov 14 20:25:16 UTC 2025",
+    "gcc": "11.4.0-1ubuntu1~22.04.2",
     "packages": {
      "apache2": "2.4.52-1ubuntu4.18",
      "apt": "2.4.14",
@@ -671,7 +682,8 @@
     "date": "2026-02-27",
     "pretty": "Ubuntu 22.04.5 LTS",
     "kernel": "5.15.0-171",
-    "kernel_built": "2026-02-06T20:15:39+00:00",
+    "banner": "5.15.0-171-generic (buildd@lcy02-amd64-064) #181-Ubuntu SMP Fri Feb 6 22:44:50 UTC 2026",
+    "gcc": "11.4.0-1ubuntu1~22.04.2",
     "packages": {
      "apache2": "2.4.52-1ubuntu4.18",
      "apt": "2.4.14",
@@ -731,7 +743,8 @@
     "date": "2026-03-20",
     "pretty": "Ubuntu 22.04.5 LTS",
     "kernel": "5.15.0-173",
-    "kernel_built": "2026-03-06T13:14:08+00:00",
+    "banner": "5.15.0-173-generic (buildd@lcy02-amd64-034) #183-Ubuntu SMP Fri Mar 6 13:29:34 UTC 2026",
+    "gcc": "11.4.0-1ubuntu1~22.04.3",
     "packages": {
      "apache2": "2.4.52-1ubuntu4.19",
      "apt": "2.4.14",
@@ -791,7 +804,8 @@
     "date": "2026-05-15",
     "pretty": "Ubuntu 22.04.5 LTS",
     "kernel": "5.15.0-179",
-    "kernel_built": "2026-05-05T13:53:28+00:00",
+    "banner": "5.15.0-179-generic (buildd@lcy02-amd64-040) #189-Ubuntu SMP Tue May 5 18:20:56 UTC 2026",
+    "gcc": "11.4.0-1ubuntu1~22.04.3",
     "packages": {
      "apache2": "2.4.52-1ubuntu4.20",
      "apt": "2.4.14",
@@ -851,7 +865,8 @@
     "date": "2026-07-05",
     "pretty": "Ubuntu 22.04.5 LTS",
     "kernel": "5.15.0-185",
-    "kernel_built": "2026-06-19T15:54:32+00:00",
+    "banner": "5.15.0-185-generic (buildd@lcy02-amd64-012) #195-Ubuntu SMP Fri Jun 19 17:11:50 UTC 2026",
+    "gcc": "11.4.0-1ubuntu1~22.04.3",
     "packages": {
      "apache2": "2.4.52-1ubuntu4.21",
      "apt": "2.4.14",
@@ -911,7 +926,8 @@
     "date": "2026-08-07",
     "pretty": "Ubuntu 22.04.5 LTS",
     "kernel": "5.15.0-187",
-    "kernel_built": "2026-07-17T13:36:42+00:00",
+    "banner": "5.15.0-187-generic (buildd@lcy02-amd64-027) #197-Ubuntu SMP Fri Jul 17 19:17:01 UTC 2026",
+    "gcc": "11.4.0-1ubuntu1~22.04.3",
     "packages": {
      "apache2": "2.4.52-1ubuntu4.23",
      "apt": "2.4.14",
@@ -971,7 +987,8 @@
     "date": "2026-09-13",
     "pretty": "Ubuntu 22.04.5 LTS",
     "kernel": "5.15.0-191",
-    "kernel_built": "2026-08-07T17:50:07+00:00",
+    "banner": "5.15.0-191-generic (buildd@lcy02-amd64-042) #201-Ubuntu SMP Fri Aug 7 18:39:04 UTC 2026",
+    "gcc": "11.4.0-1ubuntu1~22.04.3",
     "packages": {
      "apache2": "2.4.52-1ubuntu4.23",
      "apt": "2.4.14",
@@ -1031,7 +1048,8 @@
     "date": "2026-10-04",
     "pretty": "Ubuntu 22.04.5 LTS",
     "kernel": "5.15.0-198",
-    "kernel_built": "2026-09-04T09:53:05+00:00",
+    "banner": "5.15.0-198-generic (buildd@lcy02-amd64-040) #208-Ubuntu SMP Fri Sep 4 10:22:38 UTC 2026",
+    "gcc": "11.4.0-1ubuntu1~22.04.3",
     "packages": {
      "apache2": "2.4.52-1ubuntu4.23",
      "apt": "2.4.14",
@@ -1091,7 +1109,8 @@
     "date": "2026-11-09",
     "pretty": "Ubuntu 22.04.5 LTS",
     "kernel": "5.15.0-203",
-    "kernel_built": "2026-10-23T12:46:27+00:00",
+    "banner": "5.15.0-203-generic (buildd@lcy02-amd64-100) #213-Ubuntu SMP Fri Oct 23 13:21:06 UTC 2026",
+    "gcc": "11.4.0-1ubuntu1~22.04.3",
     "packages": {
      "apache2": "2.4.52-1ubuntu4.26",
      "apt": "2.4.15ubuntu0.1",
@@ -1151,7 +1170,8 @@
     "date": "2026-12-13",
     "pretty": "Ubuntu 22.04.5 LTS",
     "kernel": "5.15.0-208",
-    "kernel_built": "2026-12-02T17:21:28+00:00",
+    "banner": "5.15.0-208-generic (buildd@lcy02-amd64-015) #218-Ubuntu SMP Wed Dec 2 18:48:38 UTC 2026",
+    "gcc": "11.4.0-1ubuntu1~22.04.3",
     "packages": {
      "apache2": "2.4.52-1ubuntu4.29",
      "apt": "2.4.15ubuntu0.1",
@@ -1213,7 +1233,8 @@
     "date": "2026-01-31",
     "pretty": "Ubuntu 24.04.3 LTS",
     "kernel": "6.8.0-94",
-    "kernel_built": "2026-01-09T16:07:51+00:00",
+    "banner": "6.8.0-94-generic (buildd@lcy02-amd64-065) #96-Ubuntu SMP PREEMPT_DYNAMIC Fri Jan  9 20:36:55 UTC 2026",
+    "gcc": "13.3.0-6ubuntu2~24.04",
     "packages": {
      "apache2": "2.4.58-1ubuntu8.10",
      "apt": "2.8.3",
@@ -1273,7 +1294,8 @@
     "date": "2026-02-25",
     "pretty": "Ubuntu 24.04.4 LTS",
     "kernel": "6.8.0-101",
-    "kernel_built": "2026-02-06T17:52:19+00:00",
+    "banner": "6.8.0-101-generic (buildd@lcy02-amd64-051) #101-Ubuntu SMP PREEMPT_DYNAMIC Mon Feb  9 10:15:05 UTC 2026",
+    "gcc": "13.3.0-6ubuntu2~24.04",
     "packages": {
      "apache2": "2.4.58-1ubuntu8.10",
      "apt": "2.8.3",
@@ -1333,7 +1355,8 @@
     "date": "2026-03-21",
     "pretty": "Ubuntu 24.04.4 LTS",
     "kernel": "6.8.0-106",
-    "kernel_built": "2026-03-06T00:43:25+00:00",
+    "banner": "6.8.0-106-generic (buildd@lcy02-amd64-074) #106-Ubuntu SMP PREEMPT_DYNAMIC Fri Mar  6 07:58:08 UTC 2026",
+    "gcc": "13.3.0-6ubuntu2~24.04.1",
     "packages": {
      "apache2": "2.4.58-1ubuntu8.11",
      "apt": "2.8.3",
@@ -1393,7 +1416,8 @@
     "date": "2026-05-18",
     "pretty": "Ubuntu 24.04.4 LTS",
     "kernel": "6.8.0-117",
-    "kernel_built": "2026-05-05T13:53:02+00:00",
+    "banner": "6.8.0-117-generic (buildd@lcy02-amd64-102) #117-Ubuntu SMP PREEMPT_DYNAMIC Tue May  5 19:26:24 UTC 2026",
+    "gcc": "13.3.0-6ubuntu2~24.04.1",
     "packages": {
      "apache2": "2.4.58-1ubuntu8.12",
      "apt": "2.8.3",
@@ -1453,7 +1477,8 @@
     "date": "2026-07-05",
     "pretty": "Ubuntu 24.04.4 LTS",
     "kernel": "6.8.0-134",
-    "kernel_built": "2026-06-26T15:31:04+00:00",
+    "banner": "6.8.0-134-generic (buildd@lcy02-amd64-007) #134-Ubuntu SMP PREEMPT_DYNAMIC Fri Jun 26 18:43:11 UTC 2026",
+    "gcc": "13.3.0-6ubuntu2~24.04.1",
     "packages": {
      "apache2": "2.4.58-1ubuntu8.13",
      "apt": "2.8.3",
@@ -1513,7 +1538,8 @@
     "date": "2026-08-01",
     "pretty": "Ubuntu 24.04.4 LTS",
     "kernel": "6.8.0-136",
-    "kernel_built": "2026-07-01T19:48:01+00:00",
+    "banner": "6.8.0-136-generic (buildd@lcy02-amd64-041) #136-Ubuntu SMP PREEMPT_DYNAMIC Wed Jul  1 21:53:05 UTC 2026",
+    "gcc": "13.3.0-6ubuntu2~24.04.1",
     "packages": {
      "apache2": "2.4.58-1ubuntu8.15",
      "apt": "2.8.3",
@@ -1573,7 +1599,8 @@
     "date": "2026-08-26",
     "pretty": "Ubuntu 24.04.4 LTS",
     "kernel": "6.8.0-138",
-    "kernel_built": "2026-07-31T20:56:05+00:00",
+    "banner": "6.8.0-138-generic (buildd@lcy02-amd64-023) #138-Ubuntu SMP PREEMPT_DYNAMIC Fri Jul 31 22:41:49 UTC 2026",
+    "gcc": "13.3.0-6ubuntu2~24.04.1",
     "packages": {
      "apache2": "2.4.58-1ubuntu8.15",
      "apt": "2.8.3",
@@ -1633,7 +1660,8 @@
     "date": "2026-09-26",
     "pretty": "Ubuntu 24.04.5 LTS",
     "kernel": "6.8.0-142",
-    "kernel_built": "2026-09-01T18:33:36+00:00",
+    "banner": "6.8.0-142-generic (buildd@lcy02-amd64-049) #142-Ubuntu SMP PREEMPT_DYNAMIC Wed Sep  2 14:24:27 UTC 2026",
+    "gcc": "13.3.0-6ubuntu2~24.04.1",
     "packages": {
      "apache2": "2.4.58-1ubuntu8.15",
      "apt": "2.8.3",
@@ -1693,7 +1721,8 @@
     "date": "2026-10-17",
     "pretty": "Ubuntu 24.04.5 LTS",
     "kernel": "6.8.0-147",
-    "kernel_built": "2026-09-24T09:03:24+00:00",
+    "banner": "6.8.0-147-generic (buildd@lcy02-amd64-081) #147-Ubuntu SMP PREEMPT_DYNAMIC Thu Sep 24 11:33:16 UTC 2026",
+    "gcc": "13.3.0-6ubuntu2~24.04.1",
     "packages": {
      "apache2": "2.4.58-1ubuntu8.17",
      "apt": "2.8.3",
@@ -1753,7 +1782,8 @@
     "date": "2026-12-13",
     "pretty": "Ubuntu 24.04.5 LTS",
     "kernel": "6.8.0-155",
-    "kernel_built": "2026-12-02T09:58:41+00:00",
+    "banner": "6.8.0-155-generic (buildd@lcy02-amd64-014) #155-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 12:32:28 UTC 2026",
+    "gcc": "13.3.0-6ubuntu2~24.04.1",
     "packages": {
      "apache2": "2.4.58-1ubuntu8.21",
      "apt": "2.8.4ubuntu0.1",

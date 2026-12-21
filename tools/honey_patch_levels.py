@@ -12,17 +12,19 @@ Run it by hand before a release (or wherever the list is to be refreshed) and co
     python tools/honey_patch_levels.py            # writes novashield/honeypatches.json
     python tools/honey_patch_levels.py --check    # only fetch and validate, print a summary
 
-It needs internet access; NovaShield itself never runs it.
+It needs internet access; NovaShield itself never runs it. The kernel packages of 22.04 and later are compressed with
+zstd: install the `zstandard` module for it (`pip install zstandard`).
 """
 from __future__ import annotations
 
 import argparse
 import json
+import lzma
 import re
+import struct
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import httpx
@@ -35,6 +37,7 @@ from novashield import honeypatches, honeysys  # noqa: E402
 IMAGES = "https://cloud-images.ubuntu.com/releases/{code}/"
 MANIFEST = IMAGES + "release-{day}/ubuntu-{rid}-server-cloudimg-amd64.manifest"
 LP = "https://api.launchpad.net/1.0/ubuntu"
+LP_DEVEL = "https://api.launchpad.net/devel/ubuntu"  # binaryFileUrls is not in 1.0
 LEVELS = 10
 WINDOW = 365  # days before a release's newest image
 GAPS = (21, 14, 7)  # days between two levels: the widest that still gives ten
@@ -128,17 +131,112 @@ def point_releases(c: httpx.Client, code: str, rid: str) -> list[tuple[date, str
     return sorted(out)
 
 
-def kernel_built(c: httpx.Client, code: str, version: str) -> datetime:
-    """When the kernel was built: the date of its changelog entry (the upload's .changes file), shortly before the build.
-    Kernels built elsewhere and copied in have no such file: then their first day in the archive."""
-    entries = history(c, code, "linux", version)
-    for e in entries:
-        url = get(c, e["self_link"], **{"ws.op": "changesFileUrl"}).json()
-        if url:
-            stamp = re.search(r"^Date: (.+)$", get(c, url).text, re.M)
-            if stamp:
-                return parsedate_to_datetime(stamp.group(1)).astimezone(timezone.utc)
-    return min(utc(e["date_created"]) for e in entries)
+def deb_url(c: httpx.Client, name: str, version: str) -> str:
+    """Where Launchpad keeps the amd64 .deb of a binary package version (also once the archive has dropped it)."""
+    pubs = get(c, f"{LP}/+archive/primary", **{"ws.op": "getPublishedBinaries", "binary_name": name, "exact_match": "true",
+                                                "version": version}).json()["entries"]
+    for e in pubs:
+        urls = get(c, e["self_link"].replace(LP, LP_DEVEL), **{"ws.op": "binaryFileUrls"}).json()
+        hit = [u for u in urls if u.endswith("_amd64.deb")]
+        if hit:
+            return hit[0]
+    raise LookupError(f"{name} {version}: no amd64 package")
+
+
+def _decompressor(member: str):
+    if member.endswith(".xz"):
+        return lzma.LZMADecompressor()
+    if member.endswith(".zst"):
+        try:
+            import zstandard
+        except ImportError:
+            raise SystemExit("this package is compressed with zstd: pip install zstandard") from None
+        return zstandard.ZstdDecompressor().decompressobj()
+    raise ValueError(f"{member}: compression not known")
+
+
+def deb_file(chunks, wanted, limit: int) -> bytes:
+    """The first `limit` bytes of the first file in a .deb whose path `wanted(path)` accepts. Reads the package as a stream
+    and stops there, so a kernel package costs a few hundred kilobytes, not its full size."""
+    it, raw = iter(chunks), bytearray()
+
+    def chunk() -> bytes:
+        data = next(it, None)
+        if data is None:
+            raise LookupError("package ends early")
+        return data
+
+    def pull(n: int) -> None:
+        while len(raw) < n:
+            raw.extend(chunk())
+
+    pull(8)
+    if bytes(raw[:8]) != b"!<arch>\n":
+        raise ValueError("not a .deb")
+    del raw[:8]
+    while True:  # ar members: debian-binary, control.tar.*, data.tar.*
+        pull(60)
+        name, size = raw[:16].decode().strip().rstrip("/"), int(raw[48:58])
+        del raw[:60]
+        if name.startswith("data.tar"):
+            break
+        pull(size + size % 2)
+        del raw[:size + size % 2]
+    dec, tar = _decompressor(name), bytearray()
+
+    def more(n: int) -> None:
+        while len(tar) < n:
+            if raw:
+                data = bytes(raw)
+                raw.clear()
+            else:
+                data = chunk()
+            tar.extend(dec.decompress(data))
+
+    while True:  # tar members, 512-byte headers
+        more(512)
+        head = bytes(tar[:512])
+        if not head.strip(b"\0"):
+            raise LookupError("file not in package")
+        path = head[:100].rstrip(b"\0").decode()
+        prefix = head[345:500].rstrip(b"\0").decode()
+        path = f"{prefix}/{path}" if prefix else path
+        size = int(head[124:136].rstrip(b"\0 ") or b"0", 8)
+        del tar[:512]
+        if head[156:157] in (b"0", b"\0") and wanted(path):
+            more(min(size, limit))
+            return bytes(tar[:min(size, limit)])
+        more((size + 511) // 512 * 512)
+        del tar[:(size + 511) // 512 * 512]
+
+
+def bzimage_banner(head: bytes) -> str:
+    """The version string in the setup header of an x86 kernel image (uncompressed): `uname -r (builder) #build...`."""
+    if head[0x202:0x206] != b"HdrS":
+        raise ValueError("not a bzImage")
+    at = struct.unpack_from("<H", head, 0x20E)[0] + 0x200
+    return head[at:head.index(b"\0", at)].decode("ascii")
+
+
+_kernels: dict[str, tuple[str, str]] = {}
+
+
+def kernel_build(c: httpx.Client, kernel: str, version: str) -> tuple[str, str]:
+    """(banner, gcc) of a kernel: the image's own version string - builder, build number, build time to the second -
+    and the Debian version of the compiler that built it (linux-buildinfo)."""
+    if version not in _kernels:
+        def stream(name: str, wanted, limit: int) -> bytes:
+            with c.stream("GET", deb_url(c, name, version)) as r:
+                r.raise_for_status()
+                return deb_file(r.iter_bytes(65536), wanted, limit)
+
+        image = stream(f"linux-image-{kernel}-generic", lambda p: "/boot/vmlinuz-" in "/" + p.lstrip("./"), 0x10000)
+        info = stream(f"linux-buildinfo-{kernel}-generic", lambda p: p.endswith("/compiler"), 4096).decode("ascii")
+        gcc = re.fullmatch(r"GCC: \(Ubuntu ([^)]+)\) [\d.]+\s*", info)
+        if not gcc:
+            raise ValueError(f"{kernel}: compiler {info[:80]!r}")
+        _kernels[version] = bzimage_banner(image), gcc.group(1)
+    return _kernels[version]
 
 
 def release(c: httpx.Client, rel: dict) -> list[dict]:
@@ -165,10 +263,9 @@ def release(c: httpx.Client, rel: dict) -> list[dict]:
             if hit:
                 pk[b] = hit[1]
         point = [v for d, v in points if d <= day][-1]
-        start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
-        built = min(kernel_built(c, code, m[image]), start)
-        levels.append({"date": day.isoformat(), "pretty": f"Ubuntu {point} LTS", "kernel": kernel,
-                       "kernel_built": built.isoformat(timespec="seconds"), "packages": dict(sorted(pk.items()))})
+        banner, gcc = kernel_build(c, kernel, m[image])
+        levels.append({"date": day.isoformat(), "pretty": f"Ubuntu {point} LTS", "kernel": kernel, "banner": banner, "gcc": gcc,
+                       "packages": dict(sorted(pk.items()))})
         print(f"  {rid} {day}: kernel {kernel}, OpenSSH {ssh}, {len(pk)} packages", file=sys.stderr)
     return levels
 

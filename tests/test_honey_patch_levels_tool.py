@@ -28,3 +28,59 @@ def test_the_version_of_a_day_is_the_newest_published_before_it():
     pubs = tool.published(entries)
     assert pubs == [(t("2026-04-01"), "1"), (t("2026-09-20"), "2")]  # proposed and deleted ones never reach a server
     assert tool.at(pubs, t("2026-12-01"))[1] == "2" and tool.at(pubs, t("2026-05-01"))[1] == "1" and tool.at(pubs, t("2026-01-01")) is None
+
+
+def _deb(files: dict[str, bytes]) -> bytes:
+    """A .deb (ar: debian-binary, control.tar.xz, data.tar.xz) holding the given files."""
+    import io
+    import lzma
+    import tarfile
+
+    def tar(members: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as t:
+            for name, data in members.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                t.addfile(info, io.BytesIO(data))
+        return lzma.compress(buf.getvalue())
+
+    out = b"!<arch>\n"
+    for name, data in (("debian-binary", b"2.0\n"), ("control.tar.xz", tar({"./control": b"Package: x\n"})), ("data.tar.xz", tar(files))):
+        out += f"{name:<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(data):<10}`\n".encode() + data + (b"\n" if len(data) % 2 else b"")
+    return out
+
+
+def _bzimage(banner: str) -> bytes:
+    head = bytearray(0x4000)
+    head[0x202:0x206] = b"HdrS"
+    head[0x20E:0x210] = (0x1000 - 0x200).to_bytes(2, "little")
+    head[0x1000:0x1000 + len(banner) + 1] = banner.encode() + b"\0"
+    import random
+
+    return bytes(head) + random.Random(1).randbytes(300000)  # does not compress: the package stays as big as a kernel
+
+
+def test_the_kernel_banner_is_read_from_the_package_head():
+    banner = "5.15.0-130-generic (buildd@lcy02-amd64-056) #140-Ubuntu SMP Wed Dec 18 17:59:53 UTC 2024"
+    deb = _deb({"./boot/vmlinuz-5.15.0-130-generic": _bzimage(banner), "./usr/share/doc/x/changelog.gz": b"\x1f\x8b" * 3000})
+    chunks = [deb[k:k + 4096] for k in range(0, len(deb), 4096)]
+    seen = []
+
+    def stream():
+        for c in chunks:
+            seen.append(len(c))
+            yield c
+    head = tool.deb_file(stream(), lambda p: "/boot/vmlinuz-" in p, 0x10000)
+    assert tool.bzimage_banner(head) == banner
+    assert sum(seen) < len(deb)  # it stopped reading once it had the head
+
+
+def test_a_package_without_the_file_is_an_error():
+    import pytest
+
+    deb = _deb({"./usr/share/doc/x/copyright": b"text"})
+    with pytest.raises(LookupError):
+        tool.deb_file([deb], lambda p: p.endswith("/compiler"), 4096)
+    with pytest.raises(ValueError):
+        tool.bzimage_banner(b"\0" * 0x1000)

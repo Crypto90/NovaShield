@@ -12,12 +12,25 @@ from novashield import honeypatches
 SSH = {"20.04": "1:8.2p1-4ubuntu0.13", "22.04": "1:8.9p1-3ubuntu0.18", "24.04": "1:9.6p1-3ubuntu13.14"}
 
 
+def banner(rid, kernel, built, build="110"):
+    t = datetime.fromisoformat(built)
+    return (f"{kernel}-generic (buildd@lcy02-amd64-014) #{build}-Ubuntu SMP{honeypatches.PREEMPT.get(rid, '')} "
+            f"{t:%a %b} {t.day:>2} {t:%H:%M:%S} UTC {t.year}")
+
+
+def rebuilt(d, rid, n, built):
+    """Level n of a release built at another time."""
+    x = d["releases"][rid][n]
+    x["banner"] = banner(rid, x["kernel"], built)
+
+
 def level(rid, day="2026-11-01", abi="100", built="2026-10-20T08:00:00+00:00"):
     kernel = honeypatches.EXPECT[rid][0] + abi
     pk = {p: "1.0-1" for p in honeypatches.NEEDED}
     pk.update({"openssh-server": SSH[rid], "openssh-client": SSH[rid], "openssh-sftp-server": SSH[rid],
                f"linux-image-{kernel}-generic": f"{kernel}.110"})
-    return {"date": day, "pretty": f"Ubuntu {rid}.1 LTS", "kernel": kernel, "kernel_built": built, "packages": pk}
+    return {"date": day, "pretty": f"Ubuntu {rid}.1 LTS", "kernel": kernel, "banner": banner(rid, kernel, built),
+            "gcc": "11.4.0-1ubuntu1~22.04", "packages": pk}
 
 
 def document(version=2026120100):
@@ -42,6 +55,8 @@ def test_a_good_document_is_read_with_its_dates():
     p = got["22.04"][1]
     assert p["date"] == datetime(2026, 11, 1, tzinfo=timezone.utc).timestamp()
     assert p["kernel_built"] == datetime(2026, 10, 20, 8, tzinfo=timezone.utc).timestamp() and p["packages"]["openssh-server"] == SSH["22.04"]
+    assert p["uts"] == "#110-Ubuntu SMP Tue Oct 20 08:00:00 UTC 2026" and p["host"] == "buildd@lcy02-amd64-014"
+    assert got["24.04"][1]["uts"].startswith("#110-Ubuntu SMP PREEMPT_DYNAMIC ")
 
 
 @pytest.mark.parametrize("spoil", [
@@ -55,8 +70,8 @@ def test_a_good_document_is_read_with_its_dates():
     lambda d: d["releases"]["22.04"][0].update({"kernel": "6.8.0-100"}),
     lambda d: d["releases"]["22.04"][0].update({"pretty": "Ubuntu 24.04.1 LTS"}),
     lambda d: d["releases"]["22.04"][0].update({"date": "2026-07-01"}),  # kernel built after the level's day
-    lambda d: d["releases"]["22.04"][0].update({"date": "1970-01-02", "kernel_built": "1970-01-01T00:00:00+00:00"}),  # before the release
-    lambda d: d["releases"]["22.04"][1].update({"date": "2026-07-25", "kernel_built": "2026-07-10T08:00:00+00:00"}),  # two levels on one day
+    lambda d: (d["releases"]["22.04"][0].update({"date": "1970-01-02"}), rebuilt(d, "22.04", 0, "1970-01-01T00:00:00+00:00")),  # before the release
+    lambda d: (d["releases"]["22.04"][1].update({"date": "2026-07-25"}), rebuilt(d, "22.04", 1, "2026-07-10T08:00:00+00:00")),  # two levels on one day
     lambda d: d["releases"]["22.04"][0].update({"date": "2026-10-30"}),  # nothing months older than the list
     lambda d: d["releases"]["22.04"][1].update({"date": "2026-12-05"}),  # newer than the list
     lambda d: d["releases"]["22.04"][1].update({"date": "２０２６-11-01"}),  # digits that are not ASCII
@@ -64,7 +79,17 @@ def test_a_good_document_is_read_with_its_dates():
     lambda d: d["releases"]["22.04"][1]["packages"].update({"linux-image-5.15.0-100-generic": "5.15.0-100"}),  # no build number for uname -v
     lambda d: d["releases"]["22.04"][1]["packages"].update({"linux-image-5.15.0-100-generic": "5.15.0-99.110"}),  # another kernel
     lambda d: d["releases"]["22.04"][1].update({"date": "2099-01-01"}),  # from the future
-    lambda d: d["releases"]["22.04"][0].update({"kernel_built": "2026-10-20T08:00:00"}),  # no zone
+    lambda d: rebuilt(d, "22.04", 1, "2026-11-02T08:00:00+00:00"),  # built after the level's day
+    lambda d: d["releases"]["22.04"][1].update({"banner": d["releases"]["22.04"][1]["banner"].replace("Tue", "Wed")}),  # not that day's weekday
+    lambda d: d["releases"]["22.04"][1].update({"banner": d["releases"]["22.04"][1]["banner"].replace("#110", "#111")}),  # another build
+    lambda d: d["releases"]["22.04"][1].update({"banner": d["releases"]["22.04"][1]["banner"].replace("-100-generic", "-99-generic")}),
+    lambda d: d["releases"]["22.04"][1].update({"banner": d["releases"]["22.04"][1]["banner"].replace("SMP", "SMP PREEMPT_DYNAMIC")}),
+    lambda d: d["releases"]["24.04"][1].update({"banner": d["releases"]["24.04"][1]["banner"].replace(" PREEMPT_DYNAMIC", "")}),
+    lambda d: d["releases"]["22.04"][1].update({"banner": d["releases"]["22.04"][1]["banner"] + "\nX"}),
+    lambda d: d["releases"]["22.04"][1].update({"banner": d["releases"]["22.04"][1]["banner"].replace("buildd@", "evil) (buildd@")}),
+    lambda d: d["releases"]["22.04"][1].update({"gcc": "11.4.0 (evil)"}),
+    lambda d: d["releases"]["22.04"][1].pop("gcc"),
+    lambda d: d["releases"]["22.04"][1].update({"banner": d["releases"]["22.04"][1]["banner"].replace("Oct 20", "Oct  20")}),
     lambda d: d["releases"]["22.04"][0].update({"extra": 1}),
     lambda d: d["releases"]["22.04"].reverse(),  # not oldest first
     lambda d: d["releases"].pop("20.04"),

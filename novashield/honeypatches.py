@@ -57,6 +57,13 @@ PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9+.-]{0,63}")
 VERSION_RE = re.compile(r"[0-9][0-9A-Za-z.+~:-]{0,63}")  # Debian version characters: no space, no line break, no NUL
 PRETTY_RE = re.compile(r"Ubuntu \d\d\.\d\d(\.\d{1,2})? LTS", re.ASCII)
 KERNEL_RE = re.compile(r"\d{1,2}\.\d{1,2}\.\d{1,3}-\d{1,4}", re.ASCII)
+# the kernel image's own banner, what /proc/version shows after "Linux version" (less the compiler, see `gcc`);
+# the day of the month is padded with a space by some kernels' builds ("Dec  5") and not by others ("Jun 7")
+BANNER_RE = re.compile(r"(?P<release>\d{1,2}\.\d{1,2}\.\d{1,3}-\d{1,4}-generic) \((?P<host>buildd@[a-z0-9-]{1,40})\) "
+                       r"(?P<uts>#(?P<build>\d{1,4})-Ubuntu SMP(?P<preempt> PREEMPT_DYNAMIC)? (?P<wday>Mon|Tue|Wed|Thu|Fri|Sat|Sun) "
+                       r"(?P<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?P<day> ?[1-9]|[1-3]\d) (?P<time>\d\d:\d\d:\d\d) UTC (?P<year>\d{4}))", re.ASCII)
+GCC_RE = re.compile(r"\d{1,2}\.\d{1,2}\.\d{1,2}-\d{1,2}ubuntu\d{1,2}(~\d\d\.\d\d(\.\d{1,2})?)?", re.ASCII)  # 11.4.0-1ubuntu1~22.04.2
+PREEMPT = {"24.04": " PREEMPT_DYNAMIC"}  # how the release's generic kernel is built
 RELEASED = {"20.04": 1587600000, "22.04": 1650499200, "24.04": 1714003200}  # the day each release came out
 EARLY = 90 * 86400  # a release's first kernel is built up to this long before the release day
 OLDEST_AGE = 90 * 86400  # the oldest level of a release is at least this much older than the list
@@ -79,8 +86,8 @@ def _epoch(text: Any, what: str) -> int:
 
 def _level(rid: str, raw: Any, n: int) -> dict[str, Any]:
     where = f"{rid}[{n}]"
-    if not isinstance(raw, dict) or set(raw) != {"date", "pretty", "kernel", "kernel_built", "packages"}:
-        raise ValueError(f"{where}: fields date, pretty, kernel, kernel_built, packages expected")
+    if not isinstance(raw, dict) or set(raw) != {"date", "pretty", "kernel", "banner", "gcc", "packages"}:
+        raise ValueError(f"{where}: fields date, pretty, kernel, banner, gcc, packages expected")
     pretty, kernel, pk = raw["pretty"], raw["kernel"], raw["packages"]
     kernel_base, ssh_base = EXPECT[rid]
     if not isinstance(pretty, str) or not PRETTY_RE.fullmatch(pretty) or not pretty.startswith(f"Ubuntu {rid}"):
@@ -100,10 +107,20 @@ def _level(rid: str, raw: Any, n: int) -> dict[str, Any]:
         raise ValueError(f"{where}: {image} {pk[image]!r}")
     if not pk["openssh-server"].startswith(ssh_base) or len({pk[p] for p in ("openssh-server", "openssh-client", "openssh-sftp-server")}) != 1:
         raise ValueError(f"{where}: OpenSSH {pk['openssh-server']!r}")
-    day, built = _epoch(raw["date"], f"{where}.date"), _epoch(raw["kernel_built"], f"{where}.kernel_built")
+    banner, gcc = raw["banner"], raw["gcc"]
+    b = BANNER_RE.fullmatch(banner) if isinstance(banner, str) else None
+    if not b or b["release"] != f"{kernel}-generic" or b["build"] != pk[image].rsplit(".", 1)[1] or (b["preempt"] or "") != PREEMPT.get(rid, ""):
+        raise ValueError(f"{where}: banner {str(banner)[:120]!r}")
+    stamp = datetime.strptime(f"{b['year']} {b['month']} {int(b['day'])} {b['time']}", "%Y %b %d %H:%M:%S").replace(tzinfo=timezone.utc)
+    if stamp.strftime("%a") != b["wday"]:
+        raise ValueError(f"{where}: banner {b['wday']} is not the weekday of {stamp:%Y-%m-%d}")
+    if not isinstance(gcc, str) or not GCC_RE.fullmatch(gcc):
+        raise ValueError(f"{where}: gcc {str(gcc)[:40]!r}")
+    day, built = _epoch(raw["date"], f"{where}.date"), int(stamp.timestamp())
     if not RELEASED[rid] - EARLY <= built <= day <= time.time() + 86400:
-        raise ValueError(f"{where}: kernel built {raw['kernel_built']}, level of {raw['date']}")
-    return {"date": day, "pretty": pretty, "kernel": kernel, "kernel_built": built, "packages": dict(pk)}
+        raise ValueError(f"{where}: kernel built {stamp:%Y-%m-%d %H:%M}, level of {raw['date']}")
+    return {"date": day, "pretty": pretty, "kernel": kernel, "kernel_built": built, "host": b["host"], "uts": b["uts"], "gcc": gcc,
+            "packages": dict(pk)}
 
 
 def check(doc: Any) -> dict[str, tuple[dict[str, Any], ...]]:

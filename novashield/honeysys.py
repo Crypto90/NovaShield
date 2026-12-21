@@ -30,6 +30,9 @@ from . import honeypatches, honeyworld
 
 OUT_MAX = 24000
 DAY = 86400
+# the kernel's compiler when no patch level tells it (its Debian version), and the release's binutils
+KERNEL_GCC = {"20.04": "9.4.0-1ubuntu1~20.04.2", "22.04": "11.4.0-1ubuntu1~22.04", "24.04": "13.3.0-6ubuntu2~24.04"}
+BINUTILS = {"20.04": "2.34", "22.04": "2.38", "24.04": "2.42"}
 RELEASED = honeypatches.RELEASED  # the day each release came out
 CLOUD_INIT_GA = {"20.04": "20.1-10-g71af48df-0ubuntu5", "22.04": "22.1-14-g2e17a0d6-0ubuntu1~22.04.5", "24.04": "24.1.3-0ubuntu3"}
 
@@ -38,18 +41,18 @@ CLOUD_INIT_GA = {"20.04": "20.1-10-g71af48df-0ubuntu5", "22.04": "22.1-14-g2e17a
 RELEASES = (
     {"id": "20.04", "pretty": ("Ubuntu 20.04.6 LTS",), "code": "focal", "name": "Focal Fossa", "kernel": "5.4.0", "abi": (182, 216),
      "base": 1713225600, "build": 20, "preempt": "", "ssh": ("OpenSSH_8.2p1 Ubuntu-4ubuntu0.11", "OpenSSH_8.2p1 Ubuntu-4ubuntu0.12"),
-     "gcc": "gcc (Ubuntu 9.4.0-1ubuntu1~20.04.2) 9.4.0, GNU ld (GNU Binutils for Ubuntu) 2.34", "php": "7.4", "pg": "12", "perl": "30",
+     "php": "7.4", "pg": "12", "perl": "30",
      "sshd": "/usr/sbin/sshd -D", "cron": "/usr/sbin/cron -f", "procps": "3.3.16", "bash": "5.0.17(1)-release"},
     {"id": "22.04", "pretty": ("Ubuntu 22.04.4 LTS", "Ubuntu 22.04.5 LTS"), "code": "jammy", "name": "Jammy Jellyfish", "kernel": "5.15.0",
      "abi": (101, 131), "base": 1707782400, "build": 10, "preempt": "",
      "ssh": ("OpenSSH_8.9p1 Ubuntu-3ubuntu0.10", "OpenSSH_8.9p1 Ubuntu-3ubuntu0.11", "OpenSSH_8.9p1 Ubuntu-3ubuntu0.13"),
-     "gcc": "x86_64-linux-gnu-gcc-12 (Ubuntu 12.3.0-1ubuntu1~22.04) 12.3.0, GNU ld (GNU Binutils for Ubuntu) 2.38", "php": "8.1", "pg": "14",
+     "php": "8.1", "pg": "14",
      "perl": "34", "sshd": "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups", "cron": "/usr/sbin/cron -f -P", "procps": "3.3.17",
      "bash": "5.1.16(1)-release"},
     {"id": "24.04", "pretty": ("Ubuntu 24.04.1 LTS", "Ubuntu 24.04.2 LTS", "Ubuntu 24.04.3 LTS"), "code": "noble", "name": "Noble Numbat",
      "kernel": "6.8.0", "abi": (40, 64), "base": 1721001600, "build": 0, "preempt": " PREEMPT_DYNAMIC",
      "ssh": ("OpenSSH_9.6p1 Ubuntu-3ubuntu13.5", "OpenSSH_9.6p1 Ubuntu-3ubuntu13.8", "OpenSSH_9.6p1 Ubuntu-3ubuntu13.11"),
-     "gcc": "x86_64-linux-gnu-gcc-13 (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42", "php": "8.3", "pg": "16",
+     "php": "8.3", "pg": "16",
      "perl": "38", "sshd": "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups", "cron": "/usr/sbin/cron -f -P", "procps": "4.0.4",
      "bash": "5.2.21(1)-release"},
 )
@@ -153,15 +156,14 @@ class Identity:
         upstream, _, debian = pk["openssh-server"].split(":", 1)[1].partition("-")
         self.ssh_version = f"OpenSSH_{upstream} Ubuntu-{debian}"
         self.kernel_release = f"{p['kernel']}-generic"
-        build = int(pk[f"linux-image-{self.kernel_release}"].rsplit(".", 1)[1])
-        self.kernel_built = p["kernel_built"]
+        self.kernel_built, self.kernel_host, self.kernel_gcc = p["kernel_built"], p["host"], p["gcc"]
         # installed long before: the date drawn so far, unless the patch level's kernel is older than that - and never before the release
         hi = self.kernel_built - own.randint(30, 300) * DAY
         lo = RELEASED[self.version_id] + 14 * DAY
         self.installed = min(drawn["installed"], hi)
         if self.installed < lo:
             self.installed = lo + own.randint(0, max(0, int(hi - lo) // DAY)) * DAY + own.randint(0, DAY - 1)
-        self._uts(build)
+        self.kernel_version = p["uts"]  # the kernel's own build stamp: #140-Ubuntu SMP Wed Dec 18 17:59:53 UTC 2024
 
     def _drawn(self, drawn: dict[str, Any]) -> None:
         """Without a usable patch level: the values drawn on their own, as before the patch levels."""
@@ -170,9 +172,8 @@ class Identity:
         self.pretty, self.ssh_version, abi = drawn["pretty"], drawn["ssh"], drawn["abi"]
         self.kernel_release = f"{rel['kernel']}-{abi}-generic"
         self.kernel_built, self.installed = drawn["built"], drawn["installed"]
-        self._uts(abi + rel["build"])
-
-    def _uts(self, build: int) -> None:
+        self.kernel_host, self.kernel_gcc = f"buildd@lcy02-amd64-{_r(self.seed, 'b').randint(10, 99):03d}", KERNEL_GCC[self.version_id]
+        build = abi + rel["build"]
         b = time.gmtime(self.kernel_built)
         self.kernel_version = (f"#{build}-Ubuntu SMP{self.rel['preempt']} {time.strftime('%a %b', b)} {b.tm_mday:>2} "
                                f"{time.strftime('%H:%M:%S UTC %Y', b)}")
@@ -1104,7 +1105,10 @@ class System:
 
     def proc_version(self) -> str:
         i = self.ident
-        return f"Linux version {i.kernel_release} (buildd@lcy02-amd64-{_r(i.seed, 'b').randint(10, 99):03d}) ({i.rel['gcc']}) {i.kernel_version}"
+        gcc = i.kernel_gcc.split("-")[0]
+        cc = f"x86_64-linux-gnu-gcc-{gcc.split('.')[0]}" if i.version_id == "24.04" else "gcc"  # 24.04 builds with a versioned compiler
+        return (f"Linux version {i.kernel_release} ({i.kernel_host}) ({cc} (Ubuntu {i.kernel_gcc}) {gcc}, GNU ld (GNU Binutils for Ubuntu) "
+                f"{BINUTILS[i.version_id]}) {i.kernel_version}")
 
     def mounts(self, proc: bool = False) -> str:
         i = self.ident
