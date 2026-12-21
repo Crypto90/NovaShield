@@ -1004,9 +1004,9 @@ class System:
         hm = int(hashlib.md5(f"{i.seed}:{p}".encode(), usedforsecurity=False).hexdigest()[:8], 16)
         vml, cfg, smap, initrd = KERNEL_SIZES[i.version_id]
         scale = 1 + (hk % 400 - 200) / 10000
-        # the time the kernel's packages give their files (all from one build: the changelog's time, before the compiler ran),
-        # when the patch level carries it; else some time after the build
-        built = (i.patch or {}).get("vmlinuz") or i.kernel_built + 1200 + hk % 5400
+        # some time after the build; the kernel itself comes from a package of its own (linux-image, signed), whose time a
+        # patch level may carry: the changelog's, before the compiler ran
+        built = i.kernel_built + 1200 + hk % 5400
         name = p.rsplit("/", 1)[-1]
         if p.startswith("/boot/efi"):  # vfat: no times for its root directory, owner only (umask 0077)
             if p == "/boot/efi":
@@ -1016,7 +1016,7 @@ class System:
             c = self.read(p)
             return None if c is None else ("-rwx------", BOOT_SIZES.get(name, len(c)), min(i.installed, now))
         known = {"/boot": ("drwxr-xr-x", 4096, end - 11), "/boot/grub": ("drwxr-xr-x", 4096, end - 4),
-                 f"/boot/vmlinuz-{kr}": ("-rw-------", int(vml * scale), built), f"/boot/System.map-{kr}": ("-rw-------", int(smap * scale), built),
+                 f"/boot/vmlinuz-{kr}": ("-rw-------", int(vml * scale), (i.patch or {}).get("vmlinuz") or built), f"/boot/System.map-{kr}": ("-rw-------", int(smap * scale), built),
                  f"/boot/config-{kr}": ("-rw-r--r--", int(cfg * scale), built),
                  f"/boot/initrd.img-{kr}": ("-rw-r--r--", int(initrd * (0.88 + (hm % 2400) / 10000)), end - 12),
                  "/boot/grub/grubenv": ("-rw-r--r--", 1024, i.boot(now) + 7)}

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -69,7 +70,9 @@ GCC_RE = re.compile(r"\d{1,2}\.\d{1,2}\.\d{1,2}-\d{1,2}ubuntu\d{1,2}(~\d\d\.\d\d
 PREEMPT = {"24.04": " PREEMPT_DYNAMIC"}  # how the release's generic kernel is built
 RELEASED = {"20.04": 1587600000, "22.04": 1650499200, "24.04": 1714003200}  # the day each release came out
 EARLY = 90 * 86400  # a release's first kernel is built up to this long before the release day
-OLDEST_AGE = 90 * 86400  # the oldest level of a release is at least this much older than the list
+OLDEST_AGE = 120 * 86400  # the oldest level of a release is at least this much older than the list: longer than a machine's
+# time between two reboots and its admin's delay (honeysys: up to 96 and 20 days), so every machine finds a level
+IMAGE_AGE = 7 * 86400  # the kernel file carries the changelog's time, up to this long before the build uname -v shows
 
 KEPT_MAX = 64  # machines whose running level is kept (the installation's own, its sensors')
 
@@ -140,10 +143,12 @@ def _level(rid: str, raw: Any, n: int) -> dict[str, Any]:
     made = raw.get("built", {})
     if not isinstance(made, dict) or len(made) > MAX_PACKAGES or not set(made) <= set(pk):
         raise ValueError(f"{where}: built - times of packages of the level expected")
-    vmlinuz = raw.get("vmlinuz")
+    vmlinuz = None if raw.get("vmlinuz") is None else moment(raw["vmlinuz"], "vmlinuz")
+    if vmlinuz is not None and not built - IMAGE_AGE <= vmlinuz <= built:
+        raise ValueError(f"{where}.vmlinuz: {raw['vmlinuz']!r} does not fit a kernel built {stamp:%Y-%m-%d %H:%M}")
     return {"date": day, "pretty": pretty, "kernel": kernel, "kernel_built": built, "host": b["host"], "uts": b["uts"], "gcc": gcc,
             "packages": dict(pk), "built": {name: moment(t, f"built.{name}") for name, t in made.items()},
-            "vmlinuz": None if vmlinuz is None else moment(vmlinuz, "vmlinuz")}
+            "vmlinuz": vmlinuz}
 
 
 def _published(doc: dict[str, Any], generated: int) -> dict[str, dict[str, tuple[tuple[int, str], ...]]]:
@@ -265,9 +270,9 @@ def reload() -> None:
     _levels, _version, _kept, _published_in_use = None, 0, None, {}
 
 
-def _write(path: Path, raw: bytes) -> None:
+def _write(path: Path, raw: bytes, mode: int = 0o600) -> None:
     """Replace a file atomically: a temporary file of its own name (no link to follow, no race), synced, renamed, the
-    directory synced, so a crash leaves the old file or the new one."""
+    directory synced, so a crash leaves the old file or the new one. mode: the owner's alone, unless others read it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp")
     try:
@@ -275,6 +280,7 @@ def _write(path: Path, raw: bytes) -> None:
             f.write(raw)
             f.flush()
             os.fsync(f.fileno())
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -297,6 +303,21 @@ def kept_path() -> Path:
     return get_settings().data_dir / "honeypot" / "running.json"
 
 
+def _entry(e: Any) -> tuple[dict[str, Any], dict[str, Any] | None, float]:
+    """(level, previous level, when it was upgraded) of a kept machine, or KeyError, TypeError, ValueError. Checked like a
+    list: the file is the installation's own, but plain data all the same."""
+    if not isinstance(e, dict) or set(e) != {"release", "boot", "level", "previous", "upgraded"} or e["release"] not in EXPECT:
+        raise ValueError("release, boot, level, previous, upgraded expected")
+    level = _level(e["release"], e["level"], 0)
+    previous = None if e["previous"] is None else _level(e["release"], e["previous"], 1)
+    boot, up = e["boot"], e["upgraded"]
+    if type(boot) not in (int, float) or type(up) not in (int, float) or not math.isfinite(boot):
+        raise ValueError("boot, upgraded: times expected")
+    if not level["date"] + 3600 <= up <= boot - 600 or (previous and previous["date"] >= level["date"]):  # as honeysys._software sets them
+        raise ValueError("upgrade does not fit")
+    return level, previous, float(up)
+
+
 def _machines() -> dict[str, Any]:
     global _kept
     if _kept is None:
@@ -308,7 +329,14 @@ def _machines() -> dict[str, Any]:
             doc = _parse(path.read_bytes())
             if not isinstance(doc, dict) or doc.get("format") != FORMAT or not isinstance(doc.get("machines"), dict):
                 raise ValueError(f"not a list of running machines of format {FORMAT}")
-            _kept = {k: v for k, v in list(doc["machines"].items())[-KEPT_MAX:] if isinstance(k, str) and len(k) <= 128}
+            for seed, e in list(doc["machines"].items())[-KEPT_MAX:]:  # only what fits: keep() writes the others' entries again
+                try:
+                    _entry(e)
+                except (KeyError, TypeError, ValueError) as exc:
+                    log.warning("running patch level of a machine not used: %s", exc)
+                else:
+                    if len(seed) <= 128:
+                        _kept[seed] = e
         except FileNotFoundError:
             pass
         except (OSError, ValueError) as exc:
@@ -330,20 +358,9 @@ def _raw(level: dict[str, Any]) -> dict[str, Any]:
 
 def running(seed: str, rid: str, boot: float) -> tuple[dict[str, Any], dict[str, Any] | None, float] | None:
     """(level, previous level, when it was upgraded) a machine booted with, as kept at that boot - None if nothing usable
-    is kept for this boot. Checked like a list: the file is the installation's own, but plain data all the same."""
+    is kept for this boot."""
     e = _machines().get(seed)
-    if not isinstance(e, dict) or e.get("release") != rid or e.get("boot") != boot:
-        return None
-    try:
-        level = _level(rid, e["level"], 0)
-        previous = None if e["previous"] is None else _level(rid, e["previous"], 1)
-        up = e["upgraded"]
-        if type(up) not in (int, float) or not level["date"] <= up < boot or (previous and previous["date"] >= level["date"]):
-            raise ValueError("upgrade does not fit")
-        return level, previous, float(up)
-    except (KeyError, TypeError, ValueError) as exc:
-        log.warning("running patch level of a machine not used: %s", exc)
-        return None
+    return _entry(e) if e and e["release"] == rid and e["boot"] == boot else None
 
 
 def keep(seed: str, rid: str, boot: float, level: dict[str, Any], previous: dict[str, Any] | None, upgraded: float) -> None:

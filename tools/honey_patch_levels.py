@@ -405,7 +405,7 @@ def main() -> int:
         print(f"{rid}: {len(ls)} levels, {ls[0]['pretty']} .. {ls[-1]['pretty']}, "
               f"{datetime.fromtimestamp(ls[0]['date'], timezone.utc).date()} .. {datetime.fromtimestamp(ls[-1]['date'], timezone.utc).date()}")
     if not args.check:
-        honeypatches._write(args.out, (json.dumps(doc, indent=1, ensure_ascii=True) + "\n").encode())
+        honeypatches._write(args.out, (json.dumps(doc, indent=1, ensure_ascii=True) + "\n").encode(), 0o644)  # part of the package: every user reads it
         print(f"written: {args.out}")
     return 0
 

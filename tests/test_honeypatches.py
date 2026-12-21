@@ -112,6 +112,9 @@ def test_a_good_document_is_read_with_its_dates():
     lambda d: d["releases"]["22.04"][1].update({"built": ["nginx"]}),
     lambda d: d["releases"]["22.04"][1].update({"vmlinuz": "2026-11-03"}),
     lambda d: d["releases"]["22.04"][1].update({"vmlinuz": 1761955200}),
+    lambda d: d["releases"]["22.04"][1].update({"vmlinuz": "2026-10-20T08:00:01+00:00"}),  # after the kernel's build
+    lambda d: d["releases"]["22.04"][1].update({"vmlinuz": "2026-10-13T07:59:59+00:00"}),  # more than a week before it
+    lambda d: d["releases"]["22.04"][0].update({"date": "2026-08-10"}),  # some machines booted before its first upgrade
     lambda d: d.update({"published": []}),
     lambda d: d.update({"published": {"22.04": {"bash": [["2026-01-01", "1.0"]]}}}),  # not a package a list may carry a history of
     lambda d: d.update({"published": {"22.04": {"cloud-init": [["2026-02-01", "1.0"], ["2026-01-01", "1.1"]]}}}),
@@ -131,11 +134,11 @@ def test_build_times_and_the_publishing_history_are_read(lists):
     """Optional: when packages of a level were made, the kernel file's time, when the versions of cloud-init came out."""
     builtin, _ = lists
     d = document()
-    d["releases"]["22.04"][1].update({"built": {"nginx": "2026-10-28T10:51:56+00:00"}, "vmlinuz": "2026-10-20T09:12:00+00:00"})
+    d["releases"]["22.04"][1].update({"built": {"nginx": "2026-10-28T10:51:56+00:00"}, "vmlinuz": "2026-10-20T07:12:00+00:00"})
     d["published"] = {"22.04": {"cloud-init": [["2026-01-01T00:00:00+00:00", "25.1-0ubuntu1"], ["2026-06-01T00:00:00+00:00", "25.2-0ubuntu1"]]}}
     builtin.write_text(json.dumps(d))
     p = honeypatches.levels()["22.04"][1]
-    assert p["built"] == {"nginx": 1793184716} and p["vmlinuz"] == 1792487520
+    assert p["built"] == {"nginx": 1793184716} and p["vmlinuz"] == 1792480320
     assert honeypatches.levels()["22.04"][0]["built"] == {} and honeypatches.levels()["22.04"][0]["vmlinuz"] is None
     assert honeypatches.published("22.04", "cloud-init") == ((1767225600, "25.1-0ubuntu1"), (1780272000, "25.2-0ubuntu1"))
     assert honeypatches.published("24.04", "cloud-init") == () and honeypatches.published("22.04", "bash") == ()
@@ -247,20 +250,20 @@ def test_a_new_list_changes_a_machine_at_its_next_reboot_only(machines):
     """The running level stays - also across a restart - until the invented reboot; then the new list is used."""
     now = time.time()
     i = honeysys.identity("kept-a", now)
-    rid, day, pretty = i.version_id, i.patch["date"], i.pretty
+    rid, day, curl = i.version_id, i.patch["date"], i.patch["packages"]["curl"]
     doc = json.loads(SHIPPED.read_bytes())
     doc["version"] += 1
     changed = next(x for x in doc["releases"][rid] if honeypatches._epoch(x["date"], "date") == day)
-    changed["pretty"] = f"Ubuntu {rid}.9 LTS"  # the level it runs, published anew
+    changed["packages"]["curl"] = f"{curl}.9"  # the level it runs, published anew
     honeypatches.install(json.dumps(doc).encode())
     restart()
     j = honeysys.identity("kept-a", now)
-    assert (j.pretty, j.booted, j.upgraded, j.ssh_version) == (pretty, i.booted, i.upgraded, i.ssh_version)
+    assert (j.patch, j.booted, j.upgraded, j.ssh_version) == (i.patch, i.booted, i.upgraded, i.ssh_version)
     k = int((i.booted - i.phase) // i.period) + 1
     later = honeysys.identity("kept-a", i._boot_at(k) + 3600)
     assert later.booted > i.booted and any(later.patch is x for x in honeypatches.levels()[rid])
     if later.patch["date"] == day:
-        assert later.pretty == f"Ubuntu {rid}.9 LTS"
+        assert later.patch["packages"]["curl"] == f"{curl}.9"
 
 
 @pytest.mark.parametrize("spoil", [
@@ -286,6 +289,30 @@ def test_a_spoilt_file_of_running_machines_is_not_used(machines, spoil):
     j = honeysys.identity("kept-b", now)
     assert (j.pretty, j.ssh_version, j.patch["date"], j.upgraded) == (i.pretty, i.ssh_version, i.patch["date"], i.upgraded)
     assert "\r" not in j.ssh_version and json.loads(kept.read_bytes())["machines"]["kept-b"]["boot"] == j.booted
+
+
+@pytest.mark.parametrize("other", [
+    "deep", None, [], {}, {"release": "18.04"}, {"boot": float("inf")}, {"boot": "soon"}, {"upgraded": 0}, {"more": 1}])
+def test_only_what_fits_is_written_again(machines, other):
+    """Another machine's entry that does not fit is dropped when the file is read, not carried along."""
+    _, kept = machines
+    honeysys.identity("kept-c")
+    doc = json.loads(kept.read_bytes())
+    good = doc["machines"]["kept-c"]
+    doc["machines"]["other"] = {**good, **other} if isinstance(other, dict) and other else other
+    raw = json.dumps(doc)
+    kept.write_text(raw.replace('"deep"', "[" * 900 + "]" * 900) if other == "deep" else raw)
+    restart()
+    honeysys.identity("kept-d")
+    assert set(json.loads(kept.read_bytes())["machines"]) == {"kept-c", "kept-d"}
+
+
+def test_a_file_is_the_owners_alone_unless_others_read_it(machines, tmp_path):
+    _, kept = machines
+    honeysys.identity("kept-e")
+    assert kept.stat().st_mode & 0o777 == 0o600
+    honeypatches._write(tmp_path / "list.json", b"{}", 0o644)  # the list the package ships
+    assert (tmp_path / "list.json").stat().st_mode & 0o777 == 0o644
 
 
 def test_only_a_few_machines_are_kept(machines):

@@ -243,8 +243,9 @@ def test_boot_fits_the_running_kernel():
                 return f"{p} from {time.strftime('%Y-%m-%d', time.gmtime(t))}"
         for name in ("vmlinuz", "System.map", "config"):
             mode, size, t = s.stat(f"/boot/{name}-{kr}")
-            fits = t == i.patch["vmlinuz"] if i.patch.get("vmlinuz") else i.kernel_built <= t <= i.kernel_built + 86400
-            if not fits or not i.kernel_built - 86400 <= t <= i.kernel_built + 86400 or size < 200_000:
+            listed = i.patch.get("vmlinuz") if name == "vmlinuz" else None  # the changelog's time, up to days before the build
+            fits = t == listed and i.kernel_built - 7 * 86400 <= t <= i.kernel_built if listed else i.kernel_built <= t <= i.kernel_built + 86400
+            if not fits or size < 200_000:
                 return f"{name}-{kr}: {size} bytes, {time.strftime('%Y-%m-%d %H:%M', time.gmtime(t))}"
         for p in (f"/boot/initrd.img-{kr}", "/boot/grub/grub.cfg", "/boot"):
             t = s.stat(p)[2]
