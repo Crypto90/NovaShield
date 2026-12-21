@@ -52,7 +52,6 @@ def deb_of(banner_version: str) -> str:
     return f"1:{upstream}-{ubuntu}"
 
 
-@PENDING
 def test_openssh_is_one_version_everywhere():
     """The banner, `ssh -V`, `sshd`, `dpkg -l` and `dpkg -s` name the same OpenSSH build."""
     def problem(seed):
@@ -80,7 +79,6 @@ def test_openssh_is_one_version_everywhere():
     check(SEEDS, problem)
 
 
-@PENDING
 def test_the_software_comes_from_one_patch_level():
     """Every package, the kernel, the point release and what the decoy ports say belong to the machine's patch level."""
     def problem(seed):
@@ -124,7 +122,6 @@ def test_the_timeline_runs_forward():
     check(SEEDS, problem)
 
 
-@PENDING
 def test_the_admins_history_runs():
     """What .bash_history says the admin ran is there: no `command not found` for the machine's own tools."""
     def problem(seed):

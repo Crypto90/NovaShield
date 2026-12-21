@@ -46,8 +46,8 @@ BASE = ("openssh-server", "openssh-client", "openssh-sftp-server", "bash", "dash
         "linux-image-virtual")
 BASE_RE = re.compile(r"libssl\d[\w.]*")  # libssl1.1, libssl3, libssl3t64
 # binary package -> source packages that built it (newest wins); {php}/{pg} per release
-SERVICES = {"mysql-server-8.0": ("mysql-8.0",), "nginx": ("nginx",), "vsftpd": ("vsftpd",), "postfix": ("postfix",), "apache2": ("apache2",),
-            "redis-server": ("redis",), "docker.io": ("docker.io-app", "docker.io"), "php{php}-fpm": ("php{php}",),
+SERVICES = {"mysql-server-8.0": ("mysql-8.0",), "mysql-client-8.0": ("mysql-8.0",), "nginx": ("nginx",), "vsftpd": ("vsftpd",), "postfix": ("postfix",), "apache2": ("apache2",),
+            "redis-server": ("redis",), "docker.io": ("docker.io-app", "docker.io"), "php{php}-fpm": ("php{php}",), "php{php}-cli": ("php{php}",),
             "postgresql-{pg}": ("postgresql-{pg}",)}
 # OpenSSH builds before the fix for CVE-2024-6387 (remote code execution): never offer them
 FIRST_FIXED = {"22.04": (0, 10), "24.04": (13, 3)}

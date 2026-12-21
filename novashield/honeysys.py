@@ -414,7 +414,8 @@ class Arith(Exception):
 ERR_RE = re.compile(r"^(-bash: |bash: |\S+: (cannot|can't|invalid|missing|unrecognized|unknown)|\S+: .*: (No such file or directory|Is a directory|"
                     r"Not a directory|Permission denied|File exists|Directory not empty|No such process|not found)|Command '.*' not found|"
                     r"usage:|Usage:|E: |W: |Err:)", re.I)
-NOT_INSTALLED = {"python3": "python3", "python": "python3", "python2": "python2", "pip": "python3-pip", "pip3": "python3-pip", "php": f"php-cli",
+NOT_INSTALLED = {"python3": "python3", "python": "python3", "python2": "python2", "pip": "python3-pip", "pip3": "python3-pip", "php": "php-cli",
+                 "nginx": "nginx-core", "mysql": "mysql-client-core-8.0",
                  "node": "nodejs", "nodejs": "nodejs", "npm": "npm", "ruby": "ruby", "gcc": "gcc", "cc": "gcc", "g++": "g++", "make": "make",
                  "java": "openjdk-17-jre-headless", "go": "golang-go", "lua": "lua5.4", "ifconfig": "net-tools", "netstat": "net-tools",
                  "route": "net-tools", "arp": "net-tools", "nmap": "nmap", "masscan": "masscan", "zmap": "zmap", "docker": "docker.io",
@@ -429,7 +430,49 @@ INSTALLED = ("bash", "sh", "dash", "ls", "cat", "echo", "printf", "cp", "mv", "r
              "sha256sum", "strings", "less", "more", "tar", "gzip", "gunzip", "zcat", "env", "printenv", "nohup", "timeout", "perl", "vi", "vim", "nano",
              "tmux", "screen", "history", "getconf", "arch", "lsb_release", "timedatectl", "systemd-detect-virt", "locale", "chattr", "lsattr",
              "iptables", "ufw", "nft", "shutdown", "reboot", "users", "true", "false", "test", "basename", "dirname", "realpath", "readlink", "rev",
-             "nl", "seq", "yes", "expr", "openssl", "lsof", "fuser", "watch", "clear", "reset", "tput", "stty", "mysql", "logger", "chage", "visudo")
+             "nl", "seq", "yes", "expr", "openssl", "lsof", "fuser", "watch", "clear", "reset", "tput", "stty", "logger", "chage", "visudo", "sshd",
+             "dpkg-query", "apt-cache")
+STACK_COMMANDS = {"nginx": ("nginx",), "docker": ("docker",), "php": ("php",), "mysql": ("mysql",)}  # there with the service only
+# packages of a service, shown when the machine runs it ({php}/{pg}: the release's)
+STACK_PACKAGES = {"nginx": ("nginx",), "mysql": ("mysql-server-8.0", "mysql-client-8.0"), "php": ("php{php}-fpm", "php{php}-cli"),
+                  "postgres": ("postgresql-{pg}",), "redis": ("redis-server",), "docker": ("docker.io",), "apache2": ("apache2",)}
+SERVICE_PACKAGE = re.compile(r"(mysql-(server|client)-[\d.]+|nginx|vsftpd|postfix|apache2|redis-server|docker\.io|php[\d.]+-\w+|postgresql-\d+)")
+OPENSSL = {"20.04": "OpenSSL 1.1.1f  31 Mar 2020", "22.04": "OpenSSL 3.0.2 15 Mar 2022", "24.04": "OpenSSL 3.0.13 30 Jan 2024"}
+PACKAGE_INFO = {  # name: (section, architecture, description) - what `dpkg -l` and `dpkg -s` say
+    "apache2": ("httpd", "amd64", "Apache HTTP Server"), "apt": ("admin", "amd64", "commandline package manager"),
+    "base-files": ("admin", "amd64", "Debian base system miscellaneous files"), "bash": ("shells", "amd64", "GNU Bourne Again SHell"),
+    "ca-certificates": ("misc", "all", "Common CA certificates"),
+    "cloud-init": ("admin", "all", "initialization and customization tool for cloud instances"),
+    "coreutils": ("utils", "amd64", "GNU core utilities"), "curl": ("web", "amd64", "command line tool for transferring data with URL syntax"),
+    "dash": ("shells", "amd64", "POSIX-compliant shell"), "docker.io": ("admin", "amd64", "Linux container runtime"),
+    "dpkg": ("admin", "amd64", "Debian package management system"), "git": ("vcs", "amd64", "fast, scalable, distributed revision control system"),
+    "grep": ("utils", "amd64", "GNU grep, egrep and fgrep"), "gzip": ("utils", "amd64", "GNU compression utilities"),
+    "iproute2": ("net", "amd64", "networking and traffic control tools"),
+    "iptables": ("net", "amd64", "administration tools for packet filtering and NAT"), "less": ("text", "amd64", "pager program similar to more"),
+    "linux-image-virtual": ("kernel", "amd64", "Virtual Linux kernel image"),
+    "lsb-release": ("misc", "all", "Linux Standard Base version reporting utility"),
+    "mysql-client-8.0": ("database", "amd64", "MySQL database client binaries"),
+    "mysql-server-8.0": ("database", "amd64", "MySQL database server binaries and system database setup"),
+    "nano": ("editors", "amd64", "small, friendly text editor inspired by Pico"),
+    "netplan.io": ("net", "amd64", "YAML network configuration abstraction for various backends"),
+    "nginx": ("httpd", "amd64", "small, powerful, scalable web/proxy server"),
+    "openssh-client": ("net", "amd64", "secure shell (SSH) client, for secure access to remote machines"),
+    "openssh-server": ("net", "amd64", "secure shell (SSH) server, for secure access from remote machines"),
+    "openssh-sftp-server": ("net", "amd64", "secure shell (SSH) sftp server module, for SFTP access from remote machines"),
+    "openssl": ("utils", "amd64", "Secure Sockets Layer toolkit - cryptographic utility"), "perl-base": ("perl", "amd64", "minimal Perl system"),
+    "postfix": ("mail", "amd64", "High-performance mail transport agent"), "procps": ("admin", "amd64", "/proc file system utilities"),
+    "redis-server": ("database", "amd64", "Persistent key-value database with network interface"),
+    "rsync": ("net", "amd64", "fast, versatile, remote (and local) file-copying tool"),
+    "screen": ("misc", "amd64", "terminal multiplexer with VT100/ANSI terminal emulation"),
+    "sed": ("utils", "amd64", "GNU stream editor for filtering/transforming text"),
+    "snapd": ("devel", "amd64", "Daemon and tooling that enable snap packages"),
+    "sudo": ("admin", "amd64", "Provide limited super user privileges to specific users"), "systemd": ("admin", "amd64", "system and service manager"),
+    "tar": ("utils", "amd64", "GNU version of the tar archiving utility"), "tmux": ("admin", "amd64", "terminal multiplexer"),
+    "tzdata": ("localization", "all", "time zone and daylight-saving time data"), "ufw": ("admin", "all", "program for managing a Netfilter firewall"),
+    "util-linux": ("utils", "amd64", "miscellaneous system utilities"), "vim": ("editors", "amd64", "Vi IMproved - enhanced vi editor"),
+    "vsftpd": ("net", "amd64", "lightweight, efficient FTP server written for security"), "wget": ("web", "amd64", "retrieves files from the web"),
+}
+REQUIRED = {"base-files", "bash", "coreutils", "dash", "dpkg", "grep", "gzip", "perl-base", "sed", "tar", "util-linux"}
 BUILTINS = ("cd", "pwd", "echo", "printf", "export", "unset", "alias", "unalias", "set", "source", ".", "type", "history", "exit", "logout",
             "true", "false", "test", "[", "ulimit", "umask", "wait", "jobs", "fg", "bg", "disown", "trap", "read", "command", "builtin", "hash",
             "shopt", "eval", "exec", "kill", "let", "declare", "local", "readonly", "times", "help")
@@ -568,7 +611,7 @@ class System:
              "/var/www": ["html"], "/var/www/html": ["index.html" if "php" not in i.stack else "index.php"], "/var/backups": [], "/var/spool": ["cron"],
              "/usr": ["bin", "games", "include", "lib", "lib32", "lib64", "libexec", "libx32", "local", "sbin", "share", "src"],
              "/usr/local": ["bin", "etc", "games", "include", "lib", "man", "sbin", "share", "src"], "/usr/local/bin": [],
-             "/usr/bin": sorted(set(INSTALLED) - set(BUILTINS) - {"sh", "dash"} | {"[", "dash", "sh", "bash"}),
+             "/usr/bin": sorted(set(INSTALLED) - set(BUILTINS) - {"sh", "dash"} | {"[", "dash", "sh", "bash"} | self.own_commands()),
              "/proc": [str(p["pid"]) for p in self.processes()] + ["cpuinfo", "loadavg", "meminfo", "mounts", "uptime", "version", "stat", "self"],
              "/proc/self": ["cgroup", "status"], "/proc/1": ["cgroup", "status"], "/sys": ["block", "class", "devices", "firmware", "fs", "kernel", "module"],
              "/sys/class": ["dmi", "net"], "/sys/class/dmi": ["id"], "/sys/class/dmi/id": ["product_name", "sys_vendor", "board_vendor"],
@@ -815,7 +858,7 @@ class System:
         if "mysql" in s:
             rows += ["systemctl restart mysql", "mysql -u root -p"]
         if "docker" in s:
-            rows += ["docker ps", "docker compose up -d"]
+            rows += ["docker ps", "docker images", "docker system prune -f"]
         rows += ["reboot", "uptime", "exit"]
         return "\n".join(rows) + "\n"
 
@@ -1489,9 +1532,10 @@ class System:
         fn = getattr(self, "c_" + re.sub(r"\W", "_", cmd), None) if re.fullmatch(r"[\w.\[-]+", cmd) else None
         if cmd == "[":
             fn = self.c_test
-        if fn is not None and (cmd in INSTALLED or cmd in BUILTINS or cmd == "[" or cmd in getattr(self, "EXTRA_COMMANDS", ())):
+        if fn is not None and (cmd in INSTALLED or cmd in BUILTINS or cmd == "[" or cmd in getattr(self, "EXTRA_COMMANDS", ())
+                               or cmd in self.own_commands()):
             return fn(argv, stdin)
-        if cmd in NOT_INSTALLED:
+        if cmd in NOT_INSTALLED and cmd not in self.own_commands():
             return "", (f"Command '{cmd}' not found, but can be installed with:\n"
                         f"apt install {NOT_INSTALLED[cmd]}\n" if self.terminal else f"bash: line 1: {cmd}: command not found\n"), 127
         if cmd in INSTALLED:
@@ -1636,14 +1680,14 @@ class System:
         for x in a[1:]:
             if x in BUILTINS:
                 out += f"{x} is a shell builtin\n"
-            elif x in INSTALLED:
+            elif x in INSTALLED or x in self.own_commands():
                 out += f"{x} is /usr/bin/{x}\n"
             else:
                 return out, f"-bash: type: {x}: not found\n", 1
         return out, "", st
 
     def c_which(self, a, i):
-        hits = [f"/usr/bin/{x}" for x in a[1:] if x in INSTALLED and x not in ("cd", "history")]
+        hits = [f"/usr/bin/{x}" for x in a[1:] if (x in INSTALLED or x in self.own_commands()) and x not in ("cd", "history")]
         return "".join(h + "\n" for h in hits), "", 0 if hits and len(hits) == len([x for x in a[1:] if not x.startswith("-")]) else 1
 
     def c_command(self, a, i):
@@ -2244,6 +2288,8 @@ class System:
         return "", "" if silent else f"curl: (28) Failed to connect to {host} port {port} after 130{int(self.now()) % 900 + 100} ms: Connection timed out\n", 28
 
     def c_ssh(self, a, i):
+        if "-V" in a[1:]:
+            return "", f"{self.ident.ssh_version}, {OPENSSL[self.ident.version_id]}\n", 0
         target = next((x for x in a[1:] if not x.startswith("-") and ("@" in x or "." in x)), "")
         host = target.split("@")[-1]
         if not host:
@@ -2305,16 +2351,185 @@ class System:
 
     c_apt_get = c_apt
 
+    def own_commands(self) -> set[str]:
+        return {c for x in self.ident.stack for c in STACK_COMMANDS.get(x, ())}
+
+    def packages(self) -> dict[str, str]:
+        """{package: version} installed on the machine: the base system of its patch level and the packages of its services."""
+        i = self.ident
+        if i.patch is None:  # no patch level list: what the machine always showed
+            r = i.rel
+            pk = {"openssh-server": "1:" + i.ssh_version[8:].replace(" Ubuntu-", "-"), "bash": r["bash"].split("(")[0], "procps": r["procps"]}
+            return pk | {s: "1.18.0-6ubuntu14" if s == "nginx" else "8.0.36-0ubuntu0.22.04.1" for s in i.stack if s in ("nginx", "mysql")}
+        own = {n.format(**i.rel) for s in i.stack for n in STACK_PACKAGES.get(s, ())}
+        return {n: v for n, v in sorted(i.patch["packages"].items()) if not SERVICE_PACKAGE.fullmatch(n) or n in own}
+
+    @staticmethod
+    def _info(name: str) -> tuple[str, str, str]:
+        if name in PACKAGE_INFO:
+            return PACKAGE_INFO[name]
+        if name.startswith("linux-image-"):
+            return "kernel", "amd64", f"Signed kernel image generic"
+        if name.startswith("linux-modules-"):
+            return "kernel", "amd64", f"Linux kernel extra modules for version {name.split('-')[2]} on 64 bit x86 SMP"
+        if name.startswith("libssl"):
+            return "libs", "amd64", "Secure Sockets Layer toolkit - shared libraries"
+        if name.startswith("php"):
+            return "php", "amd64", ("server-side, HTML-embedded scripting language (FPM-CGI binary)" if name.endswith("-fpm")
+                                    else "command-line interpreter for the PHP scripting language")
+        if name.startswith("postgresql-"):
+            return "database", "amd64", f"The World's Most Advanced Open Source Relational Database"
+        return "misc", "amd64", name
+
+    def _shown(self, patterns: list[str]) -> tuple[dict[str, str], list[str]]:
+        """Packages matching dpkg patterns (all without one), and the patterns nothing matched."""
+        pk = self.packages()
+        if not patterns:
+            return pk, []
+        hit = {n: v for n, v in pk.items() if any(fnmatch.fnmatchcase(n, p) for p in patterns)}
+        return hit, [p for p in patterns if not any(fnmatch.fnmatchcase(n, p) for n in pk)]
+
+    def _dpkg_list(self, patterns: list[str]) -> tuple[str, str, int]:
+        pk, missing = self._shown(patterns)
+        err = "".join(f"dpkg-query: no packages found matching {p}\n" for p in missing)
+        if not pk:
+            return "", err, 1
+        rows = [(n + (":amd64" if n.startswith("lib") else ""), v, *self._info(n)[1:]) for n, v in pk.items()]
+        wn, wv, wa = (max(w, *(len(r[k]) for r in rows)) for k, w in ((0, 14), (1, 12), (2, 12)))
+        out = ("Desired=Unknown/Install/Remove/Purge/Hold\n| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend\n"
+               "|/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)\n"
+               f"||/ {'Name':<{wn}} {'Version':<{wv}} {'Architecture':<{wa}} Description\n"
+               f"+++-{'=' * wn}-{'=' * wv}-{'=' * wa}-{'=' * 40}\n"
+               + "".join(f"ii  {n:<{wn}} {v:<{wv}} {arch:<{wa}} {d}\n" for n, v, arch, d in rows))
+        return out, err, 1 if missing else 0
+
+    def _dpkg_status(self, names: list[str]) -> tuple[str, str, int]:
+        pk, out, err = self.packages(), [], ""
+        if not names:
+            return "", "dpkg-query: error: --status needs at least one package name argument\n\nUse --help for help about querying packages.\n", 2
+        for n in names:
+            if n not in pk:
+                err += f"dpkg-query: package '{n}' is not installed and no information is available\n"
+                continue
+            section, arch, desc = self._info(n)
+            size = 64 + int(hashlib.md5(f"{n}:{pk[n]}".encode(), usedforsecurity=False).hexdigest()[:4], 16) % 4000
+            out.append(f"Package: {n}\nStatus: install ok installed\nPriority: {'required' if n in REQUIRED else 'optional'}\n"
+                       f"Section: {section}\nInstalled-Size: {size}\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n"
+                       f"Architecture: {arch}\nVersion: {pk[n]}\nDescription: {desc}\n")
+        if err:
+            err += "Use dpkg --contents (= dpkg-deb --contents) to list archive files contents.\n"
+        return "\n".join(out), err, 1 if err else 0
+
     def c_dpkg(self, a, i):
+        args = [x for x in a[1:] if not x.startswith("-")]
         if "-l" in a or "--list" in a:
-            r = self.ident.rel
-            pk = [("openssh-server", r["ssh"][0].split()[1].replace("Ubuntu-", "1:" + r["ssh"][0][8:11] + "-")), ("bash", r["bash"].split("(")[0]),
-                  ("coreutils", "8.32-4.1ubuntu1"), ("procps", r["procps"]), ("curl", "7.81.0-1ubuntu1.16"), ("wget", "1.21.2-2ubuntu1"), ("sudo", "1.9.9-1ubuntu2.4")]
-            pk += [(s, "1.18.0-6ubuntu14" if s == "nginx" else "8.0.36-0ubuntu0.22.04.1") for s in self.ident.stack if s in ("nginx", "mysql")]
-            return ("Desired=Unknown/Install/Remove/Purge/Hold\n| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend\n"
-                    "||/ Name           Version                Architecture Description\n+++-==============-======================-============-================\n"
-                    + "".join(f"ii  {n:<14} {v:<22} amd64        {n}\n" for n, v in pk)), "", 0
+            return self._dpkg_list(args)
+        if "-s" in a or "--status" in a:
+            return self._dpkg_status(args)
+        if "--version" in a:
+            v = self.packages().get("dpkg", "1.21.1ubuntu2").split("ubuntu")[0]
+            return f"Debian 'dpkg' package management program version {v} (amd64).\nThis is free software; see the GNU General Public License version 2 or\nlater for copying conditions. There is NO warranty.\n", "", 0
         return "", "", 0
+
+    def c_dpkg_query(self, a, i):
+        fmt, args = "${binary:Package}\t${Version}\n", []
+        for k, x in enumerate(a[1:], 1):
+            if x.startswith(("-f=", "--showformat=")):
+                fmt = x.split("=", 1)[1]
+            elif x in ("-f", "--showformat") and k + 1 < len(a):
+                fmt = a[k + 1]
+            elif not x.startswith("-") and a[k - 1] not in ("-f", "--showformat"):
+                args.append(x)
+        if "-l" in a or "--list" in a:
+            return self._dpkg_list(args)
+        if "-s" in a or "--status" in a:
+            return self._dpkg_status(args)
+        if not ("-W" in a or "--show" in a):
+            return "", "dpkg-query: error: need an action option\n\nUse --help for help about querying packages.\n", 2
+        pk, missing = self._shown(args)
+        fmt = fmt.replace("\\n", "\n").replace("\\t", "\t")
+        fields = lambda n, v: {"Package": n, "binary:Package": n + (":amd64" if n.startswith("lib") else ""), "Version": v,  # noqa: E731
+                               "Status": "install ok installed", "db:Status-Abbrev": "ii ", "Architecture": self._info(n)[1]}
+        out = "".join(re.sub(r"\$\{([\w:-]+)\}", lambda m: fields(n, v).get(m.group(1), ""), fmt) for n, v in pk.items())
+        return out, "".join(f"dpkg-query: no packages found matching {p}\n" for p in missing), 1 if missing else 0
+
+    def c_apt_cache(self, a, i):
+        args = [x for x in a[1:] if not x.startswith("-")]
+        if not args or args[0] != "policy":
+            return "", f"E: Invalid operation {args[0]}\n" if args else "", 100 if args else 0
+        pk, c, out, err = self.packages(), self.ident.codename, "", ""
+        for n in args[1:]:
+            if n not in pk:
+                err += f"N: Unable to locate package {n}\n"
+                continue
+            v = pk[n]
+            out += (f"{n}:\n  Installed: {v}\n  Candidate: {v}\n  Version table:\n *** {v} 500\n        500 http://archive.ubuntu.com/ubuntu "
+                    f"{c}-updates/main amd64 Packages\n        100 /var/lib/dpkg/status\n")
+        return out, err, 0
+
+    def c_sshd(self, a, i):
+        i_ = self.ident
+        line = f"{i_.ssh_version}, {OPENSSL[i_.version_id]}\n"
+        new = tuple(map(int, re.findall(r"\d+", i_.ssh_version)[:2])) >= (9, 2)  # sshd -V came with OpenSSH 9.2
+        if "-V" in a[1:] and new:
+            return "", line, 0
+        bad = next((x for x in a[1:] if x.startswith("-") and x.strip("-46DdeiqTtV") == "" and ("V" in x)), None)
+        if bad:
+            return "", ("sshd: unknown option -- V\n" + line + "usage: sshd [-46DdeiqTt] [-C connection_spec] [-c host_cert_file]\n"
+                        "            [-E log_file] [-f config_file] [-g login_grace_time]\n            [-h host_key_file] [-o option] [-p port] [-u len]\n"), 1
+        return "", "", 0
+
+    def c_nginx(self, a, i):
+        v = (self.packages().get("nginx") or "1.18.0-").split("-")[0]
+        if "-v" in a or "-V" in a:
+            more = f"built with {OPENSSL[self.ident.version_id]}\nTLS SNI support enabled\n" if "-V" in a else ""
+            return "", f"nginx version: nginx/{v} (Ubuntu)\n" + more, 0
+        if "-t" in a or "-T" in a:
+            return "", ("nginx: the configuration file /etc/nginx/nginx.conf syntax is ok\n"
+                        "nginx: configuration file /etc/nginx/nginx.conf test is successful\n"), 0
+        if "-s" in a:
+            return "", "", 0
+        return "", ("nginx: [emerg] bind() to 0.0.0.0:80 failed (98: Address already in use)\n"
+                    "nginx: [emerg] bind() to [::]:80 failed (98: Address already in use)\nnginx: [emerg] still could not bind()\n"), 1
+
+    def c_php(self, a, i):
+        if not ("-v" in a or "--version" in a):
+            return "", "", 0  # nothing is ever run
+        i_ = self.ident
+        v = self.packages().get(f"php{i_.rel['php']}-cli", f"{i_.rel['php']}.0")
+        up = v.split("-")[0]
+        major, minor, patch = (up.split(".") + ["0", "0"])[:3]
+        engine = "3.4.0" if major == "7" else f"4.{minor}.{patch}"
+        built = time.gmtime((i_.patch["date"] if i_.patch else i_.kernel_built) - (3 + int(hashlib.md5(v.encode(), usedforsecurity=False).hexdigest()[:4], 16) % 20) * DAY
+                            - int(hashlib.md5(v.encode(), usedforsecurity=False).hexdigest()[4:8], 16) % DAY)
+        return (f"PHP {v} (cli) (built: {time.strftime('%b %d %Y %H:%M:%S', built)}) (NTS)\nCopyright (c) The PHP Group\n"
+                f"Zend Engine v{engine}, Copyright (c) Zend Technologies\n    with Zend OPcache v{v}, Copyright (c), by Zend Technologies\n"), "", 0
+
+    def c_docker(self, a, i):
+        args = [x for x in a[1:] if not x.startswith("-")]
+        if not args and ("--version" in a or "-v" in a):
+            v = self.packages().get("docker.io", "24.0.7-0ubuntu2")
+            return f"Docker version {v.split('-')[0].split('+')[0]}, build {v}\n", "", 0
+        if not args:
+            return ("\nUsage:  docker [OPTIONS] COMMAND\n\nA self-sufficient runtime for containers\n\n"
+                    "Run 'docker COMMAND --help' for more information on a command.\n"), "", 0
+        cmd = args[0]
+        if cmd == "ps":
+            return "CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES\n", "", 0
+        if cmd == "images":
+            return "REPOSITORY   TAG       IMAGE ID   CREATED   SIZE\n", "", 0
+        if cmd == "system" and args[1:2] == ["prune"]:
+            return "Total reclaimed space: 0B\n", "", 0
+        if cmd in ("pull", "run"):
+            image = (args[1] if len(args) > 1 else "") or "hello-world"
+            head = f"Unable to find image '{image}{'' if ':' in image else ':latest'}' locally\n" if cmd == "run" else ""
+            self.delay += 4
+            return "", (head + 'docker: Error response from daemon: Get "https://registry-1.docker.io/v2/": dial tcp: lookup registry-1.docker.io '
+                        "on 127.0.0.53:53: server misbehaving.\nSee 'docker run --help'.\n"), 125
+        if cmd in ("exec", "logs", "stop", "start", "restart", "rm", "inspect", "kill"):
+            name = args[1] if len(args) > 1 else ""
+            return "", f"Error response from daemon: No such container: {name}\n" if name else f"\"docker {cmd}\" requires at least 1 argument.\n", 1
+        return "", f"docker: '{cmd}' is not a docker command.\nSee 'docker --help'\n", 1
 
     def c_journalctl(self, a, i):
         return self.auth_log(), "", 0
@@ -2908,8 +3123,8 @@ class System:
 
     def c_openssl(self, a, i):
         if len(a) > 1 and a[1] == "version":
-            return {"20.04": "OpenSSL 1.1.1f  31 Mar 2020\n", "22.04": "OpenSSL 3.0.2 15 Mar 2022 (Library: OpenSSL 3.0.2 15 Mar 2022)\n",
-                    "24.04": "OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)\n"}[self.ident.version_id], "", 0
+            o = OPENSSL[self.ident.version_id]
+            return (o if o.startswith("OpenSSL 1.") else f"{o} (Library: {o})") + "\n", "", 0
         return "", "", 0
 
     def c_basename(self, a, i):
