@@ -236,6 +236,10 @@ PACKAGE_VERSION_COMMANDS = {
     "perl-base": ("perl -v", "up"), "mysql-server-8.0": ("mysqld --version", "full"), "mysql-client-8.0": ("mysql --version", "full"),
     "postgresql": ("psql --version", "full"), "redis-server": ("redis-cli --version", "up"), "apache2": ("apache2 -v", "up"),
     "nginx": ("nginx -v", "up"), "openssh-client": ("ssh -V", "up"),
+    "bash": ("bash --version", "up"), "coreutils": ("ls --version", "up"), "grep": ("grep --version", "up"), "sed": ("sed --version", "up"),
+    "tar": ("tar --version", "up"), "gzip": ("gzip --version", "up"), "procps": ("ps --version", "up"), "util-linux": ("lsblk --version", "up"),
+    "less": ("less --version", "up"), "nano": ("nano --version", "up"), "tmux": ("tmux -V", "up"), "vim": ("vim --version", "major"),
+    "ufw": ("ufw --version", "up"), "sudo": ("sudo -V", "up"), "iptables": ("iptables -V", "up"),
 }
 
 
@@ -250,6 +254,8 @@ def test_every_package_answers_with_its_version():
             line, how = PACKAGE_VERSION_COMMANDS[key]
             bare = version.split(":", 1)[-1]
             want = bare if how == "full" else re.split(r"[+~]", bare.rsplit("-", 1)[0] if "-" in bare else bare)[0]
+            if how == "major":
+                want = want.rpartition(".")[0] + " "
             if how == "num":
                 want = re.match(r"[\d.]*\d", want).group(0) + " "
             if key == "openssh-client":

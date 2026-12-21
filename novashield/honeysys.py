@@ -460,6 +460,30 @@ STACK_COMMANDS = {"nginx": ("nginx",), "docker": ("docker",), "php": ("php",), "
 # packages of a service, shown when the machine runs it ({php}/{pg}: the release's)
 STACK_PACKAGES = {"nginx": ("nginx",), "mysql": ("mysql-server-8.0", "mysql-client-8.0"), "php": ("php{php}-fpm", "php{php}-cli"),
                   "postgres": ("postgresql-{pg}",), "redis": ("redis-server",), "docker": ("docker.io",), "apache2": ("apache2",)}
+# `--version` of the common tools: the package they come from, its upstream version decides the text (System.version_text)
+GPL3 = ("License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\n"
+        "This is free software: you are free to change and redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.\n")
+COREUTILS = ("ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "chmod", "chown", "ln", "cut", "sort", "uniq", "head", "tail", "wc", "tr",
+             "tee", "du", "df", "date", "sleep", "nproc", "env", "printenv", "basename", "dirname", "md5sum", "sha1sum", "sha256sum", "base64", "id",
+             "whoami", "uname", "stat", "seq", "yes", "nl", "timeout", "nohup", "users", "groups", "realpath", "readlink", "arch")
+COREUTILS_AUTHORS = {"ls": "Richard M. Stallman and David MacKenzie", "cat": "Torbjorn Granlund and Richard M. Stallman",
+                     "cp": "Torbjorn Granlund, David MacKenzie, and Jim Meyering", "mv": "Mike Parker, David MacKenzie, and Jim Meyering",
+                     "rm": "Paul Rubin, David MacKenzie, Richard M. Stallman,\nand Jim Meyering", "head": "David MacKenzie and Jim Meyering",
+                     "tail": "Paul Rubin, David MacKenzie, Ian Lance Taylor,\nand Jim Meyering", "wc": "Paul Rubin and David MacKenzie",
+                     "id": "Arnold Robbins and David MacKenzie", "whoami": "Richard Mlynarik", "sort": "Mike Haertel and Paul Eggert",
+                     "chmod": "David MacKenzie and Jim Meyering", "sleep": "Jim Meyering and Paul Eggert", "base64": "Simon Josefsson",
+                     "md5sum": "Ulrich Drepper, Scott Miller, and David Madore", "sha256sum": "Ulrich Drepper, Scott Miller, and David Madore",
+                     "sha1sum": "Ulrich Drepper, Scott Miller, and David Madore", "stat": "Michael Meskes",
+                     "du": "Torbjorn Granlund, David MacKenzie, Paul Eggert,\nand Jim Meyering", "df": "Torbjorn Granlund, David MacKenzie, and Paul Eggert",
+                     "env": "Richard Mlynarik, David MacKenzie, and Assaf Gordon", "tee": "Mike Parker, Richard M. Stallman, and David MacKenzie"}
+COPYRIGHT = {"coreutils": {"8.30": 2018, "8.32": 2020, "9.4": 2023}, "grep": {"3.4": 2020, "3.7": 2021, "3.11": 2023},
+             "sed": {"4.7": 2018, "4.8": 2020, "4.9": 2022}, "tar": {"1.30": 2017, "1.34": 2021, "1.35": 2023}, "gzip": {"1.10": 2018, "1.12": 2022},
+             "less": {"551": 2019, "590": 2021}}
+PROCPS = ("ps", "free", "uptime", "w", "pgrep", "pkill", "watch", "top", "pidof")
+UTIL_LINUX = ("lsblk", "dmesg", "more", "lscpu", "su", "logger", "mount")
+SCREEN_DATES = {"4.8.0": "05-Feb-20", "4.9.0": "30-Jan-22", "4.9.1": "20-Aug-23"}
+VIM_DATES = {"8.1": "2018 May 18", "8.2": "2019 Dec 12", "9.1": "2024 Jan 02"}
+
 # commands a package brings, there when `dpkg -l` lists the package (postgresql-<n>: any version)
 PACKAGE_COMMANDS = {"git": ("git",), "snapd": ("snap",), "cloud-init": ("cloud-init",), "netplan.io": ("netplan",), "mysql-server-8.0": ("mysqld",),
                     "postgresql": ("psql",), "redis-server": ("redis-cli", "redis-server"), "apache2": ("apache2", "apache2ctl")}
@@ -1703,7 +1727,7 @@ class System:
     def command(self, argv: list[str], stdin: str | None) -> tuple[str, str, int]:
         """(stdout, stderr, status) of one command."""
         while argv and argv[0] in ("sudo", "nohup", "time", "nice", "timeout", "exec", "builtin", "command") and len(argv) > 1:
-            if argv[0] == "command" and argv[1] in ("-v", "-V"):
+            if argv[0] == "command" and argv[1] in ("-v", "-V") or argv[0] in ("sudo", "timeout", "nohup") and argv[1:] in (["-V"], ["--version"]):
                 break
             argv = argv[1:]
             if argv and argv[0].startswith("-") or (argv and re.fullmatch(r"\d+[smh]?", argv[0]) and len(argv) > 1):
@@ -1717,6 +1741,9 @@ class System:
             return self.command(argv[1:], stdin) if len(argv) > 1 else ("", "", 0)
         if "/" in argv[0]:
             return self.run_file(argv)
+        told = self.version_text(cmd, argv[1:]) if cmd in INSTALLED or cmd in self.own_commands() else None
+        if told is not None:
+            return told
         fn = getattr(self, "c_" + re.sub(r"\W", "_", cmd), None) if re.fullmatch(r"[\w.\[-]+", cmd) else None
         if cmd == "[":
             fn = self.c_test
@@ -2555,6 +2582,78 @@ class System:
         """Commands this machine has beyond the common ones: those of its services and of the packages it lists."""
         pk = {re.sub(r"^postgresql-\d+$", "postgresql", n) for n in self.packages()}
         return {c for x in self.ident.stack for c in STACK_COMMANDS.get(x, ())} | {c for n in pk for c in PACKAGE_COMMANDS.get(n, ())}
+
+    def version_text(self, cmd: str, args: list[str]) -> tuple[str, str, int] | None:
+        """What `<tool> --version` (or the tool's own flag) prints, from the version of the package it comes from; None: not such a call."""
+        flag = args[0] if len(args) == 1 else None
+        if flag is None:
+            return None
+        rid = self.ident.version_id
+
+        def gnu(package: str, head: str, authors: str, extra: str = "") -> tuple[str, str, int] | None:
+            pv = self._pv(package)
+            if pv is None or flag != "--version":
+                return None
+            year = COPYRIGHT.get(package, {}).get(pv[0], 2022)
+            return f"{head.format(v=pv[0])}\nCopyright (C) {year} Free Software Foundation, Inc.\n{GPL3}\n{authors}\n{extra}", "", 0
+
+        if cmd in COREUTILS:
+            return gnu("coreutils", f"{cmd} (GNU coreutils) {{v}}", f"Written by {COREUTILS_AUTHORS.get(cmd, 'David MacKenzie')}.")
+        if cmd in ("grep", "egrep", "fgrep"):
+            return gnu("grep", "grep (GNU grep) {v}", "Written by Mike Haertel and others; see\n<https://git.sv.gnu.org/cgit/grep.git/tree/AUTHORS>.")
+        if cmd == "sed":
+            return gnu("sed", "sed (GNU sed) {v}", "Written by Jay Fenlason, Tom Lord, Ken Pizzini,\nPaolo Bonzini, Jim Meyering, and Assaf Gordon.",
+                       "\nThis sed program was built with SELinux support.\nSELinux is disabled on this system.\n\nGNU sed home page: "
+                       "<https://www.gnu.org/software/sed/>.\nGeneral help using GNU software: <https://www.gnu.org/gethelp/>.\n"
+                       "E-mail bug reports to: <bug-sed@gnu.org>.\n")
+        if cmd == "tar":
+            return gnu("tar", "tar (GNU tar) {v}", "Written by John Gilmore and Jay Fenlason.")
+        if cmd in ("bash", "sh") and flag == "--version" and cmd == "sh":
+            return "", "sh: 0: Illegal option --\n", 2
+        pv = None
+        if cmd == "bash" and flag == "--version":
+            year = {"20.04": 2019, "22.04": 2020, "24.04": 2022}[rid]
+            return (f"GNU bash, version {self.ident.rel['bash']} (x86_64-pc-linux-gnu)\nCopyright (C) {year} Free Software Foundation, Inc.\n"
+                    "License GPLv3+: GNU GPL version 3 or later <http://gnu.org/licenses/gpl.html>\n\nThis is free software; you are free to change "
+                    "and redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.\n"), "", 0
+        if cmd == "gzip" and flag in ("--version", "-V") and (pv := self._pv("gzip")):
+            year = COPYRIGHT["gzip"].get(pv[0], 2022)
+            return (f"gzip {pv[0]}\nCopyright (C) {year} Free Software Foundation, Inc.\nCopyright (C) 1993 Jean-loup Gailly.\nThis is free software.  "
+                    "You may redistribute copies of it under the terms of\nthe GNU General Public License <https://www.gnu.org/licenses/gpl.html>.\n"
+                    "There is NO WARRANTY, to the extent permitted by law.\n\nWritten by Jean-loup Gailly.\n"), "", 0
+        if cmd in PROCPS and flag in ("--version", "-V", "-v" if cmd in ("watch", "top") else "--version") and (pv := self._pv("procps")):
+            return (f"procps-ng {pv[0]}\n" if cmd == "top" else f"{cmd} from procps-ng {pv[0]}\n"), "", 0
+        if cmd in UTIL_LINUX and flag in ("--version", "-V") and (pv := self._pv("util-linux")):
+            more = f" (libmount {pv[0]}{'.0' if pv[0].count('.') == 1 else ''}: selinux, smack, btrfs, namespaces, assert, debug)" if cmd == "mount" else ""
+            return f"{cmd} from util-linux {pv[0]}{more}\n", "", 0
+        if cmd == "less" and flag in ("--version", "-V") and (pv := self._pv("less")):
+            year = COPYRIGHT["less"].get(pv[0], 2021)
+            return (f"less {pv[0]} (GNU regular expressions)\nCopyright (C) 1984-{year}  Mark Nudelman\n\nless comes with NO WARRANTY, to the "
+                    "extent permitted by law.\nFor information about the terms of redistribution,\nsee the file named README in the less distribution.\n"
+                    "Home page: https://greenwoodsoftware.com/less\n"), "", 0
+        if cmd == "nano" and flag in ("--version", "-V") and (pv := self._pv("nano")):
+            year = time.gmtime(self.ident.installed).tm_year if not self.ident.patch else {"4": 2020, "6": 2022, "7": 2024}.get(pv[0].split(".")[0], 2022)
+            return (f" GNU nano, version {pv[0]}\n (C) {year} the Free Software Foundation and various contributors\n"
+                    " Compiled options: --disable-libmagic --enable-utf8\n"), "", 0
+        if cmd == "tmux" and flag == "-V" and (pv := self._pv("tmux")):
+            return f"tmux {pv[0]}\n", "", 0
+        if cmd == "screen" and flag in ("-v", "--version") and (pv := self._pv("screen")):
+            n = (pv[0].split(".") + ["0", "0"])[:3]
+            return f"Screen version {n[0]}.{int(n[1]):02d}.{int(n[2]):02d} (GNU) {SCREEN_DATES.get(pv[0], '30-Jan-22')}\n", "", 0
+        if cmd == "vim" and flag == "--version" and (pv := self._pv("vim")):
+            major, _, patch = pv[0].rpartition(".")
+            built = time.gmtime((self.ident.patch["date"] if self.ident.patch else self.ident.installed) - 9 * DAY - 31337)
+            return (f"VIM - Vi IMproved {major} ({VIM_DATES.get(major, '2019 Dec 12')}, compiled {time.strftime('%b %d %Y %H:%M:%S', built)})\n"
+                    f"Included patches: 1-{int(patch)}\nModified by team+vim@tracker.debian.org\nCompiled by team+vim@tracker.debian.org\n"
+                    "Huge version without GUI.  Features included (+) or not (-):\n"), "", 0
+        if cmd == "ufw" and flag == "--version" and (pv := self._pv("ufw")):
+            return f"ufw {pv[0]}\nCopyright 2008-2023 Canonical Ltd.\n", "", 0
+        if cmd == "sudo" and flag in ("-V", "--version") and (pv := self._pv("sudo")):
+            return (f"Sudo version {pv[0]}\nSudoers policy plugin version {pv[0]}\nSudoers file grammar version {48 if rid != '20.04' else 46}\n"
+                    f"Sudoers I/O plugin version {pv[0]}\nSudoers audit plugin version {pv[0]}\n"), "", 0
+        if cmd == "iptables" and flag in ("-V", "--version") and (pv := self._pv("iptables")):
+            return f"iptables v{pv[0]} ({'legacy' if rid == '20.04' else 'nf_tables'})\n", "", 0
+        return None
 
     def _pv(self, name: str) -> tuple[str, str] | None:
         """(upstream version, full Debian version) of an installed package: 1:2.34.1-1ubuntu1.11 -> 2.34.1."""
