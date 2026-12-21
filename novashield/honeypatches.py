@@ -26,7 +26,8 @@ from a central service, so installations stay current between releases. Nothing 
      what every honeypot looks like;
   3. hand the verified bytes to install(), which checks the content again, refuses a version that is not higher than
      the one in use (an old, validly signed list must not be replayed), writes the update atomically and reloads;
-  4. existing machines pick up the new list when their identity is built again (restart, or a new sensor).
+  4. a running machine keeps the level it booted with (running(), keep(): <data dir>/honeypot/running.json, also
+     across a restart of NovaShield) and picks up the new list at its next invented reboot.
 Until then an administrator or a test can call install() with a document.
 """
 from __future__ import annotations
@@ -67,8 +68,11 @@ RELEASED = {"20.04": 1587600000, "22.04": 1650499200, "24.04": 1714003200}  # th
 EARLY = 90 * 86400  # a release's first kernel is built up to this long before the release day
 OLDEST_AGE = 90 * 86400  # the oldest level of a release is at least this much older than the list
 
+KEPT_MAX = 64  # machines whose running level is kept (the installation's own, its sensors')
+
 _levels: dict[str, tuple[dict[str, Any], ...]] | None = None
 _version = 0  # of the list in use
+_kept: dict[str, Any] | None = None  # seed -> the level its machine booted with (running.json)
 
 
 def _epoch(text: Any, what: str) -> int:
@@ -188,8 +192,100 @@ def version() -> int:
 
 
 def reload() -> None:
-    global _levels, _version
-    _levels, _version = None, 0
+    global _levels, _version, _kept
+    _levels, _version, _kept = None, 0, None
+
+
+def _write(path: Path, raw: bytes) -> None:
+    """Replace a file atomically: a temporary file of its own name (no link to follow, no race), synced, renamed, the
+    directory synced, so a crash leaves the old file or the new one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    try:
+        d = os.open(path.parent, os.O_RDONLY)
+    except OSError:  # a system that cannot open a directory (Windows): the rename is all there is
+        return
+    try:
+        os.fsync(d)
+    except OSError:
+        pass
+    finally:
+        os.close(d)
+
+
+def kept_path() -> Path:
+    from .config import get_settings
+
+    return get_settings().data_dir / "honeypot" / "running.json"
+
+
+def _machines() -> dict[str, Any]:
+    global _kept
+    if _kept is None:
+        _kept = {}
+        path = kept_path()
+        try:
+            if path.stat().st_size > MAX_BYTES:
+                raise ValueError("too large")
+            doc = _parse(path.read_bytes())
+            if not isinstance(doc, dict) or doc.get("format") != FORMAT or not isinstance(doc.get("machines"), dict):
+                raise ValueError(f"not a list of running machines of format {FORMAT}")
+            _kept = {k: v for k, v in list(doc["machines"].items())[-KEPT_MAX:] if isinstance(k, str) and len(k) <= 128}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            log.warning("running patch levels %s not used: %s", path, exc)
+    return _kept
+
+
+def _raw(level: dict[str, Any]) -> dict[str, Any]:
+    """A level as the list carries it (what _level reads back to the same level)."""
+    return {"date": datetime.fromtimestamp(level["date"], timezone.utc).isoformat(), "pretty": level["pretty"], "kernel": level["kernel"],
+            "banner": f"{level['kernel']}-generic ({level['host']}) {level['uts']}", "gcc": level["gcc"], "packages": level["packages"]}
+
+
+def running(seed: str, rid: str, boot: float) -> tuple[dict[str, Any], dict[str, Any] | None, float] | None:
+    """(level, previous level, when it was upgraded) a machine booted with, as kept at that boot - None if nothing usable
+    is kept for this boot. Checked like a list: the file is the installation's own, but plain data all the same."""
+    e = _machines().get(seed)
+    if not isinstance(e, dict) or e.get("release") != rid or e.get("boot") != boot:
+        return None
+    try:
+        level = _level(rid, e["level"], 0)
+        previous = None if e["previous"] is None else _level(rid, e["previous"], 1)
+        up = e["upgraded"]
+        if type(up) not in (int, float) or not level["date"] <= up < boot or (previous and previous["date"] >= level["date"]):
+            raise ValueError("upgrade does not fit")
+        return level, previous, float(up)
+    except (KeyError, TypeError, ValueError) as exc:
+        log.warning("running patch level of a machine not used: %s", exc)
+        return None
+
+
+def keep(seed: str, rid: str, boot: float, level: dict[str, Any], previous: dict[str, Any] | None, upgraded: float) -> None:
+    """Remember the level a machine booted with, so it keeps running it until its next reboot - a new list or a restart
+    of NovaShield in between changes nothing. A file that cannot be written only costs that."""
+    machines = _machines()
+    entry = {"release": rid, "boot": boot, "level": _raw(level), "previous": previous and _raw(previous), "upgraded": upgraded}
+    if machines.get(seed) == entry:
+        return
+    machines.pop(seed, None)
+    machines[seed] = entry
+    while len(machines) > KEPT_MAX:
+        machines.pop(next(iter(machines)))
+    try:
+        _write(kept_path(), json.dumps({"format": FORMAT, "machines": machines}, separators=(",", ":")).encode())
+    except OSError as exc:
+        log.warning("running patch levels not kept: %s", exc)
 
 
 def install(raw: bytes) -> dict[str, tuple[dict[str, Any], ...]]:
@@ -200,17 +296,7 @@ def install(raw: bytes) -> dict[str, tuple[dict[str, Any], ...]]:
     new = check(doc)
     if doc["version"] <= version():
         raise ValueError(f"version {doc['version']} is not higher than {version()} in use")
-    path = update_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".patch_levels.", suffix=".tmp")  # a name of its own: no link to follow, no race
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(raw)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-    reload()
+    _write(update_path(), raw)
+    global _levels, _version
+    _levels, _version = None, 0  # the new list from now on; the running machines' levels stay kept
     return new

@@ -3,12 +3,15 @@
 """The patch level list of the invented machines: built in, replaceable by an update, never trusted unchecked."""
 import copy
 import json
+import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 
 import pytest
 
-from novashield import honeypatches
+from novashield import honeypatches, honeysys
 
+SHIPPED = honeypatches.BUILTIN  # the list that comes with NovaShield
 SSH = {"20.04": "1:8.2p1-4ubuntu0.13", "22.04": "1:8.9p1-3ubuntu0.18", "24.04": "1:9.6p1-3ubuntu13.14"}
 
 
@@ -189,3 +192,75 @@ def test_a_wrong_clock_does_not_refuse_the_builtin_list(monkeypatch):
     import time
     monkeypatch.setattr(time, "time", lambda: 1_577_836_800.0)  # 2020-01-01
     assert set(honeypatches.check(json.loads(honeypatches.BUILTIN.read_text()))) == set(honeypatches.EXPECT)
+
+
+@pytest.fixture()
+def machines(lists, tmp_path, monkeypatch):
+    """NovaShield as it runs: the shipped list, its running machines kept in a file of the test's own."""
+    builtin, update = lists
+    builtin.write_bytes(SHIPPED.read_bytes())
+    kept = tmp_path / "data" / "honeypot" / "running.json"
+    monkeypatch.setattr(honeypatches, "kept_path", lambda: kept)
+    monkeypatch.setattr(honeysys, "_ids", OrderedDict())
+    honeypatches.reload()
+    return update, kept
+
+
+def restart():
+    """What a restart of NovaShield forgets: the machines built, the lists read."""
+    honeysys._ids.clear()
+    honeypatches.reload()
+
+
+def test_a_new_list_changes_a_machine_at_its_next_reboot_only(machines):
+    """The running level stays - also across a restart - until the invented reboot; then the new list is used."""
+    now = time.time()
+    i = honeysys.identity("kept-a", now)
+    rid, day, pretty = i.version_id, i.patch["date"], i.pretty
+    doc = json.loads(SHIPPED.read_bytes())
+    doc["version"] += 1
+    changed = next(x for x in doc["releases"][rid] if honeypatches._epoch(x["date"], "date") == day)
+    changed["pretty"] = f"Ubuntu {rid}.9 LTS"  # the level it runs, published anew
+    honeypatches.install(json.dumps(doc).encode())
+    restart()
+    j = honeysys.identity("kept-a", now)
+    assert (j.pretty, j.booted, j.upgraded, j.ssh_version) == (pretty, i.booted, i.upgraded, i.ssh_version)
+    k = int((i.booted - i.phase) // i.period) + 1
+    later = honeysys.identity("kept-a", i._boot_at(k) + 3600)
+    assert later.booted > i.booted and any(later.patch is x for x in honeypatches.levels()[rid])
+    if later.patch["date"] == day:
+        assert later.pretty == f"Ubuntu {rid}.9 LTS"
+
+
+@pytest.mark.parametrize("spoil", [
+    lambda d: b"{not json",
+    lambda d: json.dumps(d).encode()[:-20],
+    lambda d: b"[" * 100_000,
+    lambda d: json.dumps({**d, "format": 2}).encode(),
+    lambda d: json.dumps({**d, "machines": []}).encode(),
+    lambda d: (d["machines"]["kept-b"]["level"]["packages"].update({"openssh-server": "1:8.9p1-3ubuntu0.18\r\nX"}), json.dumps(d).encode())[1],
+    lambda d: (d["machines"]["kept-b"]["level"].update({"pretty": "Ubuntu 18.04 LTS"}), json.dumps(d).encode())[1],
+    lambda d: (d["machines"]["kept-b"].update({"upgraded": d["machines"]["kept-b"]["boot"] + 60}), json.dumps(d).encode())[1],
+    lambda d: (d["machines"]["kept-b"].update({"upgraded": "soon"}), json.dumps(d).encode())[1],
+    lambda d: (d["machines"]["kept-b"].update({"level": None}), json.dumps(d).encode())[1],
+    lambda d: (d["machines"]["kept-b"].pop("previous"), json.dumps(d).encode())[1],
+])
+def test_a_spoilt_file_of_running_machines_is_not_used(machines, spoil):
+    """The machine is built from the list again; the file is written anew, usable."""
+    _, kept = machines
+    now = time.time()
+    i = honeysys.identity("kept-b", now)
+    kept.write_bytes(spoil(json.loads(kept.read_bytes())))
+    restart()
+    j = honeysys.identity("kept-b", now)
+    assert (j.pretty, j.ssh_version, j.patch["date"], j.upgraded) == (i.pretty, i.ssh_version, i.patch["date"], i.upgraded)
+    assert "\r" not in j.ssh_version and json.loads(kept.read_bytes())["machines"]["kept-b"]["boot"] == j.booted
+
+
+def test_only_a_few_machines_are_kept(machines):
+    _, kept = machines
+    for n in range(honeypatches.KEPT_MAX + 10):
+        honeysys.identity(f"kept-{n}")
+    doc = json.loads(kept.read_bytes())
+    assert len(doc["machines"]) == honeypatches.KEPT_MAX and "kept-0" not in doc["machines"] and f"kept-{honeypatches.KEPT_MAX + 9}" in doc["machines"]
+    assert not list(kept.parent.glob("*.tmp"))

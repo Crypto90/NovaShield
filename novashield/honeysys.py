@@ -92,7 +92,7 @@ def _hostname(r, ip: str, cores: int, mem_gb: int, cloud: bool) -> str:
 class Identity:
     """One invented server. Everything is derived from the seed; time-dependent values from the seed and the clock."""
 
-    def __init__(self, seed: str, now: float | None = None) -> None:
+    def __init__(self, seed: str, now: float | None = None, keep: bool = False) -> None:
         self.seed = seed
         r = _r(seed, "identity")
         rel = self.rel = r.choice(RELEASES)
@@ -130,18 +130,23 @@ class Identity:
         self.mysql_rate = _r(seed, "mysql").uniform(0.2, 20) / 60  # the other clients' connections a second (own stream: the rest stays)
         self._mysql_boot, self._mysql_id = 0.0, 0
         self.host_keys: dict[str, str] = {}  # kind (ed25519, ecdsa, rsa) -> "type base64" of the honeypot's real host keys
-        self._software(time.time() if now is None else now, drawn)
+        self._software(time.time() if now is None else now, drawn, keep)
 
-    def _software(self, now: float, drawn: dict[str, Any]) -> None:
+    def _software(self, now: float, drawn: dict[str, Any], keep: bool) -> None:
         """Kernel, OpenSSH, point release and every package version: one patch level, the one the admin's last `apt upgrade`
-        before the machine's last reboot brought. The reboot makes the new kernel run."""
+        before the machine's last reboot brought. The reboot makes the new kernel run. keep: the level is kept from
+        boot to the next reboot (honeypatches.running): a new list changes the machine at its next reboot only."""
         self.booted = boot = self.boot(now)  # the boot this software runs since: identity() builds the machine again after the next one
-        levels = sorted(honeypatches.levels().get(self.version_id) or (), key=lambda x: x["date"])
-        if not levels:  # no usable list at all: the values drawn on their own, as before the patch levels
-            return self._drawn(drawn)
         own = _r(self.seed, "patch")
-        ran = [e for e in self._upgrades(levels, own.randint(2 * 3600, 13 * DAY)) if e[0] < boot]
-        if ran:
+        delay = own.randint(2 * 3600, 13 * DAY)
+        kept = honeypatches.running(self.seed, self.version_id, boot) if keep else None
+        levels = sorted(honeypatches.levels().get(self.version_id) or (), key=lambda x: x["date"])
+        if not levels and not kept:  # no usable list at all: the values drawn on their own, as before the patch levels
+            return self._drawn(drawn)
+        ran = [e for e in self._upgrades(levels, delay) if e[0] < boot] if not kept else []
+        if kept:
+            p, self.previous, self.upgraded = kept
+        elif ran:
             p = ran[-1][1]
             first = next(n for n, e in enumerate(ran) if e[1] is p)  # the upgrade that brought it; later ones found nothing new
             self.upgraded = ran[first][0]
@@ -152,6 +157,8 @@ class Identity:
             if p is None:  # nothing in the list is older than this boot: treat it like no list
                 return self._drawn(drawn)
             self.previous, self.upgraded = None, min(float(p["date"]) + 3600, boot - 3600)
+        if keep and not kept:
+            honeypatches.keep(self.seed, self.version_id, boot, p, self.previous, self.upgraded)
         self.patch = p
         pk = p["packages"]
         self.pretty = p["pretty"]
@@ -374,7 +381,7 @@ def identity(seed: str, now: float | None = None) -> Identity:
     now = time.time() if now is None else now
     ident = _ids.get(seed)
     if ident is None or ident.boot(now) != ident.booted:
-        ident = _ids[seed] = Identity(seed, now)
+        ident = _ids[seed] = Identity(seed, now, keep=True)
         while len(_ids) > 64:
             _ids.popitem(last=False)
     return ident
