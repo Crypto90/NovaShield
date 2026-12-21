@@ -13,7 +13,8 @@ Where the list comes from:
 * an update: <data dir>/honeypot/patch_levels.json, used instead when it is valid and its version is higher.
 
 A document carries `format` (how it is built; this code reads format 1) and `version` (which list it is: an integer that
-grows with every list ever published, by convention YYYYMMDDNN). `generated` is the day it was made, for people.
+grows with every list ever published, by convention YYYYMMDDNN). `generated` is the day it was made: no level may be
+newer, and the oldest must be some months older, so every invented machine finds one that came out before its boot.
 
 Both are plain data, never code, and every value is checked before use: the versions end up in the SSH banner and in
 the MySQL greeting, where a line break or a NUL byte would break the protocol.
@@ -34,6 +35,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -53,15 +55,18 @@ NEEDED = ("openssh-server", "openssh-client", "openssh-sftp-server", "bash", "co
           "mysql-server-8.0", "nginx", "vsftpd", "postfix")
 PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9+.-]{0,63}")
 VERSION_RE = re.compile(r"[0-9][0-9A-Za-z.+~:-]{0,63}")  # Debian version characters: no space, no line break, no NUL
-PRETTY_RE = re.compile(r"Ubuntu \d\d\.\d\d(\.\d{1,2})? LTS")
-KERNEL_RE = re.compile(r"\d{1,2}\.\d{1,2}\.\d{1,3}-\d{1,4}")
+PRETTY_RE = re.compile(r"Ubuntu \d\d\.\d\d(\.\d{1,2})? LTS", re.ASCII)
+KERNEL_RE = re.compile(r"\d{1,2}\.\d{1,2}\.\d{1,3}-\d{1,4}", re.ASCII)
+RELEASED = {"20.04": 1587600000, "22.04": 1650499200, "24.04": 1714003200}  # the day each release came out
+EARLY = 90 * 86400  # a release's first kernel is built up to this long before the release day
+OLDEST_AGE = 90 * 86400  # the oldest level of a release is at least this much older than the list
 
 _levels: dict[str, tuple[dict[str, Any], ...]] | None = None
 _version = 0  # of the list in use
 
 
 def _epoch(text: Any, what: str) -> int:
-    if not isinstance(text, str) or len(text) > 25:
+    if not isinstance(text, str) or len(text) > 25 or not text.isascii():
         raise ValueError(f"{what}: not a date")
     if len(text) == 10:
         d = date.fromisoformat(text)
@@ -87,13 +92,16 @@ def _level(rid: str, raw: Any, n: int) -> dict[str, Any]:
     for name, version in pk.items():
         if not isinstance(name, str) or not PACKAGE_RE.fullmatch(name) or not isinstance(version, str) or not VERSION_RE.fullmatch(version):
             raise ValueError(f"{where}: package {str(name)[:40]!r} {str(version)[:40]!r}")
-    missing = [p for p in NEEDED + (f"linux-image-{kernel}-generic",) if p not in pk]
+    image = f"linux-image-{kernel}-generic"
+    missing = [p for p in NEEDED + (image,) if p not in pk]
     if missing:
         raise ValueError(f"{where}: missing {', '.join(missing)}")
+    if not re.fullmatch(re.escape(kernel) + r"\.\d{1,4}", pk[image], re.ASCII):  # 5.15.0-130.140: the build number is uname -v's #140
+        raise ValueError(f"{where}: {image} {pk[image]!r}")
     if not pk["openssh-server"].startswith(ssh_base) or len({pk[p] for p in ("openssh-server", "openssh-client", "openssh-sftp-server")}) != 1:
         raise ValueError(f"{where}: OpenSSH {pk['openssh-server']!r}")
     day, built = _epoch(raw["date"], f"{where}.date"), _epoch(raw["kernel_built"], f"{where}.kernel_built")
-    if not built <= day <= time.time() + 86400:
+    if not RELEASED[rid] - EARLY <= built <= day <= time.time() + 86400:
         raise ValueError(f"{where}: kernel built {raw['kernel_built']}, level of {raw['date']}")
     return {"date": day, "pretty": pretty, "kernel": kernel, "kernel_built": built, "packages": dict(pk)}
 
@@ -102,7 +110,7 @@ def check(doc: Any) -> dict[str, tuple[dict[str, Any], ...]]:
     """The patch levels of a document, or ValueError: a document is used whole or not at all."""
     if not isinstance(doc, dict) or doc.get("format") != FORMAT or not isinstance(doc.get("releases"), dict):
         raise ValueError(f"not a patch level document of format {FORMAT}")
-    _epoch(doc.get("generated"), "generated")
+    generated = _epoch(doc.get("generated"), "generated")
     if type(doc.get("version")) is not int or not 0 < doc["version"] < MAX_VERSION:
         raise ValueError("version: a positive integer expected")
     out = {}
@@ -111,8 +119,11 @@ def check(doc: Any) -> dict[str, tuple[dict[str, Any], ...]]:
         if not isinstance(raw, list) or not 0 < len(raw) <= MAX_LEVELS:
             raise ValueError(f"{rid}: 1 to {MAX_LEVELS} patch levels expected")
         levels = tuple(_level(rid, x, n) for n, x in enumerate(raw))
-        if [x["date"] for x in levels] != sorted(x["date"] for x in levels):
-            raise ValueError(f"{rid}: patch levels not oldest first")
+        days = [x["date"] for x in levels]
+        if any(a >= b for a, b in zip(days, days[1:])):
+            raise ValueError(f"{rid}: patch levels not oldest first, one per day")
+        if days[-1] > generated + 86400 or days[0] > generated - OLDEST_AGE:
+            raise ValueError(f"{rid}: levels from {levels[0]['date']} to {levels[-1]['date']} do not fit a list of {doc['generated']}")
         out[rid] = levels
     return out
 
@@ -122,7 +133,7 @@ def _read(path: Path) -> tuple[int, dict[str, tuple[dict[str, Any], ...]]] | Non
     try:
         if path.stat().st_size > MAX_BYTES:
             raise ValueError("too large")
-        doc = json.loads(path.read_bytes())
+        doc = _parse(path.read_bytes())
         levels = check(doc)
         return doc["version"], levels
     except FileNotFoundError:
@@ -130,6 +141,13 @@ def _read(path: Path) -> tuple[int, dict[str, tuple[dict[str, Any], ...]]] | Non
     except (OSError, ValueError, KeyError) as exc:
         log.warning("patch levels %s not used: %s", path, exc)
         return None
+
+
+def _parse(raw: bytes) -> Any:
+    try:
+        return json.loads(raw)
+    except RecursionError:  # nested deeper than the parser goes
+        raise ValueError("nested too deep") from None
 
 
 def update_path() -> Path:
@@ -162,14 +180,21 @@ def install(raw: bytes) -> dict[str, tuple[dict[str, Any], ...]]:
     """Take an update (already verified, see the module text): check it, store it atomically, use it from now on."""
     if len(raw) > MAX_BYTES:
         raise ValueError("too large")
-    doc = json.loads(raw)
+    doc = _parse(raw)
     new = check(doc)
     if doc["version"] <= version():
         raise ValueError(f"version {doc['version']} is not higher than {version()} in use")
     path = update_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(raw)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".patch_levels.", suffix=".tmp")  # a name of its own: no link to follow, no race
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
     reload()
     return new

@@ -30,7 +30,7 @@ from . import honeypatches, honeyworld
 
 OUT_MAX = 24000
 DAY = 86400
-RELEASED = {"20.04": 1587600000, "22.04": 1650499200, "24.04": 1714003200}  # the day each release came out
+RELEASED = honeypatches.RELEASED  # the day each release came out
 CLOUD_INIT_GA = {"20.04": "20.1-10-g71af48df-0ubuntu5", "22.04": "22.1-14-g2e17a0d6-0ubuntu1~22.04.5", "24.04": "24.1.3-0ubuntu3"}
 
 # --------------------------------------------------------------------------- the machine

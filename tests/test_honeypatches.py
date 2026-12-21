@@ -12,17 +12,17 @@ from novashield import honeypatches
 SSH = {"20.04": "1:8.2p1-4ubuntu0.13", "22.04": "1:8.9p1-3ubuntu0.18", "24.04": "1:9.6p1-3ubuntu13.14"}
 
 
-def level(rid, day="2026-11-01", abi="100"):
+def level(rid, day="2026-11-01", abi="100", built="2026-10-20T08:00:00+00:00"):
     kernel = honeypatches.EXPECT[rid][0] + abi
     pk = {p: "1.0-1" for p in honeypatches.NEEDED}
     pk.update({"openssh-server": SSH[rid], "openssh-client": SSH[rid], "openssh-sftp-server": SSH[rid],
                f"linux-image-{kernel}-generic": f"{kernel}.110"})
-    return {"date": day, "pretty": f"Ubuntu {rid}.1 LTS", "kernel": kernel, "kernel_built": "2026-10-20T08:00:00+00:00", "packages": pk}
+    return {"date": day, "pretty": f"Ubuntu {rid}.1 LTS", "kernel": kernel, "kernel_built": built, "packages": pk}
 
 
 def document(version=2026120100):
     return {"format": 1, "version": version, "generated": "2026-12-01",
-            "releases": {rid: [level(rid, "2026-10-25", "99"), level(rid)] for rid in honeypatches.EXPECT}}
+            "releases": {rid: [level(rid, "2026-07-25", "99", "2026-07-10T08:00:00+00:00"), level(rid)] for rid in honeypatches.EXPECT}}
 
 
 @pytest.fixture()
@@ -54,7 +54,15 @@ def test_a_good_document_is_read_with_its_dates():
     lambda d: d["releases"]["22.04"][0]["packages"].update({"openssh-client": "1:8.9p1-3ubuntu0.10"}),  # client and server apart
     lambda d: d["releases"]["22.04"][0].update({"kernel": "6.8.0-100"}),
     lambda d: d["releases"]["22.04"][0].update({"pretty": "Ubuntu 24.04.1 LTS"}),
-    lambda d: d["releases"]["22.04"][0].update({"date": "2026-10-01"}),  # kernel built after the level's day
+    lambda d: d["releases"]["22.04"][0].update({"date": "2026-07-01"}),  # kernel built after the level's day
+    lambda d: d["releases"]["22.04"][0].update({"date": "1970-01-02", "kernel_built": "1970-01-01T00:00:00+00:00"}),  # before the release
+    lambda d: d["releases"]["22.04"][1].update({"date": "2026-07-25", "kernel_built": "2026-07-10T08:00:00+00:00"}),  # two levels on one day
+    lambda d: d["releases"]["22.04"][0].update({"date": "2026-10-30"}),  # nothing months older than the list
+    lambda d: d["releases"]["22.04"][1].update({"date": "2026-12-05"}),  # newer than the list
+    lambda d: d["releases"]["22.04"][1].update({"date": "２０２６-11-01"}),  # digits that are not ASCII
+    lambda d: d["releases"]["22.04"][1].update({"kernel": "5.15.0-١٠٠"}),
+    lambda d: d["releases"]["22.04"][1]["packages"].update({"linux-image-5.15.0-100-generic": "5.15.0-100"}),  # no build number for uname -v
+    lambda d: d["releases"]["22.04"][1]["packages"].update({"linux-image-5.15.0-100-generic": "5.15.0-99.110"}),  # another kernel
     lambda d: d["releases"]["22.04"][1].update({"date": "2099-01-01"}),  # from the future
     lambda d: d["releases"]["22.04"][0].update({"kernel_built": "2026-10-20T08:00:00"}),  # no zone
     lambda d: d["releases"]["22.04"][0].update({"extra": 1}),
@@ -73,6 +81,23 @@ def test_a_spoilt_document_is_refused_whole(spoil):
     spoil(d)
     with pytest.raises(ValueError):
         honeypatches.check(d)
+
+
+def test_nesting_too_deep_is_refused_not_a_crash(lists):
+    builtin, update = lists
+    builtin.write_text(json.dumps(document()))
+    update.parent.mkdir(parents=True)
+    update.write_bytes(b"[" * 200000)
+    assert honeypatches.version() == 2026120100  # the broken update is passed over
+    with pytest.raises(ValueError):
+        honeypatches.install(b"[" * 200000)
+
+
+def test_install_leaves_no_temporary_file(lists):
+    builtin, update = lists
+    builtin.write_text(json.dumps(document()))
+    honeypatches.install(json.dumps(document(2026120200)).encode())
+    assert sorted(p.name for p in update.parent.iterdir()) == ["patch_levels.json"] and honeypatches.version() == 2026120200
 
 
 def test_releases_the_machines_do_not_know_are_ignored():
