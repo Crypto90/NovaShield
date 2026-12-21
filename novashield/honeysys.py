@@ -537,6 +537,12 @@ PACKAGE_OF = {**{c: p for p, cs in PACKAGE_COMMANDS.items() for c in cs}, **{c: 
                                     "dpkg": ("dpkg", "dpkg-query"), "systemd": ("systemctl", "journalctl", "hostnamectl", "timedatectl"),
                                     "iproute2": ("ip", "ss"), "perl-base": ("perl",)}.items() for c in cs}}
 SERVICE_PACKAGE = re.compile(r"(mysql-(server|client)-[\d.]+|nginx|vsftpd|postfix|apache2|redis-server|docker\.io|php[\d.]+-\w+|postgresql-\d+)")
+# docker.io: (API version, oldest API it still serves) by docker release, and (Go, containerd, runc) as Ubuntu built it
+DOCKER_API = {(20, 10): ("1.41", "1.12"), (24, 0): ("1.43", "1.12"), (26, 1): ("1.45", "1.24"), (28, 2): ("1.50", "1.24"), (29, 1): ("1.52", "1.44")}
+DOCKER_PARTS = {("20.04", (20, 10)): ("go1.18.1", "1.6.12", "1.1.4-0ubuntu1~20.04.1"), ("20.04", (26, 1)): ("go1.21.13", "1.7.12", "1.1.12-0ubuntu1~20.04.1"),
+                ("22.04", (28, 2)): ("go1.23.1", "1.7.27", "1.2.5-0ubuntu1~22.04.1"), ("22.04", (29, 1)): ("go1.24.4", "1.7.28", "1.3.3-0ubuntu1~22.04.2"),
+                ("24.04", (28, 2)): ("go1.23.1", "1.7.27", "1.2.5-0ubuntu1~24.04.1"), ("24.04", (29, 1)): ("go1.24.4", "1.7.28", "1.3.3-0ubuntu1~24.04.2"),
+                None: ("go1.21.1", "1.7.12", "1.1.12-0ubuntu2~22.04.1")}
 OPENSSL = {"20.04": "OpenSSL 1.1.1f  31 Mar 2020", "22.04": "OpenSSL 3.0.2 15 Mar 2022", "24.04": "OpenSSL 3.0.13 30 Jan 2024"}
 PACKAGE_INFO = {  # name: (section, architecture, description) - what `dpkg -l` and `dpkg -s` say
     "apache2": ("httpd", "amd64", "Apache HTTP Server"), "apt": ("admin", "amd64", "commandline package manager"),
@@ -611,6 +617,7 @@ class System:
         self.tty = "pts/0" if terminal else "?"
         self.history: list[str] = []
         self.delay = 0.0
+        self._late = False  # the last command wrote its stderr after its stdout (docker pull, apt update)
         self.env = {"SHELL": "/bin/bash", "PWD": "/root", "LOGNAME": "root", "HOME": "/root", "LANG": "C.UTF-8", "USER": "root",
                     "SHLVL": "1", "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin",
                     "MAIL": "/var/mail/root", "SSH_CLIENT": f"{self.peer} {self.peer_port} {port}",
@@ -1571,6 +1578,7 @@ class System:
         """(what the terminal shows, end of session)."""
         line = line.strip()[:4096]
         self.delay = 0.0
+        self._late = False  # the last command wrote its stderr after its stdout (docker pull, apt update)
         if not line:
             return "", False
         if len(self.history) < 1000:
@@ -1711,7 +1719,7 @@ class System:
             if end:
                 return "".join(out), "".join(err), True
             if not capture:  # stderr and stdout interleave on a terminal
-                out[-1] = e + o
+                out[-1] = o + e if self._late else e + o
                 err[-1] = ""
         return "".join(out), "".join(err), False
 
@@ -1753,6 +1761,7 @@ class System:
                             words = []
                 elif op == "<<":
                     stdin = ""
+            self._late = False
             if words:
                 try:
                     o, e, st = self.command(words, stdin)
@@ -2635,6 +2644,7 @@ class System:
             return f"apt {apt} (amd64)\nUsage: apt [options] command\n", "", 1
         if args[0] == "update":
             self.delay += 6
+            self._late = True  # the warnings come at the end
             return (f"Err:1 http://archive.ubuntu.com/ubuntu {c} InRelease\n  Temporary failure resolving 'archive.ubuntu.com'\n"
                     f"Err:2 http://security.ubuntu.com/ubuntu {c}-security InRelease\n  Temporary failure resolving 'security.ubuntu.com'\n"
                     "Reading package lists... Done\n"), (f"W: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/{c}/InRelease  Temporary failure resolving "
@@ -2918,37 +2928,113 @@ class System:
         up = v.split("-")[0]
         major, minor, patch = (up.split(".") + ["0", "0"])[:3]
         engine = "3.4.0" if major == "7" else f"4.{minor}.{patch}"
-        built = time.gmtime((i_.patch["date"] if i_.patch else i_.kernel_built) - (3 + int(hashlib.md5(v.encode(), usedforsecurity=False).hexdigest()[:4], 16) % 20) * DAY
-                            - int(hashlib.md5(v.encode(), usedforsecurity=False).hexdigest()[4:8], 16) % DAY)
+        built = self._built(f"php{i_.rel['php']}-cli", v)
         nts = "( NTS )" if major == "7" else "(NTS)"  # PHP 7 wrote it with spaces
         return (f"PHP {v} (cli) (built: {time.strftime('%b %d %Y %H:%M:%S', built)}) {nts}\nCopyright (c) The PHP Group\n"
                 f"Zend Engine v{engine}, Copyright (c) Zend Technologies\n    with Zend OPcache v{v}, Copyright (c), by Zend Technologies\n"), "", 0
 
+    def _built(self, name: str, version: str) -> time.struct_time:
+        """When a package version was built: some days before the first known patch level that has it, the same on every boot."""
+        i_ = self.ident
+        came = next((lv["date"] for lv in honeypatches.levels().get(i_.version_id) or () if lv["packages"].get(name) == version),
+                    i_.patch["date"] if i_.patch else i_.kernel_built)
+        h = int(hashlib.md5(f"{name}:{version}".encode(), usedforsecurity=False).hexdigest()[:8], 16)
+        return time.gmtime(came - (3 + h % 20) * DAY - (h >> 8) % DAY)
+
+    def _docker(self) -> tuple[str, str, tuple[int, int]]:
+        """(upstream, full Debian version, (major, minor)) of docker.io."""
+        v = self.packages().get("docker.io", "24.0.7-0ubuntu2~22.04.1")
+        up = v.split("-")[0].split("+")[0]
+        return up, v, tuple(int(x) for x in up.split(".")[:2])  # type: ignore[return-value]
+
     def c_docker(self, a, i):
         args = [x for x in a[1:] if not x.startswith("-")]
+        up, v, major = self._docker()
         if not args and ("--version" in a or "-v" in a):
-            v = self.packages().get("docker.io", "24.0.7-0ubuntu2")
-            return f"Docker version {v.split('-')[0].split('+')[0]}, build {v}\n", "", 0
+            return f"Docker version {up}, build {v}\n", "", 0
         if not args:
             return ("\nUsage:  docker [OPTIONS] COMMAND\n\nA self-sufficient runtime for containers\n\n"
                     "Run 'docker COMMAND --help' for more information on a command.\n"), "", 0
-        cmd = args[0]
+        cmd, new = args[0], major >= (28, 0)  # docker 28 wrote its usage errors anew
+        if cmd == "version":
+            return self._docker_version(up, v, major), "", 0
+        if cmd == "info":
+            return self._docker_info(up, major)
         if cmd == "ps":
             return "CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES\n", "", 0
         if cmd == "images":
             return "REPOSITORY   TAG       IMAGE ID   CREATED   SIZE\n", "", 0
         if cmd == "system" and args[1:2] == ["prune"]:
             return "Total reclaimed space: 0B\n", "", 0
+        dns = ('Error response from daemon: Get "https://registry-1.docker.io/v2/": dial tcp: lookup registry-1.docker.io '
+               "on 127.0.0.53:53: server misbehaving")
         if cmd in ("pull", "run"):
-            image = (args[1] if len(args) > 1 else "") or "hello-world"
-            head = f"Unable to find image '{image}{'' if ':' in image else ':latest'}' locally\n" if cmd == "run" else ""
+            image = args[1] if len(args) > 1 else ""
+            if not image:
+                need = "exactly" if cmd == "pull" else "at least"
+                return "", (f'"docker {cmd}" requires {need} 1 argument.\n'
+                            + (f"\nUsage:  docker {cmd} [OPTIONS] {'NAME[:TAG|@DIGEST]' if cmd == 'pull' else 'IMAGE [COMMAND] [ARG...]'}\n\n"
+                               f"Run 'docker {cmd} --help' for more information\n" if new else f"See 'docker {cmd} --help'.\n\n"
+                               f"Usage:  docker {cmd} [OPTIONS] {'NAME[:TAG|@DIGEST]' if cmd == 'pull' else 'IMAGE [COMMAND] [ARG...]'}\n\n"
+                               f"{'Download an image from a registry' if cmd == 'pull' else 'Create and run a new container from an image'}\n")), 1
+            tagged = ":" in image.rsplit("/", 1)[-1] or "@" in image
             self.delay += 4
-            return "", (head + 'docker: Error response from daemon: Get "https://registry-1.docker.io/v2/": dial tcp: lookup registry-1.docker.io '
-                        "on 127.0.0.53:53: server misbehaving.\nSee 'docker run --help'.\n"), 125
+            if cmd == "pull":  # the daemon's answer as it is, on stderr after the default tag on stdout
+                self._late = True
+                return "" if tagged else "Using default tag: latest\n", dns + "\n", 1
+            head = f"Unable to find image '{image}{'' if tagged else ':latest'}' locally\n"
+            tail = "\n\nRun 'docker run --help' for more information\n" if new else ".\nSee 'docker run --help'.\n"
+            return "", head + "docker: " + dns + tail, 125
         if cmd in ("exec", "logs", "stop", "start", "restart", "rm", "inspect", "kill"):
             name = args[1] if len(args) > 1 else ""
             return "", f"Error response from daemon: No such container: {name}\n" if name else f"\"docker {cmd}\" requires at least 1 argument.\n", 1
+        if new:
+            return "", f"docker: unknown command: docker {cmd}\n\nRun 'docker --help' for more information\n", 1
         return "", f"docker: '{cmd}' is not a docker command.\nSee 'docker --help'\n", 1
+
+    def _docker_version(self, up: str, v: str, major: tuple[int, int]) -> str:
+        api, low = DOCKER_API.get(major, ("1.43", "1.12"))
+        go, containerd, runc = DOCKER_PARTS.get((self.ident.version_id, major), DOCKER_PARTS[None])
+        built = time.strftime("%a %b %e %H:%M:%S %Y", self._built("docker.io", v))  # Go's time.ANSIC: the day padded with a space
+        row = lambda k, x: f" {k + ':':<19}{x}\n"  # noqa: E731
+        client = (row("Version", up) + row("API version", api) + row("Go version", go) + row("Git commit", v) + row("Built", built)
+                  + row("OS/Arch", "linux/amd64") + row("Context", "default") + (row("Experimental", "true") if major < (23, 0) else ""))
+        part = lambda name, ver: f" {name}:\n" + row(" Version", ver) + row(" GitCommit", "")  # noqa: E731
+        server = (" Engine:\n" + row(" Version", up) + row(" API version", f"{api} (minimum version {low})") + row(" Go version", go)
+                  + row(" Git commit", v) + row(" Built", built) + row(" OS/Arch", "linux/amd64") + row(" Experimental", "false")
+                  + part("containerd", containerd) + part("runc", runc) + part("docker-init", "0.19.0"))
+        return "Client:\n" + client + "\nServer:\n" + server
+
+    def _docker_info(self, up: str, major: tuple[int, int]) -> tuple[str, str, int]:
+        i_ = self.ident
+        old, v1 = major < (23, 0), i_.version_id == "20.04"  # 20.04 still runs cgroup v1
+        h = hashlib.sha256(f"{i_.seed}:docker".encode()).digest()
+        if old:  # the engine id before docker 23: twelve groups of base32
+            b32 = base64.b32encode(h).decode()
+            ident = ":".join(b32[k:k + 4] for k in range(0, 48, 4))
+        else:
+            x = bytearray(h[:16])
+            x[6], x[8] = x[6] & 0x0F | 0x40, x[8] & 0x3F | 0x80
+            ident = "-".join(x.hex()[a:b] for a, b in ((0, 8), (8, 12), (12, 16), (16, 20), (20, 32)))
+        units, n = ("B", "KiB", "MiB", "GiB", "TiB"), float(i_.mem_kb * 1024)
+        k = 0
+        while n >= 1024 and k < 4:
+            n, k = n / 1024, k + 1
+        logs = "awslogs fluentd gcplogs gelf journald json-file local" + (" logentries" if major < (28, 0) else "") + " splunk syslog"
+        out = ("Client:\n" + ("" if old else f" Version:    {up}\n") + " Context:    default\n Debug Mode: false\n\nServer:\n"
+               " Containers: 0\n  Running: 0\n  Paused: 0\n  Stopped: 0\n Images: 0\n"
+               f" Server Version: {up}\n Storage Driver: overlay2\n  Backing Filesystem: extfs\n  Supports d_type: true\n"
+               + ("" if old else "  Using metacopy: false\n") + "  Native Overlay Diff: true\n  userxattr: false\n"
+               f" Logging Driver: json-file\n Cgroup Driver: {'cgroupfs' if v1 else 'systemd'}\n Cgroup Version: {1 if v1 else 2}\n"
+               f" Plugins:\n  Volume: local\n  Network: bridge host ipvlan macvlan null overlay\n  Log: {logs}\n Swarm: inactive\n"
+               f" Runtimes: io.containerd.runc.v2{' io.containerd.runtime.v1.linux' if old else ''} runc\n Default Runtime: runc\n"
+               " Init Binary: docker-init\n containerd version: \n runc version: \n init version: \n Security Options:\n  apparmor\n  seccomp\n"
+               f"   Profile: {'default' if old else 'builtin'}\n" + ("" if v1 else "  cgroupns\n")
+               + f" Kernel Version: {i_.kernel_release}\n Operating System: {i_.pretty}\n OSType: linux\n Architecture: x86_64\n"
+               f" CPUs: {i_.cores}\n Total Memory: {n:.4g}{units[k]}\n Name: {i_.hostname}\n ID: {ident}\n Docker Root Dir: /var/lib/docker\n"
+               " Debug Mode: false\n" + (" Registry: https://index.docker.io/v1/\n" if old else "")
+               + " Experimental: false\n Insecure Registries:\n  127.0.0.0/8\n Live Restore Enabled: false\n\n")
+        return out, "WARNING: No swap limit support\n" if v1 else "", 0
 
     def c_journalctl(self, a, i):
         return self.auth_log(), "", 0

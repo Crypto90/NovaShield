@@ -195,3 +195,45 @@ def test_dpkg_details():
     files = s.run("dpkg -L openssh-server").split()
     assert "/usr/sbin/sshd" in files and "/usr/share/doc/openssh-server/copyright" in files
     assert s.run("dpkg -L nosuchpkg 2>&1").endswith("Use dpkg --contents (= dpkg-deb --contents) to list archive files contents.")
+
+
+def test_docker_answers_like_the_installed_release():
+    for release, new in (("20.04", False), ("22.04", True)):
+        s = _machine_of(release, "docker")
+        up = s.run("docker --version").split()[2].rstrip(",")
+        full = s.run("dpkg-query -W -f '${Version}' docker.io")
+        version = s.run("docker version")
+        assert f" Version:           {up}" in version and f" Git commit:        {full}" in version
+        assert all(len(x) > 20 and x[20] != " " and x[19] == " " for x in version.splitlines() if ":" in x and not x.rstrip().endswith(":")
+                   and "GitCommit" not in x)  # every value at index 20, as docker lines them up
+        info = s.run("docker info 2>/dev/null")
+        assert f" Kernel Version: {s.run('uname -r')}\n" in info and f" Name: {s.run('hostname')}\n" in info
+        assert f" CPUs: {s.run('nproc')}\n" in info and f" Operating System: {s.ident.pretty}\n" in info
+        assert (" Cgroup Version: 1\n" in info) == (release == "20.04")
+        assert s.run("docker pull nginx").splitlines()[0] == "Using default tag: latest"  # stdout first, then the daemon's error
+        assert s.run("docker pull nginx 2>/dev/null") == "Using default tag: latest"
+        assert s.run("docker pull nginx:1.25 2>&1").startswith("Error response from daemon: Get ") and s.status == 1
+        run = s.run("docker run alpine 2>&1")
+        assert run.startswith("Unable to find image 'alpine:latest' locally\ndocker: Error response") and s.status == 125
+        assert run.endswith("Run 'docker run --help' for more information" if new else "server misbehaving.\nSee 'docker run --help'.")
+        assert s.run("docker foo 2>&1").startswith("docker: unknown command: docker foo" if new else "docker: 'foo' is not a docker command.")
+
+
+def test_apt_update_warns_at_the_end():
+    s = _machine_of("22.04")
+    lines = s.run("apt update").splitlines()
+    assert lines[0].startswith("Err:1 ") and lines[-1].startswith("W: ")
+
+
+def test_a_package_keeps_its_build_date_from_boot_to_boot():
+    for stack, cmd, pick in (("docker", "docker version", lambda o: [x for x in o.splitlines() if "Built:" in x][0]),
+                             ("php", "php -v", lambda o: o.splitlines()[0])):
+        s = _machine_of("22.04", stack)
+        seen: dict[str, set[str]] = {}
+        t, end = time.time() - 400 * honeysys.DAY, time.time()
+        while t < end:
+            m = honeysys.System(honeysys.Identity(s.ident.seed, t), now=lambda t=t: t)
+            v = m.run("dpkg-query -W -f '${Version}' " + ("docker.io" if stack == "docker" else f"php{m.ident.rel['php']}-cli"))
+            seen.setdefault(v, set()).add(pick(m.run(cmd)))
+            t += 20 * honeysys.DAY
+        assert len(seen) > 1 and all(len(x) == 1 for x in seen.values()), seen
