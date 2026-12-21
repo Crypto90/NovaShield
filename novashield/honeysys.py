@@ -318,6 +318,15 @@ def _mysql_scramble() -> bytes:
     return bytes({0: 1, 36: 37}.get(b, b) for b in (x & 0x7F for x in secrets.token_bytes(20)))
 
 
+def program_size(name: str) -> int:
+    """Size of a program file: the real one for the common ones, else one of its own between 30 and 230 kB."""
+    return SIZES.get(name, 30000 + int(hashlib.md5(name.encode(), usedforsecurity=False).hexdigest()[:4], 16) * 3)
+
+
+def bin_path(cmd: str) -> str:
+    return f"/usr/{'sbin' if cmd in SBIN else 'bin'}/{cmd}"
+
+
 def host_pub(i: Identity, kind: str) -> str:
     """/etc/ssh/ssh_host_<kind>_key.pub: the public host key the honeypot really presents (Identity.host_keys, set by the SSH
     honeypot), so it matches the fingerprint a visitor saw; without one a valid key of the seed's own."""
@@ -516,6 +525,17 @@ VIM_DATES = {"8.1": "2018 May 18", "8.2": "2019 Dec 12", "9.1": "2024 Jan 02"}
 # commands a package brings, there when `dpkg -l` lists the package (postgresql-<n>: any version)
 PACKAGE_COMMANDS = {"git": ("git",), "snapd": ("snap",), "cloud-init": ("cloud-init",), "netplan.io": ("netplan",), "mysql-server-8.0": ("mysqld",),
                     "postgresql": ("psql",), "redis-server": ("redis-cli", "redis-server"), "apache2": ("apache2", "apache2ctl")}
+# the package a command comes from (dpkg -L)
+PACKAGE_OF = {**{c: p for p, cs in PACKAGE_COMMANDS.items() for c in cs}, **{c: "coreutils" for c in COREUTILS},
+              **{c: "procps" for c in PROCPS}, **{c: "util-linux" for c in UTIL_LINUX},
+              **{c: p for p, cs in {"grep": ("grep", "egrep", "fgrep"), "sed": ("sed",), "tar": ("tar",), "gzip": ("gzip", "gunzip", "zcat"),
+                                    "bash": ("bash",), "dash": ("dash", "sh"), "less": ("less",), "nano": ("nano",), "vim": ("vim",),
+                                    "tmux": ("tmux",), "screen": ("screen",), "sudo": ("sudo", "visudo"), "ufw": ("ufw",),
+                                    "iptables": ("iptables", "iptables-save"), "curl": ("curl",), "wget": ("wget",), "rsync": ("rsync",),
+                                    "openssh-client": ("ssh", "scp", "sftp"), "openssh-server": ("sshd",), "nginx": ("nginx",),
+                                    "mysql-client-8.0": ("mysql",), "openssl": ("openssl",), "apt": ("apt", "apt-get", "apt-cache"),
+                                    "dpkg": ("dpkg", "dpkg-query"), "systemd": ("systemctl", "journalctl", "hostnamectl", "timedatectl"),
+                                    "iproute2": ("ip", "ss"), "perl-base": ("perl",)}.items() for c in cs}}
 SERVICE_PACKAGE = re.compile(r"(mysql-(server|client)-[\d.]+|nginx|vsftpd|postfix|apache2|redis-server|docker\.io|php[\d.]+-\w+|postgresql-\d+)")
 OPENSSL = {"20.04": "OpenSSL 1.1.1f  31 Mar 2020", "22.04": "OpenSSL 3.0.2 15 Mar 2022", "24.04": "OpenSSL 3.0.13 30 Jan 2024"}
 PACKAGE_INFO = {  # name: (section, architecture, description) - what `dpkg -l` and `dpkg -s` say
@@ -553,6 +573,9 @@ PACKAGE_INFO = {  # name: (section, architecture, description) - what `dpkg -l` 
     "vsftpd": ("net", "amd64", "lightweight, efficient FTP server written for security"), "wget": ("web", "amd64", "retrieves files from the web"),
 }
 REQUIRED = {"base-files", "bash", "coreutils", "dash", "dpkg", "grep", "gzip", "perl-base", "sed", "tar", "util-linux"}
+# commands Ubuntu keeps in /usr/sbin (the rest are in /usr/bin)
+SBIN = frozenset({"sshd", "nginx", "mysqld", "apache2", "apache2ctl", "netplan", "iptables", "ufw", "useradd", "usermod", "userdel", "adduser",
+                  "chpasswd", "visudo", "shutdown", "reboot", "service", "nft", "ip", "sysctl", "iptables-save", "cron", "rsyslogd"})
 BUILTINS = ("cd", "pwd", "echo", "printf", "export", "unset", "alias", "unalias", "set", "source", ".", "type", "history", "exit", "logout",
             "true", "false", "test", "[", "ulimit", "umask", "wait", "jobs", "fg", "bg", "disown", "trap", "read", "command", "builtin", "hash",
             "shopt", "eval", "exec", "kill", "let", "declare", "local", "readonly", "times", "help")
@@ -566,7 +589,8 @@ GRUB_MODULES = ("acpi.mod", "all_video.mod", "boot.mod", "cat.mod", "chain.mod",
                 "efi_gop.mod", "efinet.mod", "ext2.mod", "fat.mod", "fs.lst", "grub.efi", "gzio.mod", "linux.mod", "load.cfg", "loadenv.mod",
                 "moddep.lst", "normal.mod", "part_gpt.mod", "part_msdos.mod", "search.mod", "search_label.mod", "test.mod", "video.mod")
 
-SIZES = {"bash": 1396520, "ls": 138208, "cat": 35280, "ps": 137688, "sh": 125688, "wget": 503856, "curl": 260328, "ssh": 846888, "cp": 141824,
+SIZES = {"sshd": 917192, "git": 3901224, "nginx": 1194616, "mysqld": 64886736, "docker": 34537448, "snap": 22176712, "psql": 723528,
+         "php": 5612448, "apache2": 696152, "redis-server": 1834512, "vim": 3670144, "bash": 1396520, "ls": 138208, "cat": 35280, "ps": 137688, "sh": 125688, "wget": 503856, "curl": 260328, "ssh": 846888, "cp": 141824,
          "rm": 59912, "chmod": 59816, "sudo": 232416, "top": 133520, "grep": 186408, "uname": 35208, "id": 39432, "ip": 723440, "nc": 39400}
 FILTERS = ("cat", "head", "tail", "grep", "egrep", "fgrep", "wc", "sort", "uniq", "cut", "awk", "mawk", "tr", "tee", "base64", "md5sum", "sha1sum",
            "sha256sum", "rev", "nl", "less", "more", "strings", "xargs", "sed")
@@ -703,7 +727,8 @@ class System:
              "/var/www": ["html"], "/var/www/html": ["index.html" if "php" not in i.stack else "index.php"], "/var/backups": [], "/var/spool": ["cron"],
              "/usr": ["bin", "games", "include", "lib", "lib32", "lib64", "libexec", "libx32", "local", "sbin", "share", "src"],
              "/usr/local": ["bin", "etc", "games", "include", "lib", "man", "sbin", "share", "src"], "/usr/local/bin": [],
-             "/usr/bin": sorted(set(INSTALLED) - set(BUILTINS) - {"sh", "dash"} | {"[", "dash", "sh", "bash"} | self.own_commands()),
+             "/usr/bin": sorted((set(INSTALLED) - set(BUILTINS) - {"sh", "dash"} | {"[", "dash", "sh", "bash"} | self.own_commands()) - SBIN),
+             "/usr/sbin": sorted((set(INSTALLED) | self.own_commands()) & SBIN),
              "/proc": [str(p["pid"]) for p in self.processes()] + ["cpuinfo", "loadavg", "meminfo", "mounts", "uptime", "version", "stat", "self"],
              "/proc/self": ["cgroup", "status"], "/proc/1": ["cgroup", "status"], "/sys": ["block", "class", "devices", "firmware", "fs", "kernel", "module"],
              "/sys/class": ["dmi", "net"], "/sys/class/dmi": ["id"], "/sys/class/dmi/id": ["product_name", "sys_vendor", "board_vendor"],
@@ -740,9 +765,9 @@ class System:
         i, now = self.ident, self.now()
         if p.startswith(("/bin/", "/sbin/")):
             p = "/usr" + p
-        if p.startswith(("/usr/bin/", "/usr/sbin/")) and p.rsplit("/", 1)[1] in self.base_dirs()["/usr/bin"]:
+        if p.startswith(("/usr/bin/", "/usr/sbin/")) and p.rsplit("/", 1)[1] in self.base_dirs()[p.rsplit("/", 1)[0]]:
             name = p.rsplit("/", 1)[1]
-            return "\x7fELF" + "\0" * min(SIZES.get(name, 30000 + int(hashlib.md5(name.encode(), usedforsecurity=False).hexdigest()[:4], 16) * 3), 200)
+            return "\x7fELF" + "\0" * min(program_size(name), 200)
         if p.startswith(("/var/log/nginx/", "/var/log/mysql/")) and p.split("/")[3] not in i.stack:  # logs of a service it does not run
             return None
         if self._texts is None:
@@ -866,7 +891,7 @@ class System:
              else i.installed + h % (200 * DAY))
         mode = ("-rwxr-xr-x" if "/bin/" in p or p.startswith("/usr/sbin") else "-rw-------" if p.startswith("/root/") or p in ("/etc/shadow",)
                 else "-r--r-----" if p == "/etc/sudoers" else "-r--r--r--" if p.startswith(("/proc", "/sys")) else "-rw-r--r--")
-        size = 0 if p.startswith("/proc") else SIZES.get(p.rsplit("/", 1)[-1], len(c)) if "/bin/" in p else len(c)
+        size = 0 if p.startswith("/proc") else program_size(p.rsplit("/", 1)[-1]) if "/bin/" in p or "/sbin/" in p else len(c)
         return mode, size, min(t, now)
 
     def _boot_stat(self, p: str) -> tuple[str, int, float] | None:
@@ -1794,6 +1819,8 @@ class System:
         if "x" not in st[0]:
             return "", f"-bash: {argv[0]}: Permission denied\n", 126
         name = p.rsplit("/", 1)[-1]
+        if name == "sshd" and p.startswith(("/usr/sbin/", "/sbin/")):  # sshd cares how it was called: by its absolute path it would start
+            return self.c_sshd([p] + argv[1:], None)
         if p.startswith(("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/")) or name in INSTALLED:
             return self.command([name] + argv[1:], None)
         return "", "", 0  # a script of its own "ran"
@@ -1923,13 +1950,13 @@ class System:
             if x in BUILTINS:
                 out += f"{x} is a shell builtin\n"
             elif x in INSTALLED or x in self.own_commands():
-                out += f"{x} is /usr/bin/{x}\n"
+                out += f"{x} is {bin_path(x)}\n"
             else:
                 return out, f"-bash: type: {x}: not found\n", 1
         return out, "", st
 
     def c_which(self, a, i):
-        hits = [f"/usr/bin/{x}" for x in a[1:] if (x in INSTALLED or x in self.own_commands()) and x not in ("cd", "history")]
+        hits = [bin_path(x) for x in a[1:] if (x in INSTALLED or x in self.own_commands()) and x not in ("cd", "history")]
         return "".join(h + "\n" for h in hits), "", 0 if hits and len(hits) == len([x for x in a[1:] if not x.startswith("-")]) else 1
 
     def c_command(self, a, i):
@@ -1937,11 +1964,12 @@ class System:
             x = a[2]
             if x in BUILTINS:
                 return x + "\n", "", 0
-            return (f"/usr/bin/{x}\n", "", 0) if x in INSTALLED else ("", "", 1)
+            return (f"{bin_path(x)}\n", "", 0) if x in INSTALLED or x in self.own_commands() else ("", "", 1)
         return self.command(a[1:], i)
 
     def c_whereis(self, a, i):
-        return "".join(f"{x}: /usr/bin/{x} /usr/share/man/man1/{x}.1.gz\n" if x in INSTALLED else f"{x}:\n" for x in a[1:]), "", 0
+        return "".join(f"{x}: {bin_path(x)} /usr/share/man/man{8 if x in SBIN else 1}/{x}.{8 if x in SBIN else 1}.gz\n"
+                       if x in INSTALLED or x in self.own_commands() else f"{x}:\n" for x in a[1:]), "", 0
 
     def c_test(self, a, i):
         args = a[1:-1] if a[0] == "[" and a[-1:] == ["]"] else a[1:]
@@ -2753,8 +2781,24 @@ class System:
                        f"Section: {section}\nInstalled-Size: {size}\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n"
                        f"Architecture: {arch}\nVersion: {pk[n]}\nDescription: {desc}\n")
         if err:
-            err += "Use dpkg --contents (= dpkg-deb --contents) to list archive files contents.\n"
+            err += "Use dpkg --info (= dpkg-deb --info) to examine archive files.\n"
         return "\n".join(out), err, 1 if err else 0
+
+    def _dpkg_files(self, names: list[str]) -> tuple[str, str, int]:
+        """dpkg -L: the files of a package - its commands and its documentation."""
+        pk, out, err = self.packages(), [], ""
+        cmds = {c for n in PACKAGE_COMMANDS.values() for c in n}
+        for n in names:
+            if n not in pk:
+                err += f"dpkg-query: package '{n}' is not installed\n"
+                continue
+            own = [bin_path(c) for c in sorted(cmds | set(INSTALLED)) if PACKAGE_OF.get(c) == n]
+            dirs = sorted({x.rsplit("/", 1)[0] for x in own})
+            out += ["/.", "/usr"] + dirs + own + ["/usr/share", "/usr/share/doc", f"/usr/share/doc/{n}", f"/usr/share/doc/{n}/changelog.Debian.gz",
+                                                  f"/usr/share/doc/{n}/copyright"]
+        if err:
+            err += "Use dpkg --contents (= dpkg-deb --contents) to list archive files contents.\n"
+        return "".join(x + "\n" for x in out), err, 1 if err else 0
 
     def c_dpkg(self, a, i):
         args = [x for x in a[1:] if not x.startswith("-")]
@@ -2762,6 +2806,12 @@ class System:
             return self._dpkg_list(args)
         if "-s" in a or "--status" in a:
             return self._dpkg_status(args)
+        if "--print-architecture" in a:
+            return "amd64\n", "", 0
+        if "--print-foreign-architectures" in a:
+            return "i386\n" if self.ident.version_id == "20.04" else "", "", 0
+        if "-L" in a or "--listfiles" in a:
+            return self._dpkg_files(args)
         if "--version" in a:
             v = self.packages().get("dpkg", "1.21.1ubuntu2").split("ubuntu")[0]
             return f"Debian 'dpkg' package management program version {v} (amd64).\nThis is free software; see the GNU General Public License version 2 or\nlater for copying conditions. There is NO warranty.\n", "", 0
@@ -2780,6 +2830,8 @@ class System:
             return self._dpkg_list(args)
         if "-s" in a or "--status" in a:
             return self._dpkg_status(args)
+        if "-L" in a or "--listfiles" in a:
+            return self._dpkg_files(args)
         if not ("-W" in a or "--show" in a):
             return "", "dpkg-query: error: need an action option\n\nUse --help for help about querying packages.\n", 2
         pk, missing = self._shown(args)
@@ -2809,11 +2861,15 @@ class System:
         new = tuple(map(int, re.findall(r"\d+", i_.ssh_version)[:2])) >= (9, 2)  # sshd -V came with OpenSSH 9.2
         if "-V" in a[1:] and new:
             return "", line, 0
+        if not a[0].startswith("/") and not a[1:]:
+            return "", "sshd re-exec requires execution with an absolute path\n", 1
         bad = next((x for x in a[1:] if x.startswith("-") and x.strip("-46DdeiqTtV") == "" and ("V" in x)), None)
         if bad:
             return "", ("sshd: unknown option -- V\n" + line + "usage: sshd [-46DdeiqTt] [-C connection_spec] [-c host_cert_file]\n"
                         "            [-E log_file] [-f config_file] [-g login_grace_time]\n            [-h host_key_file] [-o option] [-p port] [-u len]\n"), 1
-        return "", "", 0
+        if "-t" in a[1:] or "-T" in a[1:]:
+            return "", "", 0  # the configuration is fine
+        return "", "Bind to port 22 on 0.0.0.0 failed: Address already in use.\nBind to port 22 on :: failed: Address already in use.\nCannot bind any address.\n", 255
 
     def c_nginx(self, a, i):
         v = (self.packages().get("nginx") or "1.18.0-").split("-")[0]
@@ -2838,7 +2894,8 @@ class System:
         engine = "3.4.0" if major == "7" else f"4.{minor}.{patch}"
         built = time.gmtime((i_.patch["date"] if i_.patch else i_.kernel_built) - (3 + int(hashlib.md5(v.encode(), usedforsecurity=False).hexdigest()[:4], 16) % 20) * DAY
                             - int(hashlib.md5(v.encode(), usedforsecurity=False).hexdigest()[4:8], 16) % DAY)
-        return (f"PHP {v} (cli) (built: {time.strftime('%b %d %Y %H:%M:%S', built)}) (NTS)\nCopyright (c) The PHP Group\n"
+        nts = "( NTS )" if major == "7" else "(NTS)"  # PHP 7 wrote it with spaces
+        return (f"PHP {v} (cli) (built: {time.strftime('%b %d %Y %H:%M:%S', built)}) {nts}\nCopyright (c) The PHP Group\n"
                 f"Zend Engine v{engine}, Copyright (c) Zend Technologies\n    with Zend OPcache v{v}, Copyright (c), by Zend Technologies\n"), "", 0
 
     def c_docker(self, a, i):

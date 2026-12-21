@@ -158,3 +158,40 @@ def test_mysql_connection_ids_follow_the_machines_uptime():
     assert reboot > t
     assert _mysql_greeting(a.banner(3306, reboot + 600))[1] == 8 + int(600 * a.mysql_rate)  # boot() counts from 5 min on
     assert honeysys.Identity(seed).mysql_rate == a.mysql_rate and honeysys.Identity("other").mysql_rate != a.mysql_rate
+
+
+def _machine_of(release: str, stack: str | None = None) -> honeysys.System:
+    for n in range(500):
+        i = honeysys.Identity(f"fmt{n}")
+        if i.version_id == release and (stack is None or stack in i.stack):
+            return honeysys.System(i, now=lambda: time.time())
+    raise AssertionError(f"no {release} machine with {stack}")
+
+
+def test_sbin_commands_live_in_usr_sbin():
+    s = _machine_of("22.04")
+    assert s.run("which sshd ls ip") == "/usr/sbin/sshd\n/usr/bin/ls\n/usr/sbin/ip"
+    assert s.run("type sshd") == "sshd is /usr/sbin/sshd" and s.run("command -v ufw") == "/usr/sbin/ufw"
+    assert "sshd" in s.run("ls /usr/sbin").split() and "sshd" not in s.run("ls /usr/bin").split()
+    assert int(s.run("ls -l /usr/sbin/sshd").split()[4]) > 500_000
+
+
+def test_sshd_answers_like_sshd():
+    s = _machine_of("24.04")
+    assert s.run("sshd 2>&1") == "sshd re-exec requires execution with an absolute path"
+    assert "Cannot bind any address." in s.run("/usr/sbin/sshd 2>&1") and s.run("sshd -t 2>&1") == ""
+
+
+def test_php_7_writes_nts_with_spaces():
+    for release, mark in (("20.04", "( NTS )"), ("22.04", "(NTS)")):
+        s = _machine_of(release, "php")
+        assert s.run("php -v").splitlines()[0].endswith(f") {mark}")
+
+
+def test_dpkg_details():
+    s = _machine_of("22.04")
+    assert s.run("dpkg --print-architecture") == "amd64"
+    assert s.run("dpkg -s nosuchpkg 2>&1").endswith("Use dpkg --info (= dpkg-deb --info) to examine archive files.")
+    files = s.run("dpkg -L openssh-server").split()
+    assert "/usr/sbin/sshd" in files and "/usr/share/doc/openssh-server/copyright" in files
+    assert s.run("dpkg -L nosuchpkg 2>&1").endswith("Use dpkg --contents (= dpkg-deb --contents) to list archive files contents.")
