@@ -134,6 +134,7 @@ class Identity:
     def _software(self, now: float, drawn: dict[str, Any]) -> None:
         """Kernel, OpenSSH, point release and every package version: one patch level, the newest the admin had installed
         before the machine's last reboot. A machine is updated now and then (`apt upgrade`), the reboot makes the new kernel run."""
+        self.booted = self.boot(now)  # the boot this software runs since: identity() builds the machine again after the next one
         levels = honeypatches.levels().get(self.version_id)
         if not levels:  # no usable list at all: the values drawn on their own, as before the patch levels
             return self._drawn(drawn)
@@ -316,10 +317,13 @@ def _mysql_scramble() -> bytes:
     return bytes({0: 1, 36: 37}.get(b, b) for b in (x & 0x7F for x in secrets.token_bytes(20)))
 
 
-def identity(seed: str) -> Identity:
+def identity(seed: str, now: float | None = None) -> Identity:
+    """The machine of a seed, as it runs now: built again once it has rebooted, so a new patch level comes with a reboot
+    only - never while the uptime goes on."""
+    now = time.time() if now is None else now
     ident = _ids.get(seed)
-    if ident is None:
-        ident = _ids[seed] = Identity(seed)
+    if ident is None or ident.boot(now) != ident.booted:
+        ident = _ids[seed] = Identity(seed, now)
         while len(_ids) > 64:
             _ids.popitem(last=False)
     return ident

@@ -44,6 +44,7 @@ _server: asyncssh.SSHAcceptor | None = None
 _state: dict[str, Any] = {"port": 0, "shell": False, "error": "", "ai": False, "opts": None, "line_echo": True}
 TRICKLE_MAX_S = 25  # "slow": output that trickles in, at most this long per command
 _told: dict[str, float] = {}  # address -> when its AI verdict was reported
+_version_task: asyncio.Task | None = None  # keeps the listener's SSH version that of the invented machine
 _grace: dict[str, asyncio.TimerHandle] = {}  # address -> its postponed score
 _active = 0
 _recent: dict[str, list[float]] = defaultdict(list)
@@ -461,11 +462,39 @@ async def reconfigure(port: int, shell: bool = False, ai: bool = False, world: A
         return status()
     try:
         _server = await asyncssh.create_server(lambda: HoneyServer(bool(shell)), host="", port=port, **_server_options())
+        _follow_reboots()
         log.info("SSH honeypot listening on port %s (%s)", port, "fake shell" if shell else "credential capture")
     except (OSError, asyncssh.Error) as exc:
         _state["error"] = str(getattr(exc, "strerror", None) or exc)
         log.warning("SSH honeypot on port %s failed: %s", port, exc)
     return status()
+
+
+def _sync_version() -> None:
+    """After the invented machine's reboot new connections meet its new OpenSSH (those open keep theirs, like sshd's children)."""
+    v = identity().ssh_version
+    if _server is not None and v != _state.get("version"):
+        if _state.get("version"):
+            _server.update(server_version=v)
+            log.info("SSH honeypot: the invented server rebooted, now %s", v)
+        _state["version"] = v
+
+
+def _follow_reboots(every: float = 60.0) -> None:
+    global _version_task
+    _state["version"] = identity().ssh_version
+    if _version_task is not None and not _version_task.done():
+        return
+
+    async def loop() -> None:
+        while _server is not None:
+            await asyncio.sleep(every)
+            try:
+                _sync_version()
+            except Exception:  # noqa: BLE001 - never let this end the honeypot
+                log.exception("SSH honeypot: version update failed")
+
+    _version_task = asyncio.ensure_future(loop())
 
 
 def status() -> dict[str, Any]:

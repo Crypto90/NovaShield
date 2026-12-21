@@ -270,6 +270,29 @@ def test_every_package_answers_with_its_version():
     check(SEEDS[:300], problem)
 
 
+def test_new_software_comes_with_a_reboot_only():
+    """Over a year and a half the kernel, OpenSSH and the packages change only where the machine booted again - and a
+    restart of NovaShield in between (the machine built anew at the same moment) changes nothing."""
+    day = 86400
+
+    def problem(seed):
+        last = None
+        for k in range(0, 540, 3):
+            t = NOW + k * day
+            i = honeysys.identity(seed, now=t)
+            if i is not honeysys.identity(seed, now=t + 3600) and i.boot(t) == i.boot(t + 3600):
+                return f"built anew within one boot on day {k}"
+            again = honeysys.Identity(seed, now=t)  # NovaShield restarted
+            if (again.kernel_release, again.ssh_version, again.patch and again.patch["date"]) != (i.kernel_release, i.ssh_version, i.patch and i.patch["date"]):
+                return f"day {k}: a restart gives {again.ssh_version}, the running machine {i.ssh_version}"
+            now_ = (i.boot(t), i.kernel_release, i.ssh_version)
+            if last and now_[1:] != last[1:] and now_[0] == last[0]:
+                return f"day {k}: {last[1]} -> {now_[1]} without a reboot"
+            last = now_
+        return None
+    check(SEEDS[:100], problem)
+
+
 def test_the_patch_levels_are_real_and_safe():
     """Ten patch levels a release, oldest first; none with the OpenSSH hole that lets anyone in (CVE-2024-6387)."""
     first_fixed = {"22.04": (0, 10), "24.04": (13, 3)}  # 1:8.9p1-3ubuntu0.10, 1:9.6p1-3ubuntu13.3; 20.04's 8.2p1 was never affected

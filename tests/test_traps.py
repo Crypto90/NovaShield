@@ -906,3 +906,32 @@ def test_slow_website_traps_configuration(host, tmp_path):
     conf, _ = traps.apache_conf(info, str(tmp_path))
     assert "SetEnv rate-limit 1" in conf and "AddOutputFilter RATE_LIMIT .txt .html" in conf
     assert "limit_rate" not in traps.nginx_conf({**info, "slow": False})[1]
+
+
+def test_the_ssh_banner_follows_the_invented_reboot(monkeypatch):
+    """When the invented server has rebooted into a newer patch level, new connections meet its new OpenSSH; the listener
+    stays (no port gap), the connections already open keep what they had."""
+    import asyncio
+    import types
+
+    async def banner(port):
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        line = await asyncio.wait_for(r.readline(), 5)
+        w.close()
+        return line.decode().strip()
+
+    async def scenario():
+        await ssh_honeypot.reconfigure(28025, shell=False)
+        try:
+            before = await banner(28025)
+            assert before == "SSH-2.0-" + ssh_honeypot.identity().ssh_version
+            ssh_honeypot._sync_version()  # nothing rebooted: nothing changes
+            assert await banner(28025) == before
+            monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: types.SimpleNamespace(ssh_version="OpenSSH_9.6p1 Ubuntu-3ubuntu13.99"))
+            ssh_honeypot._sync_version()
+            return before, await banner(28025)
+        finally:
+            await ssh_honeypot.reconfigure(0)
+
+    before, after = asyncio.run(scenario())
+    assert after == "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.99" != before
