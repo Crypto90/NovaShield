@@ -967,7 +967,7 @@ class System:
         if not (p == "/boot" or p.startswith("/boot/")):
             return None
         i, now = self.ident, self.now()
-        kr, up, end = i.kernel_release, self._upgrade()[0], self._upgrade_end()
+        kr, end = i.kernel_release, self._upgrade_end()
         hk = int(hashlib.md5(kr.encode(), usedforsecurity=False).hexdigest()[:8], 16)  # the same kernel is the same file everywhere
         hm = int(hashlib.md5(f"{i.seed}:{p}".encode(), usedforsecurity=False).hexdigest()[:8], 16)
         vml, cfg, smap, initrd = KERNEL_SIZES[i.version_id]
@@ -2836,7 +2836,7 @@ class System:
         if name in PACKAGE_INFO:
             return PACKAGE_INFO[name]
         if name.startswith("linux-image-"):
-            return "kernel", "amd64", f"Signed kernel image generic"
+            return "kernel", "amd64", "Signed kernel image generic"
         if name.startswith("linux-modules-"):
             return "kernel", "amd64", f"Linux kernel extra modules for version {name.split('-')[2]} on 64 bit x86 SMP"
         if name.startswith("libssl"):
@@ -2845,7 +2845,7 @@ class System:
             return "php", "amd64", ("server-side, HTML-embedded scripting language (FPM-CGI binary)" if name.endswith("-fpm")
                                     else "command-line interpreter for the PHP scripting language")
         if name.startswith("postgresql-"):
-            return "database", "amd64", f"The World's Most Advanced Open Source Relational Database"
+            return "database", "amd64", "The World's Most Advanced Open Source Relational Database"
         return "misc", "amd64", name
 
     def _shown(self, patterns: list[str]) -> tuple[dict[str, str], list[str]]:

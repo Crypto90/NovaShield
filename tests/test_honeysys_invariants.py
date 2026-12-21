@@ -9,11 +9,11 @@ checks run over a thousand seeds.
 The software of a machine comes from one patch level - a snapshot of a real Ubuntu installation on one day
 (`honeypatches.levels()`, the one a machine runs is `Identity.patch`). Nothing is drawn on its own.
 """
+import hashlib
+import json
 import re
 import time
 from functools import lru_cache
-
-import pytest
 
 from novashield import honeypatches, honeysys
 
@@ -359,3 +359,38 @@ def test_the_upgrade_logs_agree_with_their_files():
                 return f"term.log: {name} {new} not unpacked and set up as apt writes it"
         return None
     check(SEEDS[:200], problem)
+
+
+GOLDEN_FIELDS = ("hostname", "ip", "cores", "mem_kb", "swap_kb", "mac", "stack", "cpu", "virt", "disk_gb", "iface", "admin", "period", "phase",
+                 "machine_id", "version_id")
+
+
+def test_the_machine_is_what_it_was_before_the_patch_levels():
+    """Host name, hardware, addresses, services and reboot rhythm of an installation stay what the honeypot has shown
+    so far: the patch levels draw from streams of their own. Values from the version before them."""
+    rows = {f"golden{n}": [list(v) if isinstance(v := getattr(honeysys.Identity(f"golden{n}"), f), tuple) else v for f in GOLDEN_FIELDS]
+            for n in range(6)}
+    assert rows["golden0"] == ["shop-20", "10.27.0.180", 8, 16559246, 0, "52:54:00:d2:db:f6", ["nginx", "php", "mysql"],
+                               ["Intel Xeon Processor (Skylake, IBRS)", "GenuineIntel", 6, 85, 4, 2099.998, "16384 KB",
+                                "40 bits physical, 48 bits virtual"], ["kvm", "52:54:00", "QEMU", "Standard PC (Q35 + ICH9, 2009)", "vda"], 240,
+                               "eth0", "10.8.0.37", 2419200, 1651268, "c121271ff88df9dea4f02b0d0ea96bb9", "22.04"]
+    assert hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest() == "d831a12e8697720c78f37091ff0420eebb9c5703d68374e5626096554771137c"
+
+
+def test_without_a_patch_level_list_the_machine_still_answers(monkeypatch):
+    monkeypatch.setattr(honeypatches, "levels", lambda: {})
+    seen = set()
+    for n in range(400):
+        i = honeysys.Identity(f"bare{n}")
+        assert i.patch is None and i.upgraded == 0
+        if (i.version_id, i.stack) in seen:
+            continue
+        seen.add((i.version_id, i.stack))
+        s = honeysys.System(i, now=lambda: NOW)
+        assert s.run("uname -r") == i.kernel_release and s.run("ssh -V 2>&1").startswith(i.ssh_version)
+        assert s.run("cat /proc/version").startswith(f"Linux version {i.kernel_release} (")
+        sshd = s.run("dpkg-query -W -f '${Version}' openssh-server")
+        assert f" *** {sshd} 500" in s.run("apt-cache policy openssh-server")
+        for cmd in ("dpkg -l", "apt list --installed", "ls -l /boot", "cat /var/log/apt/history.log", "docker version", "php -v", "nginx -V"):
+            s.run(cmd + " 2>&1")  # answers without an error of its own
+    assert len(seen) > 10
