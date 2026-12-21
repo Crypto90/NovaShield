@@ -1,0 +1,181 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Facts every invented machine must keep, checked over many machines.
+
+A detector compares what two commands say about the same thing: the SSH banner with `ssh -V` and `dpkg -l`, the kernel with
+the package list, the build date with the uptime. One machine that contradicts itself is enough to tell a honeypot, so these
+checks run over a thousand seeds.
+
+The software of a machine comes from one patch level - a snapshot of a real Ubuntu installation on one day
+(`honeysys.PATCH_LEVELS`, the one a machine runs is `Identity.patch`). Nothing is drawn on its own.
+"""
+import re
+import time
+from functools import lru_cache
+
+import pytest
+
+from novashield import honeysys
+
+SEEDS = [f"inv{n}" for n in range(1000)]
+NOW = time.time()
+SHOWN = 5  # failing machines named in a report
+
+PENDING = pytest.mark.xfail(strict=True, reason="one patch level per machine: not built yet")
+
+
+@lru_cache(maxsize=None)
+def machine(seed: str) -> honeysys.System:
+    ident = honeysys.Identity(seed)
+    return honeysys.System(ident, honeysys.overlay(seed, "198.51.100.60"), peer="198.51.100.60", terminal=True, now=lambda: NOW)
+
+
+def run(s: honeysys.System, line: str) -> str:
+    return s.run(line) or ""
+
+
+def check(seeds, problem) -> None:
+    """problem(seed) is None for a machine that is fine, else what is wrong with it."""
+    bad = [(seed, p) for seed in seeds if (p := problem(seed))]
+    assert not bad, f"{len(bad)} of {len(seeds)} machines: " + "; ".join(f"{seed}: {p}" for seed, p in bad[:SHOWN])
+
+
+def installed(s: honeysys.System) -> dict[str, str]:
+    """{package: version} as dpkg-query tells it."""
+    out = run(s, "dpkg-query -W -f='${Package} ${Version}\\n'")
+    return dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
+
+
+def deb_of(banner_version: str) -> str:
+    """OpenSSH_8.9p1 Ubuntu-3ubuntu0.10 -> 1:8.9p1-3ubuntu0.10 (the Debian version of openssh-server)."""
+    upstream, _, ubuntu = banner_version.removeprefix("OpenSSH_").partition(" Ubuntu-")
+    return f"1:{upstream}-{ubuntu}"
+
+
+@PENDING
+def test_openssh_is_one_version_everywhere():
+    """The banner, `ssh -V`, `sshd`, `dpkg -l` and `dpkg -s` name the same OpenSSH build."""
+    def problem(seed):
+        s = machine(seed)
+        v = s.ident.ssh_version
+        banner = s.ident.banner(22).decode().strip()
+        if banner != f"SSH-2.0-{v}":
+            return f"banner {banner!r}"
+        if not run(s, "ssh -V").startswith(f"{v}, OpenSSL "):
+            return f"ssh -V {run(s, 'ssh -V')[:60]!r}"
+        if v not in run(s, "sshd -V"):
+            return f"sshd -V {run(s, 'sshd -V')[:60]!r}"
+        deb = deb_of(v)
+        pk = installed(s)
+        for name in ("openssh-server", "openssh-client", "openssh-sftp-server"):
+            if pk.get(name) != deb:
+                return f"{name} {pk.get(name)!r} != {deb!r}"
+        listed = {f[1]: f[2] for f in (line.split() for line in run(s, "dpkg -l").splitlines()) if len(f) > 2 and f[0] == "ii"}
+        if listed.get("openssh-server") != deb:
+            return f"dpkg -l openssh-server {listed.get('openssh-server')!r}"
+        status = run(s, "dpkg -s openssh-server")
+        if "Status: install ok installed" not in status or f"\nVersion: {deb}\n" not in status:
+            return f"dpkg -s {status[:80]!r}"
+        return None
+    check(SEEDS, problem)
+
+
+@PENDING
+def test_the_software_comes_from_one_patch_level():
+    """Every package, the kernel, the point release and what the decoy ports say belong to the machine's patch level."""
+    def problem(seed):
+        s = machine(seed)
+        i, p = s.ident, s.ident.patch
+        if p not in honeysys.PATCH_LEVELS[i.version_id]:
+            return "patch level of another release"
+        pk = installed(s)
+        wrong = {n: v for n, v in pk.items() if p["packages"].get(n) != v}
+        if wrong:
+            return f"not from the patch level: {sorted(wrong.items())[:3]}"
+        if i.pretty != p["pretty"]:
+            return f"{i.pretty!r} on a {p['pretty']!r} patch level"
+        if run(s, "uname -r") != f"{p['kernel']}-generic" or pk.get(f"linux-image-{p['kernel']}-generic") is None:
+            return f"kernel {run(s, 'uname -r')!r}, patch level {p['kernel']!r}"
+        build = pk[f"linux-image-{p['kernel']}-generic"].rsplit(".", 1)[1]
+        if not run(s, "uname -v").startswith(f"#{build}-Ubuntu SMP"):
+            return f"uname -v {run(s, 'uname -v')[:30]!r} for build {build}"
+        mysql = i.banner(3306, NOW)[5:].split(b"\x00", 1)[0].decode()
+        if mysql != p["packages"]["mysql-server-8.0"]:
+            return f"MySQL greets as {mysql!r}, patch level {p['packages']['mysql-server-8.0']!r}"
+        ftp = re.search(r"vsFTPd ([\d.]+)", i.banner(21).decode()).group(1)
+        if not p["packages"]["vsftpd"].startswith(ftp + "-"):
+            return f"vsFTPd {ftp} greets, patch level {p['packages']['vsftpd']!r}"
+        if "nginx" in i.stack and run(s, "nginx -v") != f"nginx version: nginx/{pk['nginx'].split('-')[0]} (Ubuntu)":
+            return f"nginx -v {run(s, 'nginx -v')!r} with {pk.get('nginx')!r}"
+        return None
+    check(SEEDS, problem)
+
+
+@PENDING
+def test_the_timeline_runs_forward():
+    """Installed, then the kernel built, then the patch level's day, then the last boot, then now."""
+    def problem(seed):
+        i = machine(seed).ident
+        times = {"installed": i.installed, "kernel built": i.kernel_built, "patch level": i.patch["date"], "boot": i.boot(NOW), "now": NOW}
+        names = list(times)
+        for a, b in zip(names, names[1:]):
+            if not times[a] <= times[b]:
+                return f"{a} {time.strftime('%Y-%m-%d', time.gmtime(times[a]))} after {b} {time.strftime('%Y-%m-%d', time.gmtime(times[b]))}"
+        return None
+    check(SEEDS, problem)
+
+
+@PENDING
+def test_the_admins_history_runs():
+    """What .bash_history says the admin ran is there: no `command not found` for the machine's own tools."""
+    def problem(seed):
+        s = machine(seed)
+        for line in run(s, "cat /root/.bash_history").splitlines():
+            if line in ("reboot", "exit") or line.startswith("tail -f"):
+                continue  # would end the session or wait
+            out = run(machine.__wrapped__(seed), line)
+            if "not found" in out:
+                return f"{line!r}: {out.splitlines()[0][:60]!r}"
+        return None
+    check(SEEDS, problem)
+
+
+@PENDING
+def test_what_is_listed_can_be_read():
+    """A file `ls` shows in the places a detector looks at first can be opened (logs of the package manager, host keys, /boot)."""
+    places = ("/etc/ssh", "/var/log", "/var/log/apt", "/boot", "/root", "/home/ubuntu")
+
+    def problem(seed):
+        s = machine(seed)
+        for d in places:
+            for name in run(s, f"ls -A {d}").split():
+                out = run(s, f"cat {d}/{name}")
+                if "No such file or directory" in out:
+                    return f"{d}/{name} listed but missing"
+        return None
+    check(SEEDS[:100], problem)  # the same tree on every machine: a hundred suffice
+
+
+@PENDING
+def test_the_patch_levels_are_real_and_safe():
+    """Ten patch levels a release, oldest first; none with the OpenSSH hole that lets anyone in (CVE-2024-6387)."""
+    first_fixed = {"22.04": (0, 10), "24.04": (13, 3)}  # 1:8.9p1-3ubuntu0.10, 1:9.6p1-3ubuntu13.3; 20.04's 8.2p1 was never affected
+    need = ("openssh-server", "openssh-client", "openssh-sftp-server", "mysql-server-8.0", "vsftpd", "nginx")
+    for rel in honeysys.RELEASES:
+        levels = honeysys.PATCH_LEVELS[rel["id"]]
+        assert len(levels) == 10
+        assert [p["date"] for p in levels] == sorted(p["date"] for p in levels)
+        for p in levels:
+            assert p["pretty"].startswith(f"Ubuntu {rel['id']}") and p["kernel"].startswith(rel["kernel"] + "-")
+            assert p["kernel_built"] <= p["date"] < NOW
+            assert all(n in p["packages"] for n in need), p["date"]
+            if rel["id"] in first_fixed:
+                m = re.fullmatch(r"1:[\d.]+p1-3ubuntu(\d+)\.(\d+)", p["packages"]["openssh-server"])
+                assert m and tuple(map(int, m.groups())) >= first_fixed[rel["id"]], p["packages"]["openssh-server"]
+
+
+def test_the_same_seed_is_the_same_machine():
+    """Restarting NovaShield must not change a machine: everything above depends on the seed, never on chance."""
+    a, b = honeysys.Identity("inv-same"), honeysys.Identity("inv-same")
+    assert (a.ssh_version, a.kernel_release, a.kernel_version, a.pretty, a.installed) == (b.ssh_version, b.kernel_release, b.kernel_version,
+                                                                                          b.pretty, b.installed)
