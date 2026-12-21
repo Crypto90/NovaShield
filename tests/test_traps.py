@@ -935,3 +935,32 @@ def test_the_ssh_banner_follows_the_invented_reboot(monkeypatch):
 
     before, after = asyncio.run(scenario())
     assert after == "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.99" != before
+
+
+
+def test_the_host_key_files_are_the_keys_the_honeypot_presents():
+    """/etc/ssh/ssh_host_*_key.pub hold the public keys the SSH honeypot shows in the handshake: the same fingerprint."""
+    import asyncio
+
+    import asyncssh
+
+    from novashield import honeysys
+
+    seen = {}
+
+    async def handshake():
+        await ssh_honeypot.reconfigure(28026, shell=False)
+        try:
+            for alg, kind in (("ssh-ed25519", "ed25519"), ("ecdsa-sha2-nistp256", "ecdsa"), ("rsa-sha2-256", "rsa")):
+                key = await asyncssh.get_server_host_key("127.0.0.1", 28026, server_host_key_algs=[alg])
+                seen[kind] = key.export_public_key().decode().split()[:2]
+        finally:
+            await ssh_honeypot.reconfigure(0)
+
+    asyncio.run(handshake())
+    ident = ssh_honeypot.identity()
+    machine = honeysys.System(ident)
+    assert set(seen) == {"ed25519", "ecdsa", "rsa"}
+    for kind, (typ, blob) in seen.items():
+        line = machine.read(f"/etc/ssh/ssh_host_{kind}_key.pub")
+        assert line.split() == [typ, blob, f"root@{ident.hostname}"], kind

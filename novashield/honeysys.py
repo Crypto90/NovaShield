@@ -129,6 +129,7 @@ class Identity:
         self.disk_growth = r.uniform(2, 60) * 1024 ** 2  # bytes a day
         self.mysql_rate = _r(seed, "mysql").uniform(0.2, 20) / 60  # the other clients' connections a second (own stream: the rest stays)
         self._mysql_boot, self._mysql_id = 0.0, 0
+        self.host_keys: dict[str, str] = {}  # kind (ed25519, ecdsa, rsa) -> "type base64" of the honeypot's real host keys
         self._software(time.time() if now is None else now, drawn)
 
     def _software(self, now: float, drawn: dict[str, Any]) -> None:
@@ -315,6 +316,29 @@ _ids: "OrderedDict[str, Identity]" = OrderedDict()
 def _mysql_scramble() -> bytes:
     """20 random bytes the way mysqld picks them: 7 bits each, never NUL or '$'."""
     return bytes({0: 1, 36: 37}.get(b, b) for b in (x & 0x7F for x in secrets.token_bytes(20)))
+
+
+def host_pub(i: Identity, kind: str) -> str:
+    """/etc/ssh/ssh_host_<kind>_key.pub: the public host key the honeypot really presents (Identity.host_keys, set by the SSH
+    honeypot), so it matches the fingerprint a visitor saw; without one a valid key of the seed's own."""
+    key = i.host_keys.get(kind)
+    if key is None:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+
+        d = hashlib.sha256(f"{i.seed}:hostkey:{kind}".encode()).digest()
+        if kind == "ed25519":
+            pub = ed25519.Ed25519PrivateKey.from_private_bytes(d).public_key()
+        elif kind == "ecdsa":
+            pub = ec.derive_private_key(int.from_bytes(d, "big") % (2 ** 255) + 1, ec.SECP256R1()).public_key()
+        else:  # an odd 3072-bit modulus: what ssh-keygen -l reads as an RSA key (a real one cannot be derived from a seed)
+            n = bytearray(b"".join(hashlib.sha512(d + bytes([k])).digest() for k in range(6)))
+            n[0] |= 0x80
+            n[-1] |= 1
+            blob = b"\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x03\x01\x00\x01" + (len(n) + 1).to_bytes(4, "big") + b"\x00" + bytes(n)
+            return f"ssh-rsa {base64.b64encode(blob).decode()} root@{i.hostname}\n"
+        key = pub.public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+    return f"{key} root@{i.hostname}\n"
 
 
 def identity(seed: str, now: float | None = None) -> Identity:
@@ -771,7 +795,7 @@ class System:
             "/sys/class/dmi/id/board_vendor": i.virt[2] + "\n",
             "/var/www/html/index.html": "<!DOCTYPE html>\n<html>\n<head>\n<title>Welcome to nginx!</title>\n</head>\n<body>\n<h1>Welcome to nginx!</h1>\n</body>\n</html>\n",
             "/var/www/html/index.php": "<?php\nrequire __DIR__ . '/../app/bootstrap.php';\n",
-            "/etc/ssh/ssh_host_ed25519_key.pub": f"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{base64.b64encode(hashlib.sha256(i.seed.encode()).digest()).decode()[:43]} root@{i.hostname}\n",
+            "/etc/ssh/ssh_host_ed25519_key.pub": host_pub(i, "ed25519"),
             "/dev/null": "", "/var/log/auth.log": self.auth_log, "/var/log/syslog": self.syslog,
             "/var/log/dpkg.log": self.dpkg_log, "/var/log/apt/history.log": self.apt_history, "/var/log/apt/term.log": self.apt_term,
             "/var/log/apt/eipp.log.xz": "\xfd7zXZ\x00\x00\x04\xe6\xd6\xb4F", "/var/log/kern.log": "", "/var/log/nginx/access.log": "",
@@ -808,12 +832,7 @@ class System:
             "/etc/ssh/moduli": "# $OpenBSD: moduli,v 1.33 2023/10/25 20:26:01 dtucker Exp $\n# Time Type Tests Tries Size Generator Modulus\n" + "".join(
                 f"20230529{h:06d} 2 6 100 3071 {g} {hashlib.sha512(f'{i.version_id}:{k}'.encode()).hexdigest().upper() * 3}\n"
                 for k, (h, g) in enumerate(((10101, 2), (10233, 5), (11532, 2), (12004, 5)))),
-            "/etc/ssh/ssh_host_ecdsa_key.pub": "ecdsa-sha2-nistp256 " + base64.b64encode(
-                b"\x00\x00\x00\x13ecdsa-sha2-nistp256\x00\x00\x00\x08nistp256\x00\x00\x00\x41\x04"
-                + hashlib.sha512(f"{i.seed}:ecdsa".encode()).digest()).decode() + f" root@{i.hostname}\n",
-            "/etc/ssh/ssh_host_rsa_key.pub": "ssh-rsa " + base64.b64encode(
-                b"\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x03\x01\x00\x01\x00\x00\x01\x81\x00"
-                + b"".join(hashlib.sha512(f"{i.seed}:rsa:{k}".encode()).digest() for k in range(6))).decode() + f" root@{i.hostname}\n",
+            "/etc/ssh/ssh_host_ecdsa_key.pub": host_pub(i, "ecdsa"), "/etc/ssh/ssh_host_rsa_key.pub": host_pub(i, "rsa"),
         }
 
     def stat(self, p: str) -> tuple[str, int, float] | None:

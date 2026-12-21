@@ -62,7 +62,9 @@ def _host_keys(sensor: int | None = None) -> list[asyncssh.SSHKey]:
         d = d / f"sensor-{int(sensor)}"
     d.mkdir(parents=True, exist_ok=True)
     keys = []
-    for alg, name, extra in (("ssh-ed25519", "ssh_host_ed25519_key", {}), ("ssh-rsa", "ssh_host_rsa_key", {"key_size": 2048})):
+    # the first key is the seed of the invented server: new kinds only ever go to the end
+    for alg, name, extra in (("ssh-ed25519", "ssh_host_ed25519_key", {}), ("ssh-rsa", "ssh_host_rsa_key", {"key_size": 2048}),
+                             ("ecdsa-sha2-nistp256", "ssh_host_ecdsa_key", {})):
         p: Path = d / name
         if p.exists():
             keys.append(asyncssh.read_private_key(str(p)))
@@ -77,7 +79,14 @@ def _host_keys(sensor: int | None = None) -> list[asyncssh.SSHKey]:
 
 def identity(sensor: int | None = None) -> honeysys.Identity:
     """The invented server of this installation (or sensor): derived from its host key, the same after every restart."""
-    return honeysys.identity(honeysys.seed_of(_host_keys(sensor)[0].export_public_key(), sensor))
+    keys = _host_keys(sensor)
+    ident = honeysys.identity(honeysys.seed_of(keys[0].export_public_key(), sensor))
+    # /etc/ssh/*.pub shows the keys it presents, so they match the fingerprint a visitor saw
+    ident.host_keys = {_KINDS[k.get_algorithm()]: " ".join(k.export_public_key().decode().split()[:2]) for k in keys if k.get_algorithm() in _KINDS}
+    return ident
+
+
+_KINDS = {"ssh-ed25519": "ed25519", "ssh-rsa": "rsa", "ecdsa-sha2-nistp256": "ecdsa"}
 
 
 class _Session:

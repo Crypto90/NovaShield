@@ -315,3 +315,19 @@ def test_the_same_seed_is_the_same_machine():
     a, b = honeysys.Identity("inv-same"), honeysys.Identity("inv-same")
     assert (a.ssh_version, a.kernel_release, a.kernel_version, a.pretty, a.installed) == (b.ssh_version, b.kernel_release, b.kernel_version,
                                                                                           b.pretty, b.installed)
+
+
+def test_the_host_key_files_hold_valid_keys():
+    """Without the honeypot's own keys (no SSH listener) the .pub files still hold keys ssh-keygen would read."""
+    from cryptography.hazmat.primitives.serialization import load_ssh_public_key
+
+    def problem(seed):
+        s = machine(seed)
+        for kind in ("ed25519", "ecdsa", "rsa"):
+            line = run(s, f"cat /etc/ssh/ssh_host_{kind}_key.pub")
+            try:
+                load_ssh_public_key(" ".join(line.split()[:2]).encode())
+            except ValueError as exc:
+                return f"{kind}: {exc}"
+        return None
+    check(SEEDS[:50], problem)
