@@ -131,36 +131,50 @@ class Identity:
     def _software(self, now: float, drawn: dict[str, Any]) -> None:
         """Kernel, OpenSSH, point release and every package version: one patch level, the newest the admin had installed
         before the machine's last reboot. A machine is updated now and then (`apt upgrade`), the reboot makes the new kernel run."""
-        rel, levels = self.rel, honeypatches.levels().get(self.version_id)
-        self.previous, self.upgraded = None, 0.0
+        levels = honeypatches.levels().get(self.version_id)
         if not levels:  # no usable list at all: the values drawn on their own, as before the patch levels
-            self.patch = None
-            self.pretty, self.ssh_version, abi = drawn["pretty"], drawn["ssh"], drawn["abi"]
-            self.kernel_release, build = f"{rel['kernel']}-{abi}-generic", abi + rel["build"]
-            self.kernel_built, self.installed = drawn["built"], drawn["installed"]
-        else:
-            own = _r(self.seed, "patch")
-            lag = own.randint(1, 45) * DAY  # how long before that reboot the update was installed
-            boot = self.boot(now)
-            p = self.patch = next((x for x in reversed(levels) if x["date"] <= boot - lag), levels[0])
-            k = levels.index(p)
-            self.previous = levels[k - 1] if k else None
-            self.upgraded = max(float(p["date"]) + 3600, boot - lag)  # `apt upgrade` that brought it
-            pk = p["packages"]
-            self.pretty = p["pretty"]
-            upstream, _, debian = pk["openssh-server"].split(":", 1)[1].partition("-")
-            self.ssh_version = f"OpenSSH_{upstream} Ubuntu-{debian}"
-            self.kernel_release = f"{p['kernel']}-generic"
-            build = int(pk[f"linux-image-{self.kernel_release}"].rsplit(".", 1)[1])
-            self.kernel_built = p["kernel_built"]
-            # installed long before: the date drawn so far, unless the patch level's kernel is older than that - and never before the release
-            hi = self.kernel_built - own.randint(30, 300) * DAY
-            lo = RELEASED[self.version_id] + 14 * DAY
-            self.installed = min(drawn["installed"], hi)
-            if self.installed < lo:
-                self.installed = lo + own.randint(0, max(0, int(hi - lo) // DAY)) * DAY + own.randint(0, DAY - 1)
+            return self._drawn(drawn)
+        own = _r(self.seed, "patch")
+        lag = own.randint(DAY, 45 * DAY)  # how long before that reboot the update was installed (to the second, not to the boot's time of day)
+        late = own.randint(2 * 3600, 21 * DAY)  # how soon after a patch level came out the admin got to it at the latest
+        boot = self.boot(now)
+        # the newest level before the update; a list whose levels are all newer than the boot: its oldest that still fits before the boot
+        p = next((x for x in reversed(levels) if x["date"] <= boot - lag), None) or next((x for x in levels if x["date"] + 7200 <= boot), None)
+        if p is None:  # nothing in the list is older than this boot: treat it like no list
+            return self._drawn(drawn)
+        self.patch = p
+        k = levels.index(p)
+        self.previous = levels[k - 1] if k else None
+        # `apt upgrade` that brought it: after the level came out, before the reboot - and not years after the level (a stale list)
+        self.upgraded = max(float(p["date"]) + 3600, min(boot - lag, float(p["date"]) + late))
+        self.upgraded = min(self.upgraded, boot - 600)
+        pk = p["packages"]
+        self.pretty = p["pretty"]
+        upstream, _, debian = pk["openssh-server"].split(":", 1)[1].partition("-")
+        self.ssh_version = f"OpenSSH_{upstream} Ubuntu-{debian}"
+        self.kernel_release = f"{p['kernel']}-generic"
+        build = int(pk[f"linux-image-{self.kernel_release}"].rsplit(".", 1)[1])
+        self.kernel_built = p["kernel_built"]
+        # installed long before: the date drawn so far, unless the patch level's kernel is older than that - and never before the release
+        hi = self.kernel_built - own.randint(30, 300) * DAY
+        lo = RELEASED[self.version_id] + 14 * DAY
+        self.installed = min(drawn["installed"], hi)
+        if self.installed < lo:
+            self.installed = lo + own.randint(0, max(0, int(hi - lo) // DAY)) * DAY + own.randint(0, DAY - 1)
+        self._uts(build)
+
+    def _drawn(self, drawn: dict[str, Any]) -> None:
+        """Without a usable patch level: the values drawn on their own, as before the patch levels."""
+        rel = self.rel
+        self.patch, self.previous, self.upgraded = None, None, 0.0
+        self.pretty, self.ssh_version, abi = drawn["pretty"], drawn["ssh"], drawn["abi"]
+        self.kernel_release = f"{rel['kernel']}-{abi}-generic"
+        self.kernel_built, self.installed = drawn["built"], drawn["installed"]
+        self._uts(abi + rel["build"])
+
+    def _uts(self, build: int) -> None:
         b = time.gmtime(self.kernel_built)
-        self.kernel_version = (f"#{build}-Ubuntu SMP{rel['preempt']} {time.strftime('%a %b', b)} {b.tm_mday:>2} "
+        self.kernel_version = (f"#{build}-Ubuntu SMP{self.rel['preempt']} {time.strftime('%a %b', b)} {b.tm_mday:>2} "
                                f"{time.strftime('%H:%M:%S UTC %Y', b)}")
 
     def package(self, name: str) -> str | None:

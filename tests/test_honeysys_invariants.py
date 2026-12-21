@@ -112,13 +112,45 @@ def test_the_timeline_runs_forward():
     """The release came out, then the machine was installed, the kernel built, the patch level's day, the last boot, now."""
     def problem(seed):
         i = machine(seed).ident
-        times = {"release": honeysys.RELEASED[i.version_id], "installed": i.installed, "kernel built": i.kernel_built, "patch level": i.patch["date"], "boot": i.boot(NOW), "now": NOW}
+        times = {"release": honeysys.RELEASED[i.version_id], "installed": i.installed, "kernel built": i.kernel_built, "patch level": i.patch["date"],
+                 "upgrade": i.upgraded, "boot": i.boot(NOW), "now": NOW}
         names = list(times)
         for a, b in zip(names, names[1:]):
             if not times[a] <= times[b]:
                 return f"{a} {time.strftime('%Y-%m-%d', time.gmtime(times[a]))} after {b} {time.strftime('%Y-%m-%d', time.gmtime(times[b]))}"
         return None
     check(SEEDS, problem)
+
+
+def test_the_upgrade_is_its_own_moment():
+    """`apt upgrade` ran at some time of its own - not to the second at the boot's time of day, a few days before it."""
+    same = [seed for seed in SEEDS if int(machine(seed).ident.boot(NOW) - machine(seed).ident.upgraded) % 86400 == 0]
+    assert len(same) <= 2, f"{len(same)} of {len(SEEDS)} machines upgraded at the boot's time of day: {same[:SHOWN]}"
+
+
+def test_a_stale_list_makes_no_upgrade_from_the_future():
+    """Two years without a new list: the machines run its newest levels, upgraded weeks after those came out - not in years to come."""
+    later = NOW + 730 * 86400
+
+    def problem(seed):
+        i = honeysys.Identity(seed, now=later)
+        if i.patch is None:
+            return "no patch level"
+        if not i.patch["date"] < i.upgraded <= i.patch["date"] + 21 * 86400:
+            return f"upgraded {time.strftime('%Y-%m-%d', time.gmtime(i.upgraded))} for the level of {time.strftime('%Y-%m-%d', time.gmtime(i.patch['date']))}"
+        return None
+    check(SEEDS[:200], problem)
+
+
+def test_a_list_newer_than_the_boot_is_not_used(monkeypatch):
+    """Levels that all came out after the machine's boot cannot be what it runs: then it runs on the values drawn on their own."""
+    i = honeysys.Identity("inv0", now=NOW)
+    boot = i.boot(NOW)
+    levels = {rid: [dict(x, date=int(boot) + 86400) for x in ls] for rid, ls in honeypatches.levels().items()}
+    monkeypatch.setattr(honeypatches, "levels", lambda: levels)
+    j = honeysys.Identity("inv0", now=NOW)
+    assert j.patch is None and j.upgraded == 0.0
+    assert j.kernel_release.endswith("-generic") and j.ssh_version.startswith("OpenSSH_")
 
 
 def test_the_admins_history_runs():
