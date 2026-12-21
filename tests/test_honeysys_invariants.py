@@ -230,6 +230,40 @@ def test_ls_lines_up_its_columns():
         assert len(starts) == 1, f"{d}: names start in columns {sorted(starts)}"
 
 
+# package: (command that tells its version, how the version shows: "up" upstream 2.34.1, "full" the Debian version)
+PACKAGE_VERSION_COMMANDS = {
+    "git": ("git --version", "up"), "snapd": ("snap version", "full"), "cloud-init": ("cloud-init --version", "full"), "apt": ("apt --version", "num"),
+    "perl-base": ("perl -v", "up"), "mysql-server-8.0": ("mysqld --version", "full"), "mysql-client-8.0": ("mysql --version", "full"),
+    "postgresql": ("psql --version", "full"), "redis-server": ("redis-cli --version", "up"), "apache2": ("apache2 -v", "up"),
+    "nginx": ("nginx -v", "up"), "openssh-client": ("ssh -V", "up"),
+}
+
+
+def test_every_package_answers_with_its_version():
+    """A package dpkg lists has its command, and the command tells the version dpkg tells."""
+    def problem(seed):
+        s = machine(seed)
+        for name, version in installed(s).items():
+            key = "postgresql" if re.fullmatch(r"postgresql-\d+", name) else name
+            if key not in PACKAGE_VERSION_COMMANDS:
+                continue
+            line, how = PACKAGE_VERSION_COMMANDS[key]
+            bare = version.split(":", 1)[-1]
+            want = bare if how == "full" else re.split(r"[+~]", bare.rsplit("-", 1)[0] if "-" in bare else bare)[0]
+            if how == "num":
+                want = re.match(r"[\d.]*\d", want).group(0) + " "
+            if key == "openssh-client":
+                want = bare.split("-")[0]
+            out = run(s, line + " 2>&1")
+            if want not in out:
+                return f"{name} {version}: `{line}` says {out.strip()[:80]!r}"
+        for svc in ("nginx", "mysql"):
+            if svc not in s.ident.stack and "No such file" not in run(s, f"ls /var/log/{svc} 2>&1"):
+                return f"/var/log/{svc} there without {svc}"
+        return None
+    check(SEEDS[:300], problem)
+
+
 def test_the_patch_levels_are_real_and_safe():
     """Ten patch levels a release, oldest first; none with the OpenSSH hole that lets anyone in (CVE-2024-6387)."""
     first_fixed = {"22.04": (0, 10), "24.04": (13, 3)}  # 1:8.9p1-3ubuntu0.10, 1:9.6p1-3ubuntu13.3; 20.04's 8.2p1 was never affected

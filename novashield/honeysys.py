@@ -460,6 +460,9 @@ STACK_COMMANDS = {"nginx": ("nginx",), "docker": ("docker",), "php": ("php",), "
 # packages of a service, shown when the machine runs it ({php}/{pg}: the release's)
 STACK_PACKAGES = {"nginx": ("nginx",), "mysql": ("mysql-server-8.0", "mysql-client-8.0"), "php": ("php{php}-fpm", "php{php}-cli"),
                   "postgres": ("postgresql-{pg}",), "redis": ("redis-server",), "docker": ("docker.io",), "apache2": ("apache2",)}
+# commands a package brings, there when `dpkg -l` lists the package (postgresql-<n>: any version)
+PACKAGE_COMMANDS = {"git": ("git",), "snapd": ("snap",), "cloud-init": ("cloud-init",), "netplan.io": ("netplan",), "mysql-server-8.0": ("mysqld",),
+                    "postgresql": ("psql",), "redis-server": ("redis-cli", "redis-server"), "apache2": ("apache2", "apache2ctl")}
 SERVICE_PACKAGE = re.compile(r"(mysql-(server|client)-[\d.]+|nginx|vsftpd|postfix|apache2|redis-server|docker\.io|php[\d.]+-\w+|postgresql-\d+)")
 OPENSSL = {"20.04": "OpenSSL 1.1.1f  31 Mar 2020", "22.04": "OpenSSL 3.0.2 15 Mar 2022", "24.04": "OpenSSL 3.0.13 30 Jan 2024"}
 PACKAGE_INFO = {  # name: (section, architecture, description) - what `dpkg -l` and `dpkg -s` say
@@ -661,6 +664,9 @@ class System:
              "/var/log/nginx": ["access.log", "error.log"], "/var/log/mysql": ["error.log"]}
         for link in ("bin", "sbin", "lib", "lib32", "lib64", "libx32"):
             d.pop("/" + link, None)
+        for svc in ("nginx", "mysql"):  # a service's log directory is there with the service only
+            if svc not in i.stack:
+                d.pop(f"/var/log/{svc}", None)
         for t in ("/tmp", "/var/tmp"):
             for x in self._private():
                 d[f"{t}/{x}"] = ["tmp"]
@@ -684,6 +690,8 @@ class System:
         if p.startswith(("/usr/bin/", "/usr/sbin/")) and p.rsplit("/", 1)[1] in self.base_dirs()["/usr/bin"]:
             name = p.rsplit("/", 1)[1]
             return "\x7fELF" + "\0" * min(SIZES.get(name, 30000 + int(hashlib.md5(name.encode(), usedforsecurity=False).hexdigest()[:4], 16) * 3), 200)
+        if p.startswith(("/var/log/nginx/", "/var/log/mysql/")) and p.split("/")[3] not in i.stack:  # logs of a service it does not run
+            return None
         if self._texts is None:
             self._texts = self._build_texts()
         f = self._texts.get(p)
@@ -2511,8 +2519,12 @@ class System:
     def c_apt(self, a, i):
         args = [x for x in a[1:] if not x.startswith("-")]
         c = self.ident.codename
+        apt = (self._pv("apt") or ({"20.04": "2.0.10", "22.04": "2.4.13", "24.04": "2.7.14"}[self.ident.version_id],))[0]
+        apt = re.match(r"[\d.]*\d", apt).group(0)  # 2.7.14build2, 2.4.15ubuntu0.1: apt names the upstream number only
+        if "--version" in a or "-v" in a:
+            return f"apt {apt} (amd64)\n", "", 0
         if not args:
-            return "apt 2.4.13 (amd64)\nUsage: apt [options] command\n", "", 1
+            return f"apt {apt} (amd64)\nUsage: apt [options] command\n", "", 1
         if args[0] == "update":
             self.delay += 6
             return (f"Err:1 http://archive.ubuntu.com/ubuntu {c} InRelease\n  Temporary failure resolving 'archive.ubuntu.com'\n"
@@ -2526,13 +2538,31 @@ class System:
                 return head, "".join(f"E: Unable to locate package {p}\n" for p in pkgs[:5]), 100
             return head + "Calculating upgrade... Done\n0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n", "", 0
         if args[0] == "list":
-            return "Listing... Done\n", "", 0
+            if not ({"--installed", "--upgradable", "--upgradeable"} & set(a)):
+                return "Listing... Done\n", "", 0
+            warn = "\nWARNING: apt does not have a stable CLI interface. Use with caution in scripts.\n\n"
+            if "--installed" not in a:
+                return "Listing... Done\n", warn, 0
+            want = [x for x in args[1:]]
+            rows = [f"{n}/{c}-updates,{c}-security,now {v} {self._info(n)[1]} [installed]" for n, v in self.packages().items()
+                    if not want or any(fnmatch.fnmatchcase(n, w) for w in want)]
+            return "Listing... Done\n" + "".join(r + "\n" for r in rows), warn, 0
         return "", f"E: Invalid operation {args[0]}\n", 100
 
     c_apt_get = c_apt
 
     def own_commands(self) -> set[str]:
-        return {c for x in self.ident.stack for c in STACK_COMMANDS.get(x, ())}
+        """Commands this machine has beyond the common ones: those of its services and of the packages it lists."""
+        pk = {re.sub(r"^postgresql-\d+$", "postgresql", n) for n in self.packages()}
+        return {c for x in self.ident.stack for c in STACK_COMMANDS.get(x, ())} | {c for n in pk for c in PACKAGE_COMMANDS.get(n, ())}
+
+    def _pv(self, name: str) -> tuple[str, str] | None:
+        """(upstream version, full Debian version) of an installed package: 1:2.34.1-1ubuntu1.11 -> 2.34.1."""
+        v = self.packages().get(name)
+        if v is None:
+            return None
+        bare = v.split(":", 1)[-1]
+        return re.split(r"[+~]", bare.rsplit("-", 1)[0] if "-" in bare else bare)[0], v
 
     def packages(self) -> dict[str, str]:
         """{package: version} installed on the machine: the base system of its patch level and the packages of its services."""
@@ -2716,10 +2746,115 @@ class System:
 
     def c_perl(self, a, i):
         if "-v" in a or "--version" in a:
-            v = self.ident.rel["perl"]
-            return (f"\nThis is perl 5, version {v}, subversion 0 (v5.{v}.0) built for x86_64-linux-gnu-thread-multi\n"
-                    "\nCopyright 1987-2022, Larry Wall\n"), "", 0
+            up = (self._pv("perl-base") or (f"5.{self.ident.rel['perl']}.0",))[0]
+            _, v, sub = (up.split(".") + ["0", "0"])[:3]
+            year = {"30": 2020, "34": 2021, "38": 2023}.get(v, 2022)
+            return (f"\nThis is perl 5, version {v}, subversion {sub} (v{up}) built for x86_64-linux-gnu-thread-multi\n"
+                    f"\nCopyright 1987-{year}, Larry Wall\n\nPerl may be copied only under the terms of either the Artistic License or the\n"
+                    "GNU General Public License, which may be found in the Perl 5 source kit.\n\nComplete documentation for Perl, including FAQ lists,\n"
+                    "should be found on this system using \"man perl\" or \"perldoc perl\".  If you have access to the\n"
+                    "Internet, point your browser at https://www.perl.org/, the Perl Home Page.\n\n"), "", 0
         return "", "", 0
+
+    def c_git(self, a, i):
+        v = (self._pv("git") or ("2.34.1",))[0]
+        if "--version" in a or a[1:2] == ["version"]:
+            return f"git version {v}\n", "", 0
+        if len(a) == 1 or a[1] in ("-h", "--help", "help"):
+            return ("usage: git [--version] [--help] [-C <path>] [-c <name>=<value>]\n           [--exec-path[=<path>]] [--html-path] [--man-path] "
+                    "[--info-path]\n           [-p | --paginate | -P | --no-pager] [--no-replace-objects] [--bare]\n           [--git-dir=<path>] "
+                    "[--work-tree=<path>] [--namespace=<name>]\n           <command> [<args>]\n"), "", 1 if len(a) == 1 else 0
+        if a[1] == "clone" and len(a) > 2:
+            repo = a[-1].rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+            self.delay += 2
+            return "", (f"Cloning into '{repo}'...\nfatal: unable to access '{a[-1]}': Could not resolve host: "
+                        f"{re.sub(r'^[a-z]+://([^/@]*@)?', '', a[-1]).split('/')[0].split(':')[0]}\n"), 128
+        if a[1] == "config":
+            return "", "", 1
+        return "", "fatal: not a git repository (or any of the parent directories): .git\n", 128
+
+    def c_snap(self, a, i):
+        pv = self._pv("snapd")
+        v = pv[1] if pv else "2.66.1"
+        if a[1:2] in (["version"], ["--version"]):
+            rows = (("snap", v), ("snapd", v), ("series", "16"), ("ubuntu", self.ident.version_id), ("kernel", self.ident.kernel_release))
+            return "".join(f"{k:<7} {x}\n" for k, x in rows), "", 0
+        if a[1:2] == ["list"]:
+            return "", "No snaps are installed yet. Try 'snap install hello-world'.\n", 0
+        if a[1:2] in (["install"], ["remove"], ["refresh"]):
+            self.delay += 3
+            return "", "error: cannot communicate with server: timeout exceeded while waiting for response\n", 1
+        return "", f"error: unknown command \"{a[1] if len(a) > 1 else ''}\", see 'snap help'.\n", 1
+
+    def c_cloud_init(self, a, i):
+        pv = self._pv("cloud-init")
+        if "--version" in a or "-v" in a:
+            return f"/usr/bin/cloud-init {pv[1] if pv else CLOUD_INIT_GA[self.ident.version_id]}\n", "", 0
+        if a[1:2] == ["status"]:
+            return "status: done\n", "", 0
+        return "", ("usage: /usr/bin/cloud-init [-h] [--version] [--debug] [--force] [--all-stages]\n"
+                    "                           {init,modules,single,query,features,analyze,devel,collect-logs,clean,status,schema} ...\n"
+                    "/usr/bin/cloud-init: error: the following arguments are required: subcommand\n"), 2
+
+    def c_netplan(self, a, i):
+        if a[1:2] in (["apply"], ["generate"]):
+            return "", "", 0
+        if a[1:2] == ["get"]:
+            return self.read("/etc/netplan/50-cloud-init.yaml") or "network:\n  version: 2\n", "", 0
+        usage = ("usage: /usr/sbin/netplan  [-h] [--debug]  ...\n\nNetwork configuration in YAML\n\noptions:\n  -h, --help  show this help message "
+                 "and exit\n  --debug     Enable debug messages\n\nAvailable commands:\n  \n    help      Show this help message\n    apply     Apply "
+                 "current netplan config to running system\n    generate  Generate backend specific configuration files from /etc/netplan/*.yaml\n"
+                 "    get       Get a setting by specifying a nested key like \"ethernets.eth0.addresses\", or \"all\"\n    info      Show available "
+                 "features\n    ip        Retrieve IP information from the system\n    set       Add new setting by specifying a dotted key=value pair "
+                 "like ethernets.eth0.dhcp4=true\n    try       Try to apply a new netplan config to running system, with automatic rollback\n")
+        if a[1:2] in (["-h"], ["--help"], ["help"]):
+            return usage, "", 0
+        return "", "You need to specify a command\n" + usage, 1
+
+    def c_mysqld(self, a, i):
+        v = (self._pv("mysql-server-8.0") or ("", "8.0.40-0ubuntu0.22.04.1"))[1]
+        if "--version" in a or "-V" in a:
+            return f"/usr/sbin/mysqld  Ver {v} for Linux on x86_64 ((Ubuntu))\n", "", 0
+        t = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(self.now()))
+        return "", (f"{t}.{int(self.now() * 1e6) % 1000000:06d}Z 0 [System] [MY-010116] [Server] /usr/sbin/mysqld (mysqld {v.split('-')[0]}) starting as "
+                    f"process {self.next_pid}\n{t}.{int(self.now() * 1e6 + 731) % 1000000:06d}Z 0 [ERROR] [MY-010123] [Server] Fatal error: Please read "
+                    "\"Security\" section of the manual to find out how to run mysqld as root!\n"
+                    f"{t}.{int(self.now() * 1e6 + 902) % 1000000:06d}Z 0 [ERROR] [MY-010119] [Server] Aborting\n"), 1
+
+    def c_psql(self, a, i):
+        name = next((n for n in self.packages() if re.fullmatch(r"postgresql-\d+", n)), None)
+        if name and ("--version" in a or "-V" in a):
+            up, v = self._pv(name)
+            return f"psql (PostgreSQL) {up} (Ubuntu {v})\n", "", 0
+        return "", ('psql: error: connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed: FATAL:  role "root" does not exist\n'), 2
+
+    def c_redis_cli(self, a, i):
+        up = (self._pv("redis-server") or ("6.0.16",))[0]
+        if "--version" in a or "-v" in a:
+            return f"redis-cli {up}\n", "", 0
+        words = [x for x in a[1:] if not x.startswith("-")]
+        if words[:1] and words[0].lower() == "ping":
+            return "PONG\n", "", 0
+        return "(error) NOAUTH Authentication required.\n", "", 0
+
+    def c_redis_server(self, a, i):
+        up = (self._pv("redis-server") or ("6.0.16",))[0]
+        if "--version" in a or "-v" in a:
+            build = hashlib.md5(f"redis:{up}".encode(), usedforsecurity=False).hexdigest()[:16]
+            return f"Redis server v={up} sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build={build}\n", "", 0
+        return "", "# Warning: Could not create server TCP listening socket *:6379: bind: Address already in use\n", 1
+
+    def c_apache2(self, a, i):
+        up = (self._pv("apache2") or ("2.4.52",))[0]
+        if "-v" in a or "-V" in a or "--version" in a:
+            p = self.ident.patch
+            t = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime((p["date"] if p else self.ident.installed) - 4 * DAY - 7211))
+            return f"Server version: Apache/{up} (Ubuntu)\nServer built:   {t}\n", "", 0
+        if a[0].endswith("apache2ctl") and a[1:2] == ["configtest"]:
+            return "", "Syntax OK\n", 0
+        return "", "[core:warn] [pid 1] AH00111: Config variable ${APACHE_RUN_DIR} is not defined\napache2: Syntax error on line 80 of /etc/apache2/apache2.conf: DefaultRuntimeDir must be a valid directory, absolute or relative to ServerRoot\n", 1
+
+    c_apache2ctl = c_apache2
 
     # ---- files
 
@@ -3384,6 +3519,8 @@ class System:
         return self.command(a[1:], i) if len(a) > 1 else ("", "", 0)
 
     def c_mysql(self, a, i):
+        if ("--version" in a or "-V" in a) and self._pv("mysql-client-8.0"):
+            return f"mysql  Ver {self._pv('mysql-client-8.0')[1]} for Linux on x86_64 ((Ubuntu))\n", "", 0
         return "", "ERROR 1045 (28000): Access denied for user 'root'@'localhost' (using password: NO)\n" if "mysql" in self.ident.stack else \
             "ERROR 2002 (HY000): Can't connect to local MySQL server through socket '/var/run/mysqld/mysqld.sock' (2)\n", 1
 
