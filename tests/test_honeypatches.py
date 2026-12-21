@@ -1,0 +1,118 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The patch level list of the invented machines: built in, replaceable by an update, never trusted unchecked."""
+import copy
+import json
+from datetime import datetime, timezone
+
+import pytest
+
+from novashield import honeypatches
+
+SSH = {"20.04": "1:8.2p1-4ubuntu0.13", "22.04": "1:8.9p1-3ubuntu0.18", "24.04": "1:9.6p1-3ubuntu13.14"}
+
+
+def level(rid, day="2026-11-01", abi="100"):
+    kernel = honeypatches.EXPECT[rid][0] + abi
+    pk = {p: "1.0-1" for p in honeypatches.NEEDED}
+    pk.update({"openssh-server": SSH[rid], "openssh-client": SSH[rid], "openssh-sftp-server": SSH[rid],
+               f"linux-image-{kernel}-generic": f"{kernel}.110"})
+    return {"date": day, "pretty": f"Ubuntu {rid}.1 LTS", "kernel": kernel, "kernel_built": "2026-10-20T08:00:00+00:00", "packages": pk}
+
+
+def document(generated="2026-12-01"):
+    return {"format": 1, "generated": generated,
+            "releases": {rid: [level(rid, "2026-10-25", "99"), level(rid)] for rid in honeypatches.EXPECT}}
+
+
+@pytest.fixture()
+def lists(tmp_path, monkeypatch):
+    """A built-in list and an update location of the test's own."""
+    builtin, update = tmp_path / "builtin.json", tmp_path / "data" / "honeypot" / "patch_levels.json"
+    monkeypatch.setattr(honeypatches, "BUILTIN", builtin)
+    monkeypatch.setattr(honeypatches, "update_path", lambda: update)
+    honeypatches.reload()
+    yield builtin, update
+    honeypatches.reload()
+
+
+def test_a_good_document_is_read_with_its_dates():
+    got = honeypatches.check(document())
+    assert set(got) == set(honeypatches.EXPECT) and len(got["22.04"]) == 2
+    p = got["22.04"][1]
+    assert p["date"] == datetime(2026, 11, 1, tzinfo=timezone.utc).timestamp()
+    assert p["kernel_built"] == datetime(2026, 10, 20, 8, tzinfo=timezone.utc).timestamp() and p["packages"]["openssh-server"] == SSH["22.04"]
+
+
+@pytest.mark.parametrize("spoil", [
+    lambda d: d["releases"]["22.04"][0]["packages"].update({"openssh-server": "1:8.9p1-3ubuntu0.18\r\nX"}),  # would break the SSH banner
+    lambda d: d["releases"]["22.04"][0]["packages"].update({"mysql-server-8.0": "8.0.46\x00"}),  # would end the MySQL version early
+    lambda d: d["releases"]["22.04"][0]["packages"].update({"nginx": "1.18.0 (Ubuntu)"}),
+    lambda d: d["releases"]["22.04"][0]["packages"].update({"Bad Name": "1.0"}),
+    lambda d: d["releases"]["22.04"][0]["packages"].pop("vsftpd"),
+    lambda d: d["releases"]["22.04"][0]["packages"].update({"openssh-server": "1:9.6p1-3ubuntu13.14"}),  # another release's OpenSSH
+    lambda d: d["releases"]["22.04"][0]["packages"].update({"openssh-client": "1:8.9p1-3ubuntu0.10"}),  # client and server apart
+    lambda d: d["releases"]["22.04"][0].update({"kernel": "6.8.0-100"}),
+    lambda d: d["releases"]["22.04"][0].update({"pretty": "Ubuntu 24.04.1 LTS"}),
+    lambda d: d["releases"]["22.04"][0].update({"date": "2026-10-01"}),  # kernel built after the level's day
+    lambda d: d["releases"]["22.04"][1].update({"date": "2099-01-01"}),  # from the future
+    lambda d: d["releases"]["22.04"][0].update({"kernel_built": "2026-10-20T08:00:00"}),  # no zone
+    lambda d: d["releases"]["22.04"][0].update({"extra": 1}),
+    lambda d: d["releases"]["22.04"].reverse(),  # not oldest first
+    lambda d: d["releases"].pop("20.04"),
+    lambda d: d["releases"].update({"22.04": []}),
+    lambda d: d.update({"format": 2}),
+    lambda d: d.update({"generated": None}),
+])
+def test_a_spoilt_document_is_refused_whole(spoil):
+    d = copy.deepcopy(document())
+    spoil(d)
+    with pytest.raises(ValueError):
+        honeypatches.check(d)
+
+
+def test_releases_the_machines_do_not_know_are_ignored():
+    d = document()
+    d["releases"]["26.04"] = [{"anything": "goes"}]
+    assert set(honeypatches.check(d)) == set(honeypatches.EXPECT)
+
+
+def test_a_newer_valid_update_replaces_the_builtin_list(lists):
+    builtin, update = lists
+    builtin.write_text(json.dumps(document("2026-12-01")))
+    assert honeypatches.levels()["22.04"][1]["packages"]["vsftpd"] == "1.0-1"
+    newer = document("2026-12-15")
+    newer["releases"]["22.04"][1]["packages"]["vsftpd"] = "3.0.5-0ubuntu1.1"
+    honeypatches.install(json.dumps(newer).encode())
+    assert update.exists() and not update.with_suffix(".tmp").exists()
+    assert honeypatches.levels()["22.04"][1]["packages"]["vsftpd"] == "3.0.5-0ubuntu1.1"
+    honeypatches.reload()  # also after a restart
+    assert honeypatches.levels()["22.04"][1]["packages"]["vsftpd"] == "3.0.5-0ubuntu1.1"
+
+
+def test_an_older_or_broken_update_leaves_the_builtin_list(lists):
+    builtin, update = lists
+    builtin.write_text(json.dumps(document("2026-12-15")))
+    update.parent.mkdir(parents=True)
+    older = document("2026-12-01")
+    older["releases"]["22.04"][1]["packages"]["vsftpd"] = "9.9-9"
+    update.write_text(json.dumps(older))
+    assert honeypatches.levels()["22.04"][1]["packages"]["vsftpd"] == "1.0-1"
+    update.write_text("{not json")
+    honeypatches.reload()
+    assert honeypatches.levels()["22.04"][1]["packages"]["vsftpd"] == "1.0-1"
+
+
+def test_install_refuses_what_it_cannot_use(lists):
+    _, update = lists
+    bad = document("2026-12-15")
+    bad["releases"]["24.04"][0]["packages"]["nginx"] = "1.24\n"
+    with pytest.raises(ValueError):
+        honeypatches.install(json.dumps(bad).encode())
+    with pytest.raises(ValueError):
+        honeypatches.install(b" " * (honeypatches.MAX_BYTES + 1))
+    assert not update.exists()
+
+
+def test_without_any_list_there_are_no_patch_levels(lists):
+    assert honeypatches.levels() == {}

@@ -7,7 +7,7 @@ the package list, the build date with the uptime. One machine that contradicts i
 checks run over a thousand seeds.
 
 The software of a machine comes from one patch level - a snapshot of a real Ubuntu installation on one day
-(`honeysys.PATCH_LEVELS`, the one a machine runs is `Identity.patch`). Nothing is drawn on its own.
+(`honeypatches.levels()`, the one a machine runs is `Identity.patch`). Nothing is drawn on its own.
 """
 import re
 import time
@@ -15,7 +15,7 @@ from functools import lru_cache
 
 import pytest
 
-from novashield import honeysys
+from novashield import honeypatches, honeysys
 
 SEEDS = [f"inv{n}" for n in range(1000)]
 NOW = time.time()
@@ -86,7 +86,7 @@ def test_the_software_comes_from_one_patch_level():
     def problem(seed):
         s = machine(seed)
         i, p = s.ident, s.ident.patch
-        if p not in honeysys.PATCH_LEVELS[i.version_id]:
+        if p not in honeypatches.levels()[i.version_id]:
             return "patch level of another release"
         pk = installed(s)
         wrong = {n: v for n, v in pk.items() if p["packages"].get(n) != v}
@@ -162,7 +162,7 @@ def test_the_patch_levels_are_real_and_safe():
     first_fixed = {"22.04": (0, 10), "24.04": (13, 3)}  # 1:8.9p1-3ubuntu0.10, 1:9.6p1-3ubuntu13.3; 20.04's 8.2p1 was never affected
     need = ("openssh-server", "openssh-client", "openssh-sftp-server", "mysql-server-8.0", "vsftpd", "nginx")
     for rel in honeysys.RELEASES:
-        levels = honeysys.PATCH_LEVELS[rel["id"]]
+        levels = honeypatches.levels()[rel["id"]]
         assert len(levels) == 10
         assert [p["date"] for p in levels] == sorted(p["date"] for p in levels)
         for p in levels:
