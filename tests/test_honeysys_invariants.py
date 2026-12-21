@@ -21,7 +21,6 @@ SEEDS = [f"inv{n}" for n in range(1000)]
 NOW = time.time()
 SHOWN = 5  # failing machines named in a report
 
-PENDING = pytest.mark.xfail(strict=True, reason="one patch level per machine: not built yet")
 
 
 @lru_cache(maxsize=None)
@@ -110,10 +109,10 @@ def test_the_software_comes_from_one_patch_level():
 
 
 def test_the_timeline_runs_forward():
-    """Installed, then the kernel built, then the patch level's day, then the last boot, then now."""
+    """The release came out, then the machine was installed, the kernel built, the patch level's day, the last boot, now."""
     def problem(seed):
         i = machine(seed).ident
-        times = {"installed": i.installed, "kernel built": i.kernel_built, "patch level": i.patch["date"], "boot": i.boot(NOW), "now": NOW}
+        times = {"release": honeysys.RELEASED[i.version_id], "installed": i.installed, "kernel built": i.kernel_built, "patch level": i.patch["date"], "boot": i.boot(NOW), "now": NOW}
         names = list(times)
         for a, b in zip(names, names[1:]):
             if not times[a] <= times[b]:
@@ -136,7 +135,6 @@ def test_the_admins_history_runs():
     check(SEEDS, problem)
 
 
-@PENDING
 def test_what_is_listed_can_be_read():
     """A file `ls` shows in the places a detector looks at first can be opened (logs of the package manager, host keys, /boot)."""
     places = ("/etc/ssh", "/var/log", "/var/log/apt", "/boot", "/root", "/home/ubuntu")

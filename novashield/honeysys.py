@@ -30,6 +30,8 @@ from . import honeypatches, honeyworld
 
 OUT_MAX = 24000
 DAY = 86400
+RELEASED = {"20.04": 1587600000, "22.04": 1650499200, "24.04": 1714003200}  # the day each release came out
+CLOUD_INIT_GA = {"20.04": "20.1-10-g71af48df-0ubuntu5", "22.04": "22.1-14-g2e17a0d6-0ubuntu1~22.04.5", "24.04": "24.1.3-0ubuntu3"}
 
 # --------------------------------------------------------------------------- the machine
 
@@ -130,6 +132,7 @@ class Identity:
         """Kernel, OpenSSH, point release and every package version: one patch level, the newest the admin had installed
         before the machine's last reboot. A machine is updated now and then (`apt upgrade`), the reboot makes the new kernel run."""
         rel, levels = self.rel, honeypatches.levels().get(self.version_id)
+        self.previous, self.upgraded = None, 0.0
         if not levels:  # no usable list at all: the values drawn on their own, as before the patch levels
             self.patch = None
             self.pretty, self.ssh_version, abi = drawn["pretty"], drawn["ssh"], drawn["abi"]
@@ -140,6 +143,9 @@ class Identity:
             lag = own.randint(1, 45) * DAY  # how long before that reboot the update was installed
             boot = self.boot(now)
             p = self.patch = next((x for x in reversed(levels) if x["date"] <= boot - lag), levels[0])
+            k = levels.index(p)
+            self.previous = levels[k - 1] if k else None
+            self.upgraded = max(float(p["date"]) + 3600, boot - lag)  # `apt upgrade` that brought it
             pk = p["packages"]
             self.pretty = p["pretty"]
             upstream, _, debian = pk["openssh-server"].split(":", 1)[1].partition("-")
@@ -147,8 +153,12 @@ class Identity:
             self.kernel_release = f"{p['kernel']}-generic"
             build = int(pk[f"linux-image-{self.kernel_release}"].rsplit(".", 1)[1])
             self.kernel_built = p["kernel_built"]
-            # installed long before: the date drawn so far, unless the patch level's kernel is older than that
-            self.installed = min(drawn["installed"], self.kernel_built - own.randint(30, 300) * DAY)
+            # installed long before: the date drawn so far, unless the patch level's kernel is older than that - and never before the release
+            hi = self.kernel_built - own.randint(30, 300) * DAY
+            lo = RELEASED[self.version_id] + 14 * DAY
+            self.installed = min(drawn["installed"], hi)
+            if self.installed < lo:
+                self.installed = lo + own.randint(0, max(0, int(hi - lo) // DAY)) * DAY + own.randint(0, DAY - 1)
         b = time.gmtime(self.kernel_built)
         self.kernel_version = (f"#{build}-Ubuntu SMP{rel['preempt']} {time.strftime('%a %b', b)} {b.tm_mday:>2} "
                                f"{time.strftime('%H:%M:%S UTC %Y', b)}")
@@ -617,7 +627,9 @@ class System:
              "/sys/class": ["dmi", "net"], "/sys/class/dmi": ["id"], "/sys/class/dmi/id": ["product_name", "sys_vendor", "board_vendor"],
              "/boot": [f"config-{i.kernel_release}", "efi", "grub", f"initrd.img-{i.kernel_release}", f"vmlinuz-{i.kernel_release}"],
              "/dev": ["null", "zero", "random", "urandom", "tty", "pts", "shm", i.disk, f"{i.disk}1", f"{i.disk}15"], "/run": ["sshd", "systemd", "user"],
-             "/lost+found": []}
+             "/lost+found": [], "/boot/efi": ["EFI"], "/boot/efi/EFI": ["BOOT", "ubuntu"], "/boot/grub": ["fonts", "grub.cfg", "grubenv", "x86_64-efi"],
+             "/var/log/apt": ["eipp.log.xz", "history.log", "term.log"], "/var/log/journal": [i.machine_id], f"/var/log/journal/{i.machine_id}": [],
+             "/var/log/nginx": ["access.log", "error.log"], "/var/log/mysql": ["error.log"]}
         for link in ("bin", "sbin", "lib", "lib32", "lib64", "libx32"):
             d.pop("/" + link, None)
         for t in ("/tmp", "/var/tmp"):
@@ -695,6 +707,34 @@ class System:
             "/var/www/html/index.php": "<?php\nrequire __DIR__ . '/../app/bootstrap.php';\n",
             "/etc/ssh/ssh_host_ed25519_key.pub": f"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{base64.b64encode(hashlib.sha256(i.seed.encode()).digest()).decode()[:43]} root@{i.hostname}\n",
             "/dev/null": "", "/var/log/auth.log": self.auth_log, "/var/log/syslog": self.syslog,
+            "/var/log/dpkg.log": self.dpkg_log, "/var/log/apt/history.log": self.apt_history, "/var/log/apt/term.log": self.apt_term,
+            "/var/log/apt/eipp.log.xz": "\xfd7zXZ\x00\x00\x04\xe6\xd6\xb4F", "/var/log/kern.log": "", "/var/log/nginx/access.log": "",
+            "/var/log/nginx/error.log": "", "/var/log/mysql/error.log": "",
+            "/var/log/dmesg": lambda: self.command(["dmesg"], None)[0], "/var/log/btmp": "", "/var/log/wtmp": "\x07\x00" + "\x00" * 380,
+            "/var/log/lastlog": "\x00" * 292, "/var/log/cloud-init.log": self.cloud_init_log,
+            "/var/log/alternatives.log": time.strftime("update-alternatives %Y-%m-%d %H:%M:%S: run with --install /usr/bin/editor editor /usr/bin/vim.basic 30\n",
+                                                       time.gmtime(i.installed + 400)),
+            f"/boot/config-{i.kernel_release}": (f"#\n# Automatically generated file; DO NOT EDIT.\n# Linux/x86 {i.kernel_release.removesuffix('-generic')} "
+                                                 "Kernel Configuration\n#\nCONFIG_64BIT=y\nCONFIG_X86_64=y\nCONFIG_LOCALVERSION=\"\"\nCONFIG_HYPERVISOR_GUEST=y\n"
+                                                 "CONFIG_KVM_GUEST=y\nCONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_NET=y\n"),
+            f"/boot/vmlinuz-{i.kernel_release}": "MZ\xea\x07\x00\xc0\x07\x8c\xc8\x8e\xd8", f"/boot/initrd.img-{i.kernel_release}": "070701" + "0" * 104,
+            "/boot/grub/grub.cfg": (f"#\n# DO NOT EDIT THIS FILE\n#\n# It is automatically generated by grub-mkconfig using templates\n#\n"
+                                    f"menuentry 'Ubuntu' --class ubuntu --class gnu-linux --class gnu --class os {{\n"
+                                    f"\tlinux\t/boot/vmlinuz-{i.kernel_release} root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0\n"
+                                    f"\tinitrd\t/boot/initrd.img-{i.kernel_release}\n}}\n"),
+            "/boot/grub/grubenv": "# GRUB Environment Block\n" + "#" * 997,
+            "/etc/ssh/ssh_config": ("# This is the ssh client system-wide configuration file.  See\n# ssh_config(5) for more information.\n\n"
+                                    "Include /etc/ssh/ssh_config.d/*.conf\n\nHost *\n#   ForwardAgent no\n#   PasswordAuthentication yes\n"
+                                    "#   Port 22\n    SendEnv LANG LC_*\n    HashKnownHosts yes\n    GSSAPIAuthentication yes\n"),
+            "/etc/ssh/moduli": "# $OpenBSD: moduli,v 1.33 2023/10/25 20:26:01 dtucker Exp $\n# Time Type Tests Tries Size Generator Modulus\n" + "".join(
+                f"20230529{h:06d} 2 6 100 3071 {g} {hashlib.sha512(f'{i.version_id}:{k}'.encode()).hexdigest().upper() * 3}\n"
+                for k, (h, g) in enumerate(((10101, 2), (10233, 5), (11532, 2), (12004, 5)))),
+            "/etc/ssh/ssh_host_ecdsa_key.pub": "ecdsa-sha2-nistp256 " + base64.b64encode(
+                b"\x00\x00\x00\x13ecdsa-sha2-nistp256\x00\x00\x00\x08nistp256\x00\x00\x00\x41\x04"
+                + hashlib.sha512(f"{i.seed}:ecdsa".encode()).digest()).decode() + f" root@{i.hostname}\n",
+            "/etc/ssh/ssh_host_rsa_key.pub": "ssh-rsa " + base64.b64encode(
+                b"\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x03\x01\x00\x01\x00\x00\x01\x81\x00"
+                + b"".join(hashlib.sha512(f"{i.seed}:rsa:{k}".encode()).digest() for k in range(6))).decode() + f" root@{i.hostname}\n",
         }
 
     def stat(self, p: str) -> tuple[str, int, float] | None:
@@ -711,14 +751,17 @@ class System:
             return "lrwxrwxrwx", len(self.LINKS[p]), i.installed
         h = int(hashlib.md5(f"{i.seed}:{p}".encode(), usedforsecurity=False).hexdigest()[:6], 16)
         if self.listing(p) is not None:
-            t = now if p.startswith(("/proc", "/tmp", "/run", "/dev")) else self.login if p == "/root" else i.installed + h % (300 * DAY)
+            t = (now if p.startswith(("/proc", "/tmp", "/run", "/dev")) else self.login if p == "/root" else self._upgrade()[0] + 40
+                 if p == "/var/log/apt" else i.installed + h % (300 * DAY))
             return ("drwx------" if p in ("/root", "/root/.ssh", "/root/.cache", "/home/ubuntu/.ssh") or "/systemd-private-" in p and p.count("/") == 2
                     else "drwxrwxrwt" if p in ("/tmp", "/var/tmp") or p.endswith(".service-" + p[-6:] + "/tmp")
                     else "drwxr-xr-x"), 4096, min(t, now)
         c = self.read(p)
         if c is None:
             return None
-        t = (now if p.startswith(("/proc", "/sys", "/dev")) else self.login - 7 * DAY + h % (6 * DAY) if p.startswith(("/root/.bash_history", "/var/log"))
+        t = (now if p.startswith(("/proc", "/sys", "/dev")) else self._upgrade()[0] + 40 if p.startswith(("/var/log/apt/", "/var/log/dpkg.log"))
+             else i.installed + 600 if p in ("/var/log/cloud-init.log", "/var/log/alternatives.log")
+             else self.login - 7 * DAY + h % (6 * DAY) if p.startswith(("/root/.bash_history", "/var/log"))
              else i.installed + h % (200 * DAY))
         mode = ("-rwxr-xr-x" if "/bin/" in p or p.startswith("/usr/sbin") else "-rw-------" if p.startswith("/root/") or p in ("/etc/shadow",)
                 else "-r--r-----" if p == "/etc/sudoers" else "-r--r--r--" if p.startswith(("/proc", "/sys")) else "-rw-r--r--")
@@ -861,6 +904,58 @@ class System:
             rows += ["docker ps", "docker images", "docker system prune -f"]
         rows += ["reboot", "uptime", "exit"]
         return "\n".join(rows) + "\n"
+
+    def _upgrade(self) -> tuple[float, list[tuple[str, str, str]]]:
+        """When the patch level was installed, and (package, old version, new version) of that `apt upgrade -y`."""
+        i = self.ident
+        if not i.patch or not i.previous:
+            return i.installed + 600, []
+        own, old = self.packages(), i.previous["packages"]
+        return i.upgraded, [(n, old.get(n, ""), v) for n, v in own.items() if old.get(n) != v]  # old "": newly installed (a new kernel)
+
+    def dpkg_log(self) -> str:
+        t, ups = self._upgrade()
+        f = lambda k: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t + 8 + k))  # noqa: E731
+        rows = [f"{f(0)} startup archives unpack"]
+        for k, (n, old, new) in enumerate(ups):
+            a = f"{n}:amd64" if self._info(n)[1] == "amd64" else f"{n}:all"
+            rows += ([f"{f(k)} install {a} <none> {new}", f"{f(k)} status half-installed {a} {new}"] if not old else
+                     [f"{f(k)} upgrade {a} {old} {new}", f"{f(k)} status half-configured {a} {old}"]) + [f"{f(k)} status unpacked {a} {new}"]
+        rows.append(f"{f(len(ups))} startup packages configure")
+        for k, (n, old, new) in enumerate(ups):
+            a = f"{n}:amd64" if self._info(n)[1] == "amd64" else f"{n}:all"
+            rows += [f"{f(len(ups) + k)} configure {a} {new} <none>", f"{f(len(ups) + k)} status installed {a} {new}"]
+        return "\n".join(rows) + "\n"
+
+    def apt_history(self) -> str:
+        t, ups = self._upgrade()
+        if not ups:
+            return ""
+        end = t + 12 + 2 * len(ups)
+        stamp = lambda x: time.strftime("%Y-%m-%d  %H:%M:%S", time.gmtime(x))  # noqa: E731
+        new = ", ".join(f"{n}:{self._info(n)[1]} ({v}, automatic)" for n, old, v in ups if not old)
+        items = ", ".join(f"{n}:{self._info(n)[1]} ({old}, {v})" for n, old, v in ups if old)
+        return (f"\nStart-Date: {stamp(t)}\nCommandline: apt upgrade -y\n" + (f"Install: {new}\n" if new else "")
+                + f"Upgrade: {items}\nEnd-Date: {stamp(end)}\n")
+
+    def apt_term(self) -> str:
+        t, ups = self._upgrade()
+        if not ups:
+            return ""
+        stamp = lambda x: time.strftime("%Y-%m-%d  %H:%M:%S", time.gmtime(x))  # noqa: E731
+        return (f"\nLog started: {stamp(t)}\n" + "".join(f"Preparing to unpack .../{n}_{new.split(':')[-1]}_amd64.deb ...\n"
+                                                          + (f"Unpacking {n} ({new}) over ({old}) ...\n" if old else f"Unpacking {n} ({new}) ...\n")
+                                                          for n, old, new in ups)
+                + f"Log ended: {stamp(t + 12 + 2 * len(ups))}\n\n")
+
+    def cloud_init_log(self) -> str:
+        i = self.ident
+        t = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(i.installed))
+        first = (honeypatches.levels().get(i.version_id) or ({"date": 0, "packages": {}},))[0]  # the oldest known level, if it is older
+        v = first["packages"].get("cloud-init") if first["date"] <= i.installed else None
+        v = v or CLOUD_INIT_GA[i.version_id]  # else the one the release came with
+        return (f"{t},102 - util.py[DEBUG]: Cloud-init v. {v} running 'init-local'\n"
+                f"{t},771 - util.py[DEBUG]: Cloud-init v. {v} finished\n")
 
     def cpuinfo(self) -> str:
         i = self.ident
