@@ -26,7 +26,7 @@ import time
 from collections import OrderedDict
 from typing import Any, Callable
 
-from . import honeyworld
+from . import honeypatches, honeyworld
 
 OUT_MAX = 24000
 DAY = 86400
@@ -87,19 +87,16 @@ def _hostname(r, ip: str, cores: int, mem_gb: int, cloud: bool) -> str:
 class Identity:
     """One invented server. Everything is derived from the seed; time-dependent values from the seed and the clock."""
 
-    def __init__(self, seed: str) -> None:
+    def __init__(self, seed: str, now: float | None = None) -> None:
         self.seed = seed
         r = _r(seed, "identity")
         rel = self.rel = r.choice(RELEASES)
-        self.version_id, self.pretty, self.codename = rel["id"], r.choice(rel["pretty"]), rel["code"]
-        self.ssh_version = r.choice(rel["ssh"])
-        abi = r.randint(*rel["abi"])
-        self.kernel_release = f"{rel['kernel']}-{abi}-generic"
-        self.kernel_built = rel["base"] + (abi - rel["abi"][0]) * 11 * DAY + r.randint(0, 5 * DAY)
-        b = time.gmtime(self.kernel_built)
-        self.kernel_version = (f"#{abi + rel['build']}-Ubuntu SMP{rel['preempt']} {time.strftime('%a %b', b)} {b.tm_mday:>2} "
-                               f"{time.strftime('%H:%M:%S UTC %Y', b)}")
-        self.installed = self.kernel_built - r.randint(40, 420) * DAY
+        self.version_id, self.codename = rel["id"], rel["code"]
+        # Drawn as always, so that every value after them (host name, hardware, addresses) stays what an installation
+        # has shown so far. The software itself comes from the machine's patch level, chosen at the end (_software).
+        drawn = {"pretty": r.choice(rel["pretty"]), "ssh": r.choice(rel["ssh"]), "abi": r.randint(*rel["abi"])}
+        drawn["built"] = rel["base"] + (drawn["abi"] - rel["abi"][0]) * 11 * DAY + r.randint(0, 5 * DAY)
+        drawn["installed"] = drawn["built"] - r.randint(40, 420) * DAY
         cpu = self.cpu = r.choice(CPUS)
         self.cores = r.choice((2, 2, 4, 4, 4, 6, 8))
         mem_gb = self.mem_gb = {2: r.choice((2, 4)), 4: r.choice((8, 8, 16)), 6: 16, 8: r.choice((16, 32))}[self.cores]
@@ -127,6 +124,38 @@ class Identity:
         self.disk_growth = r.uniform(2, 60) * 1024 ** 2  # bytes a day
         self.mysql_rate = _r(seed, "mysql").uniform(0.2, 20) / 60  # the other clients' connections a second (own stream: the rest stays)
         self._mysql_boot, self._mysql_id = 0.0, 0
+        self._software(time.time() if now is None else now, drawn)
+
+    def _software(self, now: float, drawn: dict[str, Any]) -> None:
+        """Kernel, OpenSSH, point release and every package version: one patch level, the newest the admin had installed
+        before the machine's last reboot. A machine is updated now and then (`apt upgrade`), the reboot makes the new kernel run."""
+        rel, levels = self.rel, honeypatches.levels().get(self.version_id)
+        if not levels:  # no usable list at all: the values drawn on their own, as before the patch levels
+            self.patch = None
+            self.pretty, self.ssh_version, abi = drawn["pretty"], drawn["ssh"], drawn["abi"]
+            self.kernel_release, build = f"{rel['kernel']}-{abi}-generic", abi + rel["build"]
+            self.kernel_built, self.installed = drawn["built"], drawn["installed"]
+        else:
+            own = _r(self.seed, "patch")
+            lag = own.randint(1, 45) * DAY  # how long before that reboot the update was installed
+            boot = self.boot(now)
+            p = self.patch = next((x for x in reversed(levels) if x["date"] <= boot - lag), levels[0])
+            pk = p["packages"]
+            self.pretty = p["pretty"]
+            upstream, _, debian = pk["openssh-server"].split(":", 1)[1].partition("-")
+            self.ssh_version = f"OpenSSH_{upstream} Ubuntu-{debian}"
+            self.kernel_release = f"{p['kernel']}-generic"
+            build = int(pk[f"linux-image-{self.kernel_release}"].rsplit(".", 1)[1])
+            self.kernel_built = p["kernel_built"]
+            # installed long before: the date drawn so far, unless the patch level's kernel is older than that
+            self.installed = min(drawn["installed"], self.kernel_built - own.randint(30, 300) * DAY)
+        b = time.gmtime(self.kernel_built)
+        self.kernel_version = (f"#{build}-Ubuntu SMP{rel['preempt']} {time.strftime('%a %b', b)} {b.tm_mday:>2} "
+                               f"{time.strftime('%H:%M:%S UTC %Y', b)}")
+
+    def package(self, name: str) -> str | None:
+        """Version of an installed package on this machine (from its patch level), None if it is not there."""
+        return self.patch["packages"].get(name) if self.patch else None
 
     # ------------------------------------------------------------- what changes with time
 
@@ -219,11 +248,13 @@ class Identity:
         if port in (23, 2323):
             return f"{self.pretty}\r\n{self.hostname} login: ".encode()
         if port == 21:
-            return f"220 (vsFTPd 3.0.{3 if v == '20.04' else 5})\r\n".encode()
+            ftp = (self.package("vsftpd") or f"3.0.{3 if v == '20.04' else 5}-").split("-")[0]
+            return f"220 (vsFTPd {ftp})\r\n".encode()
         if port == 25:
             return f"220 {self.hostname} ESMTP Postfix (Ubuntu)\r\n".encode()
         if port == 3306:
-            version = {"20.04": "8.0.36-0ubuntu0.20.04.1", "22.04": "8.0.40-0ubuntu0.22.04.1", "24.04": "8.0.40-0ubuntu0.24.04.1"}[v]
+            version = self.package("mysql-server-8.0") or {"20.04": "8.0.36-0ubuntu0.20.04.1", "22.04": "8.0.40-0ubuntu0.22.04.1",
+                                                            "24.04": "8.0.40-0ubuntu0.24.04.1"}[v]
             salt = _mysql_scramble()  # like mysqld: a new one for every connection
             payload = (b"\x0a" + version.encode() + b"\x00" + self._mysql_connection_id(time.time() if now is None else now).to_bytes(4, "little") + salt[:8] + b"\x00" + b"\xff\xff"
                        + b"\xff" + b"\x02\x00" + b"\xff\xdf" + b"\x15" + b"\x00" * 10 + salt[8:] + b"\x00" + b"caching_sha2_password\x00")

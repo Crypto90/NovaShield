@@ -111,7 +111,6 @@ def test_the_software_comes_from_one_patch_level():
     check(SEEDS, problem)
 
 
-@PENDING
 def test_the_timeline_runs_forward():
     """Installed, then the kernel built, then the patch level's day, then the last boot, then now."""
     def problem(seed):
