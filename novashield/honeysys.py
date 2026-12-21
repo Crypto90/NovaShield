@@ -871,13 +871,13 @@ class System:
         if p in self.ov.dirs:
             return "drwxr-xr-x", 4096, self.ov.dirs[p]
         if p in self.LINKS:
-            return "lrwxrwxrwx", len(self.LINKS[p]), self._upgrade()[0] + 44 if p.startswith("/boot/") else i.installed
+            return "lrwxrwxrwx", len(self.LINKS[p]), self._upgrade_end() - 11 if p.startswith("/boot/") else i.installed
         boot = self._boot_stat(p)
         if boot is not None:
             return boot
         h = int(hashlib.md5(f"{i.seed}:{p}".encode(), usedforsecurity=False).hexdigest()[:6], 16)
         if self.listing(p) is not None:
-            t = (now if p.startswith(("/proc", "/tmp", "/run", "/dev")) else self.login if p == "/root" else self._upgrade()[0] + 40
+            t = (now if p.startswith(("/proc", "/tmp", "/run", "/dev")) else self.login if p == "/root" else self._upgrade_end() + 1
                  if p == "/var/log/apt" else i.installed + h % (300 * DAY))
             return ("drwx------" if p in ("/root", "/root/.ssh", "/root/.cache", "/home/ubuntu/.ssh") or "/systemd-private-" in p and p.count("/") == 2
                     else "drwxrwxrwt" if p in ("/tmp", "/var/tmp") or p.endswith(".service-" + p[-6:] + "/tmp")
@@ -885,7 +885,7 @@ class System:
         c = self.read(p)
         if c is None:
             return None
-        t = (now if p.startswith(("/proc", "/sys", "/dev")) else self._upgrade()[0] + 40 if p.startswith(("/var/log/apt/", "/var/log/dpkg.log"))
+        t = (now if p.startswith(("/proc", "/sys", "/dev")) else self._upgrade_end() + 1 if p.startswith(("/var/log/apt/", "/var/log/dpkg.log"))
              else i.installed + 600 if p in ("/var/log/cloud-init.log", "/var/log/alternatives.log")
              else self.login - 7 * DAY + h % (6 * DAY) if p.startswith(("/root/.bash_history", "/var/log"))
              else i.installed + h % (200 * DAY))
@@ -900,7 +900,7 @@ class System:
         if not (p == "/boot" or p.startswith("/boot/")):
             return None
         i, now = self.ident, self.now()
-        kr, up = i.kernel_release, self._upgrade()[0]
+        kr, up, end = i.kernel_release, self._upgrade()[0], self._upgrade_end()
         hk = int(hashlib.md5(kr.encode(), usedforsecurity=False).hexdigest()[:8], 16)  # the same kernel is the same file everywhere
         hm = int(hashlib.md5(f"{i.seed}:{p}".encode(), usedforsecurity=False).hexdigest()[:8], 16)
         vml, cfg, smap, initrd = KERNEL_SIZES[i.version_id]
@@ -914,10 +914,10 @@ class System:
                 return "drwx------", 4096, min(i.installed, now)
             c = self.read(p)
             return None if c is None else ("-rwx------", BOOT_SIZES.get(name, len(c)), min(i.installed, now))
-        known = {"/boot": ("drwxr-xr-x", 4096, up + 44), "/boot/grub": ("drwxr-xr-x", 4096, up + 52),
+        known = {"/boot": ("drwxr-xr-x", 4096, end - 11), "/boot/grub": ("drwxr-xr-x", 4096, end - 4),
                  f"/boot/vmlinuz-{kr}": ("-rw-------", int(vml * scale), built), f"/boot/System.map-{kr}": ("-rw-------", int(smap * scale), built),
                  f"/boot/config-{kr}": ("-rw-r--r--", int(cfg * scale), built),
-                 f"/boot/initrd.img-{kr}": ("-rw-r--r--", int(initrd * (0.88 + (hm % 2400) / 10000)), up + 41),
+                 f"/boot/initrd.img-{kr}": ("-rw-r--r--", int(initrd * (0.88 + (hm % 2400) / 10000)), end - 12),
                  "/boot/grub/grubenv": ("-rw-r--r--", 1024, i.boot(now) + 7)}
         if p in known:
             mode, size, t = known[p]
@@ -928,7 +928,7 @@ class System:
         if c is None:
             return None
         if p == "/boot/grub/grub.cfg":
-            return "-r--r--r--", len(c), min(up + 52, now)
+            return "-r--r--r--", len(c), min(end - 4, now)
         size = BOOT_SIZES.get(name) or (1_500 + hm % 60_000 if name.endswith(".mod") else len(c))
         return "-rw-r--r--", size, min(i.installed, now)
 
@@ -1079,40 +1079,66 @@ class System:
         own, old = self.packages(), i.previous["packages"]
         return i.upgraded, [(n, old.get(n, ""), v) for n, v in own.items() if old.get(n) != v]  # old "": newly installed (a new kernel)
 
+    def _upgrade_end(self) -> float:
+        """When that `apt upgrade` was done: a few seconds a package, a minute more for a new kernel (initramfs, grub)."""
+        t, ups = self._upgrade()
+        return t + 20 + 3 * len(ups) + (45 if any(n.startswith("linux-image-") for n, _, _ in ups) else 0)
+
+    def _arch(self, name: str) -> str:
+        return "all" if self._info(name)[1] == "all" else "amd64"
+
     def dpkg_log(self) -> str:
         t, ups = self._upgrade()
-        f = lambda k: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t + 8 + k))  # noqa: E731
-        rows = [f"{f(0)} startup archives unpack"]
-        for k, (n, old, new) in enumerate(ups):
-            a = f"{n}:amd64" if self._info(n)[1] == "amd64" else f"{n}:all"
-            rows += ([f"{f(k)} install {a} <none> {new}", f"{f(k)} status half-installed {a} {new}"] if not old else
-                     [f"{f(k)} upgrade {a} {old} {new}", f"{f(k)} status half-configured {a} {old}"]) + [f"{f(k)} status unpacked {a} {new}"]
-        rows.append(f"{f(len(ups))} startup packages configure")
-        for k, (n, old, new) in enumerate(ups):
-            a = f"{n}:amd64" if self._info(n)[1] == "amd64" else f"{n}:all"
-            rows += [f"{f(len(ups) + k)} configure {a} {new} <none>", f"{f(len(ups) + k)} status installed {a} {new}"]
+        end, n = self._upgrade_end(), len(ups)
+        f = lambda x: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(x))  # noqa: E731
+        unpack = lambda k: t + 8 + int(k * 1.5)  # noqa: E731
+        conf = lambda k: unpack(n) + (end - 5 - unpack(n)) * (k + 1) / max(n, 1)  # noqa: E731
+        rows = [f"{f(t + 8)} startup archives unpack"]
+        for k, (name, old, new) in enumerate(ups):
+            a = f"{name}:{self._arch(name)}"
+            rows += ([f"{f(unpack(k))} install {a} <none> {new}", f"{f(unpack(k))} status half-installed {a} {new}"] if not old else
+                     [f"{f(unpack(k))} upgrade {a} {old} {new}", f"{f(unpack(k))} status half-configured {a} {old}"]) + [f"{f(unpack(k))} status unpacked {a} {new}"]
+        rows.append(f"{f(unpack(n))} startup packages configure")
+        for k, (name, old, new) in enumerate(ups):
+            a = f"{name}:{self._arch(name)}"
+            rows += [f"{f(conf(k))} configure {a} {new} <none>", f"{f(conf(k))} status installed {a} {new}"]
         return "\n".join(rows) + "\n"
 
     def apt_history(self) -> str:
         t, ups = self._upgrade()
         if not ups:
             return ""
-        end = t + 12 + 2 * len(ups)
         stamp = lambda x: time.strftime("%Y-%m-%d  %H:%M:%S", time.gmtime(x))  # noqa: E731
-        new = ", ".join(f"{n}:{self._info(n)[1]} ({v}, automatic)" for n, old, v in ups if not old)
-        items = ", ".join(f"{n}:{self._info(n)[1]} ({old}, {v})" for n, old, v in ups if old)
+        new = ", ".join(f"{n}:{self._arch(n)} ({v}, automatic)" for n, old, v in ups if not old)
+        items = ", ".join(f"{n}:{self._arch(n)} ({old}, {v})" for n, old, v in ups if old)
         return (f"\nStart-Date: {stamp(t)}\nCommandline: apt upgrade -y\n" + (f"Install: {new}\n" if new else "")
-                + f"Upgrade: {items}\nEnd-Date: {stamp(end)}\n")
+                + f"Upgrade: {items}\nEnd-Date: {stamp(self._upgrade_end())}\n")
 
     def apt_term(self) -> str:
+        """What dpkg printed during that upgrade: unpacking (files named like apt names them: epoch as %3a, a number each),
+        then setting up, then the triggers - for a new kernel the initramfs and grub."""
         t, ups = self._upgrade()
         if not ups:
             return ""
         stamp = lambda x: time.strftime("%Y-%m-%d  %H:%M:%S", time.gmtime(x))  # noqa: E731
-        return (f"\nLog started: {stamp(t)}\n" + "".join(f"Preparing to unpack .../{n}_{new.split(':')[-1]}_amd64.deb ...\n"
-                                                          + (f"Unpacking {n} ({new}) over ({old}) ...\n" if old else f"Unpacking {n} ({new}) ...\n")
-                                                          for n, old, new in ups)
-                + f"Log ended: {stamp(t + 12 + 2 * len(ups))}\n\n")
+        files = 68000 + int(hashlib.md5(f"{self.ident.seed}:dpkg-db".encode(), usedforsecurity=False).hexdigest()[:4], 16) % 40000
+        width = len(str(len(ups) - 1))
+        out = [f"\nLog started: {stamp(t)}", f"(Reading database ... {files} files and directories currently installed.)"]
+        for k, (n, old, new) in enumerate(ups):
+            num = f"{k:0{max(2, width)}d}-" if len(ups) > 1 else ""
+            out += [f"Preparing to unpack .../{num}{n}_{new.replace(':', '%3a')}_{self._arch(n)}.deb ...",
+                    f"Unpacking {n} ({new}) over ({old}) ..." if old else f"Selecting previously unselected package {n}.\nUnpacking {n} ({new}) ..."]
+        out += [f"Setting up {n} ({new}) ..." for n, _, new in ups]
+        out += ["Processing triggers for man-db (2.10.2-1) ..." if self.ident.version_id == "22.04" else
+                "Processing triggers for man-db (2.12.0-4build2) ..." if self.ident.version_id == "24.04" else "Processing triggers for man-db (2.9.1-1) ...",
+                "Processing triggers for libc-bin ..."]
+        kernel = next((n.removeprefix("linux-image-") for n, _, _ in ups if n.startswith("linux-image-")), None)
+        if kernel:
+            out += [f"Processing triggers for linux-image-{kernel} ({self.packages().get(f'linux-image-{kernel}', '')}) ...",
+                    "/etc/kernel/postinst.d/initramfs-tools:", f"update-initramfs: Generating /boot/initrd.img-{kernel}",
+                    "/etc/kernel/postinst.d/zz-update-grub:", "Sourcing file `/etc/default/grub'", "Generating grub configuration file ...",
+                    f"Found linux image: /boot/vmlinuz-{kernel}", f"Found initrd image: /boot/initrd.img-{kernel}", "done"]
+        return "\n".join(out) + f"\nLog ended: {stamp(self._upgrade_end())}\n\n"
 
     def cloud_init_log(self) -> str:
         i = self.ident

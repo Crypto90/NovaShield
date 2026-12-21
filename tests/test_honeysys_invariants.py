@@ -331,3 +331,31 @@ def test_the_host_key_files_hold_valid_keys():
                 return f"{kind}: {exc}"
         return None
     check(SEEDS[:50], problem)
+
+
+def test_the_upgrade_logs_agree_with_their_files():
+    """No log line of the last upgrade is later than its file; term.log names the packages like apt (epoch as %3a, the
+    real architecture) and sets up what it unpacked."""
+    from datetime import datetime, timezone
+
+    def stamp(text):
+        return datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+
+    def problem(seed):
+        s = machine(seed)
+        _, ups = s._upgrade()
+        if not ups:
+            return None
+        for path in ("/var/log/dpkg.log", "/var/log/apt/history.log", "/var/log/apt/term.log"):
+            mtime = s.stat(path)[2]
+            text = s.read(path)
+            times = [stamp(x.replace("  ", " ")) for x in re.findall(r"\d{4}-\d\d-\d\d  ?\d\d:\d\d:\d\d", text)]
+            if not times or max(times) > mtime:
+                return f"{path}: last line {max(times or [0])} after the file's time {mtime}"
+        term = s.read("/var/log/apt/term.log")
+        for name, old, new in ups:
+            arch = "all" if s._info(name)[1] == "all" else "amd64"
+            if f"{name}_{new.replace(':', '%3a')}_{arch}.deb" not in term or f"Setting up {name} ({new}) ..." not in term:
+                return f"term.log: {name} {new} not unpacked and set up as apt writes it"
+        return None
+    check(SEEDS[:200], problem)
