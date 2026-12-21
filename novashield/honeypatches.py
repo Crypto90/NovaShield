@@ -36,7 +36,6 @@ import logging
 import os
 import re
 import tempfile
-import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -117,7 +116,7 @@ def _level(rid: str, raw: Any, n: int) -> dict[str, Any]:
     if not isinstance(gcc, str) or not GCC_RE.fullmatch(gcc):
         raise ValueError(f"{where}: gcc {str(gcc)[:40]!r}")
     day, built = _epoch(raw["date"], f"{where}.date"), int(stamp.timestamp())
-    if not RELEASED[rid] - EARLY <= built <= day <= time.time() + 86400:
+    if not RELEASED[rid] - EARLY <= built <= day:  # not after the list's own day (check): a wrong clock here must not refuse it
         raise ValueError(f"{where}: kernel built {stamp:%Y-%m-%d %H:%M}, level of {raw['date']}")
     return {"date": day, "pretty": pretty, "kernel": kernel, "kernel_built": built, "host": b["host"], "uts": b["uts"], "gcc": gcc,
             "packages": dict(pk)}

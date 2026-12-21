@@ -59,14 +59,20 @@ FIRST_FIXED = {"22.04": (0, 10), "24.04": (13, 3)}
 
 
 def get(c: httpx.Client, url: str, **params) -> httpx.Response:
+    """A GET that tries again on a busy server or a broken connection; the fourth failure is the caller's."""
     for attempt in range(4):
-        r = c.get(url, params=params or None)
-        if r.status_code < 500 and r.status_code != 429:
-            r.raise_for_status()
-            return r
+        last = attempt == 3
+        try:
+            r = c.get(url, params=params or None)
+        except httpx.TransportError:
+            if last:
+                raise
+        else:
+            if last or (r.status_code < 500 and r.status_code != 429):
+                r.raise_for_status()
+                return r
         time.sleep(2 ** attempt * 3)
-    r.raise_for_status()
-    return r
+    raise AssertionError("not reached")
 
 
 def utc(text: str) -> datetime:
@@ -250,35 +256,50 @@ def kernel_build(c: httpx.Client, kernel: str, version: str) -> tuple[str, str]:
     return _kernels[version]
 
 
-def release(c: httpx.Client, rel: dict, kept: list[date] = ()) -> list[dict]:
+def level(c: httpx.Client, rel: dict, day: date, pubs: dict[str, list], points: list[tuple[date, str]]) -> dict | None:
+    """The patch level of one image day, None if its OpenSSH is one never to offer."""
     rid, code = rel["id"], rel["code"]
+    m = manifest(c, code, rid, day)
+    end = datetime(day.year, day.month, day.day, 23, 59, 59, tzinfo=timezone.utc)
+    image = next(n for n in m if re.fullmatch(r"linux-image-\d+\.\d+\.\d+-\d+-generic", n))
+    kernel = image.removeprefix("linux-image-").removesuffix("-generic")
+    ssh = m["openssh-server"]
+    if rid in FIRST_FIXED:
+        fixed = re.fullmatch(r"1:[\d.]+p1-3ubuntu(\d+)\.(\d+)", ssh)
+        if not fixed or tuple(map(int, fixed.groups())) < FIRST_FIXED[rid]:
+            print(f"  {rid} {day}: OpenSSH {ssh} skipped (CVE-2024-6387)", file=sys.stderr)
+            return None
+    pk = {n: m[n] for n in BASE if n in m}
+    pk.update({n: v for n, v in m.items() if BASE_RE.fullmatch(n) or n in (image, f"linux-modules-{kernel}-generic")})
+    for b, p in pubs.items():
+        hit = at(p, end)
+        if hit:
+            pk[b] = hit[1]
+    point = [v for d, v in points if d <= day][-1]
+    banner, gcc = kernel_build(c, kernel, m[image])
+    print(f"  {rid} {day}: kernel {kernel}, OpenSSH {ssh}, {len(pk)} packages", file=sys.stderr)
+    return {"date": day.isoformat(), "pretty": f"Ubuntu {point} LTS", "kernel": kernel, "banner": banner, "gcc": gcc,
+            "packages": dict(sorted(pk.items()))}
+
+
+def release(c: httpx.Client, rel: dict, kept: list[date] = ()) -> list[dict]:
+    """The levels of a release. A day whose OpenSSH is skipped is not simply missing: the days are chosen again
+    without it, so the list keeps its length and spacing."""
+    code, rid = rel["code"], rel["id"]
     points = point_releases(c, code, rid)
     services = {b.format(**rel): [s.format(**rel) for s in srcs] for b, srcs in SERVICES.items()}
     pubs = {b: sorted(p for s in srcs for p in published(history(c, code, s))) for b, srcs in services.items()}
-    levels = []
-    for day in pick(image_days(c, code), kept):
-        m = manifest(c, code, rid, day)
-        end = datetime(day.year, day.month, day.day, 23, 59, 59, tzinfo=timezone.utc)
-        image = next(n for n in m if re.fullmatch(r"linux-image-\d+\.\d+\.\d+-\d+-generic", n))
-        kernel = image.removeprefix("linux-image-").removesuffix("-generic")
-        ssh = m["openssh-server"]
-        if rid in FIRST_FIXED:
-            fixed = re.fullmatch(r"1:[\d.]+p1-3ubuntu(\d+)\.(\d+)", ssh)
-            if not fixed or tuple(map(int, fixed.groups())) < FIRST_FIXED[rid]:
-                print(f"  {rid} {day}: OpenSSH {ssh} skipped (CVE-2024-6387)", file=sys.stderr)
-                continue
-        pk = {n: m[n] for n in BASE if n in m}
-        pk.update({n: v for n, v in m.items() if BASE_RE.fullmatch(n) or n in (image, f"linux-modules-{kernel}-generic")})
-        for b, p in pubs.items():
-            hit = at(p, end)
-            if hit:
-                pk[b] = hit[1]
-        point = [v for d, v in points if d <= day][-1]
-        banner, gcc = kernel_build(c, kernel, m[image])
-        levels.append({"date": day.isoformat(), "pretty": f"Ubuntu {point} LTS", "kernel": kernel, "banner": banner, "gcc": gcc,
-                       "packages": dict(sorted(pk.items()))})
-        print(f"  {rid} {day}: kernel {kernel}, OpenSSH {ssh}, {len(pk)} packages", file=sys.stderr)
-    return levels
+    days, skipped, done = image_days(c, code), set(), {}
+    while True:
+        chosen = pick([d for d in days if d not in skipped], kept)
+        for day in chosen:
+            if day not in done:
+                done[day] = level(c, rel, day, pubs, points)
+                if done[day] is None:
+                    skipped.add(day)
+                    break
+        else:
+            return [done[d] for d in chosen]
 
 
 def main() -> int:

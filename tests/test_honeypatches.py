@@ -181,3 +181,11 @@ def test_an_old_list_cannot_be_played_back(lists):
         with pytest.raises(ValueError, match="not higher"):
             honeypatches.install(json.dumps(document(v)).encode())
     assert honeypatches.version() == 2026121500
+
+
+def test_a_wrong_clock_does_not_refuse_the_builtin_list(monkeypatch):
+    """A machine whose clock is years behind still reads the list it shipped with: how new a level may be is
+    bounded by the list's own day, not by the clock."""
+    import time
+    monkeypatch.setattr(time, "time", lambda: 1_577_836_800.0)  # 2020-01-01
+    assert set(honeypatches.check(json.loads(honeypatches.BUILTIN.read_text()))) == set(honeypatches.EXPECT)

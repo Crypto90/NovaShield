@@ -5,6 +5,9 @@ import importlib.util
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import httpx
+import pytest
+
 spec = importlib.util.spec_from_file_location("honey_patch_levels", Path(__file__).parent.parent / "tools" / "honey_patch_levels.py")
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
@@ -104,3 +107,50 @@ def test_days_out_of_the_window_or_gone_are_dropped():
     got = tool.pick(days, old)
     assert date(2024, 1, 1) not in got and date(2026, 12, 12) not in got and got[:2] == [days[-30], days[-20]]
     assert tool.pick(days, [date(2024, 1, 1)]) == tool.pick(days)  # nothing usable left: chosen anew
+
+
+def _archive(days: list[date], bad: set[date]) -> httpx.MockTransport:
+    """Cloud image listing, manifests (OpenSSH before its CVE fix on the `bad` days) and an empty Launchpad."""
+    def answer(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/releases/jammy/"):
+            return httpx.Response(200, text="".join(f'<a href="release-{d:%Y%m%d}/">' for d in days))
+        if url.endswith(".manifest"):
+            day = datetime.strptime(url.split("release-")[1][:8], "%Y%m%d").date()
+            ssh = "1:8.9p1-3ubuntu0.6" if day in bad else "1:8.9p1-3ubuntu0.10"
+            return httpx.Response(200, text=f"openssh-server\t{ssh}\nbash\t5.1-6ubuntu1.1\nlinux-image-5.15.0-91-generic\t5.15.0-91.101\n")
+        if "all_milestones" in url:
+            return httpx.Response(200, json={"entries": [{"name": "ubuntu-22.04.3", "date_targeted": "2023-08-10"}]})
+        return httpx.Response(200, json={"entries": []})
+    return httpx.MockTransport(answer)
+
+
+def test_a_day_skipped_for_its_openssh_is_replaced(monkeypatch):
+    monkeypatch.setattr(tool, "kernel_build", lambda c, kernel, version: ("banner", "gcc"))
+    days = [date(2026, 12, 13) - timedelta(days=9 * k) for k in range(60)][::-1]
+    plain = tool.pick(days)
+    bad = {plain[-1], plain[3]}  # the newest and one in between
+    with httpx.Client(transport=_archive(days, bad)) as c:
+        levels = tool.release(c, {"id": "22.04", "code": "jammy", "php": "8.1", "pg": "14"})
+    got = [date.fromisoformat(x["date"]) for x in levels]
+    assert len(got) == tool.LEVELS and not bad & set(got) and got == sorted(got)
+    assert got == tool.pick([d for d in days if d not in bad])  # chosen as if the skipped days had never been
+    assert all(x["packages"]["openssh-server"] == "1:8.9p1-3ubuntu0.10" for x in levels)
+
+
+def test_a_broken_connection_is_tried_again(monkeypatch):
+    monkeypatch.setattr(tool.time, "sleep", lambda s: None)
+    calls = []
+
+    def flaky(req: httpx.Request) -> httpx.Response:
+        calls.append(req)
+        if len(calls) < 3:
+            raise httpx.ConnectError("reset", request=req)
+        return httpx.Response(200, text="ok")
+    with httpx.Client(transport=httpx.MockTransport(flaky)) as c:
+        assert tool.get(c, "https://example.invalid/x").text == "ok" and len(calls) == 3
+    calls.clear()
+    with httpx.Client(transport=httpx.MockTransport(lambda req: (calls.append(req), (_ for _ in ()).throw(httpx.ConnectError("down", request=req)))[1])) as c:
+        with pytest.raises(httpx.ConnectError):
+            tool.get(c, "https://example.invalid/x")
+    assert len(calls) == 4
