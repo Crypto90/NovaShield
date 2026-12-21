@@ -997,7 +997,9 @@ class System:
         hm = int(hashlib.md5(f"{i.seed}:{p}".encode(), usedforsecurity=False).hexdigest()[:8], 16)
         vml, cfg, smap, initrd = KERNEL_SIZES[i.version_id]
         scale = 1 + (hk % 400 - 200) / 10000
-        built = i.kernel_built + 1200 + hk % 5400
+        # the time the kernel's packages give their files (all from one build: the changelog's time, before the compiler ran),
+        # when the patch level carries it; else some time after the build
+        built = (i.patch or {}).get("vmlinuz") or i.kernel_built + 1200 + hk % 5400
         name = p.rsplit("/", 1)[-1]
         if p.startswith("/boot/efi"):  # vfat: no times for its root directory, owner only (umask 0077)
             if p == "/boot/efi":
@@ -1235,8 +1237,9 @@ class System:
     def cloud_init_log(self) -> str:
         i = self.ident
         t = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(i.installed))
-        first = (honeypatches.levels().get(i.version_id) or ({"date": 0, "packages": {}},))[0]  # the oldest known level, if it is older
-        v = first["packages"].get("cloud-init") if first["date"] <= i.installed else None
+        came = [v for day, v in honeypatches.published(i.version_id, "cloud-init") if day <= i.installed]  # the newest out by the installation
+        first = (honeypatches.levels().get(i.version_id) or ({"date": 0, "packages": {}},))[0]  # else the oldest known level, if it is older
+        v = came[-1] if came else first["packages"].get("cloud-init") if first["date"] <= i.installed else None
         v = v or CLOUD_INIT_GA[i.version_id]  # else the one the release came with
         return (f"{t},102 - util.py[DEBUG]: Cloud-init v. {v} running 'init-local'\n"
                 f"{t},771 - util.py[DEBUG]: Cloud-init v. {v} finished\n")
@@ -3084,8 +3087,14 @@ class System:
                 f"Zend Engine v{engine}, Copyright (c) Zend Technologies\n    with Zend OPcache v{v}, Copyright (c), by Zend Technologies\n"), "", 0
 
     def _built(self, name: str, version: str) -> time.struct_time:
-        """When a package version was built: some days before the first known patch level that has it, the same on every boot."""
+        """When a package version was built, as its programs say (`php -v`, `docker version`): the time of its changelog entry,
+        which Ubuntu's builds take for the build time (SOURCE_DATE_EPOCH). From the patch level when it carries it; else
+        some days before the first known patch level that has the version, the same on every boot."""
         i_ = self.ident
+        known = [lv for lv in (i_.patch,) + tuple(honeypatches.levels().get(i_.version_id) or ()) if lv and lv["packages"].get(name) == version]
+        made = next((lv["built"][name] for lv in known if name in lv.get("built", {})), None)
+        if made is not None:
+            return time.gmtime(made)
         came = next((lv["date"] for lv in honeypatches.levels().get(i_.version_id) or () if lv["packages"].get(name) == version),
                     i_.patch["date"] if i_.patch else i_.kernel_built)
         h = int(hashlib.md5(f"{name}:{version}".encode(), usedforsecurity=False).hexdigest()[:8], 16)

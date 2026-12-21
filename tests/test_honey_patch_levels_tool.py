@@ -44,7 +44,7 @@ def _deb(files: dict[str, bytes]) -> bytes:
         with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as t:
             for name, data in members.items():
                 info = tarfile.TarInfo(name)
-                info.size = len(data)
+                info.size, info.mtime = len(data), 1734544793
                 t.addfile(info, io.BytesIO(data))
         return lzma.compress(buf.getvalue())
 
@@ -126,7 +126,7 @@ def _archive(days: list[date], bad: set[date]) -> httpx.MockTransport:
 
 
 def test_a_day_skipped_for_its_openssh_is_replaced(monkeypatch):
-    monkeypatch.setattr(tool, "kernel_build", lambda c, kernel, version: ("banner", "gcc"))
+    monkeypatch.setattr(tool, "kernel_build", lambda c, kernel, version: ("banner", "gcc", 0))
     days = [date(2026, 12, 13) - timedelta(days=9 * k) for k in range(60)][::-1]
     plain = tool.pick(days)
     bad = {plain[-1], plain[3]}  # the newest and one in between
@@ -154,3 +154,66 @@ def test_a_broken_connection_is_tried_again(monkeypatch):
         with pytest.raises(httpx.ConnectError):
             tool.get(c, "https://example.invalid/x")
     assert len(calls) == 4
+
+
+def test_the_kernel_file_keeps_its_time_from_the_package():
+    deb = _deb({"./boot/vmlinuz-5.15.0-130-generic": b"MZ" + b"\0" * 100})
+    assert tool.deb_member([deb], lambda p: "/boot/vmlinuz-" in p, 16) == (b"MZ" + b"\0" * 14, 1734544793)
+
+
+def test_the_build_time_of_a_package_is_its_changelog_time():
+    """php -v and docker version show the changelog entry's time (SOURCE_DATE_EPOCH) - the .changes file's Date, in UTC."""
+    tool._changes.clear()
+    pub = tool.LP + "/+archive/primary/+sourcepub/7"
+    entries = [{"source_package_name": "php8.1", "source_package_version": "8.1.2-1ubuntu2.29", "pocket": "Proposed", "self_link": pub + "x"},
+               {"source_package_name": "php8.1", "source_package_version": "8.1.2-1ubuntu2.29", "pocket": "Security", "self_link": pub}]
+    asked = []
+
+    def answer(req: httpx.Request) -> httpx.Response:
+        asked.append(str(req.url))
+        if req.url.params.get("ws.op") == "changesFileUrl":
+            assert str(req.url).startswith(tool.LP_DEVEL + "/+archive/primary/+sourcepub/7?")  # the published one, not the proposed
+            return httpx.Response(200, json="https://launchpad.example/php8.1_8.1.2-1ubuntu2.29_source.changes")
+        return httpx.Response(200, text="Format: 1.8\nDate: Thu, 19 Nov 2026 16:21:56 +0530\nSource: php8.1\n")
+    with httpx.Client(transport=httpx.MockTransport(answer)) as c:
+        assert tool.changelog_time(c, entries, "8.1.2-1ubuntu2.29") == "2026-11-19T10:51:56+00:00"
+        assert tool.changelog_time(c, entries, "8.1.2-1ubuntu2.29") == "2026-11-19T10:51:56+00:00" and len(asked) == 2  # asked once
+        assert tool.changelog_time(c, entries, "8.1.2-1ubuntu2.30") is None
+    tool._changes.clear()
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, content=b"null"))) as c:
+        assert tool.changelog_time(c, entries, "8.1.2-1ubuntu2.29") is None  # a copied upload without .changes
+
+
+def test_versions_come_out_one_at_a_time_oldest_first():
+    entries = [{"pocket": "Updates", "date_published": "2026-03-01T00:00:00.123456+00:00", "status": "Published", "source_package_version": "2"},
+               {"pocket": "Release", "date_published": "2026-01-01T00:00:00Z", "status": "Superseded", "source_package_version": "1"},
+               {"pocket": "Security", "date_published": "2026-03-01T00:00:00Z", "status": "Published", "source_package_version": "2b"},
+               {"pocket": "Proposed", "date_published": "2026-02-01T00:00:00Z", "status": "Published", "source_package_version": "1.5"}]
+    assert tool.came(entries) == [["2026-01-01T00:00:00+00:00", "1"], ["2026-03-01T00:00:00+00:00", "2b"]]  # the first of a second, to the second
+    assert tool.came(entries, datetime(2026, 2, 1, tzinfo=timezone.utc).timestamp()) == [["2026-03-01T00:00:00+00:00", "2b"]]
+
+
+def test_a_package_download_is_tried_again(monkeypatch):
+    monkeypatch.setattr(tool.time, "sleep", lambda s: None)
+    deb, calls = _deb({"./usr/lib/x/compiler": b"GCC: (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0\n"}), []
+
+    def flaky(req: httpx.Request) -> httpx.Response:
+        calls.append(req)
+        if len(calls) == 1:
+            raise httpx.ReadError("reset", request=req)
+        return httpx.Response(503) if len(calls) == 2 else httpx.Response(200, content=deb)
+    with httpx.Client(transport=httpx.MockTransport(flaky)) as c:
+        assert tool.member(c, "https://example.invalid/x.deb", lambda p: p.endswith("/compiler"), 4096)[0].startswith(b"GCC:") and len(calls) == 3
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(404))) as c:
+        with pytest.raises(httpx.HTTPStatusError):
+            tool.member(c, "https://example.invalid/x.deb", lambda p: True, 1)
+
+
+def test_an_image_without_a_kernel_or_point_release_is_a_clear_error(monkeypatch):
+    rel = {"id": "22.04", "code": "jammy", "php": "8.1", "pg": "14"}
+    monkeypatch.setattr(tool, "manifest", lambda c, code, rid, day: {"openssh-server": "1:8.9p1-3ubuntu0.10", "bash": "5.1"})
+    with pytest.raises(LookupError, match="no generic kernel"):
+        tool.level(None, rel, date(2026, 12, 1), {}, [(date(2023, 8, 10), "22.04.3")])
+    monkeypatch.setattr(tool, "manifest", lambda c, code, rid, day: {"openssh-server": "1:8.9p1-3ubuntu0.10", "linux-image-5.15.0-91-generic": "5.15.0-91.101"})
+    with pytest.raises(LookupError, match="no point release"):
+        tool.level(None, rel, date(2026, 12, 1), {}, [(date(2027, 1, 1), "22.04.9")])

@@ -282,3 +282,26 @@ def test_nginx_names_how_it_was_built():
 def test_apt_cache_search_takes_words():
     s = _machine_of("22.04")
     assert s.run("apt-cache search SSH server").startswith("openssh-server - ")
+
+
+def test_programs_show_when_their_package_was_built(monkeypatch):
+    """php -v, docker version and the kernel file in /boot show the times the list carries for the level (the changelog's
+    time, which Ubuntu's builds take for the build time); cloud-init's log the version out when the machine was installed."""
+    from novashield import honeypatches
+
+    made, kernel_file = 1763549516, 1763560000  # 2025-11-19 10:51:56 UTC, some hours later
+    levels = {rid: tuple(dict(lv, built={n: made for n in lv["packages"]}, vmlinuz=kernel_file) for lv in ls)
+              for rid, ls in honeypatches.levels().items()}
+    monkeypatch.setattr(honeypatches, "levels", lambda: levels)
+    monkeypatch.setattr(honeypatches, "published", lambda rid, name: ((0, "99.1-0ubuntu1"), (2 ** 40, "99.2-0ubuntu1")))
+    now = time.time()
+
+    def machine(part):
+        seed = next(f"built{n}" for n in range(3000) if part in honeysys.Identity(f"built{n}", now).stack)
+        return honeysys.System(honeysys.Identity(seed, now), now=lambda: now)
+
+    php, docker = machine("php"), machine("docker")
+    assert f"(built: {time.strftime('%b %d %Y %H:%M:%S', time.gmtime(made))})" in php.run("php -v")
+    assert re.search(r"Built:\s+" + re.escape(time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime(made))), docker.run("docker version"))
+    assert php._boot_stat(f"/boot/vmlinuz-{php.ident.kernel_release}")[2] == kernel_file
+    assert "Cloud-init v. 99.1-0ubuntu1 running" in php.run("cat /var/log/cloud-init.log")

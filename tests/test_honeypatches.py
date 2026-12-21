@@ -103,12 +103,40 @@ def test_a_good_document_is_read_with_its_dates():
     lambda d: d.update({"version": "2026120100"}),
     lambda d: d.update({"version": True}),
     lambda d: d.update({"version": 0}),
+    lambda d: d["releases"]["22.04"][1].update({"built": {"not-in-level": "2026-10-01"}}),
+    lambda d: d["releases"]["22.04"][1].update({"built": {"nginx": "2026-12-05T00:00:00+00:00"}}),  # after the level
+    lambda d: d["releases"]["22.04"][1].update({"built": {"nginx": "Nov 19 2026"}}),
+    lambda d: d["releases"]["22.04"][1].update({"built": ["nginx"]}),
+    lambda d: d["releases"]["22.04"][1].update({"vmlinuz": "2026-11-03"}),
+    lambda d: d["releases"]["22.04"][1].update({"vmlinuz": 1761955200}),
+    lambda d: d.update({"published": []}),
+    lambda d: d.update({"published": {"22.04": {"bash": [["2026-01-01", "1.0"]]}}}),  # not a package a list may carry a history of
+    lambda d: d.update({"published": {"22.04": {"cloud-init": [["2026-02-01", "1.0"], ["2026-01-01", "1.1"]]}}}),
+    lambda d: d.update({"published": {"22.04": {"cloud-init": [["2026-01-01", "1.0\n"]]}}}),
+    lambda d: d.update({"published": {"22.04": {"cloud-init": [["2026-01-01"]]}}}),
+    lambda d: d.update({"published": {"22.04": {"cloud-init": [["2027-01-01", "1.0"]]}}}),  # after the list
+    lambda d: d.update({"published": {"22.04": {"cloud-init": [["2026-01-01", "1.0"]] * (honeypatches.MAX_PUBLISHED + 1)}}}),
 ])
 def test_a_spoilt_document_is_refused_whole(spoil):
     d = copy.deepcopy(document())
     spoil(d)
     with pytest.raises(ValueError):
         honeypatches.check(d)
+
+
+def test_build_times_and_the_publishing_history_are_read(lists):
+    """Optional: when packages of a level were made, the kernel file's time, when the versions of cloud-init came out."""
+    builtin, _ = lists
+    d = document()
+    d["releases"]["22.04"][1].update({"built": {"nginx": "2026-10-28T10:51:56+00:00"}, "vmlinuz": "2026-10-20T09:12:00+00:00"})
+    d["published"] = {"22.04": {"cloud-init": [["2026-01-01T00:00:00+00:00", "25.1-0ubuntu1"], ["2026-06-01T00:00:00+00:00", "25.2-0ubuntu1"]]}}
+    builtin.write_text(json.dumps(d))
+    p = honeypatches.levels()["22.04"][1]
+    assert p["built"] == {"nginx": 1793184716} and p["vmlinuz"] == 1792487520
+    assert honeypatches.levels()["22.04"][0]["built"] == {} and honeypatches.levels()["22.04"][0]["vmlinuz"] is None
+    assert honeypatches.published("22.04", "cloud-init") == ((1767225600, "25.1-0ubuntu1"), (1780272000, "25.2-0ubuntu1"))
+    assert honeypatches.published("24.04", "cloud-init") == () and honeypatches.published("22.04", "bash") == ()
+    assert honeypatches._level("22.04", honeypatches._raw(p), 0) == p  # what a running machine keeps reads back the same
 
 
 def test_nesting_too_deep_is_refused_not_a_crash(lists):

@@ -219,7 +219,8 @@ def test_what_is_listed_can_be_read():
 
 
 def test_boot_fits_the_running_kernel():
-    """/boot: directories are directories, nothing is empty, the kernel's files are as big as kernels and as old as its build,
+    """/boot: directories are directories, nothing is empty, the kernel's files are as big as kernels and have the time its
+    packages give them (the list's, the changelog's: before the compiler ran) or else one after its build,
     the initrd and grub.cfg as old as the upgrade that brought the kernel, and the links point at it."""
     def walk(s, d):
         for name in s.listing(d) or []:
@@ -242,7 +243,8 @@ def test_boot_fits_the_running_kernel():
                 return f"{p} from {time.strftime('%Y-%m-%d', time.gmtime(t))}"
         for name in ("vmlinuz", "System.map", "config"):
             mode, size, t = s.stat(f"/boot/{name}-{kr}")
-            if not i.kernel_built <= t <= i.kernel_built + 86400 or size < 200_000:
+            fits = t == i.patch["vmlinuz"] if i.patch.get("vmlinuz") else i.kernel_built <= t <= i.kernel_built + 86400
+            if not fits or not i.kernel_built - 86400 <= t <= i.kernel_built + 86400 or size < 200_000:
                 return f"{name}-{kr}: {size} bytes, {time.strftime('%Y-%m-%d %H:%M', time.gmtime(t))}"
         for p in (f"/boot/initrd.img-{kr}", "/boot/grub/grub.cfg", "/boot"):
             t = s.stat(p)[2]

@@ -5,7 +5,9 @@
 A patch level is what a real Ubuntu server had installed on one day. The base system and the kernel come from the
 Ubuntu cloud image manifests of that day; the services an invented machine may run (MySQL, nginx, PHP, ...) are not in
 the image, so their versions come from the Launchpad publishing history: the newest version published to the release,
-updates or security pocket before that day.
+updates or security pocket before that day. With them: when the packages whose programs tell their build time were made
+(the time of their changelog entry, which Ubuntu's builds take for it), the time of the kernel file, and when the versions
+of cloud-init came out.
 
 Run it by hand before a release (or wherever the list is to be refreshed) and commit the result:
 
@@ -19,6 +21,7 @@ zstd: install the `zstandard` module for it (`pip install zstandard`).
 from __future__ import annotations
 
 import argparse
+import email.utils
 import json
 import lzma
 import re
@@ -55,6 +58,8 @@ SERVICES = {"mysql-server-8.0": ("mysql-8.0",), "mysql-client-8.0": ("mysql-8.0"
             "redis-server": ("redis",), "docker.io": ("docker.io-app", "docker.io"), "php{php}-fpm": ("php{php}",), "php{php}-cli": ("php{php}",),
             "postgresql-{pg}": ("postgresql-{pg}",)}
 # OpenSSH builds before the fix for CVE-2024-6387 (remote code execution): never offer them
+# packages whose programs tell when they were built (`php -v`, `docker version`): the time of their changelog entry
+BUILT = ("php{php}-cli", "docker.io")
 FIRST_FIXED = {"22.04": (0, 10), "24.04": (13, 3)}
 
 
@@ -136,6 +141,17 @@ def published(entries: list[dict]) -> list[tuple[datetime, str]]:
     return sorted((t, v) for v, t in first.items())
 
 
+def came(entries: list[dict], since: float = 0) -> list[list[str]]:
+    """[[time, version], ...] oldest first: when the versions of a package came out (one a time, the newest of the list's
+    limit), as a list carries them. Not before `since`: the uploads while a release was being made are no machine's."""
+    out: dict[datetime, str] = {}
+    for t, v in published(entries):
+        if t.timestamp() < since:
+            continue
+        out.setdefault(t.replace(microsecond=0), v)  # to the second, as check() reads it
+    return [[t.isoformat(), v] for t, v in sorted(out.items())][-honeypatches.MAX_PUBLISHED:]
+
+
 def at(pubs: list[tuple[datetime, str]], day: datetime) -> tuple[datetime, str] | None:
     before = [p for p in pubs if p[0] <= day]
     return before[-1] if before else None
@@ -175,6 +191,11 @@ def _decompressor(member: str):
 def deb_file(chunks, wanted, limit: int) -> bytes:
     """The first `limit` bytes of the first file in a .deb whose path `wanted(path)` accepts. Reads the package as a stream
     and stops there, so a kernel package costs a few hundred kilobytes, not its full size."""
+    return deb_member(chunks, wanted, limit)[0]
+
+
+def deb_member(chunks, wanted, limit: int) -> tuple[bytes, int]:
+    """deb_file, and the file's time in the package (what dpkg gives it on the disk)."""
     it, raw = iter(chunks), bytearray()
 
     def chunk() -> bytes:
@@ -222,7 +243,7 @@ def deb_file(chunks, wanted, limit: int) -> bytes:
         del tar[:512]
         if head[156:157] in (b"0", b"\0") and wanted(path):
             more(min(size, limit))
-            return bytes(tar[:min(size, limit)])
+            return bytes(tar[:min(size, limit)]), int(head[136:148].rstrip(b"\0 ") or b"0", 8)
         more((size + 511) // 512 * 512)
         del tar[:(size + 511) // 512 * 512]
 
@@ -235,33 +256,69 @@ def bzimage_banner(head: bytes) -> str:
     return head[at:head.index(b"\0", at)].decode("ascii")
 
 
-_kernels: dict[str, tuple[str, str]] = {}
-
-
-def kernel_build(c: httpx.Client, kernel: str, version: str) -> tuple[str, str]:
-    """(banner, gcc) of a kernel: the image's own version string - builder, build number, build time to the second -
-    and the Debian version of the compiler that built it (linux-buildinfo)."""
-    if version not in _kernels:
-        def stream(name: str, wanted, limit: int) -> bytes:
-            with c.stream("GET", deb_url(c, name, version)) as r:
+def member(c: httpx.Client, url: str, wanted, limit: int) -> tuple[bytes, int]:
+    """deb_member of a package on the server, tried again like get() when the connection breaks or the server is busy."""
+    for attempt in range(4):
+        try:
+            with c.stream("GET", url) as r:
                 r.raise_for_status()
-                return deb_file(r.iter_bytes(65536), wanted, limit)
+                return deb_member(r.iter_bytes(65536), wanted, limit)
+        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            busy = isinstance(exc, httpx.TransportError) or exc.response.status_code >= 500 or exc.response.status_code == 429
+            if attempt == 3 or not busy:
+                raise
+        time.sleep(2 ** attempt * 3)
+    raise AssertionError("not reached")
 
-        image = stream(f"linux-image-{kernel}-generic", lambda p: "/boot/vmlinuz-" in "/" + p.lstrip("./"), 0x10000)
-        info = stream(f"linux-buildinfo-{kernel}-generic", lambda p: p.endswith("/compiler"), 4096).decode("ascii")
+
+_kernels: dict[str, tuple[str, str, int]] = {}
+
+
+def kernel_build(c: httpx.Client, kernel: str, version: str) -> tuple[str, str, int]:
+    """(banner, gcc, file time) of a kernel: the image's own version string - builder, build number, build time to the
+    second -, the Debian version of the compiler that built it (linux-buildinfo) and the time of /boot/vmlinuz-* in it."""
+    if version not in _kernels:
+        image, mtime = member(c, deb_url(c, f"linux-image-{kernel}-generic", version), lambda p: "/boot/vmlinuz-" in "/" + p.lstrip("./"), 0x10000)
+        info = member(c, deb_url(c, f"linux-buildinfo-{kernel}-generic", version), lambda p: p.endswith("/compiler"), 4096)[0].decode("ascii")
         gcc = re.fullmatch(r"GCC: \(Ubuntu ([^)]+)\) [\d.]+\s*", info)
         if not gcc:
             raise ValueError(f"{kernel}: compiler {info[:80]!r}")
-        _kernels[version] = bzimage_banner(image), gcc.group(1)
+        _kernels[version] = bzimage_banner(image), gcc.group(1), mtime
     return _kernels[version]
 
 
-def level(c: httpx.Client, rel: dict, day: date, pubs: dict[str, list], points: list[tuple[date, str]]) -> dict | None:
-    """The patch level of one image day, None if its OpenSSH is one never to offer."""
+_changes: dict[tuple[str, str], str | None] = {}
+
+
+def changelog_time(c: httpx.Client, entries: list[dict], version: str) -> str | None:
+    """When the changelog entry of a source package version was written (UTC, ISO), from the .changes file of its upload -
+    what Ubuntu's builds take for the build time (SOURCE_DATE_EPOCH). None when Launchpad has no .changes for it."""
+    for e in entries:
+        if e["source_package_version"] != version or e["pocket"] not in POCKETS:
+            continue
+        key = (e["source_package_name"], version)
+        if key not in _changes:
+            _changes[key] = None
+            url = get(c, e["self_link"].replace(LP, LP_DEVEL), **{"ws.op": "changesFileUrl"}).json()
+            if url:
+                head = re.search(r"^Date: (.+)$", get(c, url).text, re.M)
+                if head:
+                    _changes[key] = email.utils.parsedate_to_datetime(head.group(1)).astimezone(timezone.utc).isoformat()
+        if _changes[key]:
+            return _changes[key]
+    return None
+
+
+def level(c: httpx.Client, rel: dict, day: date, pubs: dict[str, list], points: list[tuple[date, str]],
+          sources: dict[str, list[dict]] | None = None) -> dict | None:
+    """The patch level of one image day, None if its OpenSSH is one never to offer. sources: binary package -> the
+    Launchpad publications of the source packages that build it (for the changelog times)."""
     rid, code = rel["id"], rel["code"]
     m = manifest(c, code, rid, day)
     end = datetime(day.year, day.month, day.day, 23, 59, 59, tzinfo=timezone.utc)
-    image = next(n for n in m if re.fullmatch(r"linux-image-\d+\.\d+\.\d+-\d+-generic", n))
+    image = next((n for n in m if re.fullmatch(r"linux-image-\d+\.\d+\.\d+-\d+-generic", n)), None)
+    if image is None:
+        raise LookupError(f"{rid} {day}: no generic kernel in the image manifest")
     kernel = image.removeprefix("linux-image-").removesuffix("-generic")
     ssh = m["openssh-server"]
     if rid in FIRST_FIXED:
@@ -275,11 +332,25 @@ def level(c: httpx.Client, rel: dict, day: date, pubs: dict[str, list], points: 
         hit = at(p, end)
         if hit:
             pk[b] = hit[1]
-    point = [v for d, v in points if d <= day][-1]
-    banner, gcc = kernel_build(c, kernel, m[image])
+    point = [v for d, v in points if d <= day]
+    if not point:
+        raise LookupError(f"{rid} {day}: no point release out by then (Launchpad milestones)")
+    banner, gcc, mtime = kernel_build(c, kernel, m[image])
+    built = {}
+    for b in (x.format(**rel) for x in BUILT):
+        made = changelog_time(c, (sources or {}).get(b, []), pk[b]) if b in pk else None
+        if made:
+            built[b] = made
+        elif b in pk:
+            print(f"  {rid} {day}: no changelog time for {b} {pk[b]}", file=sys.stderr)
     print(f"  {rid} {day}: kernel {kernel}, OpenSSH {ssh}, {len(pk)} packages", file=sys.stderr)
-    return {"date": day.isoformat(), "pretty": f"Ubuntu {point} LTS", "kernel": kernel, "banner": banner, "gcc": gcc,
-            "packages": dict(sorted(pk.items()))}
+    out = {"date": day.isoformat(), "pretty": f"Ubuntu {point[-1]} LTS", "kernel": kernel, "banner": banner, "gcc": gcc,
+           "packages": dict(sorted(pk.items()))}
+    if built:
+        out["built"] = built
+    if mtime:
+        out["vmlinuz"] = datetime.fromtimestamp(mtime, timezone.utc).isoformat()
+    return out
 
 
 def release(c: httpx.Client, rel: dict, kept: list[date] = ()) -> list[dict]:
@@ -288,13 +359,15 @@ def release(c: httpx.Client, rel: dict, kept: list[date] = ()) -> list[dict]:
     code, rid = rel["code"], rel["id"]
     points = point_releases(c, code, rid)
     services = {b.format(**rel): [s.format(**rel) for s in srcs] for b, srcs in SERVICES.items()}
-    pubs = {b: sorted(p for s in srcs for p in published(history(c, code, s))) for b, srcs in services.items()}
+    hist = {s: history(c, code, s) for srcs in services.values() for s in srcs}
+    pubs = {b: sorted(p for s in srcs for p in published(hist[s])) for b, srcs in services.items()}
+    sources = {b: [e for s in srcs for e in hist[s]] for b, srcs in services.items()}
     days, skipped, done = image_days(c, code), set(), {}
     while True:
         chosen = pick([d for d in days if d not in skipped], kept)
         for day in chosen:
             if day not in done:
-                done[day] = level(c, rel, day, pubs, points)
+                done[day] = level(c, rel, day, pubs, points, sources)
                 if done[day] is None:
                     skipped.add(day)
                     break
@@ -321,16 +394,18 @@ def main() -> int:
     with httpx.Client(timeout=60, follow_redirects=True, headers={"User-Agent": "NovaShield honey_patch_levels"}) as c:
         doc = {"format": honeypatches.FORMAT, "version": args.version, "generated": date.today().isoformat(),
                "source": "Ubuntu cloud image manifests (cloud-images.ubuntu.com) and the Launchpad publishing history",
-               "releases": {}}
+               "releases": {}, "published": {}}
         for rel in honeysys.RELEASES:
             print(f"{rel['id']} ({rel['code']})", file=sys.stderr)
             doc["releases"][rel["id"]] = release(c, rel, kept.get(rel["id"], []))
+            doc["published"][rel["id"]] = {name: came(history(c, rel["code"], name), honeypatches.RELEASED[rel["id"]] - honeypatches.EARLY)
+                                         for name in honeypatches.PUBLISHED}
     levels = honeypatches.check(doc)  # never write what NovaShield would refuse
     for rid, ls in levels.items():
         print(f"{rid}: {len(ls)} levels, {ls[0]['pretty']} .. {ls[-1]['pretty']}, "
               f"{datetime.fromtimestamp(ls[0]['date'], timezone.utc).date()} .. {datetime.fromtimestamp(ls[-1]['date'], timezone.utc).date()}")
     if not args.check:
-        args.out.write_text(json.dumps(doc, indent=1, ensure_ascii=True) + "\n")
+        honeypatches._write(args.out, (json.dumps(doc, indent=1, ensure_ascii=True) + "\n").encode())
         print(f"written: {args.out}")
     return 0
 

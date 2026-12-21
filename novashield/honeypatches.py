@@ -15,6 +15,9 @@ Where the list comes from:
 A document carries `format` (how it is built; this code reads format 1) and `version` (which list it is: an integer that
 grows with every list ever published, by convention YYYYMMDDNN). `generated` is the day it was made: no level may be
 newer, and the oldest must be some months older, so every invented machine finds one that came out before its boot.
+A level may carry `built` (package -> the time of its changelog entry, which Ubuntu's builds take for the build time
+that `php -v` and `docker version` show) and `vmlinuz` (the kernel file's time in its package); the document may carry
+`published` (release -> package of PUBLISHED -> [time, version] oldest first: which cloud-init an old installation began with).
 
 Both are plain data, never code, and every value is checked before use: the versions end up in the SSH banner and in
 the MySQL greeting, where a line break or a NUL byte would break the protocol.
@@ -70,8 +73,12 @@ OLDEST_AGE = 90 * 86400  # the oldest level of a release is at least this much o
 
 KEPT_MAX = 64  # machines whose running level is kept (the installation's own, its sensors')
 
+PUBLISHED = ("cloud-init",)  # packages whose publishing history a list may carry: the version an old installation began with
+MAX_PUBLISHED = 400  # versions a package
+
 _levels: dict[str, tuple[dict[str, Any], ...]] | None = None
 _version = 0  # of the list in use
+_published_in_use: dict[str, dict[str, tuple[tuple[int, str], ...]]] = {}
 _kept: dict[str, Any] | None = None  # seed -> the level its machine booted with (running.json)
 
 
@@ -89,8 +96,9 @@ def _epoch(text: Any, what: str) -> int:
 
 def _level(rid: str, raw: Any, n: int) -> dict[str, Any]:
     where = f"{rid}[{n}]"
-    if not isinstance(raw, dict) or set(raw) != {"date", "pretty", "kernel", "banner", "gcc", "packages"}:
-        raise ValueError(f"{where}: fields date, pretty, kernel, banner, gcc, packages expected")
+    if not isinstance(raw, dict) or not {"date", "pretty", "kernel", "banner", "gcc", "packages"} <= set(raw) <= {
+            "date", "pretty", "kernel", "banner", "gcc", "packages", "built", "vmlinuz"}:
+        raise ValueError(f"{where}: fields date, pretty, kernel, banner, gcc, packages (built, vmlinuz) expected")
     pretty, kernel, pk = raw["pretty"], raw["kernel"], raw["packages"]
     kernel_base, ssh_base = EXPECT[rid]
     if not isinstance(pretty, str) or not PRETTY_RE.fullmatch(pretty) or not pretty.startswith(f"Ubuntu {rid}"):
@@ -122,8 +130,44 @@ def _level(rid: str, raw: Any, n: int) -> dict[str, Any]:
     day, built = _epoch(raw["date"], f"{where}.date"), int(stamp.timestamp())
     if not RELEASED[rid] - EARLY <= built <= day:  # not after the list's own day (check): a wrong clock here must not refuse it
         raise ValueError(f"{where}: kernel built {stamp:%Y-%m-%d %H:%M}, level of {raw['date']}")
+
+    def moment(text: Any, what: str) -> int:  # a time a package of the level was made: in the release's time, not after the level
+        t = _epoch(text, f"{where}.{what}")
+        if not RELEASED[rid] - EARLY <= t <= day + 86400:
+            raise ValueError(f"{where}.{what}: {text!r} does not fit the level")
+        return t
+
+    made = raw.get("built", {})
+    if not isinstance(made, dict) or len(made) > MAX_PACKAGES or not set(made) <= set(pk):
+        raise ValueError(f"{where}: built - times of packages of the level expected")
+    vmlinuz = raw.get("vmlinuz")
     return {"date": day, "pretty": pretty, "kernel": kernel, "kernel_built": built, "host": b["host"], "uts": b["uts"], "gcc": gcc,
-            "packages": dict(pk)}
+            "packages": dict(pk), "built": {name: moment(t, f"built.{name}") for name, t in made.items()},
+            "vmlinuz": None if vmlinuz is None else moment(vmlinuz, "vmlinuz")}
+
+
+def _published(doc: dict[str, Any], generated: int) -> dict[str, dict[str, tuple[tuple[int, str], ...]]]:
+    """{release: {package: ((day, version), ...) oldest first}}: when the versions of a package came out (PUBLISHED)."""
+    raw = doc.get("published", {})
+    if not isinstance(raw, dict):
+        raise ValueError("published: releases expected")
+    out: dict[str, dict[str, tuple[tuple[int, str], ...]]] = {}
+    for rid in EXPECT:
+        r = raw.get(rid, {})
+        if not isinstance(r, dict) or not set(r) <= set(PUBLISHED):
+            raise ValueError(f"published.{rid}: packages of {', '.join(PUBLISHED)} expected")
+        out[rid] = {}
+        for name, rows in r.items():
+            where = f"published.{rid}.{name}"
+            if not isinstance(rows, list) or len(rows) > MAX_PUBLISHED or not all(isinstance(x, list) and len(x) == 2 for x in rows):
+                raise ValueError(f"{where}: up to {MAX_PUBLISHED} [time, version] expected")
+            got = tuple((_epoch(t, where), v) for t, v in rows)
+            if any(not isinstance(v, str) or not VERSION_RE.fullmatch(v) or not RELEASED[rid] - EARLY <= t <= generated + 86400 for t, v in got):
+                raise ValueError(f"{where}: a version or a time that does not fit")
+            if any(a[0] >= b[0] for a, b in zip(got, got[1:])):
+                raise ValueError(f"{where}: not oldest first")
+            out[rid][name] = got
+    return out
 
 
 def check(doc: Any) -> dict[str, tuple[dict[str, Any], ...]]:
@@ -145,17 +189,18 @@ def check(doc: Any) -> dict[str, tuple[dict[str, Any], ...]]:
         if days[-1] > generated + 86400 or days[0] > generated - OLDEST_AGE:
             raise ValueError(f"{rid}: levels from {levels[0]['date']} to {levels[-1]['date']} do not fit a list of {doc['generated']}")
         out[rid] = levels
+    _published(doc, generated)
     return out
 
 
-def _read(path: Path) -> tuple[int, dict[str, tuple[dict[str, Any], ...]]] | None:
-    """(version, levels) of a file, None if it is missing or not usable."""
+def _read(path: Path) -> tuple[int, dict[str, tuple[dict[str, Any], ...]], dict[str, Any]] | None:
+    """(version, levels, published) of a file, None if it is missing or not usable."""
     try:
         if path.stat().st_size > MAX_BYTES:
             raise ValueError("too large")
         doc = _parse(path.read_bytes())
         levels = check(doc)
-        return doc["version"], levels
+        return doc["version"], levels, _published(doc, _epoch(doc["generated"], "generated"))
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError) as exc:
@@ -178,11 +223,18 @@ def update_path() -> Path:
 
 def levels() -> dict[str, tuple[dict[str, Any], ...]]:
     """{release id: patch levels, oldest first} - the update when it is valid and of a higher version, else the built-in list."""
-    global _levels, _version
+    global _levels, _version, _published_in_use
     if _levels is None:
         found = [x for x in (_read(BUILTIN), _read(update_path())) if x]
-        _version, _levels = max(found, key=lambda x: x[0]) if found else (0, {})
+        _version, _levels, _published_in_use = max(found, key=lambda x: x[0]) if found else (0, {}, {})
     return _levels
+
+
+def published(rid: str, name: str) -> tuple[tuple[int, str], ...]:
+    """((day, version), ...) oldest first: when the versions of a package (one of PUBLISHED) came out in a release; ()
+    when the list in use does not say."""
+    levels()
+    return _published_in_use.get(rid, {}).get(name, ())
 
 
 def version() -> int:
@@ -192,8 +244,8 @@ def version() -> int:
 
 
 def reload() -> None:
-    global _levels, _version, _kept
-    _levels, _version, _kept = None, 0, None
+    global _levels, _version, _kept, _published_in_use
+    _levels, _version, _kept, _published_in_use = None, 0, None, {}
 
 
 def _write(path: Path, raw: bytes) -> None:
@@ -249,8 +301,14 @@ def _machines() -> dict[str, Any]:
 
 def _raw(level: dict[str, Any]) -> dict[str, Any]:
     """A level as the list carries it (what _level reads back to the same level)."""
-    return {"date": datetime.fromtimestamp(level["date"], timezone.utc).isoformat(), "pretty": level["pretty"], "kernel": level["kernel"],
-            "banner": f"{level['kernel']}-generic ({level['host']}) {level['uts']}", "gcc": level["gcc"], "packages": level["packages"]}
+    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()  # noqa: E731
+    raw = {"date": iso(level["date"]), "pretty": level["pretty"], "kernel": level["kernel"],
+           "banner": f"{level['kernel']}-generic ({level['host']}) {level['uts']}", "gcc": level["gcc"], "packages": level["packages"]}
+    if level.get("built"):
+        raw["built"] = {name: iso(t) for name, t in level["built"].items()}
+    if level.get("vmlinuz") is not None:
+        raw["vmlinuz"] = iso(level["vmlinuz"])
+    return raw
 
 
 def running(seed: str, rid: str, boot: float) -> tuple[dict[str, Any], dict[str, Any] | None, float] | None:
@@ -297,6 +355,6 @@ def install(raw: bytes) -> dict[str, tuple[dict[str, Any], ...]]:
     if doc["version"] <= version():
         raise ValueError(f"version {doc['version']} is not higher than {version()} in use")
     _write(update_path(), raw)
-    global _levels, _version
-    _levels, _version = None, 0  # the new list from now on; the running machines' levels stay kept
+    global _levels, _version, _published_in_use
+    _levels, _version, _published_in_use = None, 0, {}  # the new list from now on; the running machines' levels stay kept
     return new
