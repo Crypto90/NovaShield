@@ -294,12 +294,12 @@ def test_new_software_comes_with_a_reboot_only():
 
 
 def test_the_patch_levels_are_real_and_safe():
-    """Ten patch levels a release, oldest first; none with the OpenSSH hole that lets anyone in (CVE-2024-6387)."""
+    """Patch levels of each release, oldest first; none with the OpenSSH hole that lets anyone in (CVE-2024-6387)."""
     first_fixed = {"22.04": (0, 10), "24.04": (13, 3)}  # 1:8.9p1-3ubuntu0.10, 1:9.6p1-3ubuntu13.3; 20.04's 8.2p1 was never affected
     need = ("openssh-server", "openssh-client", "openssh-sftp-server", "mysql-server-8.0", "vsftpd", "nginx")
     for rel in honeysys.RELEASES:
         levels = honeypatches.levels()[rel["id"]]
-        assert len(levels) == 10
+        assert 5 <= len(levels) <= honeypatches.MAX_LEVELS  # ten when chosen anew, more as a kept list grows
         assert [p["date"] for p in levels] == sorted(p["date"] for p in levels)
         for p in levels:
             assert p["pretty"].startswith(f"Ubuntu {rel['id']}") and p["kernel"].startswith(rel["kernel"] + "-")

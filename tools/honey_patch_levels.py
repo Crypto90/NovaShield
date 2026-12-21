@@ -9,7 +9,8 @@ updates or security pocket before that day.
 
 Run it by hand before a release (or wherever the list is to be refreshed) and commit the result:
 
-    python tools/honey_patch_levels.py            # writes novashield/honeypatches.json
+    python tools/honey_patch_levels.py            # renews novashield/honeypatches.json, keeping its days
+    python tools/honey_patch_levels.py --fresh    # chooses all days anew (machines move to other levels)
     python tools/honey_patch_levels.py --check    # only fetch and validate, print a summary
 
 It needs internet access; NovaShield itself never runs it. The kernel packages of 22.04 and later are compressed with
@@ -41,6 +42,7 @@ LP_DEVEL = "https://api.launchpad.net/devel/ubuntu"  # binaryFileUrls is not in 
 LEVELS = 10
 WINDOW = 365  # days before a release's newest image
 GAPS = (21, 14, 7)  # days between two levels: the widest that still gives ten
+APPEND_GAP = 14  # days after the newest level before a newer image is added to an existing list
 POCKETS = {"Release", "Updates", "Security"}
 # what an invented machine shows of its base system (python3 stays out: the machines have no interpreters)
 BASE = ("openssh-server", "openssh-client", "openssh-sftp-server", "bash", "dash", "coreutils", "procps", "sudo", "curl", "wget", "openssl",
@@ -76,9 +78,18 @@ def image_days(c: httpx.Client, code: str) -> list[date]:
     return sorted({datetime.strptime(d, "%Y%m%d").date() for d in re.findall(r"release-(\d{8})/", html)})
 
 
-def pick(days: list[date]) -> list[date]:
-    """Ten image days of the last year, newest first in the walk, as far apart as possible."""
-    recent = [d for d in days if d >= days[-1] - timedelta(days=WINDOW)]
+def pick(days: list[date], kept: list[date] = ()) -> list[date]:
+    """The image days the levels are taken from. With an earlier list (`kept`): its days stay as long as they are within
+    the last year - a machine never moves to another level because the list was renewed - and newer images are added,
+    at least APPEND_GAP days apart. Without one: ten days of the last year, as far apart as possible."""
+    start = days[-1] - timedelta(days=WINDOW)
+    out = sorted(d for d in set(kept) if d >= start and d in days)
+    if len(out) >= 2:
+        for d in days:
+            if d > out[-1] and (d - out[-1]).days >= APPEND_GAP:
+                out.append(d)
+        return out
+    recent = [d for d in days if d >= start]
     for gap in GAPS:
         out = [recent[-1]]
         for d in reversed(recent[:-1]):
@@ -239,13 +250,13 @@ def kernel_build(c: httpx.Client, kernel: str, version: str) -> tuple[str, str]:
     return _kernels[version]
 
 
-def release(c: httpx.Client, rel: dict) -> list[dict]:
+def release(c: httpx.Client, rel: dict, kept: list[date] = ()) -> list[dict]:
     rid, code = rel["id"], rel["code"]
     points = point_releases(c, code, rid)
     services = {b.format(**rel): [s.format(**rel) for s in srcs] for b, srcs in SERVICES.items()}
     pubs = {b: sorted(p for s in srcs for p in published(history(c, code, s))) for b, srcs in services.items()}
     levels = []
-    for day in pick(image_days(c, code)):
+    for day in pick(image_days(c, code), kept):
         m = manifest(c, code, rid, day)
         end = datetime(day.year, day.month, day.day, 23, 59, 59, tzinfo=timezone.utc)
         image = next(n for n in m if re.fullmatch(r"linux-image-\d+\.\d+\.\d+-\d+-generic", n))
@@ -274,16 +285,25 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--check", action="store_true", help="fetch and validate only, write nothing")
     ap.add_argument("--out", type=Path, default=honeypatches.BUILTIN)
+    ap.add_argument("--fresh", action="store_true", help="choose all days anew instead of keeping those of the list in --out")
     ap.add_argument("--version", type=int, default=int(date.today().strftime("%Y%m%d")) * 100,
                     help="version of the list, higher than every list published before (default: YYYYMMDD00 of today)")
     args = ap.parse_args()
+    kept: dict[str, list[date]] = {}
+    if not args.fresh and args.out.exists():
+        try:
+            old = json.loads(args.out.read_text())
+            honeypatches.check(old)
+            kept = {rid: [date.fromisoformat(x["date"]) for x in ls] for rid, ls in old["releases"].items()}
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"{args.out}: not used ({exc}), choosing all days anew", file=sys.stderr)
     with httpx.Client(timeout=60, follow_redirects=True, headers={"User-Agent": "NovaShield honey_patch_levels"}) as c:
         doc = {"format": honeypatches.FORMAT, "version": args.version, "generated": date.today().isoformat(),
                "source": "Ubuntu cloud image manifests (cloud-images.ubuntu.com) and the Launchpad publishing history",
                "releases": {}}
         for rel in honeysys.RELEASES:
             print(f"{rel['id']} ({rel['code']})", file=sys.stderr)
-            doc["releases"][rel["id"]] = release(c, rel)
+            doc["releases"][rel["id"]] = release(c, rel, kept.get(rel["id"], []))
     levels = honeypatches.check(doc)  # never write what NovaShield would refuse
     for rid, ls in levels.items():
         print(f"{rid}: {len(ls)} levels, {ls[0]['pretty']} .. {ls[-1]['pretty']}, "

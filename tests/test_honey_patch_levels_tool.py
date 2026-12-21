@@ -84,3 +84,23 @@ def test_a_package_without_the_file_is_an_error():
         tool.deb_file([deb], lambda p: p.endswith("/compiler"), 4096)
     with pytest.raises(ValueError):
         tool.bzimage_banner(b"\0" * 0x1000)
+
+
+def test_a_renewed_list_keeps_its_days_and_adds_newer_ones():
+    days = [date(2026, 12, 13) - timedelta(days=9 * k) for k in range(60)][::-1]
+    first = tool.pick(days)
+    later = days + [days[-1] + timedelta(days=9 * k) for k in range(1, 8)]  # two months of new images
+    again = tool.pick(later, first)
+    kept = [d for d in first if d >= later[-1] - timedelta(days=tool.WINDOW)]
+    assert again[:len(kept)] == kept  # no machine's level moves
+    new = again[len(kept):]
+    assert new and all((b - a).days >= tool.APPEND_GAP for a, b in zip(again[len(kept) - 1:], new))
+    assert again == sorted(again) and len(again) <= 40
+
+
+def test_days_out_of_the_window_or_gone_are_dropped():
+    days = [date(2026, 12, 13) - timedelta(days=9 * k) for k in range(60)][::-1]
+    old = [date(2024, 1, 1), days[-30], days[-20], date(2026, 12, 12)]  # too old, kept, kept, no such image
+    got = tool.pick(days, old)
+    assert date(2024, 1, 1) not in got and date(2026, 12, 12) not in got and got[:2] == [days[-30], days[-20]]
+    assert tool.pick(days, [date(2024, 1, 1)]) == tool.pick(days)  # nothing usable left: chosen anew
