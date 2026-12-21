@@ -500,6 +500,16 @@ REQUIRED = {"base-files", "bash", "coreutils", "dash", "dpkg", "grep", "gzip", "
 BUILTINS = ("cd", "pwd", "echo", "printf", "export", "unset", "alias", "unalias", "set", "source", ".", "type", "history", "exit", "logout",
             "true", "false", "test", "[", "ulimit", "umask", "wait", "jobs", "fg", "bg", "disown", "trap", "read", "command", "builtin", "hash",
             "shopt", "eval", "exec", "kill", "let", "declare", "local", "readonly", "times", "help")
+# /boot of an Ubuntu cloud server. Sizes as on such machines, rounded (vmlinuz, config, System.map, initrd per release)
+KERNEL_SIZES = {"20.04": (11_760_000, 237_900, 4_730_000, 64_000_000), "22.04": (11_640_000, 261_800, 6_210_000, 68_000_000),
+                "24.04": (14_930_000, 287_600, 8_650_000, 72_000_000)}
+EFI_FILES = {"BOOT": ("BOOTX64.EFI", "fbx64.efi", "mmx64.efi"), "ubuntu": ("BOOTX64.CSV", "grub.cfg", "grubx64.efi", "mmx64.efi", "shimx64.efi")}
+BOOT_SIZES = {"BOOTX64.EFI": 966_664, "shimx64.efi": 966_664, "mmx64.efi": 856_280, "fbx64.efi": 88_856, "grubx64.efi": 2_392_968,
+              "BOOTX64.CSV": 108, "unicode.pf2": 2_393_617, "core.efi": 188_416, "grub.efi": 188_416}
+GRUB_MODULES = ("acpi.mod", "all_video.mod", "boot.mod", "cat.mod", "chain.mod", "command.lst", "configfile.mod", "core.efi", "echo.mod",
+                "efi_gop.mod", "efinet.mod", "ext2.mod", "fat.mod", "fs.lst", "grub.efi", "gzio.mod", "linux.mod", "load.cfg", "loadenv.mod",
+                "moddep.lst", "normal.mod", "part_gpt.mod", "part_msdos.mod", "search.mod", "search_label.mod", "test.mod", "video.mod")
+
 SIZES = {"bash": 1396520, "ls": 138208, "cat": 35280, "ps": 137688, "sh": 125688, "wget": 503856, "curl": 260328, "ssh": 846888, "cp": 141824,
          "rm": 59912, "chmod": 59816, "sudo": 232416, "top": 133520, "grep": 186408, "uname": 35208, "id": 39432, "ip": 723440, "nc": 39400}
 FILTERS = ("cat", "head", "tail", "grep", "egrep", "fgrep", "wc", "sort", "uniq", "cut", "awk", "mawk", "tr", "tee", "base64", "md5sum", "sha1sum",
@@ -527,6 +537,8 @@ class System:
                     "SSH_CONNECTION": f"{self.peer} {self.peer_port} {ident.ip} {port}", "HOSTNAME": ident.hostname, "_": "/usr/bin/env"}
         if terminal:
             self.env.update(TERM="xterm-256color", SSH_TTY="/dev/pts/0")
+        kr = ident.kernel_release  # the kernel's links in /boot, kept up by the kernel packages (no older kernel left after autoremove)
+        self.LINKS = {**System.LINKS, **{f"/boot/{n}{old}": f"{n}-{kr}" for n in ("vmlinuz", "initrd.img") for old in ("", ".old")}}
 
     @staticmethod
     def _local_peer() -> str:
@@ -639,9 +651,12 @@ class System:
              "/proc": [str(p["pid"]) for p in self.processes()] + ["cpuinfo", "loadavg", "meminfo", "mounts", "uptime", "version", "stat", "self"],
              "/proc/self": ["cgroup", "status"], "/proc/1": ["cgroup", "status"], "/sys": ["block", "class", "devices", "firmware", "fs", "kernel", "module"],
              "/sys/class": ["dmi", "net"], "/sys/class/dmi": ["id"], "/sys/class/dmi/id": ["product_name", "sys_vendor", "board_vendor"],
-             "/boot": [f"config-{i.kernel_release}", "efi", "grub", f"initrd.img-{i.kernel_release}", f"vmlinuz-{i.kernel_release}"],
+             "/boot": [f"System.map-{i.kernel_release}", f"config-{i.kernel_release}", "efi", "grub", "initrd.img", f"initrd.img-{i.kernel_release}",
+                       "initrd.img.old", "vmlinuz", f"vmlinuz-{i.kernel_release}", "vmlinuz.old"],
              "/dev": ["null", "zero", "random", "urandom", "tty", "pts", "shm", i.disk, f"{i.disk}1", f"{i.disk}15"], "/run": ["sshd", "systemd", "user"],
-             "/lost+found": [], "/boot/efi": ["EFI"], "/boot/efi/EFI": ["BOOT", "ubuntu"], "/boot/grub": ["fonts", "grub.cfg", "grubenv", "x86_64-efi"],
+             "/lost+found": [], "/boot/efi": ["EFI"], "/boot/efi/EFI": ["BOOT", "ubuntu"], "/boot/efi/EFI/BOOT": list(EFI_FILES["BOOT"]),
+             "/boot/efi/EFI/ubuntu": list(EFI_FILES["ubuntu"]), "/boot/grub": ["fonts", "grub.cfg", "grubenv", "unicode.pf2", "x86_64-efi"],
+             "/boot/grub/fonts": ["unicode.pf2"], "/boot/grub/x86_64-efi": list(GRUB_MODULES),
              "/var/log/apt": ["eipp.log.xz", "history.log", "term.log"], "/var/log/journal": [i.machine_id], f"/var/log/journal/{i.machine_id}": [],
              "/var/log/nginx": ["access.log", "error.log"], "/var/log/mysql": ["error.log"]}
         for link in ("bin", "sbin", "lib", "lib32", "lib64", "libx32"):
@@ -732,11 +747,24 @@ class System:
                                                  "Kernel Configuration\n#\nCONFIG_64BIT=y\nCONFIG_X86_64=y\nCONFIG_LOCALVERSION=\"\"\nCONFIG_HYPERVISOR_GUEST=y\n"
                                                  "CONFIG_KVM_GUEST=y\nCONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_NET=y\n"),
             f"/boot/vmlinuz-{i.kernel_release}": "MZ\xea\x07\x00\xc0\x07\x8c\xc8\x8e\xd8", f"/boot/initrd.img-{i.kernel_release}": "070701" + "0" * 104,
+            f"/boot/System.map-{i.kernel_release}": "0000000000000000 D __per_cpu_start\n0000000000001000 D cpu_debug_store\n",
+            "/boot/grub/unicode.pf2": "FILE\x00\x00\x00\x04PFF2NAME", "/boot/grub/fonts/unicode.pf2": "FILE\x00\x00\x00\x04PFF2NAME",
+            **{f"/boot/grub/x86_64-efi/{n}": "\x7fELF\x02\x01\x01" for n in GRUB_MODULES if n.endswith(".mod")},
+            "/boot/grub/x86_64-efi/core.efi": "MZ\x90\x00\x03", "/boot/grub/x86_64-efi/grub.efi": "MZ\x90\x00\x03",
+            "/boot/grub/x86_64-efi/command.lst": "".join(f"{n}: {n}\n" for n in ("acpi", "boot", "cat", "chainloader", "configfile", "echo",
+                                                                                   "insmod", "linux", "initrd", "load_env", "normal", "search", "test")),
+            "/boot/grub/x86_64-efi/fs.lst": "btrfs\next2\nfat\niso9660\nntfs\nxfs\nzfs\n",
+            "/boot/grub/x86_64-efi/moddep.lst": "boot:\ncat: extcmd\nconfigfile: normal\nlinux: relocator mmap boot fdt\nnormal: boot extcmd crypto terminal gettext\n",
+            "/boot/grub/x86_64-efi/load.cfg": "search.fs_label cloudimg-rootfs root\nset prefix=($root)'/boot/grub'\n",
+            **{f"/boot/efi/EFI/{d}/{n}": "MZ\x90\x00\x03" for d, names in EFI_FILES.items() for n in names if n.endswith(".efi") or n.endswith(".EFI")},
+            "/boot/efi/EFI/ubuntu/BOOTX64.CSV": "\xff\xfes\x00h\x00i\x00m\x00x\x006\x004\x00.\x00e\x00f\x00i\x00,\x00",
+            "/boot/efi/EFI/ubuntu/grub.cfg": "search.fs_label cloudimg-rootfs root\nset prefix=($root)'/boot/grub'\nconfigfile $prefix/grub.cfg\n",
             "/boot/grub/grub.cfg": (f"#\n# DO NOT EDIT THIS FILE\n#\n# It is automatically generated by grub-mkconfig using templates\n#\n"
                                     f"menuentry 'Ubuntu' --class ubuntu --class gnu-linux --class gnu --class os {{\n"
                                     f"\tlinux\t/boot/vmlinuz-{i.kernel_release} root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0\n"
                                     f"\tinitrd\t/boot/initrd.img-{i.kernel_release}\n}}\n"),
-            "/boot/grub/grubenv": "# GRUB Environment Block\n" + "#" * 997,
+            "/boot/grub/grubenv": (lambda head: head + "#" * (1024 - len(head)))(
+                "# GRUB Environment Block\n# WARNING: Do not edit this file by tools other than grub-editenv!!!\n"),
             "/etc/ssh/ssh_config": ("# This is the ssh client system-wide configuration file.  See\n# ssh_config(5) for more information.\n\n"
                                     "Include /etc/ssh/ssh_config.d/*.conf\n\nHost *\n#   ForwardAgent no\n#   PasswordAuthentication yes\n"
                                     "#   Port 22\n    SendEnv LANG LC_*\n    HashKnownHosts yes\n    GSSAPIAuthentication yes\n"),
@@ -762,7 +790,10 @@ class System:
         if p in self.ov.dirs:
             return "drwxr-xr-x", 4096, self.ov.dirs[p]
         if p in self.LINKS:
-            return "lrwxrwxrwx", len(self.LINKS[p]), i.installed
+            return "lrwxrwxrwx", len(self.LINKS[p]), self._upgrade()[0] + 44 if p.startswith("/boot/") else i.installed
+        boot = self._boot_stat(p)
+        if boot is not None:
+            return boot
         h = int(hashlib.md5(f"{i.seed}:{p}".encode(), usedforsecurity=False).hexdigest()[:6], 16)
         if self.listing(p) is not None:
             t = (now if p.startswith(("/proc", "/tmp", "/run", "/dev")) else self.login if p == "/root" else self._upgrade()[0] + 40
@@ -782,12 +813,52 @@ class System:
         size = 0 if p.startswith("/proc") else SIZES.get(p.rsplit("/", 1)[-1], len(c)) if "/bin/" in p else len(c)
         return mode, size, min(t, now)
 
+    def _boot_stat(self, p: str) -> tuple[str, int, float] | None:
+        """/boot: the kernel's files as its package brought them, the initrd and grub.cfg from the upgrade that installed it,
+        grubenv from the last boot, the rest from the image; the EFI partition is vfat with the masks of /etc/fstab."""
+        if not (p == "/boot" or p.startswith("/boot/")):
+            return None
+        i, now = self.ident, self.now()
+        kr, up = i.kernel_release, self._upgrade()[0]
+        hk = int(hashlib.md5(kr.encode(), usedforsecurity=False).hexdigest()[:8], 16)  # the same kernel is the same file everywhere
+        hm = int(hashlib.md5(f"{i.seed}:{p}".encode(), usedforsecurity=False).hexdigest()[:8], 16)
+        vml, cfg, smap, initrd = KERNEL_SIZES[i.version_id]
+        scale = 1 + (hk % 400 - 200) / 10000
+        built = i.kernel_built + 1200 + hk % 5400
+        name = p.rsplit("/", 1)[-1]
+        if p.startswith("/boot/efi"):  # vfat: no times for its root directory, owner only (umask 0077)
+            if p == "/boot/efi":
+                return "drwx------", 4096, 0.0
+            if self.listing(p) is not None:
+                return "drwx------", 4096, min(i.installed, now)
+            c = self.read(p)
+            return None if c is None else ("-rwx------", BOOT_SIZES.get(name, len(c)), min(i.installed, now))
+        known = {"/boot": ("drwxr-xr-x", 4096, up + 44), "/boot/grub": ("drwxr-xr-x", 4096, up + 52),
+                 f"/boot/vmlinuz-{kr}": ("-rw-------", int(vml * scale), built), f"/boot/System.map-{kr}": ("-rw-------", int(smap * scale), built),
+                 f"/boot/config-{kr}": ("-rw-r--r--", int(cfg * scale), built),
+                 f"/boot/initrd.img-{kr}": ("-rw-r--r--", int(initrd * (0.88 + (hm % 2400) / 10000)), up + 41),
+                 "/boot/grub/grubenv": ("-rw-r--r--", 1024, i.boot(now) + 7)}
+        if p in known:
+            mode, size, t = known[p]
+            return mode, size, min(t, now)
+        if p in ("/boot/grub/fonts", "/boot/grub/x86_64-efi"):
+            return "drwxr-xr-x", 4096, min(i.installed, now)
+        c = self.read(p)
+        if c is None:
+            return None
+        if p == "/boot/grub/grub.cfg":
+            return "-r--r--r--", len(c), min(up + 52, now)
+        size = BOOT_SIZES.get(name) or (1_500 + hm % 60_000 if name.endswith(".mod") else len(c))
+        return "-rw-r--r--", size, min(i.installed, now)
+
     def read(self, p: str) -> str | None:
         """The content of a file - what this visitor wrote, then the invented machine."""
         if self.ov.removed(p):
             return None
         if p in self.ov.files:
             return self.ov.files[p][0]
+        if p.startswith("/boot/") and p in self.LINKS:
+            return self.read("/boot/" + self.LINKS[p])
         x = self.extra_read(p)
         return x if x is not None else self.base_file(p)
 
@@ -2661,21 +2732,29 @@ class System:
         out, err, st = [], "", 0
         now = self.now()
 
-        def row(p: str, name: str) -> str:
+        def row(p: str, name: str) -> tuple[str, str, str, str]:
             s = self.stat(p) or ("-rw-r--r--", 0, now)
             size = human(s[1]) if hum else str(s[1])
             links = 2 + len([n for n in (self.listing(p) or []) if self.listing(p + "/" + n) is not None]) if s[0].startswith("d") else 1
             tail = f" -> {self.LINKS[p]}" if p in self.LINKS else ""
-            return f"{s[0]} {links:>2} root root {size:>5} {lsdate(s[2], now)} {name}{tail}"
+            return s[0], str(links), size, f"{lsdate(s[2], now)} {name}{tail}"
+
+        def table(rows: list[tuple[str, str, str, str]]) -> list[str]:
+            """Columns as wide as their widest entry, like GNU ls."""
+            wl, ws = max((len(r[1]) for r in rows), default=1), max((len(r[2]) for r in rows), default=1)
+            return [f"{m} {lk:>{wl}} root root {sz:>{ws}} {rest}" for m, lk, sz, rest in rows]
         files = [t for t in plain if self.listing(self.path(t)) is None or "d" in flags]
         dirs = [t for t in plain if t not in files]
+        shown = []
         for t in files:
             p = self.path(t)
             if self.stat(p) is None:
                 err += f"ls: cannot access '{t}': No such file or directory\n"
                 st = 2
                 continue
-            out.append(row(p, t) if long_ else t)
+            shown.append((p, t))
+        if shown:  # the files named come first, as one block
+            out.append("\n".join(table([row(p, t) for p, t in shown]) if long_ else [t for _, t in shown]))
         for t in dirs:
             p = self.path(t)
             names = self.listing(p) or []
@@ -2693,7 +2772,7 @@ class System:
             if long_:
                 total = sum(max(4, ((self.stat(self.path(p + '/' + n)) or ('', 0, 0))[1] + 4095) // 4096 * 4) for n in names if n not in (".", ".."))
                 block.append(f"total {total}")
-                block += [row(self.path(p + "/" + n) if n not in (".", "..") else self.path(p + "/" + n), n) for n in names]
+                block += table([row(self.path(p + "/" + n), n) for n in names])
             else:
                 block += names
             out.append("\n".join(block))
@@ -3242,10 +3321,28 @@ class System:
     def c_dirname(self, a, i):
         return ((a[1].rstrip("/").rsplit("/", 1)[0] or "/") + "\n" if len(a) > 1 and "/" in a[1] else ".\n"), "", 0
 
-    def c_realpath(self, a, i):
-        return "".join(self.path(x) + "\n" for x in a[1:] if not x.startswith("-")), "", 0
+    def resolve(self, p: str) -> str:
+        """A path with its symbolic links followed (/bin/ls -> /usr/bin/ls, /boot/vmlinuz -> /boot/vmlinuz-<kernel>)."""
+        cur = ""
+        for part in p.strip("/").split("/"):
+            if not part:
+                continue
+            cur = f"{cur}/{part}"
+            if cur in self.LINKS:
+                t = self.LINKS[cur]
+                cur = t if t.startswith("/") else cur.rsplit("/", 1)[0] + "/" + t
+        return cur or "/"
 
-    c_readlink = c_realpath
+    def c_realpath(self, a, i):
+        return "".join(self.resolve(self.path(x)) + "\n" for x in a[1:] if not x.startswith("-")), "", 0
+
+    def c_readlink(self, a, i):
+        flags = "".join(x[1:] for x in a[1:] if x.startswith("-") and not x.startswith("--"))
+        names = [x for x in a[1:] if not x.startswith("-")]
+        if set(flags) & set("fem") or "--canonicalize" in a:
+            return self.c_realpath(["realpath"] + names, i)
+        out = [self.LINKS[self.path(x)] for x in names if self.path(x) in self.LINKS]
+        return "".join(x + "\n" for x in out), "", 0 if len(out) == len(names) and names else 1
 
     def c_seq(self, a, i):
         nums = [int(x) for x in a[1:] if re.fullmatch(r"-?\d{1,6}", x)]

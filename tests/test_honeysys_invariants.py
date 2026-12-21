@@ -182,6 +182,54 @@ def test_what_is_listed_can_be_read():
     check(SEEDS[:100], problem)  # the same tree on every machine: a hundred suffice
 
 
+def test_boot_fits_the_running_kernel():
+    """/boot: directories are directories, nothing is empty, the kernel's files are as big as kernels and as old as its build,
+    the initrd and grub.cfg as old as the upgrade that brought the kernel, and the links point at it."""
+    def walk(s, d):
+        for name in s.listing(d) or []:
+            p = f"{d}/{name}"
+            yield p
+            if s.listing(p) is not None:
+                yield from walk(s, p)
+
+    def problem(seed):
+        s = machine(seed)
+        i, kr, up = s.ident, s.ident.kernel_release, s._upgrade()[0]
+        for p in walk(s, "/boot"):
+            st = s.stat(p)
+            if st is None:
+                return f"{p} listed, no stat"
+            mode, size, t = st
+            if mode.startswith("-") and size == 0:
+                return f"{p} empty"
+            if not 0 <= t <= NOW:
+                return f"{p} from {time.strftime('%Y-%m-%d', time.gmtime(t))}"
+        for name in ("vmlinuz", "System.map", "config"):
+            mode, size, t = s.stat(f"/boot/{name}-{kr}")
+            if not i.kernel_built <= t <= i.kernel_built + 86400 or size < 200_000:
+                return f"{name}-{kr}: {size} bytes, {time.strftime('%Y-%m-%d %H:%M', time.gmtime(t))}"
+        for p in (f"/boot/initrd.img-{kr}", "/boot/grub/grub.cfg", "/boot"):
+            t = s.stat(p)[2]
+            if not up <= t <= i.boot(NOW):
+                return f"{p} at {time.strftime('%Y-%m-%d %H:%M', time.gmtime(t))}, upgrade {time.strftime('%Y-%m-%d %H:%M', time.gmtime(up))}"
+        for link in ("vmlinuz", "vmlinuz.old", "initrd.img", "initrd.img.old"):
+            if run(s, f"readlink /boot/{link}").strip() != f"{link.removesuffix('.old')}-{kr}":
+                return f"/boot/{link} -> {run(s, f'readlink /boot/{link}').strip()!r}"
+        if not run(s, "ls -ld /boot/efi").startswith("drwx------") or "d" != run(s, "ls -ld /boot/grub/fonts")[:1]:
+            return "efi or grub/fonts not a directory as on the disk"
+        return None
+    check(SEEDS[:100], problem)
+
+
+def test_ls_lines_up_its_columns():
+    """GNU ls makes each column as wide as its widest entry: the names start in one column."""
+    s = machine("inv0")
+    for d in ("/boot", "/etc", "/", "/usr/bin"):
+        rows = [r for r in run(s, f"ls -la {d}").splitlines()[1:]]
+        starts = {len(m.group(0)) if (m := re.match(r"\S+ +\d+ root root +\d+ \w{3} [ \d]\d( \d\d:\d\d|  \d{4}) ", r)) else -1 for r in rows}
+        assert len(starts) == 1, f"{d}: names start in columns {sorted(starts)}"
+
+
 def test_the_patch_levels_are_real_and_safe():
     """Ten patch levels a release, oldest first; none with the OpenSSH hole that lets anyone in (CVE-2024-6387)."""
     first_fixed = {"22.04": (0, 10), "24.04": (13, 3)}  # 1:8.9p1-3ubuntu0.10, 1:9.6p1-3ubuntu13.3; 20.04's 8.2p1 was never affected
