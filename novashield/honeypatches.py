@@ -170,6 +170,19 @@ def _published(doc: dict[str, Any], generated: int) -> dict[str, dict[str, tuple
     return out
 
 
+def _numbers(text: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", text))
+
+
+# what an upgrade never takes back, from one level to the next: the kernel (ABI, then build), OpenSSH's Ubuntu revision
+# (the upstream version is the release's own, EXPECT) and the point release
+_FORWARD = {
+    "the kernel": lambda x: (_numbers(x["kernel"])[-1], int(x["packages"][f"linux-image-{x['kernel']}-generic"].rsplit(".", 1)[1])),
+    "OpenSSH": lambda x: _numbers(x["packages"]["openssh-server"]),
+    "the point release": lambda x: _numbers(x["pretty"]),
+}
+
+
 def check(doc: Any) -> dict[str, tuple[dict[str, Any], ...]]:
     """The patch levels of a document, or ValueError: a document is used whole or not at all."""
     if not isinstance(doc, dict) or doc.get("format") != FORMAT or not isinstance(doc.get("releases"), dict):
@@ -188,6 +201,10 @@ def check(doc: Any) -> dict[str, tuple[dict[str, Any], ...]]:
             raise ValueError(f"{rid}: patch levels not oldest first, one per day")
         if days[-1] > generated + 86400 or days[0] > generated - OLDEST_AGE:
             raise ValueError(f"{rid}: levels from {levels[0]['date']} to {levels[-1]['date']} do not fit a list of {doc['generated']}")
+        for what, key in _FORWARD.items():  # an update only goes forward: a machine never shows an older kernel after a newer one
+            got = [key(x) for x in levels]
+            if any(a > b for a, b in zip(got, got[1:])):
+                raise ValueError(f"{rid}: {what} goes back from one level to the next")
         out[rid] = levels
     _published(doc, generated)
     return out

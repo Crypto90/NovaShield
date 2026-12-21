@@ -103,6 +103,9 @@ def test_a_good_document_is_read_with_its_dates():
     lambda d: d.update({"version": "2026120100"}),
     lambda d: d.update({"version": True}),
     lambda d: d.update({"version": 0}),
+    lambda d: d["releases"]["22.04"].__setitem__(0, level("22.04", "2026-07-25", "101", "2026-07-10T08:00:00+00:00")),  # the kernel goes back
+    lambda d: d["releases"]["22.04"][0]["packages"].update({p: "1:8.9p1-3ubuntu0.19" for p in ("openssh-server", "openssh-client", "openssh-sftp-server")}),
+    lambda d: d["releases"]["22.04"][0].update({"pretty": "Ubuntu 22.04.5 LTS"}),  # the point release goes back
     lambda d: d["releases"]["22.04"][1].update({"built": {"not-in-level": "2026-10-01"}}),
     lambda d: d["releases"]["22.04"][1].update({"built": {"nginx": "2026-12-05T00:00:00+00:00"}}),  # after the level
     lambda d: d["releases"]["22.04"][1].update({"built": {"nginx": "Nov 19 2026"}}),
