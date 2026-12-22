@@ -311,7 +311,11 @@ PACKAGE_VERSION_COMMANDS = {
     "tar": ("tar --version", "up"), "gzip": ("gzip --version", "up"), "procps": ("ps --version", "up"), "util-linux": ("lsblk --version", "up"),
     "less": ("less --version", "up"), "nano": ("nano --version", "up"), "tmux": ("tmux -V", "up"), "vim": ("vim --version", "major"),
     "ufw": ("ufw --version", "up"), "sudo": ("sudo -V", "up"), "iptables": ("iptables -V", "up"),
+    "curl": ("curl --version", "up"), "wget": ("wget --version", "up"), "rsync": ("rsync --version", "up"), "systemd": ("systemctl --version", "full"),
+    "docker.io": ("docker --version", "full"), "dpkg": ("dpkg --version", "num"),
 }
+# no command of theirs tells the package's version (iproute2 tells a snapshot's name on 20.04, openssl and screen their own way)
+NO_VERSION_COMMAND = re.compile(r"base-files|ca-certificates|dash|iproute2|libssl.*|linux-.*|lsb-release|netplan\.io|openssh-s.*|openssl|php.*|postfix|screen|tzdata|vsftpd")
 
 
 def test_every_package_answers_with_its_version():
@@ -321,7 +325,9 @@ def test_every_package_answers_with_its_version():
         for name, version in installed(s).items():
             key = "postgresql" if re.fullmatch(r"postgresql-\d+", name) else name
             if key not in PACKAGE_VERSION_COMMANDS:
-                continue
+                if NO_VERSION_COMMAND.fullmatch(key):
+                    continue
+                return f"{name}: neither a command that tells its version nor known to have none"
             line, how = PACKAGE_VERSION_COMMANDS[key]
             bare = version.split(":", 1)[-1]
             want = bare if how == "full" else re.split(r"[+~]", bare.rsplit("-", 1)[0] if "-" in bare else bare)[0]
@@ -463,5 +469,8 @@ def test_without_a_patch_level_list_the_machine_still_answers(monkeypatch):
         sshd = s.run("dpkg-query -W -f '${Version}' openssh-server")
         assert f" *** {sshd} 500" in s.run("apt-cache policy openssh-server")
         for cmd in ("dpkg -l", "apt list --installed", "ls -l /boot", "cat /var/log/apt/history.log", "docker version", "php -v", "nginx -V"):
-            s.run(cmd + " 2>&1")  # answers without an error of its own
+            out = s.run(cmd + " 2>&1")
+            stack = {"docker version": "docker", "php -v": "php", "nginx -V": "nginx"}.get(cmd)
+            if stack is None or stack in i.stack:
+                assert "not found" not in out and (out or "history.log" in cmd), cmd  # without a patch level there was no upgrade
     assert len(seen) > 10

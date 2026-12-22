@@ -354,8 +354,14 @@ def test_a_spoilt_file_of_running_machines_is_not_used(machines, spoil):
     now = time.time()
     i = honeysys.identity("kept-b", now)
     kept.write_bytes(spoil(json.loads(kept.read_bytes())))
+    doc = json.loads(SHIPPED.read_bytes())  # a list that differs from what is kept, so the two can be told apart
+    doc["version"] += 1
+    changed = next(x for x in doc["releases"][i.version_id] if honeypatches._epoch(x["date"], "date") == i.patch["date"])
+    changed["packages"]["curl"] += ".9"
+    honeypatches.install(json.dumps(doc).encode())
     restart()
     j = honeysys.identity("kept-b", now)
+    assert j.patch["packages"]["curl"] == i.patch["packages"]["curl"] + ".9"  # from the list, not from the file
     assert (j.pretty, j.ssh_version, j.patch["date"], j.upgraded) == (i.pretty, i.ssh_version, i.patch["date"], i.upgraded)
     assert "\r" not in j.ssh_version and json.loads(kept.read_bytes())["machines"]["kept-b"]["boot"] == j.booted
 

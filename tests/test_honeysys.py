@@ -220,6 +220,49 @@ def test_docker_answers_like_the_installed_release():
         assert s.run("docker foo 2>&1").startswith("docker: unknown command: docker foo" if new else "docker: 'foo' is not a docker command.")
 
 
+@pytest.mark.parametrize("release", ["20.04", "22.04", "24.04"])
+def test_docker_takes_options_with_values(release):
+    s = _machine_of(release, "docker")
+    for line, image in (("docker run -v /:/mnt --rm -it alpine chroot /mnt sh", "alpine:latest"), ("docker run -itv /:/mnt alpine -v x", "alpine:latest"),
+                        ("docker run -d --name web -p80:80 nginx:1", "nginx:1"), ("docker run --privileged --net=host --pid host busybox", "busybox:latest")):
+        assert s.run(line + " 2>&1").startswith(f"Unable to find image '{image}' locally"), line
+    assert s.run("docker -H unix:///var/run/docker.sock ps").startswith("CONTAINER ID") and s.run("docker container ls") == s.run("docker ps -a")
+    assert s.run("docker ps -q | wc -l") == "0" and s.run("docker images --format '{{.Repository}}'") == ""
+    up = s.run("docker --version").split()[2].rstrip(",")
+    assert s.run("docker version --format '{{.Server.Version}}'") == up == s.run("docker info -f '{{.ServerVersion}}'")
+    assert s.run("docker info --format '{{.KernelVersion}}'") == s.run("uname -r")
+    assert "can't evaluate field Nope" in s.run("docker info -f '{{.Nope}}' 2>&1")
+    assert [x.split()[1] for x in s.run("docker network ls").splitlines()[1:]] == ["bridge", "host", "none"]
+    assert s.run("docker volume ls") == "DRIVER    VOLUME NAME"
+
+
+@pytest.mark.parametrize("release", ["20.04", "22.04", "24.04"])
+def test_what_runs_has_its_program(release):
+    """The services ps shows are files on the disk, belong to a package and tell the version the client tells."""
+    s = _machine_of(release, "docker")
+    parts = s.run("docker version")
+    assert "/usr/bin/dockerd -H fd://" in s.run("ps aux") and s.run("which dockerd containerd runc") == "/usr/bin/dockerd\n/usr/bin/containerd\n/usr/bin/runc"
+    assert s.run("ls /usr/bin/dockerd") == "/usr/bin/dockerd" and s.run("dpkg -S /usr/bin/dockerd") == "docker.io: /usr/bin/dockerd"
+    assert s.run("dockerd --version") == s.run("docker --version")
+    assert s.run("containerd --version").split()[2] in parts and s.run("runc --version").split()[2] in parts
+    assert "is still running" in s.run("dockerd 2>&1")
+    s = _machine_of(release, "php")
+    v = s.ident.rel["php"]
+    assert "php-fpm: master process" in s.run("ps aux") and s.run(f"which php-fpm{v} php{v}") == f"/usr/sbin/php-fpm{v}\n/usr/bin/php{v}"
+    assert f"/usr/sbin/php-fpm{v}" in s.run(f"dpkg -L php{v}-fpm").splitlines()
+    assert s.run(f"php{v} -v") == s.run("php -v") and s.run(f"php-fpm{v} -v").split()[1] == s.run("php -v").split()[1]
+
+
+def test_cloud_init_ran_at_the_first_boot_and_at_this_one():
+    s = _machine_of("24.04")
+    rows = s.run("cat /var/log/cloud-init.log").splitlines()
+    i, now = s.ident, s.now()
+    day = lambda t: time.strftime("%Y-%m-%d %H:%M", time.gmtime(t))  # noqa: E731
+    assert len(rows) == 4 and rows[0].startswith(day(i.installed + 8)) and rows[2].startswith(day(i.boot(now) + 8))
+    assert all(s.run("cloud-init --version").split()[1] in x for x in rows[2:])
+    assert s.stat("/var/log/cloud-init.log")[2] == i.boot(now) + 21
+
+
 def test_apt_and_dpkg_tell_the_same_in_every_form():
     s = _machine_of("22.04", "nginx")
     pk = s.packages()

@@ -551,7 +551,7 @@ INSTALLED = ("bash", "sh", "dash", "ls", "cat", "echo", "printf", "cp", "mv", "r
              "iptables", "ufw", "nft", "shutdown", "reboot", "users", "true", "false", "test", "basename", "dirname", "realpath", "readlink", "rev",
              "nl", "seq", "yes", "expr", "openssl", "lsof", "fuser", "watch", "clear", "reset", "tput", "stty", "logger", "chage", "visudo", "sshd",
              "dpkg-query", "apt-cache")
-STACK_COMMANDS = {"nginx": ("nginx",), "docker": ("docker",), "php": ("php",), "mysql": ("mysql",)}  # there with the service only
+STACK_COMMANDS = {"nginx": ("nginx",), "docker": ("docker", "dockerd", "containerd", "ctr", "runc"), "php": ("php",), "mysql": ("mysql",)}  # there with the service only
 # packages of a service, shown when the machine runs it ({php}/{pg}: the release's)
 STACK_PACKAGES = {"nginx": ("nginx",), "mysql": ("mysql-server-8.0", "mysql-client-8.0"), "php": ("php{php}-fpm", "php{php}-cli"),
                   "postgres": ("postgresql-{pg}",), "redis": ("redis-server",), "docker": ("docker.io",), "apache2": ("apache2",)}
@@ -581,7 +581,9 @@ VIM_DATES = {"8.1": "2018 May 18", "8.2": "2019 Dec 12", "9.1": "2024 Jan 02"}
 
 # commands a package brings, there when `dpkg -l` lists the package (postgresql-<n>: any version)
 PACKAGE_COMMANDS = {"git": ("git",), "snapd": ("snap",), "cloud-init": ("cloud-init",), "netplan.io": ("netplan",), "mysql-server-8.0": ("mysqld",),
-                    "postgresql": ("psql",), "redis-server": ("redis-cli", "redis-server"), "apache2": ("apache2", "apache2ctl")}
+                    "postgresql": ("psql",), "redis-server": ("redis-cli", "redis-server"), "apache2": ("apache2", "apache2ctl"),
+                    "docker.io": ("docker", "dockerd"),
+                    **{f"php{r['php']}-{x}": (f"php{r['php']}" if x == "cli" else f"php-fpm{r['php']}",) for r in RELEASES for x in ("cli", "fpm")}}
 # the package a command comes from (dpkg -L)
 PACKAGE_OF = {**{c: p for p, cs in PACKAGE_COMMANDS.items() for c in cs}, **{c: "coreutils" for c in COREUTILS},
               **{c: "procps" for c in PROCPS}, **{c: "util-linux" for c in UTIL_LINUX},
@@ -601,6 +603,35 @@ DOCKER_PARTS = {("20.04", (20, 10)): ("go1.18.1", "1.6.12", "1.1.4-0ubuntu1~20.0
                 ("24.04", (28, 2)): ("go1.23.1", "1.7.27", "1.2.5-0ubuntu1~24.04.1"), ("24.04", (29, 1)): ("go1.24.4", "1.7.28", "1.3.3-0ubuntu1~24.04.2"),
                 None: ("go1.21.1", "1.7.12", "1.1.12-0ubuntu2~22.04.1")}
 OPENSSL = {"20.04": "OpenSSL 1.1.1f  31 Mar 2020", "22.04": "OpenSSL 3.0.2 15 Mar 2022", "24.04": "OpenSSL 3.0.13 30 Jan 2024"}
+# what the libraries behind `curl --version` and the build of systemd are on each release: (libraries, day, features added)
+CURL_BUILD = {
+    "20.04": ("OpenSSL/1.1.1f zlib/1.2.11 brotli/1.0.7 libidn2/2.2.0 libpsl/0.21.0 (+libidn2/2.2.0) libssh/0.9.3/openssl/zlib nghttp2/1.40.0 librtmp/2.3",
+              "2020-01-08", "dict file ftp ftps gopher http https imap imaps ldap ldaps pop3 pop3s rtmp rtsp scp sftp smb smbs smtp smtps telnet tftp",
+              "AsynchDNS brotli GSS-API HTTP2 HTTPS-proxy IDN IPv6 Kerberos Largefile libz NTLM NTLM_WB PSL SPNEGO SSL TLS-SRP UnixSockets"),
+    "22.04": ("OpenSSL/3.0.2 zlib/1.2.11 brotli/1.0.9 zstd/1.4.8 libidn2/2.3.2 libpsl/0.21.0 (+libidn2/2.3.2) libssh/0.9.6/openssl/zlib nghttp2/1.43.0 "
+              "librtmp/2.3 OpenLDAP/2.5.19", "2022-01-05",
+              "dict file ftp ftps gopher gophers http https imap imaps ldap ldaps mqtt pop3 pop3s rtmp rtsp scp sftp smb smbs smtp smtps telnet tftp",
+              "alt-svc AsynchDNS brotli GSS-API HSTS HTTP2 HTTPS-proxy IDN IPv6 Kerberos Largefile libz NTLM NTLM_WB PSL SPNEGO SSL TLS-SRP UnixSockets zstd"),
+    "24.04": ("OpenSSL/3.0.13 zlib/1.3 brotli/1.1.0 zstd/1.5.5 libidn2/2.3.7 libpsl/0.21.2 (+libidn2/2.3.7) libssh/0.10.6/openssl/zlib nghttp2/1.59.0 "
+              "librtmp/2.3 OpenLDAP/2.6.7", "2023-12-06, security patched: {v}",
+              "dict file ftp ftps gopher gophers http https imap imaps ldap ldaps mqtt pop3 pop3s rtmp rtsp scp sftp smb smbs smtp smtps telnet tftp",
+              "alt-svc AsynchDNS brotli GSS-API HSTS HTTP2 HTTPS-proxy IDN IPv6 Kerberos Largefile libz NTLM PSL SPNEGO SSL threadsafe TLS-SRP UnixSockets zstd")}
+SYSTEMD_BUILD = {
+    "20.04": "+PAM +AUDIT +SELINUX +IMA +APPARMOR +SMACK +SYSVINIT +UTMP +LIBCRYPTSETUP +GCRYPT +GNUTLS +ACL +XZ +LZ4 +SECCOMP +BLKID +ELFUTILS "
+             "+KMOD +IDN2 -IDN +PCRE2 default-hierarchy=hybrid",
+    "22.04": "+PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT +GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD "
+             "+LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY -P11KIT -QRENCODE +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified",
+    "24.04": "+PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD "
+             "+LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP +SYSVINIT "
+             "default-hierarchy=unified"}
+IPROUTE2 = {"20.04": "iproute2-ss200127", "22.04": "iproute2-5.15.0, libbpf 0.5.0", "24.04": "iproute2-6.1.0, libbpf 1.3.0"}
+# docker's options that take the next word as their value: the ones before the command, and those of the commands
+DOCKER_VALUES = frozenset("-H --host --context --config -l --log-level".split())
+DOCKER_RUN_VALUES = frozenset((
+    "-v -p -e -w -u -h -m -l -a -c --name --volume --publish --env --env-file --network --net --workdir --user --hostname --memory --cpus --restart "
+    "--entrypoint --mount --label --cap-add --cap-drop --device --pid --ipc --uts --userns --security-opt --platform --pull --runtime --shm-size "
+    "--ulimit --add-host --dns --log-driver --log-opt --gpus --cidfile --link --expose --tmpfs --volumes-from --cgroupns --stop-signal").split())
+DOCKER_LIST_VALUES = frozenset("-f --filter --format -n --last".split())
 PACKAGE_INFO = {  # name: (section, architecture, description) - what `dpkg -l` and `dpkg -s` say
     "apache2": ("httpd", "amd64", "Apache HTTP Server"), "apt": ("admin", "amd64", "commandline package manager"),
     "base-files": ("admin", "amd64", "Debian base system miscellaneous files"), "bash": ("shells", "amd64", "GNU Bourne Again SHell"),
@@ -694,7 +725,7 @@ def sources_list(codename: str, version_id: str) -> dict[str, str]:
 REQUIRED = {"base-files", "bash", "coreutils", "dash", "dpkg", "grep", "gzip", "perl-base", "sed", "tar", "util-linux"}
 # commands Ubuntu keeps in /usr/sbin (the rest are in /usr/bin)
 SBIN = frozenset({"sshd", "nginx", "mysqld", "apache2", "apache2ctl", "netplan", "iptables", "ufw", "useradd", "usermod", "userdel", "adduser",
-                  "chpasswd", "visudo", "shutdown", "reboot", "service", "nft", "ip", "sysctl", "iptables-save", "cron", "rsyslogd"})
+                  "chpasswd", "visudo", "shutdown", "reboot", "service", "nft", "ip", "sysctl", "iptables-save", "cron", "rsyslogd"} | {f"php-fpm{r['php']}" for r in RELEASES})
 BUILTINS = ("cd", "pwd", "echo", "printf", "export", "unset", "alias", "unalias", "set", "source", ".", "type", "history", "exit", "logout",
             "true", "false", "test", "[", "ulimit", "umask", "wait", "jobs", "fg", "bg", "disown", "trap", "read", "command", "builtin", "hash",
             "shopt", "eval", "exec", "kill", "let", "declare", "local", "readonly", "times", "help")
@@ -1015,7 +1046,8 @@ class System:
         if c is None:
             return None
         t = (now if p.startswith(("/proc", "/sys", "/dev")) else self._upgrade_end() + 1 if p.startswith(("/var/log/apt/", "/var/log/dpkg.log"))
-             else i.installed + 600 if p in ("/var/log/cloud-init.log", "/var/log/alternatives.log")
+             else i.installed + 600 if p == "/var/log/alternatives.log"
+             else i.boot(now) + 21 if p == "/var/log/cloud-init.log"
              else self.login - 7 * DAY + h % (6 * DAY) if p.startswith(("/root/.bash_history", "/var/log"))
              else i.installed + h % (200 * DAY))
         mode = ("-rwxr-xr-x" if "/bin/" in p or p.startswith("/usr/sbin") else "-rw-------" if p.startswith("/root/") or p in ("/etc/shadow",)
@@ -1291,12 +1323,18 @@ class System:
         return "\n".join(out) + f"\nLog ended: {stamp(self._upgrade_end())}\n\n"
 
     def cloud_init_log(self) -> str:
+        """The first boot, with the version of that day, and the running one, with the installed version."""
         i = self.ident
-        t = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(i.installed))
+
+        def ran(boot: float, v: str) -> str:
+            at = lambda s: (time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(boot + s)), time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(boot + s)))  # noqa: E731
+            (a, b), (c, d) = at(8), at(21)
+            return (f"{a},102 - util.py[DEBUG]: Cloud-init v. {v} running 'init-local' at {b}. Up 8.{len(i.hostname) % 10}4 seconds.\n"
+                    f"{c},771 - util.py[DEBUG]: Cloud-init v. {v} finished at {d}. Datasource DataSourceNoCloud [seed=/dev/sr0].  Up 21.{len(i.hostname) % 7}7 seconds\n")
         came = [v for day, v in honeypatches.published(i.version_id, "cloud-init") if day <= i.installed]  # the newest out by the installation
         v = came[-1] if came else CLOUD_INIT_GA[i.version_id]  # else the one the release came with
-        return (f"{t},102 - util.py[DEBUG]: Cloud-init v. {v} running 'init-local'\n"
-                f"{t},771 - util.py[DEBUG]: Cloud-init v. {v} finished\n")
+        pv = self._pv("cloud-init")
+        return ran(i.installed, v) + (ran(i.boot(self.now()), pv[1]) if pv else "")
 
     def cpuinfo(self) -> str:
         i = self.ident
@@ -2885,6 +2923,24 @@ class System:
             return (f"gzip {pv[0]}\nCopyright (C) {year} Free Software Foundation, Inc.\nCopyright (C) 1993 Jean-loup Gailly.\nThis is free software.  "
                     "You may redistribute copies of it under the terms of\nthe GNU General Public License <https://www.gnu.org/licenses/gpl.html>.\n"
                     "There is NO WARRANTY, to the extent permitted by law.\n\nWritten by Jean-loup Gailly.\n"), "", 0
+        if cmd == "curl" and flag in ("--version", "-V") and (pv := self._pv("curl")):
+            libs, day, protocols, features = CURL_BUILD[rid]
+            return (f"curl {pv[0]} (x86_64-pc-linux-gnu) libcurl/{pv[0]} {libs}\nRelease-Date: {day.format(v=pv[1])}\n"
+                    f"Protocols: {protocols}\nFeatures: {features}\n"), "", 0
+        if cmd == "wget" and flag in ("--version", "-V") and (pv := self._pv("wget")):
+            return (f"GNU Wget {pv[0]} built on linux-gnu.\n\n-cares +digest -gpgme +https +ipv6 +iri +large-file -metalink +nls \n+ntlm +opie +psl +ssl/openssl \n\n"
+                    "Wgetrc: \n    /etc/wgetrc (system)\nLocale: \n    /usr/share/locale \n\nCopyright (C) 2015 Free Software Foundation, Inc.\n"
+                    "License GPLv3+: GNU GPL version 3 or later\n<http://www.gnu.org/licenses/gpl.html>.\nThis is free software: you are free to change and "
+                    "redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.\n\nOriginally written by Hrvoje Niksic <hniksic@xemacs.org>.\n"
+                    "Please send bug reports and questions to <bug-wget@gnu.org>.\n"), "", 0
+        if cmd == "rsync" and flag in ("--version", "-V") and (pv := self._pv("rsync")):
+            return (f"rsync  version {pv[0]}  protocol version 31\nCopyright (C) 1996-{'2018' if pv[0] < '3.2' else '2022'} by Andrew Tridgell, Wayne Davison, and others.\n"
+                    f"Web site: {'http' if pv[0] < '3.2' else 'https'}://rsync.samba.org/\n\nrsync comes with ABSOLUTELY NO WARRANTY.  This is free software, and you\n"
+                    "are welcome to redistribute it under certain conditions.  See the GNU\nGeneral Public Licence for details.\n"), "", 0
+        if cmd in ("ip", "ss") and flag in ("-V", "-Version", "--version") and self._pv("iproute2"):
+            return f"{cmd} utility, {IPROUTE2[rid]}\n", "", 0
+        if cmd in ("systemctl", "journalctl", "hostnamectl", "timedatectl") and flag == "--version" and (pv := self._pv("systemd")):
+            return f"systemd {pv[0].split('.')[0]} ({pv[1]})\n{SYSTEMD_BUILD[rid]}\n", "", 0
         if cmd in PROCPS and flag in ("--version", "-V", "-v" if cmd in ("watch", "top") else "--version") and (pv := self._pv("procps")):
             return (f"procps-ng {pv[0]}\n" if cmd == "top" else f"{cmd} from procps-ng {pv[0]}\n"), "", 0
         if cmd in UTIL_LINUX and flag in ("--version", "-V") and (pv := self._pv("util-linux")):
@@ -3211,8 +3267,13 @@ class System:
         engine = "3.4.0" if major == "7" else f"4.{minor}.{patch}"
         built = self._built(f"php{i_.rel['php']}-cli", v)
         nts = "( NTS )" if major == "7" else "(NTS)"  # PHP 7 wrote it with spaces
+        if "fpm" in a[0]:
+            return (f"PHP {v} (fpm-fcgi) (built: {time.strftime('%b %d %Y %H:%M:%S', built)})\nCopyright (c) The PHP Group\n"
+                    f"Zend Engine v{engine}, Copyright (c) Zend Technologies\n    with Zend OPcache v{v}, Copyright (c), by Zend Technologies\n"), "", 0
         return (f"PHP {v} (cli) (built: {time.strftime('%b %d %Y %H:%M:%S', built)}) {nts}\nCopyright (c) The PHP Group\n"
                 f"Zend Engine v{engine}, Copyright (c) Zend Technologies\n    with Zend OPcache v{v}, Copyright (c), by Zend Technologies\n"), "", 0
+
+    c_php7_4 = c_php8_1 = c_php8_3 = c_php_fpm7_4 = c_php_fpm8_1 = c_php_fpm8_3 = c_php
 
     def _built(self, name: str, version: str) -> time.struct_time:
         """When a package version was built, as its programs say (`php -v`, `docker version`): the time of its changelog entry,
@@ -3234,23 +3295,92 @@ class System:
         up = v.split("-")[0].split("+")[0]
         return up, v, tuple(int(x) for x in up.split(".")[:2])  # type: ignore[return-value]
 
+    @staticmethod
+    def _docker_args(a: list[str]) -> tuple[list[str], dict[str, str]]:
+        """(command and its arguments, {option: value}) of a docker line: an option's value is not an argument (-v /:/mnt),
+        and behind the image of `run` everything is the container's command."""
+        args, opts, k = [], {}, 0
+        while k < len(a):
+            x = a[k]
+            k += 1
+            if args[:1] == ["run"] and len(args) > 1:
+                args.append(x)
+                continue
+            if not x.startswith("-") or x == "-":
+                args.append(x)
+                continue
+            name, eq, value = x.partition("=")
+            takes = DOCKER_VALUES if not args else DOCKER_RUN_VALUES if args[0] in ("run", "create", "exec") else DOCKER_LIST_VALUES
+            if not name.startswith("--") and len(name) > 2:  # -it, -itv /:/mnt, -p80:80
+                first = next((n for n, ch in enumerate(name[1:], 1) if f"-{ch}" in takes), None)
+                opts.update({f"-{ch}": "" for ch in name[1:first]})
+                if first is not None:
+                    value = x[first + 1:]
+                    if not value and k < len(a):
+                        value, k = a[k], k + 1
+                    opts[f"-{name[first]}"] = value
+                continue
+            if not eq and name in takes and k < len(a):
+                value, k = a[k], k + 1
+            opts[name] = value
+        return args, opts
+
+    def _docker_format(self, text: str, fields: dict[str, str]) -> tuple[str, str, int]:
+        """--format: the fields the answer has; another one is the template's error."""
+        bad = next((x for x in re.findall(r"\{\{\s*\.?([\w.]*)\s*\}\}", text) if x not in fields), None)
+        if bad is not None:
+            return "\n", f'template: :1:3: executing "" at <.{bad}>: can\'t evaluate field {bad.split(".")[-1]}\n', 1
+        return re.sub(r"\{\{\s*\.?([\w.]*)\s*\}\}", lambda m: fields[m.group(1)], text[:500]) + "\n", "", 0
+
     def c_docker(self, a, i):
-        args = [x for x in a[1:] if not x.startswith("-")]
+        args, opts = self._docker_args(a[1:])
         up, v, major = self._docker()
+        if args[:1] in (["container"], ["image"]) and len(args) > 1:  # docker container ls is docker ps
+            args = [{"ls": "ps" if args[0] == "container" else "images", "list": "ps" if args[0] == "container" else "images"}.get(args[1], args[1])] + args[2:]
+        elif args[:2] == ["system", "info"]:
+            args = ["info"]
+        quiet, fmt = "-q" in opts or "--quiet" in opts, opts.get("--format") or (opts.get("-f", "") if args[:1] in (["version"], ["info"]) else "")
         if not args and ("--version" in a or "-v" in a):
             return f"Docker version {up}, build {v}\n", "", 0
         if not args:
             return ("\nUsage:  docker [OPTIONS] COMMAND\n\nA self-sufficient runtime for containers\n\n"
                     "Run 'docker COMMAND --help' for more information on a command.\n"), "", 0
         cmd, new = args[0], major >= (28, 0)  # docker 28 wrote its usage errors anew
+        if cmd == "version" and fmt:
+            api, low = DOCKER_API.get(major, ("1.43", "1.12"))
+            side = {"Version": up, "GitCommit": v, "Os": "linux", "Arch": "amd64", "GoVersion": self._docker_parts(major)[0]}
+            return self._docker_format(fmt, {**{f"{x}.{k}": y for x in ("Client", "Server") for k, y in side.items()}, "Client.APIVersion": api,
+                                             "Server.APIVersion": api, "Server.MinAPIVersion": low, "Server.KernelVersion": self.ident.kernel_release})
         if cmd == "version":
             return self._docker_version(up, v, major), "", 0
+        if cmd == "info" and fmt:
+            i_ = self.ident
+            return self._docker_format(fmt, {
+                "ServerVersion": up, "Name": i_.hostname, "KernelVersion": i_.kernel_release, "OperatingSystem": i_.pretty, "OSType": "linux",
+                "Architecture": "x86_64", "NCPU": str(i_.cores), "MemTotal": str(i_.mem_kb * 1024), "Driver": "overlay2", "LoggingDriver": "json-file",
+                "CgroupDriver": "cgroupfs" if i_.version_id == "20.04" else "systemd", "CgroupVersion": "1" if i_.version_id == "20.04" else "2",
+                "DockerRootDir": "/var/lib/docker", "DefaultRuntime": "runc", "Swarm.LocalNodeState": "inactive",
+                **{k: "0" for k in ("Containers", "ContainersRunning", "ContainersPaused", "ContainersStopped", "Images")}})
         if cmd == "info":
             return self._docker_info(up, major)
+        if cmd in ("ps", "images") and (quiet or fmt and not fmt.startswith("table")):
+            return "", "", 0  # nothing runs, nothing is there: no head either
         if cmd == "ps":
             return "CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES\n", "", 0
         if cmd == "images":
             return "REPOSITORY   TAG       IMAGE ID   CREATED   SIZE\n", "", 0
+        if cmd == "network" and args[1:2] in (["ls"], ["list"]):
+            ids = [(hashlib.sha256(f"{self.ident.seed}:docker-net:{n}".encode()).hexdigest()[:12], n, d) for n, d in (("bridge", "bridge"), ("host", "host"), ("none", "null"))]
+            return "".join(x + "\n" for x, _, _ in ids) if quiet else "NETWORK ID     NAME      DRIVER    SCOPE\n" + "".join(
+                f"{x}   {n:<9} {d:<9} local\n" for x, n, d in ids), "", 0
+        if cmd == "volume" and args[1:2] in (["ls"], ["list"]):
+            return "" if quiet else "DRIVER    VOLUME NAME\n", "", 0
+        if cmd == "login":
+            return "", "Error: Cannot perform an interactive login from a non TTY device\n", 1
+        if cmd == "search" and len(args) > 1:
+            self.delay += 4
+            return "", (f'Error response from daemon: Get "https://index.docker.io/v1/search?q={args[1][:100]}&n=25": dial tcp: lookup index.docker.io '
+                        "on 127.0.0.53:53: server misbehaving\n"), 1
         if cmd == "system" and args[1:2] == ["prune"]:
             return "Total reclaimed space: 0B\n", "", 0
         dns = ('Error response from daemon: Get "https://registry-1.docker.io/v2/": dial tcp: lookup registry-1.docker.io '
@@ -3272,16 +3402,48 @@ class System:
             head = f"Unable to find image '{image}{'' if tagged else ':latest'}' locally\n"
             tail = "\n\nRun 'docker run --help' for more information\n" if new else ".\nSee 'docker run --help'.\n"
             return "", head + "docker: " + dns + tail, 125
-        if cmd in ("exec", "logs", "stop", "start", "restart", "rm", "inspect", "kill"):
+        if cmd == "rmi":
+            return "", f"Error response from daemon: No such image: {args[1]}{'' if ':' in args[1] else ':latest'}\n" if len(args) > 1 else (
+                '"docker rmi" requires at least 1 argument.\n'), 1
+        if cmd in ("exec", "logs", "stop", "start", "restart", "rm", "inspect", "kill", "top", "stats", "port", "cp", "commit"):
             name = args[1] if len(args) > 1 else ""
             return "", f"Error response from daemon: No such container: {name}\n" if name else f"\"docker {cmd}\" requires at least 1 argument.\n", 1
         if new:
             return "", f"docker: unknown command: docker {cmd}\n\nRun 'docker --help' for more information\n", 1
         return "", f"docker: '{cmd}' is not a docker command.\nSee 'docker --help'\n", 1
 
+    def _docker_parts(self, major: tuple[int, int]) -> tuple[str, str, str]:
+        """(Go, containerd, runc) as Ubuntu built them for this docker."""
+        return DOCKER_PARTS.get((self.ident.version_id, major), DOCKER_PARTS[None])
+
+    def c_dockerd(self, a, i):
+        up, v, _ = self._docker()
+        if "--version" in a or "-v" in a:
+            return f"Docker version {up}, build {v}\n", "", 0
+        pid = next((p["pid"] for p in self.processes() if p["cmd"].startswith("/usr/bin/dockerd")), 1)
+        return "", f"failed to start daemon, ensure docker is not running or delete /var/run/docker.pid: process with PID {pid} is still running\n", 1
+
+    def c_containerd(self, a, i):
+        ver = self._docker_parts(self._docker()[2])[1]
+        if "--version" in a or "-v" in a:
+            return f"containerd github.com/containerd/containerd {ver} \n", "", 0
+        return "", "containerd: failed to get listener for main ttrpc endpoint: listen unix /run/containerd/containerd.sock.ttrpc: bind: address already in use\n", 1
+
+    def c_ctr(self, a, i):
+        ver = self._docker_parts(self._docker()[2])[1]
+        if "--version" in a or "-v" in a:
+            return f"ctr github.com/containerd/containerd {ver}\n", "", 0
+        return "", "", 0
+
+    def c_runc(self, a, i):
+        go, _, ver = self._docker_parts(self._docker()[2])
+        if "--version" in a or "-v" in a:
+            return f"runc version {ver}\nspec: {'1.0.2-dev' if ver.startswith('1.1') else '1.2.0' if ver.startswith('1.2') else '1.2.1'}\ngo: {go}\n", "", 0
+        return ("ID          PID         STATUS      BUNDLE      CREATED     OWNER\n" if "list" in a else ""), "", 0
+
     def _docker_version(self, up: str, v: str, major: tuple[int, int]) -> str:
         api, low = DOCKER_API.get(major, ("1.43", "1.12"))
-        go, containerd, runc = DOCKER_PARTS.get((self.ident.version_id, major), DOCKER_PARTS[None])
+        go, containerd, runc = self._docker_parts(major)
         built = time.strftime("%a %b %e %H:%M:%S %Y", self._built("docker.io", v))  # Go's time.ANSIC: the day padded with a space
         row = lambda k, x: f" {k + ':':<19}{x}\n"  # noqa: E731
         client = (row("Version", up) + row("API version", api) + row("Go version", go) + row("Git commit", v) + row("Built", built)
