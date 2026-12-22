@@ -280,6 +280,7 @@ def test_visit_after_visit_the_past_stays(machines, monkeypatch, what):
     back in between: nothing an earlier visit saw is taken back."""
     _, kept = machines
     shipped = honeypatches.levels()
+    forward = honeypatches._FORWARD["the kernel"]  # numbers, not text: 94 comes before 101
     seen = 0
     for n in range(24):
         seed, r = f"visits-{n}", random.Random(f"{what}{n}")
@@ -313,7 +314,7 @@ def test_visit_after_visit_the_past_stays(machines, monkeypatch, what):
                     assert j.kernel_upgraded == was.kernel_upgraded and (j.old_kernel or {}).get("kernel") == (was.old_kernel or {}).get("kernel")
                     assert j.old_kernel_upgraded == was.old_kernel_upgraded
                 else:
-                    assert j.kernel_upgraded > at and j.old_kernel["kernel"] >= was.patch["kernel"]
+                    assert j.kernel_upgraded > at and forward(j.patch) > forward(j.old_kernel) >= forward(was.patch)
                     if j.old_kernel["kernel"] == was.patch["kernel"]:
                         assert (j.old_kernel["kernel"], j.old_kernel["vmlinuz"], j.old_kernel_upgraded) == kernels[0]
             if j.patch:
@@ -367,7 +368,7 @@ def test_a_spoilt_file_of_running_machines_is_not_used(machines, spoil):
 
 
 @pytest.mark.parametrize("other", [
-    "deep", None, [], {}, {"release": "18.04"}, {"boot": float("inf")}, {"boot": "soon"}, {"upgraded": 0}, {"more": 1}])
+    "deep", None, [], {}, {"release": "18.04"}, {"boot": float("inf")}, {"boot": 10 ** 400}, {"boot": "soon"}, {"upgraded": 0}, {"more": 1}])
 def test_only_what_fits_is_written_again(machines, other):
     """Another machine's entry that does not fit is dropped when the file is read, not carried along."""
     _, kept = machines

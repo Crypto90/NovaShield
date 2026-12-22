@@ -365,7 +365,7 @@ def _machines() -> dict[str, Any]:
             for seed, e in list(doc["machines"].items())[-KEPT_MAX:]:  # only what fits: keep() writes the others' entries again
                 try:
                     _entry(e)
-                except (KeyError, TypeError, ValueError) as exc:
+                except (KeyError, TypeError, ValueError, OverflowError) as exc:  # OverflowError: a whole number beyond any float
                     log.warning("running patch level of a machine not used: %s", exc)
                 else:
                     if len(seed) <= 128:

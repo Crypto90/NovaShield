@@ -316,6 +316,11 @@ async def _process(process: asyncssh.SSHServerProcess) -> None:
     try:
         if process.command is not None:  # ssh host 'command'
             record(process.command)
+        ident, now = identity(s.sensor if s else None), time.time()
+        if ident.up_for(now) <= 0:  # the invented machine reboots right now: whoever gets in is out again
+            process.exit(1)
+            return
+        if process.command is not None:
             sh, first = _ai_shell(s, terminal=False)
             if sh is not None and sum(x.ip == s.ip for x in _SESSIONS.values()) <= AI_PER_IP:
                 res, wait, _ = sh.run(process.command)
@@ -337,8 +342,8 @@ async def _process(process: asyncssh.SSHServerProcess) -> None:
         process.stdout.write((sh or plain).motd())
         if sh is not None and first:
             process.stdout.write(first)
-        now = time.time()  # the invented reboot ends the session like a real one: behind it another kernel runs
-        deadline = time.monotonic() + min(AI_SESSION_SECONDS if sh else SESSION_SECONDS, (sh or plain).ident.next_boot(now) - now)
+        # the invented reboot ends the session like a real one: behind it another kernel runs
+        deadline = time.monotonic() + min(AI_SESSION_SECONDS if sh else SESSION_SECONDS, ident.up_for(time.time()))
         lines = 0
         while time.monotonic() < deadline and lines < (AI_MAX_INPUT if sh else MAX_COMMANDS):
             lines += 1
@@ -355,8 +360,8 @@ async def _process(process: asyncssh.SSHServerProcess) -> None:
                 res, wait, end = sh.run(line)
                 if not _state["line_echo"]:  # the screen shows the line as the shell says it was typed (typos)
                     process.stdout.write(sh.echo + "\n")
-                await asyncio.sleep(wait)
-                if end:
+                await asyncio.sleep(min(wait, max(0.0, deadline - time.monotonic())))
+                if end or time.monotonic() >= deadline:
                     break
             else:
                 if not _state["line_echo"]:

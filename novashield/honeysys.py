@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import fnmatch
 import hashlib
+import json
 import math
 import re
 import secrets
@@ -250,6 +251,10 @@ class Identity:
         k = self._period_of(b)
         nxt = next(t for t in (self._boot_at(k + 1), self._boot_at(k + 2)) if t > b)
         return nxt + 300
+
+    def up_for(self, now: float) -> float:
+        """Seconds until the machine goes down for its next reboot; 0 or less while it reboots: nobody is logged in then."""
+        return self.next_boot(now) - 300 - now
 
     def uptime(self, now: float) -> float:
         return now - self.boot(now)
@@ -726,6 +731,9 @@ REQUIRED = {"base-files", "bash", "coreutils", "dash", "dpkg", "grep", "gzip", "
 # commands Ubuntu keeps in /usr/sbin (the rest are in /usr/bin)
 SBIN = frozenset({"sshd", "nginx", "mysqld", "apache2", "apache2ctl", "netplan", "iptables", "ufw", "useradd", "usermod", "userdel", "adduser",
                   "chpasswd", "visudo", "shutdown", "reboot", "service", "nft", "ip", "sysctl", "iptables-save", "cron", "rsyslogd"} | {f"php-fpm{r['php']}" for r in RELEASES})
+SHIPPED_IN_BIN = frozenset((  # as their packages had them before 24.04
+    "bash cat chgrp chmod chown cp date dash df dmesg echo egrep false fgrep grep gunzip gzip ip journalctl kill ln ls lsblk mkdir more mount mv nano "
+    "ps pwd readlink rm rmdir sed sh sleep ss stty sync systemctl tar touch true umount uname zcat").split())
 BUILTINS = ("cd", "pwd", "echo", "printf", "export", "unset", "alias", "unalias", "set", "source", ".", "type", "history", "exit", "logout",
             "true", "false", "test", "[", "ulimit", "umask", "wait", "jobs", "fg", "bg", "disown", "trap", "read", "command", "builtin", "hash",
             "shopt", "eval", "exec", "kill", "let", "declare", "local", "readonly", "times", "help")
@@ -3050,6 +3058,10 @@ class System:
             err += "Use dpkg --info (= dpkg-deb --info) to examine archive files.\n"
         return "\n".join(out), err, 1 if err else 0
 
+    def _shipped(self, cmd: str) -> str:
+        """Where the package has a command: up to 22.04 the basic ones are /bin/ls for dpkg, though /bin is a link to /usr/bin."""
+        return f"/bin/{cmd}" if cmd in SHIPPED_IN_BIN and self.ident.version_id != "24.04" else bin_path(cmd)
+
     def _dpkg_files(self, names: list[str]) -> tuple[str, str, int]:
         """dpkg -L: the files of a package - its commands and its documentation."""
         pk, out, err = self.packages(), [], ""
@@ -3058,7 +3070,10 @@ class System:
             if n not in pk:
                 err += f"dpkg-query: package '{n}' is not installed\n"
                 continue
-            own = [bin_path(c) for c in sorted(cmds | set(INSTALLED)) if PACKAGE_OF.get(c) == n]
+            own = [self._shipped(c) for c in sorted(cmds | set(INSTALLED)) if PACKAGE_OF.get(c) == n]
+            if n.startswith(("linux-image-", "linux-modules-")) and n.endswith("-generic"):
+                kr = n.split("-", 2)[2]
+                own = [f"/boot/{x}-{kr}" for x in (("vmlinuz",) if n.startswith("linux-image-") else ("System.map", "config"))]
             dirs = sorted({x.rsplit("/", 1)[0] for x in own})
             out += ["/.", "/usr"] + dirs + own + ["/usr/share", "/usr/share/doc", f"/usr/share/doc/{n}", f"/usr/share/doc/{n}/changelog.Debian.gz",
                                                   f"/usr/share/doc/{n}/copyright"]
@@ -3259,7 +3274,13 @@ class System:
 
     def c_php(self, a, i):
         if not ("-v" in a or "--version" in a):
-            return "", "", 0  # nothing is ever run
+            if "fpm" not in a[0]:
+                return "", "", 0  # nothing is ever run
+            v, at = self.ident.rel["php"], time.strftime("[%d-%b-%Y %H:%M:%S]", time.gmtime(self.now()))
+            if "-t" in a or "--test" in a:
+                return "", f"{at} NOTICE: configuration file /etc/php/{v}/fpm/php-fpm.conf test is successful\n\n", 0
+            return "", (f"{at} ERROR: Another FPM instance seems to already listen on /run/php/php{v}-fpm.sock\n"
+                        f"{at} ERROR: FPM initialization failed\n"), 78
         i_ = self.ident
         v = self.packages().get(f"php{i_.rel['php']}-cli", f"{i_.rel['php']}.0")
         up = v.split("-")[0]
@@ -3327,6 +3348,12 @@ class System:
 
     def _docker_format(self, text: str, fields: dict[str, str]) -> tuple[str, str, int]:
         """--format: the fields the answer has; another one is the template's error."""
+        if re.fullmatch(r"\s*\{\{\s*json\s+\.\s*\}\}\s*|\s*json\s*", text):
+            doc: dict[str, Any] = {}
+            for name, value in fields.items():
+                side, _, key = name.rpartition(".")
+                (doc.setdefault(side, {}) if side else doc)[key] = int(value) if value.isdigit() and key not in ("CgroupVersion", "Name") else value
+            return json.dumps(doc, separators=(",", ":")) + "\n", "", 0
         bad = next((x for x in re.findall(r"\{\{\s*\.?([\w.]*)\s*\}\}", text) if x not in fields), None)
         if bad is not None:
             return "\n", f'template: :1:3: executing "" at <.{bad}>: can\'t evaluate field {bad.split(".")[-1]}\n', 1
@@ -3363,6 +3390,9 @@ class System:
                 **{k: "0" for k in ("Containers", "ContainersRunning", "ContainersPaused", "ContainersStopped", "Images")}})
         if cmd == "info":
             return self._docker_info(up, major)
+        if cmd in ("ps", "images") and fmt.startswith("table ") and not quiet:  # the heads of the fields asked for
+            heads = {"ID": "CONTAINER ID" if cmd == "ps" else "IMAGE ID", "RunningFor": "CREATED", "CreatedSince": "CREATED", "CreatedAt": "CREATED AT"}
+            return "   ".join(heads.get(x, x.upper()) for x in re.findall(r"\{\{\s*\.(\w+)\s*\}\}", fmt[:500])) + "\n", "", 0
         if cmd in ("ps", "images") and (quiet or fmt and not fmt.startswith("table")):
             return "", "", 0  # nothing runs, nothing is there: no head either
         if cmd == "ps":
@@ -3433,6 +3463,9 @@ class System:
         ver = self._docker_parts(self._docker()[2])[1]
         if "--version" in a or "-v" in a:
             return f"ctr github.com/containerd/containerd {ver}\n", "", 0
+        if a[1:2] == ["version"]:
+            go = self._docker_parts(self._docker()[2])[0]
+            return f"Client:\n  Version:  {ver}\n  Revision: \n  Go version: {go}\n\nServer:\n  Version:  {ver}\n  Revision: \n", "", 0
         return "", "", 0
 
     def c_runc(self, a, i):

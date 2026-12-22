@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The invented server of the SSH honeypot (honeysys.py): limits, safety and the shell's grammar."""
 import ast
+import json
 import re
 import time
 from pathlib import Path
@@ -231,6 +232,9 @@ def test_docker_takes_options_with_values(release):
     up = s.run("docker --version").split()[2].rstrip(",")
     assert s.run("docker version --format '{{.Server.Version}}'") == up == s.run("docker info -f '{{.ServerVersion}}'")
     assert s.run("docker info --format '{{.KernelVersion}}'") == s.run("uname -r")
+    assert json.loads(s.run("docker version --format '{{json .}}'"))["Server"]["Version"] == up
+    assert s.run("docker ps -a --format 'table {{.ID}}\\t{{.Names}}'").split() == ["CONTAINER", "ID", "NAMES"]
+    assert s.run("ctr version").count(s.run("containerd --version").split()[2]) == 2
     assert "can't evaluate field Nope" in s.run("docker info -f '{{.Nope}}' 2>&1")
     assert [x.split()[1] for x in s.run("docker network ls").splitlines()[1:]] == ["bridge", "host", "none"]
     assert s.run("docker volume ls") == "DRIVER    VOLUME NAME"
@@ -250,6 +254,7 @@ def test_what_runs_has_its_program(release):
     v = s.ident.rel["php"]
     assert "php-fpm: master process" in s.run("ps aux") and s.run(f"which php-fpm{v} php{v}") == f"/usr/sbin/php-fpm{v}\n/usr/bin/php{v}"
     assert f"/usr/sbin/php-fpm{v}" in s.run(f"dpkg -L php{v}-fpm").splitlines()
+    assert s.run(f"php-fpm{v} -t 2>&1").endswith("test is successful") and "already listen" in s.run(f"php-fpm{v} 2>&1")
     assert s.run(f"php{v} -v") == s.run("php -v") and s.run(f"php-fpm{v} -v").split()[1] == s.run("php -v").split()[1]
 
 
@@ -279,6 +284,9 @@ def test_apt_and_dpkg_tell_the_same_in_every_form():
     assert {n.split(":")[0] for n in chosen} == set(pk) and set(chosen.values()) == {"install"}
     shell = next(f for f in s.run("dpkg -L bash").splitlines() if f.endswith("/bash") and "bin" in f)
     assert s.run(f"dpkg -S {shell}") == f"bash: {shell}" == s.run(f"dpkg-query -S {shell}")
+    kr = s.run("uname -r")
+    assert s.run(f"dpkg -S /boot/vmlinuz-{kr}") == f"linux-image-{kr}: /boot/vmlinuz-{kr}" and s.run(f"dpkg -S /boot/config-{kr}").startswith(f"linux-modules-{kr}: ")
+    assert s.run("dpkg -S /bin/ls") == "coreutils: /bin/ls" and _machine_of("24.04").run("dpkg -S /usr/bin/ls") == "coreutils: /usr/bin/ls"
     assert s.run("dpkg -S /nowhere 2>&1") == "dpkg-query: no path found matching pattern /nowhere"
 
 

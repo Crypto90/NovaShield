@@ -966,27 +966,48 @@ def test_the_host_key_files_are_the_keys_the_honeypot_presents():
         assert line.split() == [typ, blob, f"root@{ident.hostname}"], kind
 
 
-def test_an_open_session_ends_at_the_invented_reboot(monkeypatch):
-    """Nobody stays logged in over a reboot, half on the old kernel and half on the new one."""
+@pytest.mark.parametrize("ai", [False, True])
+def test_nobody_is_logged_in_over_the_invented_reboot(monkeypatch, ai):
+    """An open session ends when the machine goes down, and until it is back up nobody gets in: no session sees the old
+    boot after the time the new one names as its start."""
     import asyncio
     import types
 
     from novashield import honeysys
 
     ident = honeysys.identity("reboot-session")
-    monkeypatch.setattr(ident, "next_boot", lambda now: now + 0.3)
+    monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: ident)
     monkeypatch.setattr(ssh_honeypot, "_system", lambda s, terminal: honeysys.System(ident, terminal=terminal))
-    monkeypatch.setattr(ssh_honeypot, "_ai_shell", lambda s, terminal: (None, ""))
-    ended, out = [], []
+    sh = shell()[0] if ai else None
+    monkeypatch.setattr(ssh_honeypot, "_ai_shell", lambda s, terminal: (sh, ""))
+    session = types.SimpleNamespace(sensor=None, ip="203.0.113.5", port=22, peer_port=1, commands=[], urls=[])
+    monkeypatch.setattr(ssh_honeypot, "_SESSIONS", {id(None): session})
 
-    async def main():
-        silent = asyncio.StreamReader()  # the visitor types nothing
-        process = types.SimpleNamespace(command=None, get_extra_info=lambda name: None, exit=ended.append,
-                                        stdin=silent, stdout=types.SimpleNamespace(write=out.append), stderr=None)
-        await asyncio.wait_for(ssh_honeypot._process(process), 20)
-    begin = time.monotonic()
-    asyncio.run(main())
-    assert ended == [0] and out and 0.2 < time.monotonic() - begin < 15
+    def visit(up_for, command=None):
+        ended, out = [], []
+        monkeypatch.setattr(ident, "next_boot", lambda now, at=time.time() + up_for + 300: at)
+
+        async def main():
+            process = types.SimpleNamespace(command=command, get_extra_info=lambda name: None, exit=ended.append,
+                                            stdin=asyncio.StreamReader(), stdout=types.SimpleNamespace(write=out.append), stderr=None)
+            await asyncio.wait_for(ssh_honeypot._process(process), 20)
+        begin = time.monotonic()
+        asyncio.run(main())
+        return ended, out, time.monotonic() - begin
+
+    ended, out, took = visit(0.4)  # the visitor types nothing
+    assert ended == [0] and out and 0.2 < took < 15
+    assert visit(-200)[:2] == ([1], []) and visit(-200, "uptime -s")[:2] == ([1], [])
+    assert session.commands == ["uptime -s"]  # what was tried is recorded all the same
+
+
+def test_the_machine_is_down_until_it_counts_as_booted():
+    from novashield import honeysys
+
+    i = honeysys.Identity("down", now=time.time())
+    begin = i._boot_at(i._period_of(i.booted) + 1)
+    assert i.up_for(begin - 5) == 5 and i.up_for(begin) == 0 and i.up_for(begin + 299) == -299
+    assert i.boot(begin + 299) == i.booted and i.boot(begin + 300) == begin and i.up_for(begin + 300) > honeysys.DAY
 
 
 def test_the_banner_watch_wakes_at_the_invented_reboot(monkeypatch):
