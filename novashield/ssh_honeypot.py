@@ -337,13 +337,14 @@ async def _process(process: asyncssh.SSHServerProcess) -> None:
         process.stdout.write((sh or plain).motd())
         if sh is not None and first:
             process.stdout.write(first)
-        deadline = time.monotonic() + (AI_SESSION_SECONDS if sh else SESSION_SECONDS)
+        now = time.time()  # the invented reboot ends the session like a real one: behind it another kernel runs
+        deadline = time.monotonic() + min(AI_SESSION_SECONDS if sh else SESSION_SECONDS, (sh or plain).ident.next_boot(now) - now)
         lines = 0
         while time.monotonic() < deadline and lines < (AI_MAX_INPUT if sh else MAX_COMMANDS):
             lines += 1
             process.stdout.write(_prompt(sh or plain))
             try:
-                line = await asyncio.wait_for(process.stdin.readline(), max(1, deadline - time.monotonic()))
+                line = await asyncio.wait_for(process.stdin.readline(), max(0.05, deadline - time.monotonic()))
             except (asyncio.TimeoutError, asyncssh.BreakReceived, asyncssh.TerminalSizeChanged):
                 break
             if not line:

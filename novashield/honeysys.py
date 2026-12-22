@@ -2601,10 +2601,12 @@ class System:
     def c_lsb_release(self, a, i):
         i_ = self.ident
         out = {"-i": "Distributor ID:\tUbuntu\n", "-d": f"Description:\t{i_.pretty}\n", "-r": f"Release:\t{i_.version_id}\n", "-c": f"Codename:\t{i_.codename}\n"}
-        flags = [x for x in a[1:] if x in out] or (list(out) if "-a" in a or len(a) == 1 else [])
-        if "-s" in a:
+        long = {"--id": "i", "--description": "d", "--release": "r", "--codename": "c", "--all": "a", "--short": "s", "--version": "v"}
+        given = "".join(long.get(x, "") if x.startswith("--") else x[1:] for x in a[1:] if x.startswith("-"))  # -cs is -c -s
+        flags = [f for f in out if "a" in given or f[1] in given]
+        if "s" in given:
             return "".join(out[f].split("\t", 1)[1] for f in flags), "", 0
-        return ("No LSB modules are available.\n" if "-a" in a or len(a) == 1 else "") + "".join(out[f] for f in flags), "", 0
+        return ("No LSB modules are available.\n" if set(given) <= {"a", "v"} or "a" in given else "") + "".join(out[f] for f in flags), "", 0
 
     def c_locale(self, a, i):
         return "LANG=C.UTF-8\nLANGUAGE=\nLC_CTYPE=\"C.UTF-8\"\nLC_NUMERIC=\"C.UTF-8\"\nLC_TIME=\"C.UTF-8\"\nLC_ALL=\n", "", 0
@@ -2808,7 +2810,24 @@ class System:
                         "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n"), "", 0
                 self._late = True  # the error after the reading
                 return head, "".join(f"E: Unable to locate package {p}\n" for p in pkgs[:5] if p not in pk), 100
+            if args[0] in ("remove", "purge"):
+                return self._apt_remove(args[0], pkgs, head, a)
             return head + "Calculating upgrade... Done\n0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n", "", 0
+        if args[0] in ("autoremove", "autopurge", "clean", "autoclean"):
+            return ("" if args[0] == "clean" else "Reading package lists... Done\nBuilding dependency tree... Done\nReading state information... Done\n"
+                    + ("" if args[0] == "autoclean" else "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n")), "", 0
+        if args[0] == "policy":
+            return self.c_apt_cache(["apt-cache", *args], i)
+        if args[0] in ("show", "search"):
+            warn = "\nWARNING: apt does not have a stable CLI interface. Use with caution in scripts.\n\n"
+            out, err, st = self.c_apt_cache(["apt-cache", *args], i)
+            if args[0] == "show":  # the record without what only the archive needs
+                hide = ("Architecture:", "Filename:", "Size:", "MD5sum:", "SHA1:", "SHA256:", "SHA512:", "Description-md5:")
+                return "".join(x + "\n" for x in out.splitlines() if not x.startswith(hide)), (warn if out else "") + err, st
+            pk = self.packages()
+            return "Sorting...\nFull Text Search...\n" + "".join(
+                f"{n}/{c}-updates,{c}-security,now {pk[n]} {self._info(n)[1]} [installed]\n  {d}\n\n"
+                for n, _, d in (x.partition(" - ") for x in out.splitlines())), warn + err, st
         if args[0] == "list":
             if not ({"--installed", "--upgradable", "--upgradeable"} & set(a)):
                 return "Listing... Done\n", "", 0
@@ -2991,12 +3010,36 @@ class System:
             err += "Use dpkg --contents (= dpkg-deb --contents) to list archive files contents.\n"
         return "".join(x + "\n" for x in out), err, 1 if err else 0
 
+    def _dpkg_search(self, names: list[str]) -> tuple[str, str, int]:
+        """dpkg -S: whose file it is - the files dpkg -L names; a name without a slash or wildcard is looked for anywhere."""
+        if not names:
+            return "", "dpkg-query: error: --search needs at least one file name pattern argument\n\nUse --help for help about querying packages.\n", 2
+        owner: dict[str, list[str]] = {}
+        for n in self.packages():
+            for f in self._dpkg_files([n])[0].splitlines():
+                owner.setdefault(f, []).append(n)
+        out, err = "", ""
+        for x in names[:20]:
+            x = x[:200]
+            want = x if x.startswith("/") or any(ch in x for ch in "*?[") else f"*{x}*"
+            hits = [f for f in owner if (f == want if "*" not in want and "?" not in want and "[" not in want else fnmatch.fnmatchcase(f, want))]
+            out += "".join(f"{', '.join(owner[f])}: {f}\n" for f in hits)
+            err += "" if hits else f"dpkg-query: no path found matching pattern {want}\n"
+        return out, err, 1 if err else 0
+
     def c_dpkg(self, a, i):
         args = [x for x in a[1:] if not x.startswith("-")]
         if "-l" in a or "--list" in a:
             return self._dpkg_list(args)
         if "-s" in a or "--status" in a:
             return self._dpkg_status(args)
+        if "--get-selections" in a:
+            pk, missing = self._shown(args)
+            names = [n + (":amd64" if n.startswith("lib") else "") for n in pk]
+            return "".join(n + "\t" * max(1, (55 - len(n)) // 8) + "install\n" for n in names), "".join(
+                f"dpkg: no packages found matching {p}\n" for p in missing), 0
+        if "-S" in a or "--search" in a:
+            return self._dpkg_search(args)
         if "--print-architecture" in a:
             return "amd64\n", "", 0
         if "--print-foreign-architectures" in a:
@@ -3023,6 +3066,8 @@ class System:
             return self._dpkg_status(args)
         if "-L" in a or "--listfiles" in a:
             return self._dpkg_files(args)
+        if "-S" in a or "--search" in a:
+            return self._dpkg_search(args)
         if not ("-W" in a or "--show" in a):
             return "", "dpkg-query: error: need an action option\n\nUse --help for help about querying packages.\n", 2
         pk, missing = self._shown(args)
@@ -3052,6 +3097,24 @@ class System:
                     out += (f" {prio} http://{host}.ubuntu.com/ubuntu {pocket}/{comp} {arch} Packages\n"
                             f"     release v={vid},o=Ubuntu,a={pocket},n={c},l=Ubuntu,c={comp},b={arch}\n     origin {host}.ubuntu.com\n")
         return "Package files:\n" + out + "Pinned packages:\n"
+
+    def _apt_remove(self, op: str, names: list[str], head: str, a: list[str]) -> tuple[str, str, int]:
+        """apt remove: nobody answers the question; with -y the package's script fails, so the package stays."""
+        pk = self.packages()
+        there, missing = [n for n in names[:20] if n in pk], [n for n in names[:5] if n not in pk]
+        self._late = True  # the errors come after the reading
+        if missing:
+            return head, "".join(f"E: Unable to locate package {n}\n" for n in missing), 100
+        end = f"0 upgraded, 0 newly installed, {len(there)} to remove and 0 not upgraded.\n"
+        if not there:
+            return head + end, "", 0
+        head += "The following packages will be REMOVED:\n  " + " ".join(n + ("*" if op == "purge" else "") for n in there) + "\n" + end
+        if not any(x in ("--yes", "--assume-yes") or x[:1] == "-" != x[1:2] and "y" in x for x in a[1:]):
+            return head + "Do you want to continue? [Y/n] Abort.\n", "", 1
+        self.delay += 2
+        return head, "".join(f"dpkg: error processing package {n} (--remove):\n installed {n} package pre-removal script subprocess returned error exit status 1\n"
+                             for n in there) + "Errors were encountered while processing:\n" + "".join(f" {n}\n" for n in there) + (
+                                 "E: Sub-process /usr/bin/dpkg returned an error code (1)\n"), 100
 
     def c_apt_cache(self, a, i):
         args = [x for x in a[1:] if not x.startswith("-")]
@@ -3094,9 +3157,14 @@ class System:
         if op == "search":
             if not names:
                 return "", "E: You must give at least one search pattern\n", 100
-            words = [x.lower()[:200] for x in names[:20]]  # words, as people search
+            # words, as people search, at most with an anchor: ^openssh, server$
+            def found(w: str, text: str) -> bool:
+                bare = w.removeprefix("^").removesuffix("$")
+                return text == bare if w[:1] == "^" and w[-1:] == "$" else text.startswith(bare) if w[:1] == "^" else text.endswith(bare) if w[-1:] == "$" else w in text
+
+            words = [x.lower()[:200] for x in names[:20]]
             rows = [f"{n} - {self._info(n)[2]}" for n in sorted(pk)  # the machine knows no other package (apt install says so too)
-                    if all(w in n or w in self._info(n)[2].lower() for w in words)]
+                    if all(found(w, n) or found(w, self._info(n)[2].lower()) for w in words)]
             return "".join(r + "\n" for r in rows), "", 0
         return "", f"E: Invalid operation {op}\n", 100
 

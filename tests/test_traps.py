@@ -966,6 +966,29 @@ def test_the_host_key_files_are_the_keys_the_honeypot_presents():
         assert line.split() == [typ, blob, f"root@{ident.hostname}"], kind
 
 
+def test_an_open_session_ends_at_the_invented_reboot(monkeypatch):
+    """Nobody stays logged in over a reboot, half on the old kernel and half on the new one."""
+    import asyncio
+    import types
+
+    from novashield import honeysys
+
+    ident = honeysys.identity("reboot-session")
+    monkeypatch.setattr(ident, "next_boot", lambda now: now + 0.3)
+    monkeypatch.setattr(ssh_honeypot, "_system", lambda s, terminal: honeysys.System(ident, terminal=terminal))
+    monkeypatch.setattr(ssh_honeypot, "_ai_shell", lambda s, terminal: (None, ""))
+    ended, out = [], []
+
+    async def main():
+        silent = asyncio.StreamReader()  # the visitor types nothing
+        process = types.SimpleNamespace(command=None, get_extra_info=lambda name: None, exit=ended.append,
+                                        stdin=silent, stdout=types.SimpleNamespace(write=out.append), stderr=None)
+        await asyncio.wait_for(ssh_honeypot._process(process), 20)
+    begin = time.monotonic()
+    asyncio.run(main())
+    assert ended == [0] and out and 0.2 < time.monotonic() - begin < 15
+
+
 def test_the_banner_watch_wakes_at_the_invented_reboot(monkeypatch):
     import types
 

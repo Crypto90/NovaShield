@@ -220,6 +220,33 @@ def test_docker_answers_like_the_installed_release():
         assert s.run("docker foo 2>&1").startswith("docker: unknown command: docker foo" if new else "docker: 'foo' is not a docker command.")
 
 
+def test_apt_and_dpkg_tell_the_same_in_every_form():
+    s = _machine_of("22.04", "nginx")
+    pk = s.packages()
+    assert f"Version: {pk['nginx']}\n" in s.run("apt show nginx 2>/dev/null") and "SHA256" not in s.run("apt show nginx")
+    assert s.run("apt policy nginx") == s.run("apt-cache policy nginx") != ""
+    assert f"nginx/jammy-updates,jammy-security,now {pk['nginx']} amd64 [installed]" in s.run("apt search nginx")
+    assert [x.split()[0] for x in s.run("apt-cache search '^openssh'").splitlines()] == ["openssh-client", "openssh-server", "openssh-sftp-server"]
+    assert s.run("apt-cache search '^bash$'").startswith("bash - ") and s.run("apt-cache search '^ash'") == ""
+    assert "0 to remove" in s.run("apt autoremove -y")
+    assert s.run("apt remove nginx").endswith("Do you want to continue? [Y/n] Abort.")
+    assert s.run("apt-get purge -y nginx").endswith("returned an error code (1)") and s.run("dpkg -s nginx | grep Status") == "Status: install ok installed"
+    assert s.run("apt remove nmap").endswith("E: Unable to locate package nmap")
+    chosen = dict(x.split() for x in s.run("dpkg --get-selections").splitlines())
+    assert {n.split(":")[0] for n in chosen} == set(pk) and set(chosen.values()) == {"install"}
+    shell = next(f for f in s.run("dpkg -L bash").splitlines() if f.endswith("/bash") and "bin" in f)
+    assert s.run(f"dpkg -S {shell}") == f"bash: {shell}" == s.run(f"dpkg-query -S {shell}")
+    assert s.run("dpkg -S /nowhere 2>&1") == "dpkg-query: no path found matching pattern /nowhere"
+
+
+def test_lsb_release_takes_its_flags_together():
+    s = _machine_of("22.04")
+    assert (s.run("lsb_release -cs"), s.run("lsb_release -sr"), s.run("lsb_release -c -s"), s.run("lsb_release --short --id")) == ("jammy", "22.04", "jammy", "Ubuntu")
+    assert s.run("lsb_release -sd") == s.ident.pretty and s.run("lsb_release -c") == "Codename:\tjammy"
+    assert s.run("lsb_release -a").splitlines()[0] == "No LSB modules are available." and len(s.run("lsb_release -a").splitlines()) == 5
+    assert s.run("lsb_release") == "No LSB modules are available."
+
+
 def test_apt_update_warns_at_the_end():
     s = _machine_of("22.04")
     lines = s.run("apt update").splitlines()
