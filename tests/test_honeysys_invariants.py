@@ -87,7 +87,8 @@ def test_the_software_comes_from_one_patch_level():
         if p not in honeypatches.levels()[i.version_id]:
             return "patch level of another release"
         pk = installed(s)
-        wrong = {n: v for n, v in pk.items() if p["packages"].get(n) != v}
+        old = honeypatches.kernel_packages(i.old_kernel) if i.old_kernel else {}  # still there: `apt upgrade` removes nothing
+        wrong = {n: v for n, v in pk.items() if (p["packages"].get(n) or old.get(n)) != v}
         if wrong:
             return f"not from the patch level: {sorted(wrong.items())[:3]}"
         if i.pretty != p["pretty"]:
@@ -241,7 +242,8 @@ def test_what_is_listed_can_be_read():
 def test_boot_fits_the_running_kernel():
     """/boot: directories are directories, nothing is empty, the kernel's files are as big as kernels and have the time its
     packages give them (the list's, the changelog's: before the compiler ran) or else one after its build,
-    the initrd and grub.cfg as old as the upgrade that brought the kernel, and the links point at it."""
+    the initrd and grub.cfg as old as the upgrade that brought the kernel, and the links point at it - .old at the kernel
+    before, which `apt upgrade` leaves installed: in /boot, for dpkg, in grub's menu."""
     def walk(s, d):
         for name in s.listing(d) or []:
             p = f"{d}/{name}"
@@ -251,7 +253,7 @@ def test_boot_fits_the_running_kernel():
 
     def problem(seed):
         s = machine(seed)
-        i, kr, up = s.ident, s.ident.kernel_release, s._upgrade()[0]
+        i, kr, up = s.ident, s.ident.kernel_release, s.ident.kernel_upgraded
         for p in walk(s, "/boot"):
             st = s.stat(p)
             if st is None:
@@ -269,11 +271,21 @@ def test_boot_fits_the_running_kernel():
                 return f"{name}-{kr}: {size} bytes, {time.strftime('%Y-%m-%d %H:%M', time.gmtime(t))}"
         for p in (f"/boot/initrd.img-{kr}", "/boot/grub/grub.cfg", "/boot"):
             t = s.stat(p)[2]
-            if not up <= t <= i.boot(NOW):
+            if not up <= t <= up + 500 or t > i.boot(NOW):
                 return f"{p} at {time.strftime('%Y-%m-%d %H:%M', time.gmtime(t))}, upgrade {time.strftime('%Y-%m-%d %H:%M', time.gmtime(up))}"
         for link in ("vmlinuz", "vmlinuz.old", "initrd.img", "initrd.img.old"):
-            if run(s, f"readlink /boot/{link}").strip() != f"{link.removesuffix('.old')}-{kr}":
+            of = f"{i.old_kernel['kernel']}-generic" if i.old_kernel and link.endswith(".old") else kr
+            if run(s, f"readlink /boot/{link}").strip() != f"{link.removesuffix('.old')}-{of}":
                 return f"/boot/{link} -> {run(s, f'readlink /boot/{link}').strip()!r}"
+        there = {kr} | ({f"{i.old_kernel['kernel']}-generic"} if i.old_kernel else set())
+        for what, cmd in (("/boot", "ls /boot"), ("dpkg", "dpkg -l"), ("grub", "cat /boot/grub/grub.cfg")):
+            got = set(re.findall(r"(?:vmlinuz-|linux-image-)(\d\S*-generic)", run(s, cmd)))
+            if got != there:
+                return f"{what}: kernels {got}, installed {there}"
+        if i.old_kernel and not s.stat(f"/boot/initrd.img-{i.old_kernel['kernel']}-generic")[2] < up:
+            return "the old kernel's initrd is younger than the new kernel"
+        if i.previous and i.previous["kernel"] == i.patch["kernel"] and "linux-image-" in run(s, "cat /var/log/apt/history.log").replace("linux-image-virtual", ""):
+            return "an upgrade without a new kernel installs one"
         if not run(s, "ls -ld /boot/efi").startswith("drwx------") or "d" != run(s, "ls -ld /boot/grub/fonts")[:1]:
             return "efi or grub/fonts not a directory as on the disk"
         return None

@@ -308,6 +308,14 @@ def test_visit_after_visit_the_past_stays(machines, monkeypatch, what):
                 else:
                     assert j.booted > was.booted and j.upgraded > at and j.previous["date"] >= was.patch["date"]
                     seen += 1
+                kernels = [(x["kernel"], x["vmlinuz"], t0) for x, t0 in ((was.patch, was.kernel_upgraded), (was.old_kernel, was.old_kernel_upgraded)) if x]
+                if j.kernel_release == was.kernel_release:
+                    assert j.kernel_upgraded == was.kernel_upgraded and (j.old_kernel or {}).get("kernel") == (was.old_kernel or {}).get("kernel")
+                    assert j.old_kernel_upgraded == was.old_kernel_upgraded
+                else:
+                    assert j.kernel_upgraded > at and j.old_kernel["kernel"] >= was.patch["kernel"]
+                    if j.old_kernel["kernel"] == was.patch["kernel"]:
+                        assert (j.old_kernel["kernel"], j.old_kernel["vmlinuz"], j.old_kernel_upgraded) == kernels[0]
             if j.patch:
                 before = j, t
     assert seen > 40  # upgrades between two visits
@@ -322,7 +330,7 @@ def test_a_new_version_with_other_rules_for_lists_knows_its_machines(machines, m
     i = honeysys.identity("kept-f")
     honeypatches.reload()
     change(monkeypatch)
-    assert honeypatches.running("kept-f", i.version_id) == (i.booted, i.patch, i.previous, i.upgraded)
+    assert honeypatches.running("kept-f", i.version_id)[:4] == (i.booted, i.patch, i.previous, i.upgraded)
 
 
 @pytest.mark.parametrize("spoil", [
@@ -337,6 +345,8 @@ def test_a_new_version_with_other_rules_for_lists_knows_its_machines(machines, m
     lambda d: (d["machines"]["kept-b"].update({"upgraded": "soon"}), json.dumps(d).encode())[1],
     lambda d: (d["machines"]["kept-b"].update({"level": None}), json.dumps(d).encode())[1],
     lambda d: (d["machines"]["kept-b"].pop("previous"), json.dumps(d).encode())[1],
+    lambda d: (d["machines"]["kept-b"].update({"kernel_upgraded": d["machines"]["kept-b"]["boot"]}), json.dumps(d).encode())[1],
+    lambda d: (d["machines"]["kept-b"].update({"old_kernel": d["machines"]["kept-b"]["level"]}), json.dumps(d).encode())[1],
 ])
 def test_a_spoilt_file_of_running_machines_is_not_used(machines, spoil):
     """The machine is built from the list again; the file is written anew, usable."""

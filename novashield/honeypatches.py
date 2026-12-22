@@ -45,7 +45,7 @@ import re
 import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 log = logging.getLogger("novashield.honeypatches")
 
@@ -82,6 +82,7 @@ IMAGE_AGE = 7 * 86400  # the kernel file carries the changelog's time, up to thi
 OLDEST = {"20.04": 1717200000, "22.04": 1764547200, "24.04": 1764547200}  # 2024-06-01, 2025-12-01, 2025-12-01
 
 KEPT_FORMAT = 1  # of running.json: its own, a new list format must not make the machines forget what they run
+KEPT_FIELDS = {"release", "boot", "level", "previous", "upgraded", "kernel_upgraded", "old_kernel", "old_kernel_upgraded"}
 KEPT_MAX = 64  # machines whose running level is kept (the installation's own, its sensors')
 
 PUBLISHED = ("cloud-init",)  # packages whose publishing history a list may carry: the version an old installation began with
@@ -316,19 +317,38 @@ def kept_path() -> Path:
     return get_settings().data_dir / "honeypot" / "running.json"
 
 
-def _entry(e: Any) -> tuple[float, dict[str, Any], dict[str, Any] | None, float]:
-    """(boot, level, previous level, when it was upgraded) of a kept machine, or KeyError, TypeError, ValueError. The values
-    are checked like a list's: the file is the installation's own, but plain data all the same."""
-    if not isinstance(e, dict) or set(e) != {"release", "boot", "level", "previous", "upgraded"} or e["release"] not in EXPECT:
-        raise ValueError("release, boot, level, previous, upgraded expected")
-    level = _level(e["release"], e["level"], 0, listed=False)
-    previous = None if e["previous"] is None else _level(e["release"], e["previous"], 1, listed=False)
-    boot, up = e["boot"], e["upgraded"]
-    if type(boot) not in (int, float) or type(up) not in (int, float) or not math.isfinite(boot):
-        raise ValueError("boot, upgraded: times expected")
+def kernel_packages(level: dict[str, Any]) -> dict[str, str]:
+    """The packages of a level that belong to its kernel alone: the next kernel comes beside them, not instead."""
+    return {n: v for n, v in level["packages"].items() if n in (f"linux-image-{level['kernel']}-generic", f"linux-modules-{level['kernel']}-generic")}
+
+
+class Running(NamedTuple):
+    """What a machine shows from one boot to the next."""
+
+    boot: float
+    level: dict[str, Any]
+    previous: dict[str, Any] | None  # the level before, None if unknown
+    upgraded: float  # when the `apt upgrade` that brought the level started
+    kernel_upgraded: float  # ... the one that brought its kernel: the same, or an earlier one
+    old_kernel: dict[str, Any] | None  # a level with the kernel before that one, which is still installed
+    old_kernel_upgraded: float  # when that one came
+
+
+def _entry(e: Any) -> Running:
+    """A kept machine, or KeyError, TypeError, ValueError. The values are checked like a list's: the file is the
+    installation's own, but plain data all the same."""
+    if not isinstance(e, dict) or set(e) != KEPT_FIELDS or e["release"] not in EXPECT:
+        raise ValueError(f"{', '.join(sorted(KEPT_FIELDS))} expected")
+    level, previous, old = (x and _level(e["release"], x, n, listed=False) for n, x in enumerate((e["level"], e["previous"], e["old_kernel"])))
+    times = [e[k] for k in ("boot", "upgraded", "kernel_upgraded", "old_kernel_upgraded")]
+    if not level or any(type(t) not in (int, float) or not math.isfinite(t) for t in times):
+        raise ValueError("a level and times expected")
+    boot, up, kernel_up, old_up = map(float, times)
     if not level["date"] + 3600 <= up <= boot - 600 or (previous and previous["date"] >= level["date"]):  # as honeysys._software sets them
         raise ValueError("upgrade does not fit")
-    return float(boot), level, previous, float(up)
+    if not 0 <= old_up <= kernel_up <= up or (old and _FORWARD["the kernel"](old) >= _FORWARD["the kernel"](level)):
+        raise ValueError("kernel upgrade does not fit")
+    return Running(boot, level, previous, up, kernel_up, old, old_up)
 
 
 def _machines() -> dict[str, Any]:
@@ -369,17 +389,20 @@ def _raw(level: dict[str, Any]) -> dict[str, Any]:
     return raw
 
 
-def running(seed: str, rid: str) -> tuple[float, dict[str, Any], dict[str, Any] | None, float] | None:
-    """(boot, level, previous level, when it was upgraded) a machine showed last, None if nothing usable is kept."""
+def running(seed: str, rid: str) -> Running | None:
+    """What a machine showed last, None if nothing usable is kept."""
     e = _machines().get(seed)
     return _entry(e) if e and e["release"] == rid else None
 
 
-def keep(seed: str, rid: str, boot: float, level: dict[str, Any], previous: dict[str, Any] | None, upgraded: float) -> None:
+def keep(seed: str, rid: str, r: Running) -> None:
     """Remember the level a machine booted with: it runs it until its next reboot, and later boots go on from it - a new
     list or a restart of NovaShield in between changes nothing. A file that cannot be written only costs that."""
     machines = _machines()
-    entry = {"release": rid, "boot": boot, "level": _raw(level), "previous": previous and _raw(previous), "upgraded": upgraded}
+    old = r.old_kernel and dict(r.old_kernel, built={}, packages={  # its kernel is all that is asked for
+        n: v for n, v in r.old_kernel["packages"].items() if n in NEEDED_KEPT or n in kernel_packages(r.old_kernel)})
+    entry = {"release": rid, "boot": r.boot, "level": _raw(r.level), "previous": r.previous and _raw(r.previous), "upgraded": r.upgraded,
+             "kernel_upgraded": r.kernel_upgraded, "old_kernel": old and _raw(old), "old_kernel_upgraded": r.old_kernel_upgraded}
     if machines.get(seed) == entry:
         return
     machines.pop(seed, None)

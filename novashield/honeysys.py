@@ -142,28 +142,20 @@ class Identity:
         use by then: the same boot shows the same, a later one never an older level nor an upgrade it had not seen yet."""
         self.booted = boot = self.boot(now)  # the boot this software runs since: identity() builds the machine again after the next one
         kept = honeypatches.running(self.seed, self.version_id) if keep else None
-        if kept and kept[0] > boot:  # the clock is behind what it was: worked out from the list alone, what is kept stays for later
+        if kept and kept.boot > boot:  # the clock is behind what it was: worked out from the list alone, what is kept stays for later
             kept, keep = None, False
-        if kept and kept[0] == boot:
-            _, p, self.previous, self.upgraded = kept
-        else:
+        if kept is None or kept.boot != boot:
             levels = sorted(honeypatches.levels().get(self.version_id) or (), key=lambda x: x["date"])
             ran = self._ran(levels, boot)
-            if kept and (ran is None or ran["date"] <= kept[1]["date"]):  # nothing newer (or no usable list): it goes on as it was
-                _, p, self.previous, self.upgraded = kept
+            if kept and (ran is None or ran["date"] <= kept.level["date"]):  # nothing newer (or no usable list): it goes on as it was
+                kept = kept._replace(boot=boot)
             elif ran is None:  # no level older than this boot: the values drawn on their own, as before the patch levels
                 return self._drawn(drawn)
             else:
-                p, k = ran, self._period_of(boot)
-                since = self._period_of(kept[0]) + 1 if kept else None  # up to the boot kept it ran an older one, whatever the list says
-                while k != since and self._ran(levels, self._boot_at(k - 1)) is p:
-                    k -= 1  # the first boot that ran it
-                self.previous = self._ran(levels, self._boot_at(k - 1))
-                if kept and (k == since or self.previous is None or self.previous["date"] < kept[1]["date"]):
-                    self.previous = kept[1]
-                self.upgraded = self._boot_at(k) - _r(self.seed, "upgrade", p["date"]).randint(600, 3000)
+                kept = self._upgraded(levels, boot, ran, kept)
             if keep:
-                honeypatches.keep(self.seed, self.version_id, boot, p, self.previous, self.upgraded)
+                honeypatches.keep(self.seed, self.version_id, kept)
+        _, p, self.previous, self.upgraded, self.kernel_upgraded, self.old_kernel, self.old_kernel_upgraded = kept
         self.patch = p
         pk = p["packages"]
         self.pretty = p["pretty"]
@@ -177,10 +169,42 @@ class Identity:
         self.installed = drawn["installed"] if lo <= drawn["installed"] < hi else _r(self.seed, "installed").randrange(lo, hi)
         self.kernel_version = p["uts"]  # the kernel's own build stamp: #140-Ubuntu SMP Wed Dec 18 17:59:53 UTC 2024
 
+    def _upgraded(self, levels: list[dict[str, Any]], boot: float, p: dict[str, Any], kept: honeypatches.Running | None) -> honeypatches.Running:
+        """The machine at a boot that runs level p, newer than the one kept: which boots before it ran p, its kernel and the
+        kernel before that. Up to the boot kept it ran what is kept, whatever the list says now."""
+        since = self._period_of(kept.boot) + 1 if kept else None
+
+        def before(k: int) -> dict[str, Any] | None:  # the level the boot before the k-th ran
+            x = self._ran(levels, self._boot_at(k - 1)) if k != since else None
+            return kept.level if kept and (x is None or x["date"] < kept.level["date"]) else x
+
+        def first(k: int, what: str) -> int:  # the first boot in a row that ran the same (date: level, kernel) as the k-th
+            x = self._ran(levels, self._boot_at(k))
+            while k != since and (y := before(k)) and y[what] == x[what]:
+                k -= 1
+            return k
+
+        def upgrade(k: int) -> float:  # the `apt upgrade` right before the k-th boot, which runs its level for the first time
+            return self._boot_at(k) - _r(self.seed, "upgrade", k).randint(600, 3000)
+
+        k = first(self._period_of(boot), "date")
+        previous = before(k)
+        n = first(k, "kernel")
+        old = before(n)
+        if kept and p["kernel"] == kept.level["kernel"]:
+            return kept._replace(boot=boot, level=p, previous=previous, upgraded=upgrade(k))
+        old_since = 0.0 if old is None else kept.kernel_upgraded if kept and old["kernel"] == kept.level["kernel"] else upgrade(first(n - 1, "kernel"))
+        return honeypatches.Running(boot, p, previous, upgrade(k), upgrade(n), old, old_since)
+
+    def upgrade_end(self, start: float) -> float:
+        """When an `apt upgrade` was done: some minutes later, and before the reboot (ten minutes after its start, or more)."""
+        return start + _r(self.seed, "upgrade-end", int(start)).randint(110, 440)
+
     def _drawn(self, drawn: dict[str, Any]) -> None:
         """Without a usable patch level: the values drawn on their own, as before the patch levels."""
         rel = self.rel
         self.patch, self.previous, self.upgraded = None, None, 0.0
+        self.old_kernel, self.kernel_upgraded, self.old_kernel_upgraded = None, 0.0, 0.0
         self.pretty, self.ssh_version, abi = drawn["pretty"], drawn["ssh"], drawn["abi"]
         self.kernel_release = f"{rel['kernel']}-{abi}-generic"
         self.kernel_built, self.installed = drawn["built"], drawn["installed"]
@@ -713,8 +737,8 @@ class System:
                     "SSH_CONNECTION": f"{self.peer} {self.peer_port} {ident.ip} {port}", "HOSTNAME": ident.hostname, "_": "/usr/bin/env"}
         if terminal:
             self.env.update(TERM="xterm-256color", SSH_TTY="/dev/pts/0")
-        kr = ident.kernel_release  # the kernel's links in /boot, kept up by the kernel packages (no older kernel left after autoremove)
-        self.LINKS = {**System.LINKS, **{f"/boot/{n}{old}": f"{n}-{kr}" for n in ("vmlinuz", "initrd.img") for old in ("", ".old")}}
+        kernels = self._kernels()  # their links in /boot, kept up by the kernel packages: .old is the kernel before (or the only one)
+        self.LINKS = {**System.LINKS, **{f"/boot/{n}{old}": f"{n}-{kernels[k][0]}" for n in ("vmlinuz", "initrd.img") for old, k in (("", 0), (".old", -1))}}
 
     @staticmethod
     def _local_peer() -> str:
@@ -832,8 +856,8 @@ class System:
              "/proc": [str(p["pid"]) for p in self.processes()] + ["cpuinfo", "loadavg", "meminfo", "mounts", "uptime", "version", "stat", "self"],
              "/proc/self": ["cgroup", "status"], "/proc/1": ["cgroup", "status"], "/sys": ["block", "class", "devices", "firmware", "fs", "kernel", "module"],
              "/sys/class": ["dmi", "net"], "/sys/class/dmi": ["id"], "/sys/class/dmi/id": ["product_name", "sys_vendor", "board_vendor"],
-             "/boot": [f"System.map-{i.kernel_release}", f"config-{i.kernel_release}", "efi", "grub", "initrd.img", f"initrd.img-{i.kernel_release}",
-                       "initrd.img.old", "vmlinuz", f"vmlinuz-{i.kernel_release}", "vmlinuz.old"],
+             "/boot": ["efi", "grub", *(f"{n}{x}" for n in ("initrd.img", "vmlinuz") for x in ("", ".old")),
+                       *(f"{n}-{k[0]}" for n in ("System.map", "config", "initrd.img", "vmlinuz") for k in self._kernels())],
              "/dev": ["null", "zero", "random", "urandom", "tty", "pts", "shm", i.disk, f"{i.disk}1", f"{i.disk}15"], "/run": ["sshd", "systemd", "user"],
              "/lost+found": [], "/boot/efi": ["EFI"], "/boot/efi/EFI": ["BOOT", "ubuntu"], "/boot/efi/EFI/BOOT": list(EFI_FILES["BOOT"]),
              "/boot/efi/EFI/ubuntu": list(EFI_FILES["ubuntu"]), "/boot/grub": ["fonts", "grub.cfg", "grubenv", "unicode.pf2", "x86_64-efi"],
@@ -929,11 +953,12 @@ class System:
             "/var/log/lastlog": "\x00" * 292, "/var/log/cloud-init.log": self.cloud_init_log,
             "/var/log/alternatives.log": time.strftime("update-alternatives %Y-%m-%d %H:%M:%S: run with --install /usr/bin/editor editor /usr/bin/vim.basic 30\n",
                                                        time.gmtime(i.installed + 400)),
-            f"/boot/config-{i.kernel_release}": (f"#\n# Automatically generated file; DO NOT EDIT.\n# Linux/x86 {i.kernel_release.removesuffix('-generic')} "
-                                                 "Kernel Configuration\n#\nCONFIG_64BIT=y\nCONFIG_X86_64=y\nCONFIG_LOCALVERSION=\"\"\nCONFIG_HYPERVISOR_GUEST=y\n"
-                                                 "CONFIG_KVM_GUEST=y\nCONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_NET=y\n"),
-            f"/boot/vmlinuz-{i.kernel_release}": "MZ\xea\x07\x00\xc0\x07\x8c\xc8\x8e\xd8", f"/boot/initrd.img-{i.kernel_release}": "070701" + "0" * 104,
-            f"/boot/System.map-{i.kernel_release}": "0000000000000000 D __per_cpu_start\n0000000000001000 D cpu_debug_store\n",
+            **{f"/boot/{n}-{k[0]}": c for k in self._kernels() for n, c in (
+                ("vmlinuz", "MZ\xea\x07\x00\xc0\x07\x8c\xc8\x8e\xd8"), ("initrd.img", "070701" + "0" * 104),
+                ("System.map", "0000000000000000 D __per_cpu_start\n0000000000001000 D cpu_debug_store\n"),
+                ("config", f"#\n# Automatically generated file; DO NOT EDIT.\n# Linux/x86 {k[0].removesuffix('-generic')} Kernel Configuration\n#\n"
+                           "CONFIG_64BIT=y\nCONFIG_X86_64=y\nCONFIG_LOCALVERSION=\"\"\nCONFIG_HYPERVISOR_GUEST=y\nCONFIG_KVM_GUEST=y\nCONFIG_VIRTIO_BLK=y\n"
+                           "CONFIG_VIRTIO_NET=y\n"))},
             "/boot/grub/unicode.pf2": "FILE\x00\x00\x00\x04PFF2NAME", "/boot/grub/fonts/unicode.pf2": "FILE\x00\x00\x00\x04PFF2NAME",
             **{f"/boot/grub/x86_64-efi/{n}": "\x7fELF\x02\x01\x01" for n in GRUB_MODULES if n.endswith(".mod")},
             "/boot/grub/x86_64-efi/core.efi": "MZ\x90\x00\x03", "/boot/grub/x86_64-efi/grub.efi": "MZ\x90\x00\x03",
@@ -948,7 +973,11 @@ class System:
             "/boot/grub/grub.cfg": (f"#\n# DO NOT EDIT THIS FILE\n#\n# It is automatically generated by grub-mkconfig using templates\n#\n"
                                     f"menuentry 'Ubuntu' --class ubuntu --class gnu-linux --class gnu --class os {{\n"
                                     f"\tlinux\t/boot/vmlinuz-{i.kernel_release} root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0\n"
-                                    f"\tinitrd\t/boot/initrd.img-{i.kernel_release}\n}}\n"),
+                                    f"\tinitrd\t/boot/initrd.img-{i.kernel_release}\n}}\n"
+                                    "submenu 'Advanced options for Ubuntu' {\n" + "".join(
+                                        f"\tmenuentry 'Ubuntu, with Linux {k[0]}' --class ubuntu --class gnu-linux --class gnu --class os {{\n"
+                                        f"\t\tlinux\t/boot/vmlinuz-{k[0]} root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0\n"
+                                        f"\t\tinitrd\t/boot/initrd.img-{k[0]}\n\t}}\n" for k in self._kernels()) + "}\n"),
             "/boot/grub/grubenv": (lambda head: head + "#" * (1024 - len(head)))(
                 "# GRUB Environment Block\n# WARNING: Do not edit this file by tools other than grub-editenv!!!\n"),
             "/etc/ssh/ssh_config": ("# This is the ssh client system-wide configuration file.  See\n# ssh_config(5) for more information.\n\n"
@@ -971,7 +1000,7 @@ class System:
         if p in self.ov.dirs:
             return "drwxr-xr-x", 4096, self.ov.dirs[p]
         if p in self.LINKS:
-            return "lrwxrwxrwx", len(self.LINKS[p]), self._upgrade_end() - 11 if p.startswith("/boot/") else i.installed
+            return "lrwxrwxrwx", len(self.LINKS[p]), self._kernels()[0][3] - 11 if p.startswith("/boot/") else i.installed
         boot = self._boot_stat(p)
         if boot is not None:
             return boot
@@ -994,20 +1023,24 @@ class System:
         size = 0 if p.startswith("/proc") else program_size(p.rsplit("/", 1)[-1]) if "/bin/" in p or "/sbin/" in p else len(c)
         return mode, size, min(t, now)
 
+    def _kernels(self) -> list[tuple[str, float, float | None, float]]:
+        """The installed kernels, the running one first: (release, built, the kernel file's time if known, when the `apt upgrade`
+        that brought it was done). `apt upgrade` puts a new kernel beside the old one, and autoremove keeps that one too."""
+        i = self.ident
+        if not i.patch:
+            return [(i.kernel_release, i.kernel_built, None, i.installed + 620)]
+        rows = [(i.patch, i.kernel_upgraded)] + ([(i.old_kernel, i.old_kernel_upgraded)] if i.old_kernel else [])
+        return [(f"{x['kernel']}-generic", x["kernel_built"], x["vmlinuz"], i.upgrade_end(t)) for x, t in rows]
+
     def _boot_stat(self, p: str) -> tuple[str, int, float] | None:
         """/boot: the kernel's files as its package brought them, the initrd and grub.cfg from the upgrade that installed it,
         grubenv from the last boot, the rest from the image; the EFI partition is vfat with the masks of /etc/fstab."""
         if not (p == "/boot" or p.startswith("/boot/")):
             return None
         i, now = self.ident, self.now()
-        kr, end = i.kernel_release, self._upgrade_end()
-        hk = int(hashlib.md5(kr.encode(), usedforsecurity=False).hexdigest()[:8], 16)  # the same kernel is the same file everywhere
+        end = self._kernels()[0][3]
         hm = int(hashlib.md5(f"{i.seed}:{p}".encode(), usedforsecurity=False).hexdigest()[:8], 16)
         vml, cfg, smap, initrd = KERNEL_SIZES[i.version_id]
-        scale = 1 + (hk % 400 - 200) / 10000
-        # some time after the build; the kernel itself comes from a package of its own (linux-image, signed), whose time a
-        # patch level may carry: the changelog's, before the compiler ran
-        built = i.kernel_built + 1200 + hk % 5400
         name = p.rsplit("/", 1)[-1]
         if p.startswith("/boot/efi"):  # vfat: no times for its root directory, owner only (umask 0077)
             if p == "/boot/efi":
@@ -1017,10 +1050,16 @@ class System:
             c = self.read(p)
             return None if c is None else ("-rwx------", BOOT_SIZES.get(name, len(c)), min(i.installed, now))
         known = {"/boot": ("drwxr-xr-x", 4096, end - 11), "/boot/grub": ("drwxr-xr-x", 4096, end - 4),
-                 f"/boot/vmlinuz-{kr}": ("-rw-------", int(vml * scale), (i.patch or {}).get("vmlinuz") or built), f"/boot/System.map-{kr}": ("-rw-------", int(smap * scale), built),
-                 f"/boot/config-{kr}": ("-rw-r--r--", int(cfg * scale), built),
-                 f"/boot/initrd.img-{kr}": ("-rw-r--r--", int(initrd * (0.88 + (hm % 2400) / 10000)), end - 12),
                  "/boot/grub/grubenv": ("-rw-r--r--", 1024, i.boot(now) + 7)}
+        for kr, compiled, image, done in self._kernels():
+            hk = int(hashlib.md5(kr.encode(), usedforsecurity=False).hexdigest()[:8], 16)  # the same kernel is the same file everywhere
+            scale = 1 + (hk % 400 - 200) / 10000
+            # some time after the build; the kernel itself comes from a package of its own (linux-image, signed), whose time a
+            # patch level may carry: the changelog's, before the compiler ran
+            built = compiled + 1200 + hk % 5400
+            known |= {f"/boot/vmlinuz-{kr}": ("-rw-------", int(vml * scale), image or built), f"/boot/System.map-{kr}": ("-rw-------", int(smap * scale), built),
+                      f"/boot/config-{kr}": ("-rw-r--r--", int(cfg * scale), built),
+                      f"/boot/initrd.img-{kr}": ("-rw-r--r--", int(initrd * (0.88 + (hm % 2400) / 10000)), done - 12)}
         if p in known:
             mode, size, t = known[p]
             return mode, size, min(t, now)
@@ -1181,20 +1220,16 @@ class System:
         if not i.previous:  # what it ran before is not known: the logs are empty
             return i.upgraded, []
         own, old = self.packages(), i.previous["packages"]
+        for n in honeypatches.kernel_packages(i.old_kernel) if i.old_kernel else ():  # there before, whatever brought this level
+            own.pop(n, None)
         # old "": newly installed, which `apt upgrade` does for a new kernel only - another package the previous level does
         # not name was there all the same: that list knew fewer packages
         return i.upgraded, [(n, old.get(n, ""), v) for n, v in own.items()
                             if old.get(n) != v and (n in old or n.startswith(("linux-image-", "linux-modules-")))]
 
-    @staticmethod
-    def _pace(n: int) -> float:
-        """Seconds a package of an upgrade of n: a big one is done before the reboot, ten minutes after its start, too."""
-        return min(3.0, 420 / max(n, 1))
-
     def _upgrade_end(self) -> float:
-        """When that `apt upgrade` was done: a few seconds a package, a minute more for a new kernel (initramfs, grub)."""
-        t, ups = self._upgrade()
-        return t + 20 + int(self._pace(len(ups)) * len(ups)) + (45 if any(n.startswith("linux-image-") for n, _, _ in ups) else 0)
+        i = self.ident
+        return i.upgrade_end(i.upgraded) if i.patch else i.installed + 620
 
     def _arch(self, name: str) -> str:
         return "all" if self._info(name)[1] == "all" else "amd64"
@@ -1205,7 +1240,7 @@ class System:
             return ""
         end, n = self._upgrade_end(), len(ups)
         f = lambda x: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(x))  # noqa: E731
-        unpack = lambda k: t + 8 + int(k * self._pace(n) / 2)  # noqa: E731
+        unpack = lambda k: t + 8 + int(k * (end - 40 - t) / 2 / max(n, 1))  # noqa: E731
         conf = lambda k: unpack(n) + (end - 5 - unpack(n)) * (k + 1) / max(n, 1)  # noqa: E731
         rows = [f"{f(t + 8)} startup archives unpack"]
         for k, (name, old, new) in enumerate(ups):
@@ -1251,7 +1286,8 @@ class System:
             out += [f"Processing triggers for linux-image-{kernel} ({self.packages().get(f'linux-image-{kernel}', '')}) ...",
                     "/etc/kernel/postinst.d/initramfs-tools:", f"update-initramfs: Generating /boot/initrd.img-{kernel}",
                     "/etc/kernel/postinst.d/zz-update-grub:", "Sourcing file `/etc/default/grub'", "Generating grub configuration file ...",
-                    f"Found linux image: /boot/vmlinuz-{kernel}", f"Found initrd image: /boot/initrd.img-{kernel}", "done"]
+                    *(f"Found {what}: /boot/{n}-{k[0]}" for k in self._kernels() for what, n in (("linux image", "vmlinuz"), ("initrd image", "initrd.img"))),
+                    "done"]
         return "\n".join(out) + f"\nLog ended: {stamp(self._upgrade_end())}\n\n"
 
     def cloud_init_log(self) -> str:
@@ -2851,7 +2887,7 @@ class System:
             return f"Screen version {n[0]}.{int(n[1]):02d}.{int(n[2]):02d} (GNU) {SCREEN_DATES.get(pv[0], '30-Jan-22')}\n", "", 0
         if cmd == "vim" and flag == "--version" and (pv := self._pv("vim")):
             major, _, patch = pv[0].rpartition(".")
-            built = time.gmtime((self.ident.patch["date"] if self.ident.patch else self.ident.installed) - 9 * DAY - 31337)
+            built = self._built("vim", self.packages().get("vim", ""))
             return (f"VIM - Vi IMproved {major} ({VIM_DATES.get(major, '2019 Dec 12')}, compiled {time.strftime('%b %d %Y %H:%M:%S', built)})\n"
                     f"Included patches: 1-{int(patch)}\nModified by team+vim@tracker.debian.org\nCompiled by team+vim@tracker.debian.org\n"
                     "Huge version without GUI.  Features included (+) or not (-):\n"), "", 0
@@ -2880,7 +2916,8 @@ class System:
             pk = {"openssh-server": "1:" + i.ssh_version[8:].replace(" Ubuntu-", "-"), "bash": r["bash"].split("(")[0], "procps": r["procps"]}
             return pk | {s: "1.18.0-6ubuntu14" if s == "nginx" else "8.0.36-0ubuntu0.22.04.1" for s in i.stack if s in ("nginx", "mysql")}
         own = {n.format(**i.rel) for s in i.stack for n in STACK_PACKAGES.get(s, ())}
-        return {n: v for n, v in sorted(i.patch["packages"].items()) if not SERVICE_PACKAGE.fullmatch(n) or n in own}
+        old = honeypatches.kernel_packages(i.old_kernel) if i.old_kernel else {}
+        return {n: v for n, v in sorted((old | i.patch["packages"]).items()) if not SERVICE_PACKAGE.fullmatch(n) or n in own}
 
     @staticmethod
     def _info(name: str) -> tuple[str, str, str]:
@@ -3324,8 +3361,7 @@ class System:
     def c_apache2(self, a, i):
         up = (self._pv("apache2") or ("2.4.52",))[0]
         if "-v" in a or "-V" in a or "--version" in a:
-            p = self.ident.patch
-            t = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime((p["date"] if p else self.ident.installed) - 4 * DAY - 7211))
+            t = time.strftime("%Y-%m-%dT%H:%M:%S", self._built("apache2", self.packages().get("apache2", "")))
             return f"Server version: Apache/{up} (Ubuntu)\nServer built:   {t}\n", "", 0
         if a[0].endswith("apache2ctl") and a[1:2] == ["configtest"]:
             return "", "Syntax OK\n", 0

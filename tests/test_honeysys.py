@@ -227,15 +227,17 @@ def test_apt_update_warns_at_the_end():
 
 
 def test_a_package_keeps_its_build_date_from_boot_to_boot():
-    for stack, cmd, pick in (("docker", "docker version", lambda o: [x for x in o.splitlines() if "Built:" in x][0]),
-                             ("php", "php -v", lambda o: o.splitlines()[0])):
+    for stack, name, cmd, pick in (("docker", "docker.io", "docker version", lambda o: [x for x in o.splitlines() if "Built:" in x][0]),
+                                   ("php", "php8.1-cli", "php -v", lambda o: o.splitlines()[0]),
+                                   ("nginx", "vim", "vim --version", lambda o: o.splitlines()[0]),
+                                   ("apache2", "apache2", "apache2 -v", lambda o: o.splitlines()[1])):
         s = _machine_of("22.04", stack)
         seen: dict[str, set[str]] = {}
         t, end = time.time() - 400 * honeysys.DAY, time.time()
         while t < end:
             m = honeysys.System(honeysys.Identity(s.ident.seed, t), now=lambda t=t: t)
-            v = m.run("dpkg-query -W -f '${Version}' " + ("docker.io" if stack == "docker" else f"php{m.ident.rel['php']}-cli"))
-            seen.setdefault(v, set()).add(pick(m.run(cmd)))
+            if m.ident.patch:  # before the first patch level of the list there is nothing to compare
+                seen.setdefault(m.run("dpkg-query -W -f '${Version}' " + name), set()).add(pick(m.run(cmd)))
             t += 20 * honeysys.DAY
         assert len(seen) > 1 and all(len(x) == 1 for x in seen.values()), seen
 

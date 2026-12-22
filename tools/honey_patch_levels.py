@@ -58,8 +58,8 @@ SERVICES = {"mysql-server-8.0": ("mysql-8.0",), "mysql-client-8.0": ("mysql-8.0"
             "redis-server": ("redis",), "docker.io": ("docker.io-app", "docker.io"), "php{php}-fpm": ("php{php}",), "php{php}-cli": ("php{php}",),
             "postgresql-{pg}": ("postgresql-{pg}",)}
 # OpenSSH builds before the fix for CVE-2024-6387 (remote code execution): never offer them
-# packages whose programs tell when they were built (`php -v`, `docker version`): the time of their changelog entry
-BUILT = ("php{php}-cli", "docker.io")
+# packages whose programs tell when they were built (`php -v`, `docker version`, `vim --version`, `apache2 -v`): the time of their changelog entry
+BUILT = ("php{php}-cli", "docker.io", "vim", "apache2")
 FIRST_FIXED = {"22.04": (0, 10), "24.04": (13, 3)}
 
 
@@ -362,6 +362,7 @@ def release(c: httpx.Client, rel: dict, kept: list[date] = ()) -> list[dict]:
     hist = {s: history(c, code, s) for srcs in services.values() for s in srcs}
     pubs = {b: sorted(p for s in srcs for p in published(hist[s])) for b, srcs in services.items()}
     sources = {b: [e for s in srcs for e in hist[s]] for b, srcs in services.items()}
+    sources |= {b: history(c, code, b) for b in (x.format(**rel) for x in BUILT) if b not in sources}  # vim: in the image, built from its namesake
     days, skipped, done = image_days(c, code), set(), {}
     while True:
         chosen = pick([d for d in days if d not in skipped], kept)
