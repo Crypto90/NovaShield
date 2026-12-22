@@ -130,14 +130,14 @@ def test_the_upgrade_is_its_own_moment():
 
 
 def test_a_stale_list_makes_no_upgrade_from_the_future():
-    """Two years without a new list: the machines run its newest levels, upgraded weeks after those came out - not in years to come."""
-    later = NOW + 730 * 86400
+    """Years without a new list: the machines run its newest levels, upgraded at the first reboot some weeks after those came out."""
+    later = NOW + 5 * 365 * 86400
 
     def problem(seed):
         i = honeysys.Identity(seed, now=later)
         if i.patch is None:
             return "no patch level"
-        if not i.patch["date"] < i.upgraded <= i.patch["date"] + 21 * 86400:
+        if not i.patch["date"] < i.upgraded <= i.patch["date"] + 22 * 86400 + i.period:
             return f"upgraded {time.strftime('%Y-%m-%d', time.gmtime(i.upgraded))} for the level of {time.strftime('%Y-%m-%d', time.gmtime(i.patch['date']))}"
         return None
     check(SEEDS[:200], problem)
@@ -163,8 +163,10 @@ def test_boot_after_boot_the_upgrades_stay_where_they_were():
                 return f"boot of {day} not found"
             if j.patch and j.previous:
                 s = honeysys.System(j, now=lambda b=b: b + 3600)
-                if not j.patch["date"] + 3600 <= j.upgraded == at(s, "Start-Date") < at(s, "End-Date") <= b - 600:
+                if not j.patch["date"] + 3600 <= j.upgraded == at(s, "Start-Date") < at(s, "End-Date") <= b - 60:
                     return f"boot of {day}: upgrade {j.upgraded} for a level of {j.patch['date']}, history {at(s, 'Start-Date')}-{at(s, 'End-Date')}"
+            if j.patch and j.installed != i.installed:
+                return f"boot of {day}: installed {j.installed}, now {i.installed}"
             if before and before.patch and j.patch:
                 if j.patch["date"] == before.patch["date"]:
                     shown = lambda x: x.previous and (x.previous["date"], x.upgraded)  # noqa: E731 - without a previous level no upgrade is shown
@@ -176,6 +178,24 @@ def test_boot_after_boot_the_upgrades_stay_where_they_were():
             before = j
         return None
     check(SEEDS[:60], problem)
+
+
+def test_the_upgrade_comes_right_before_the_first_boot_that_runs_it():
+    """`apt upgrade`, then `reboot`: 10 to 50 minutes apart, the admin still in `last`."""
+    def problem(seed):
+        i = honeysys.Identity(seed, now=NOW)
+        k = i._period_of(i.booted)
+        while (j := honeysys.Identity(seed, now=i._boot_at(k - 1) + 3600)).patch and j.patch["date"] == i.patch["date"]:
+            k -= 1
+        if not 600 <= i._boot_at(k) - i.upgraded <= 3000:
+            return f"upgraded {i._boot_at(k) - i.upgraded:.0f} s before the first boot of its level"
+        b = i._boot_at(k)
+        rows = run(honeysys.System(honeysys.Identity(seed, now=b + 3600), now=lambda: b + 3600), "last").splitlines()
+        reboot = next(n for n, x in enumerate(rows) if x.startswith("reboot"))
+        if not (rows[reboot + 1].startswith(f"root     pts/0        {i.admin}") and " - down " in rows[reboot + 1]):
+            return f"nobody in last before the reboot: {rows[reboot:]}"
+        return None
+    check(SEEDS[:80], problem)
 
 
 def test_a_list_newer_than_the_boot_is_not_used(monkeypatch):

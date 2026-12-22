@@ -15,8 +15,9 @@ Where the list comes from:
 A document carries `format` (how it is built; this code reads format 1) and `version` (which list it is: an integer that
 grows with every list ever published, by convention YYYYMMDDNN). `generated` is the day it was made: no level may be
 newer, and the oldest must be some months older, so every invented machine finds one that came out before its boot.
+No level is older than OLDEST, the day by which every invented machine was installed.
 A level may carry `built` (package -> the time of its changelog entry, which Ubuntu's builds take for the build time
-that `php -v` and `docker version` show) and `vmlinuz` (the kernel file's time in its package); the document may carry
+that `php -v` and `docker version` show) and `vmlinuz` (the kernel file's time in its package); the document carries
 `published` (release -> package of PUBLISHED -> [time, version] oldest first: which cloud-init an old installation began with).
 
 Both are plain data, never code, and every value is checked before use: the versions end up in the SSH banner and in
@@ -30,7 +31,8 @@ from a central service, so installations stay current between releases. Nothing 
   3. hand the verified bytes to install(), which checks the content again, refuses a version that is not higher than
      the one in use (an old, validly signed list must not be replayed), writes the update atomically and reloads;
   4. a running machine keeps the level it booted with (running(), keep(): <data dir>/honeypot/running.json, also
-     across a restart of NovaShield) and picks up the new list at its next invented reboot.
+     across a restart of NovaShield) and picks up the new list at its next invented reboot,
+     never going back to an older level.
 Until then an administrator or a test can call install() with a document.
 """
 from __future__ import annotations
@@ -57,6 +59,7 @@ MAX_VERSION = 10 ** 12
 EXPECT = {"20.04": ("5.4.0-", "1:8.2p1-4ubuntu"), "22.04": ("5.15.0-", "1:8.9p1-3ubuntu"), "24.04": ("6.8.0-", "1:9.6p1-3ubuntu")}
 NEEDED = ("openssh-server", "openssh-client", "openssh-sftp-server", "bash", "coreutils", "procps", "sudo", "curl", "wget",
           "mysql-server-8.0", "nginx", "vsftpd", "postfix")
+NEEDED_KEPT = ("openssh-server", "openssh-client", "openssh-sftp-server")  # what a machine cannot be built without
 PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9+.-]{0,63}")
 VERSION_RE = re.compile(r"[0-9][0-9A-Za-z.+~:-]{0,63}")  # Debian version characters: no space, no line break, no NUL
 PRETTY_RE = re.compile(r"Ubuntu \d\d\.\d\d(\.\d{1,2})? LTS", re.ASCII)
@@ -74,6 +77,11 @@ OLDEST_AGE = 120 * 86400  # the oldest level of a release is at least this much 
 # time between two reboots and its admin's delay (honeysys: up to 96 and 20 days), so every machine finds a level
 IMAGE_AGE = 7 * 86400  # the kernel file carries the changelog's time, up to this long before the build uname -v shows
 
+# no level of a list is older than this day: every invented machine was installed before it (honeysys). Never lower it, and
+# raise it only where every list published so far stays valid: the installation day of machines out there hangs on it
+OLDEST = {"20.04": 1717200000, "22.04": 1764547200, "24.04": 1764547200}  # 2024-06-01, 2025-12-01, 2025-12-01
+
+KEPT_FORMAT = 1  # of running.json: its own, a new list format must not make the machines forget what they run
 KEPT_MAX = 64  # machines whose running level is kept (the installation's own, its sensors')
 
 PUBLISHED = ("cloud-init",)  # packages whose publishing history a list may carry: the version an old installation began with
@@ -97,7 +105,8 @@ def _epoch(text: Any, what: str) -> int:
     return int(t.timestamp())
 
 
-def _level(rid: str, raw: Any, n: int) -> dict[str, Any]:
+def _level(rid: str, raw: Any, n: int, listed: bool = True) -> dict[str, Any]:
+    """A level, checked. listed: also for what a list must carry - a level kept from an older list need not (running())."""
     where = f"{rid}[{n}]"
     if not isinstance(raw, dict) or not {"date", "pretty", "kernel", "banner", "gcc", "packages"} <= set(raw) <= {
             "date", "pretty", "kernel", "banner", "gcc", "packages", "built", "vmlinuz"}:
@@ -114,7 +123,7 @@ def _level(rid: str, raw: Any, n: int) -> dict[str, Any]:
         if not isinstance(name, str) or not PACKAGE_RE.fullmatch(name) or not isinstance(version, str) or not VERSION_RE.fullmatch(version):
             raise ValueError(f"{where}: package {str(name)[:40]!r} {str(version)[:40]!r}")
     image = f"linux-image-{kernel}-generic"
-    missing = [p for p in NEEDED + (image,) if p not in pk]
+    missing = [p for p in (NEEDED if listed else NEEDED_KEPT) + (image,) if p not in pk]
     if missing:
         raise ValueError(f"{where}: missing {', '.join(missing)}")
     if not re.fullmatch(re.escape(kernel) + r"\.\d{1,4}", pk[image], re.ASCII):  # 5.15.0-130.140: the build number is uname -v's #140
@@ -144,7 +153,7 @@ def _level(rid: str, raw: Any, n: int) -> dict[str, Any]:
     if not isinstance(made, dict) or len(made) > MAX_PACKAGES or not set(made) <= set(pk):
         raise ValueError(f"{where}: built - times of packages of the level expected")
     vmlinuz = None if raw.get("vmlinuz") is None else moment(raw["vmlinuz"], "vmlinuz")
-    if vmlinuz is not None and not built - IMAGE_AGE <= vmlinuz <= built:
+    if listed and vmlinuz is not None and not built - IMAGE_AGE <= vmlinuz <= built:
         raise ValueError(f"{where}.vmlinuz: {raw['vmlinuz']!r} does not fit a kernel built {stamp:%Y-%m-%d %H:%M}")
     return {"date": day, "pretty": pretty, "kernel": kernel, "kernel_built": built, "host": b["host"], "uts": b["uts"], "gcc": gcc,
             "packages": dict(pk), "built": {name: moment(t, f"built.{name}") for name, t in made.items()},
@@ -161,6 +170,8 @@ def _published(doc: dict[str, Any], generated: int) -> dict[str, dict[str, tuple
         r = raw.get(rid, {})
         if not isinstance(r, dict) or not set(r) <= set(PUBLISHED):
             raise ValueError(f"published.{rid}: packages of {', '.join(PUBLISHED)} expected")
+        if "cloud-init" not in r:
+            raise ValueError(f"published.{rid}: cloud-init missing")
         out[rid] = {}
         for name, rows in r.items():
             where = f"published.{rid}.{name}"
@@ -204,6 +215,8 @@ def check(doc: Any) -> dict[str, tuple[dict[str, Any], ...]]:
         days = [x["date"] for x in levels]
         if any(a >= b for a, b in zip(days, days[1:])):
             raise ValueError(f"{rid}: patch levels not oldest first, one per day")
+        if days[0] < OLDEST[rid]:
+            raise ValueError(f"{rid}: a level of {raw[0]['date']}, before every machine's installation")
         if days[-1] > generated + 86400 or days[0] > generated - OLDEST_AGE:
             raise ValueError(f"{rid}: levels from {levels[0]['date']} to {levels[-1]['date']} do not fit a list of {doc['generated']}")
         for what, key in _FORWARD.items():  # an update only goes forward: a machine never shows an older kernel after a newer one
@@ -303,19 +316,19 @@ def kept_path() -> Path:
     return get_settings().data_dir / "honeypot" / "running.json"
 
 
-def _entry(e: Any) -> tuple[dict[str, Any], dict[str, Any] | None, float]:
-    """(level, previous level, when it was upgraded) of a kept machine, or KeyError, TypeError, ValueError. Checked like a
-    list: the file is the installation's own, but plain data all the same."""
+def _entry(e: Any) -> tuple[float, dict[str, Any], dict[str, Any] | None, float]:
+    """(boot, level, previous level, when it was upgraded) of a kept machine, or KeyError, TypeError, ValueError. The values
+    are checked like a list's: the file is the installation's own, but plain data all the same."""
     if not isinstance(e, dict) or set(e) != {"release", "boot", "level", "previous", "upgraded"} or e["release"] not in EXPECT:
         raise ValueError("release, boot, level, previous, upgraded expected")
-    level = _level(e["release"], e["level"], 0)
-    previous = None if e["previous"] is None else _level(e["release"], e["previous"], 1)
+    level = _level(e["release"], e["level"], 0, listed=False)
+    previous = None if e["previous"] is None else _level(e["release"], e["previous"], 1, listed=False)
     boot, up = e["boot"], e["upgraded"]
     if type(boot) not in (int, float) or type(up) not in (int, float) or not math.isfinite(boot):
         raise ValueError("boot, upgraded: times expected")
     if not level["date"] + 3600 <= up <= boot - 600 or (previous and previous["date"] >= level["date"]):  # as honeysys._software sets them
         raise ValueError("upgrade does not fit")
-    return level, previous, float(up)
+    return float(boot), level, previous, float(up)
 
 
 def _machines() -> dict[str, Any]:
@@ -327,8 +340,8 @@ def _machines() -> dict[str, Any]:
             if path.stat().st_size > MAX_BYTES:
                 raise ValueError("too large")
             doc = _parse(path.read_bytes())
-            if not isinstance(doc, dict) or doc.get("format") != FORMAT or not isinstance(doc.get("machines"), dict):
-                raise ValueError(f"not a list of running machines of format {FORMAT}")
+            if not isinstance(doc, dict) or doc.get("format") != KEPT_FORMAT or not isinstance(doc.get("machines"), dict):
+                raise ValueError(f"not a list of running machines of format {KEPT_FORMAT}")
             for seed, e in list(doc["machines"].items())[-KEPT_MAX:]:  # only what fits: keep() writes the others' entries again
                 try:
                     _entry(e)
@@ -356,16 +369,15 @@ def _raw(level: dict[str, Any]) -> dict[str, Any]:
     return raw
 
 
-def running(seed: str, rid: str, boot: float) -> tuple[dict[str, Any], dict[str, Any] | None, float] | None:
-    """(level, previous level, when it was upgraded) a machine booted with, as kept at that boot - None if nothing usable
-    is kept for this boot."""
+def running(seed: str, rid: str) -> tuple[float, dict[str, Any], dict[str, Any] | None, float] | None:
+    """(boot, level, previous level, when it was upgraded) a machine showed last, None if nothing usable is kept."""
     e = _machines().get(seed)
-    return _entry(e) if e and e["release"] == rid and e["boot"] == boot else None
+    return _entry(e) if e and e["release"] == rid else None
 
 
 def keep(seed: str, rid: str, boot: float, level: dict[str, Any], previous: dict[str, Any] | None, upgraded: float) -> None:
-    """Remember the level a machine booted with, so it keeps running it until its next reboot - a new list or a restart
-    of NovaShield in between changes nothing. A file that cannot be written only costs that."""
+    """Remember the level a machine booted with: it runs it until its next reboot, and later boots go on from it - a new
+    list or a restart of NovaShield in between changes nothing. A file that cannot be written only costs that."""
     machines = _machines()
     entry = {"release": rid, "boot": boot, "level": _raw(level), "previous": previous and _raw(previous), "upgraded": upgraded}
     if machines.get(seed) == entry:
@@ -375,7 +387,7 @@ def keep(seed: str, rid: str, boot: float, level: dict[str, Any], previous: dict
     while len(machines) > KEPT_MAX:
         machines.pop(next(iter(machines)))
     try:
-        _write(kept_path(), json.dumps({"format": FORMAT, "machines": machines}, separators=(",", ":")).encode())
+        _write(kept_path(), json.dumps({"format": KEPT_FORMAT, "machines": machines}, separators=(",", ":")).encode())
     except OSError as exc:
         log.warning("running patch levels not kept: %s", exc)
 

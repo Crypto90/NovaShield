@@ -3,6 +3,7 @@
 """The patch level list of the invented machines: built in, replaceable by an update, never trusted unchecked."""
 import copy
 import json
+import random
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -12,6 +13,7 @@ import pytest
 from novashield import honeypatches, honeysys
 
 SHIPPED = honeypatches.BUILTIN  # the list that comes with NovaShield
+DAY = 86400
 SSH = {"20.04": "1:8.2p1-4ubuntu0.13", "22.04": "1:8.9p1-3ubuntu0.18", "24.04": "1:9.6p1-3ubuntu13.14"}
 
 
@@ -38,7 +40,8 @@ def level(rid, day="2026-11-01", abi="100", built="2026-10-20T08:00:00+00:00"):
 
 def document(version=2026120100):
     return {"format": 1, "version": version, "generated": "2026-12-01",
-            "releases": {rid: [level(rid, "2026-07-25", "99", "2026-07-10T08:00:00+00:00"), level(rid)] for rid in honeypatches.EXPECT}}
+            "releases": {rid: [level(rid, "2026-07-25", "99", "2026-07-10T08:00:00+00:00"), level(rid)] for rid in honeypatches.EXPECT},
+            "published": {rid: {"cloud-init": [["2026-01-01T00:00:00+00:00", "25.1-0ubuntu1"]]} for rid in honeypatches.EXPECT}}
 
 
 @pytest.fixture()
@@ -116,6 +119,9 @@ def test_a_good_document_is_read_with_its_dates():
     lambda d: d["releases"]["22.04"][1].update({"vmlinuz": "2026-10-13T07:59:59+00:00"}),  # more than a week before it
     lambda d: d["releases"]["22.04"][0].update({"date": "2026-08-10"}),  # some machines booted before its first upgrade
     lambda d: d.update({"published": []}),
+    lambda d: d.pop("published"),
+    lambda d: d["published"]["22.04"].clear(),
+    lambda d: (d["releases"]["22.04"][0].update({"date": "2025-11-30"}), rebuilt(d, "22.04", 0, "2025-11-10T08:00:00+00:00")),  # before OLDEST
     lambda d: d.update({"published": {"22.04": {"bash": [["2026-01-01", "1.0"]]}}}),  # not a package a list may carry a history of
     lambda d: d.update({"published": {"22.04": {"cloud-init": [["2026-02-01", "1.0"], ["2026-01-01", "1.1"]]}}}),
     lambda d: d.update({"published": {"22.04": {"cloud-init": [["2026-01-01", "1.0\n"]]}}}),
@@ -131,17 +137,17 @@ def test_a_spoilt_document_is_refused_whole(spoil):
 
 
 def test_build_times_and_the_publishing_history_are_read(lists):
-    """Optional: when packages of a level were made, the kernel file's time, when the versions of cloud-init came out."""
+    """When packages of a level were made and the kernel file's time (both optional), when the versions of cloud-init came out."""
     builtin, _ = lists
     d = document()
     d["releases"]["22.04"][1].update({"built": {"nginx": "2026-10-28T10:51:56+00:00"}, "vmlinuz": "2026-10-20T07:12:00+00:00"})
-    d["published"] = {"22.04": {"cloud-init": [["2026-01-01T00:00:00+00:00", "25.1-0ubuntu1"], ["2026-06-01T00:00:00+00:00", "25.2-0ubuntu1"]]}}
+    d["published"]["22.04"] = {"cloud-init": [["2026-01-01T00:00:00+00:00", "25.1-0ubuntu1"], ["2026-06-01T00:00:00+00:00", "25.2-0ubuntu1"]]}
     builtin.write_text(json.dumps(d))
     p = honeypatches.levels()["22.04"][1]
     assert p["built"] == {"nginx": 1793184716} and p["vmlinuz"] == 1792480320
     assert honeypatches.levels()["22.04"][0]["built"] == {} and honeypatches.levels()["22.04"][0]["vmlinuz"] is None
     assert honeypatches.published("22.04", "cloud-init") == ((1767225600, "25.1-0ubuntu1"), (1780272000, "25.2-0ubuntu1"))
-    assert honeypatches.published("24.04", "cloud-init") == () and honeypatches.published("22.04", "bash") == ()
+    assert honeypatches.published("22.04", "bash") == ()
     assert honeypatches._level("22.04", honeypatches._raw(p), 0) == p  # what a running machine keeps reads back the same
 
 
@@ -261,9 +267,62 @@ def test_a_new_list_changes_a_machine_at_its_next_reboot_only(machines):
     assert (j.patch, j.booted, j.upgraded, j.ssh_version) == (i.patch, i.booted, i.upgraded, i.ssh_version)
     k = int((i.booted - i.phase) // i.period) + 1
     later = honeysys.identity("kept-a", i._boot_at(k) + 3600)
-    assert later.booted > i.booted and any(later.patch is x for x in honeypatches.levels()[rid])
-    if later.patch["date"] == day:
-        assert later.patch["packages"]["curl"] == f"{curl}.9"
+    assert later.booted > i.booted and later.patch["date"] >= day
+    if later.patch["date"] == day:  # the same level: what it had installed stays installed
+        assert later.patch == i.patch and later.upgraded == i.upgraded
+    else:
+        assert any(later.patch is x for x in honeypatches.levels()[rid]) and later.upgraded > i.booted
+
+
+@pytest.mark.parametrize("what", ["late", "lost", "clock", "window"])
+def test_visit_after_visit_the_past_stays(machines, monkeypatch, what):
+    """Whatever list is in use at a visit - weeks late, lost for a while, without its oldest levels - and with the clock set
+    back in between: nothing an earlier visit saw is taken back."""
+    _, kept = machines
+    shipped = honeypatches.levels()
+    seen = 0
+    for n in range(24):
+        seed, r = f"visits-{n}", random.Random(f"{what}{n}")
+        kept.unlink(missing_ok=True)
+        restart()
+        i = honeysys.Identity(seed)
+        rid, before = i.version_id, None
+        k = i._period_of(shipped[rid][2]["date"]) + 1
+        for t in sorted(b + s for b in (i._boot_at(k + n) for n in range(420 * DAY // i.period)) for s in (3600, 9 * DAY)):
+            out = [x for x in shipped[rid] if x["date"] + r.randint(0, 40) * DAY <= t]
+            if what == "lost" and before and r.random() < 0.3:
+                out = []
+            if what == "window" and before:
+                out = out[-3:]
+            monkeypatch.setattr(honeypatches, "levels", lambda out=tuple(out): {rid: out})
+            honeysys._ids.clear()
+            honeypatches._kept = None  # NovaShield started again
+            if what == "clock" and r.random() < 0.3:
+                honeysys.identity(seed, t - 150 * DAY)
+            j = honeysys.identity(seed, t)
+            if before:
+                was, at = before
+                assert j.installed == was.installed and j.patch["date"] >= was.patch["date"]
+                if j.patch["date"] == was.patch["date"]:
+                    assert (j.patch, j.previous, j.upgraded) == (was.patch, was.previous, was.upgraded)
+                else:
+                    assert j.booted > was.booted and j.upgraded > at and j.previous["date"] >= was.patch["date"]
+                    seen += 1
+            if j.patch:
+                before = j, t
+    assert seen > 40  # upgrades between two visits
+
+
+@pytest.mark.parametrize("change", [
+    lambda m: m.setattr(honeypatches, "NEEDED", honeypatches.NEEDED + ("containerd",)),
+    lambda m: m.setattr(honeypatches, "FORMAT", 2),
+    lambda m: m.setattr(honeypatches, "IMAGE_AGE", 0),
+])
+def test_a_new_version_with_other_rules_for_lists_knows_its_machines(machines, monkeypatch, change):
+    i = honeysys.identity("kept-f")
+    honeypatches.reload()
+    change(monkeypatch)
+    assert honeypatches.running("kept-f", i.version_id) == (i.booted, i.patch, i.previous, i.upgraded)
 
 
 @pytest.mark.parametrize("spoil", [
