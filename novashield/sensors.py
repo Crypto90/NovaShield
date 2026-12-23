@@ -125,6 +125,16 @@ class Sensor:
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, BACKOFF_MAX_S)
 
+    def _visitor(self, orig_host: str) -> str:
+        """The attacker's address as the server names it - it has to be one, before anything is recorded."""
+        from . import shield
+
+        ip = shield.valid_ip(orig_host)
+        if ip is None:
+            raise asyncssh.ChannelOpenError(asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED, "not an address")
+        self.status["connections"] += 1
+        return ip
+
     async def _serve(self) -> None:
         from . import engine, honeypot, ssh_honeypot
         from .connectors.ssh import connect
@@ -144,14 +154,14 @@ class Sensor:
         try:
             def ssh_handler(port: int):
                 def factory(orig_host: str, orig_port: int):
-                    self.status["connections"] += 1
-                    return lambda r, w: ssh_honeypot.serve_forwarded(r, w, orig_host, port, self.host_id)
+                    ip = self._visitor(orig_host)
+                    return lambda r, w: ssh_honeypot.serve_forwarded(r, w, ip, port, self.host_id)
                 return factory
 
             def tcp_handler(port: int):
                 def factory(orig_host: str, orig_port: int):
-                    self.status["connections"] += 1
-                    return lambda r, w: honeypot._handle(r, w, port, orig_host, self.host_id)
+                    ip = self._visitor(orig_host)
+                    return lambda r, w: honeypot._handle(r, w, port, ip, self.host_id)
                 return factory
 
             for p in [cfg["ssh"]] if cfg.get("ssh") else []:

@@ -35,6 +35,8 @@ DETAIL_PORTS = sorted({21, 22, 23, 25, 53, 80, 81, 111, 139, 443, 445, 515, 548,
 OUI_URL = "https://standards-oui.ieee.org/oui/oui.csv"
 _oui: dict[str, str] | None = None
 _running = False
+TITLE_BYTES, TITLE_S = 20_000, 6  # of a device's start page: enough for the title, whatever it sends
+NETWORK_S = 1800  # one network; a /20 with every address in use takes about 20 minutes
 
 
 def is_running() -> bool:
@@ -93,8 +95,10 @@ async def load_oui() -> dict[str, str]:
     path = Path(get_settings().data_dir) / "oui.csv"
     if not path.exists():
         try:
-            async with httpx.AsyncClient(timeout=60) as c:
-                r = await c.get(OUI_URL, headers={"User-Agent": "NovaShield"})
+            from .netutil import Client
+
+            async with Client(total=300, timeout=60, headers={"User-Agent": "NovaShield", "Accept-Encoding": "gzip"}) as c:
+                r = await c.get(OUI_URL)
                 r.raise_for_status()
                 path.write_bytes(r.content)
         except Exception as exc:  # noqa: BLE001
@@ -143,7 +147,7 @@ async def _http_title(client: httpx.AsyncClient, ip: str, port: int) -> str:
     scheme = "https" if port in (443, 5001, 8443, 9443, 8006) else "http"
     try:
         r = await client.get(f"{scheme}://{ip}:{port}/")
-        m = re.search(rb"<title[^>]*>([^<]{1,120})", r.content[:20000], re.I)
+        m = re.search(rb"<title[^<>]*>([^<]{1,120})", r.content, re.I)
         title = m.group(1).decode(errors="replace").strip() if m else ""
         server = r.headers.get("server", "")
         return " | ".join(x for x in (title, server) if x)[:160]
@@ -230,8 +234,10 @@ async def scan_network(cidr: str, concurrency: int = 256) -> list[dict[str, Any]
         except Exception:  # noqa: BLE001
             return ""
 
-    async with httpx.AsyncClient(verify=False, timeout=3, follow_redirects=True,  # noqa: S501
-                                 headers={"User-Agent": "NovaShield-Discovery"}) as client:
+    from .netutil import Client
+
+    async with Client(limit=TITLE_BYTES, cut=True, total=TITLE_S, cookies=0, verify=False, timeout=3, follow_redirects=True,  # noqa: S501
+                      headers={"User-Agent": "NovaShield-Discovery"}) as client:
         async def detail(ip: str) -> dict[str, Any]:
             ports = open_map.get(ip, set())
             svc = dict(banners.get(ip, {}))
@@ -262,7 +268,9 @@ async def run_discovery(networks: list[str] | None = None, notify_new: bool = Tr
         errors = []
         for n in nets:
             try:
-                found += await scan_network(n)
+                found += await asyncio.wait_for(scan_network(n), NETWORK_S)
+            except asyncio.TimeoutError:
+                errors.append(f"{n}: not finished after {NETWORK_S // 60} minutes - scan smaller networks")
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{n}: {exc}")
         now = utcnow()

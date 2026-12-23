@@ -10,9 +10,15 @@ an optional "/prefix".
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import re
-from typing import Any, Union
+import time
+import zlib
+from http.cookiejar import CookieJar
+from typing import Any, AsyncIterator, Callable, Union
+
+import httpx
 
 IPNet = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
 IPAddr = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
@@ -85,7 +91,6 @@ METADATA = (ipaddress.ip_network("169.254.0.0/16"), ipaddress.ip_network("fe80::
 
 
 async def resolve(host: str) -> list[IPAddr]:
-    import asyncio
     import socket
 
     addr = ip_obj(host)
@@ -93,7 +98,7 @@ async def resolve(host: str) -> list[IPAddr]:
         return [addr]
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(host.strip("[]"), None, type=socket.SOCK_STREAM)
-    except OSError:
+    except (OSError, UnicodeError):  # UnicodeError: not a host name (a label over 63 characters)
         return []
     out = []
     for info in infos:
@@ -115,8 +120,136 @@ def refused_target(addrs: list[IPAddr]) -> str | None:
 
 async def guard_request(request) -> None:
     """httpx event hook: checked for the first request and for every redirect (after DNS resolution)."""
-    import httpx
-
     why = refused_target(await resolve(request.url.host or ""))
     if why:
         raise httpx.RequestError(f"NovaShield does not send requests to {request.url.host}: {why}", request=request)
+
+
+MIB = 1024 * 1024
+# the character sets of web pages: a text in one of them is read as such, any other as UTF-8
+CHARSETS = re.compile(r"utf[-_]?(8|16([-_]?[bl]e)?)|(us[-_])?ascii|iso[-_]?8859[-_]\d{1,2}|latin[-_]?\d{1,2}|(windows|cp)[-_]?\d{3,4}|koi8[-_][ru]|"
+                      r"shift[-_]?jis|euc[-_](jp|kr)|gb(2312|k|18030)|big5([-_]hkscs)?|iso-2022-(jp|kr)|windows-31j|ks_c_5601-1987|tis-620", re.I)
+
+
+class AnswerTooLarge(httpx.RequestError):
+    """The answer is larger than NovaShield reads from this kind of source."""
+
+
+class TooMuchData(Exception):
+    """All answers of one job together are more than NovaShield reads for it. No httpx error: the job ends here."""
+
+
+def value_count(data: bytes) -> int:
+    """How many single values JSON or XML has at most. Each becomes an object of its own, up to 100 bytes for "[],"."""
+    return sum(data.count(c) for c in (b",", b":", b"[", b"{", b"<", b"="))
+
+
+class _Bounded(httpx.AsyncByteStream):
+    """The decoded body of an answer: ends (``cut``) or fails after ``limit`` bytes, fails at ``end`` (monotonic time).
+
+    It is unpacked here and not by httpx, which unpacks every chunk completely before anybody can count it."""
+
+    def __init__(self, response: httpx.Response, limit: int, cut: bool, end: float, spend: Callable[[bytes], None]) -> None:
+        self.inner, self.request, self.limit, self.cut, self.end = response.stream, response.request, limit, cut, end
+        self.spend = spend
+        names = [e.strip().lower() for e in response.headers.get("content-encoding", "").split(",")]
+        names = [e for e in names if e not in ("", "identity")]
+        if len(names) > 1:
+            raise httpx.DecodingError("the answer is compressed more than once", request=self.request)
+        self.encoding = names[0] if names else ""
+        self.unpack = zlib.decompressobj(zlib.MAX_WBITS | 16) if self.encoding == "gzip" else \
+            zlib.decompressobj() if self.encoding == "deflate" else None  # anything else stays as it was sent
+
+    def _decode(self, data: bytes, room: int, first: bool) -> bytes:
+        if self.unpack is None:
+            return data
+        try:
+            return self.unpack.decompress(data, room)
+        except zlib.error as exc:
+            if first and self.encoding == "deflate":  # some servers send deflate without the zlib header
+                self.unpack = zlib.decompressobj(-zlib.MAX_WBITS)
+                return self._decode(data, room, False)
+            raise httpx.DecodingError(str(exc), request=self.request) from exc
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        sent = got = 0
+        source = self.inner.__aiter__()
+        while True:
+            try:
+                async with asyncio.timeout(max(0.0, self.end - time.monotonic())):
+                    raw = await anext(source)
+            except StopAsyncIteration:
+                return
+            except TimeoutError:
+                raise httpx.ReadTimeout("the answer did not end in time", request=self.request) from None
+            if self.unpack is not None and self.unpack.eof:  # what follows the packed data is no part of the answer
+                return
+            part = self._decode(raw, self.limit - sent + 1, got == 0)
+            got, sent = got + len(raw), sent + len(part)
+            self.spend(part)
+            if sent > self.limit or got > self.limit:
+                if not self.cut:
+                    raise AnswerTooLarge(f"the answer of {self.request.url.host} is larger than {self.limit / MIB:.0f} MB", request=self.request)
+                yield part[:len(part) - max(0, sent - self.limit)]
+                return
+            if part:
+                yield part
+
+    async def aclose(self) -> None:
+        await self.inner.aclose()
+
+
+class _Cookies(CookieJar):
+    """The cookies of one client. An answer that would make them more than ``most`` sets none."""
+
+    def __init__(self, most: int) -> None:
+        super().__init__()
+        self.most = most
+
+    def extract_cookies(self, response: Any, request: Any) -> None:
+        if self.most and len(self) + len(response.info().get_all("Set-Cookie", [])) <= self.most:
+            super().extract_cookies(response, request)
+
+
+class Client(httpx.AsyncClient):
+    """httpx client for every answer NovaShield reads from a device, website, feed or data set.
+
+    Whatever the other side sends, one answer is at most ``limit`` bytes after unpacking (longer: AnswerTooLarge, or
+    with ``cut`` just the beginning), and a request with its redirects and its answer takes at most ``total`` seconds
+    (``timeout`` limits only every single read). Both are httpx errors like any other failed request. Its text is read in
+    the character set it names if that is one of web pages (CHARSETS), otherwise as UTF-8.
+
+    ``budget``: bytes of all answers together, for a job that keeps them (and one value per 16 bytes, counted together
+    as well: many small ones need far more memory than the text). More than that raises TooMuchData.
+
+    ``cookies``: how many are kept for the following requests (0: none)."""
+
+    def __init__(self, *, limit: int = 20 * MIB, total: float = 120, cut: bool = False, budget: int = 0, cookies: int = 50,
+                 headers: dict[str, str] | None = None, event_hooks: dict[str, list] | None = None, **kw: Any) -> None:
+        hooks = event_hooks or {}
+        self._limit, self._total, self._cut, self._budget = budget or limit, total, cut, budget
+        self._read = self._values = 0
+        super().__init__(headers={"Accept-Encoding": "identity", **(headers or {})}, cookies=_Cookies(cookies),
+                         event_hooks={**hooks, "response": [self._bound, *hooks.get("response", [])]}, **kw)
+
+    async def _bound(self, response: httpx.Response) -> None:  # also for redirects and login requests: httpx reads those itself
+        end = response.request.extensions.get("novashield_end") or time.monotonic() + self._total
+        response.stream = _Bounded(response, self._limit, self._cut, end, self._spend)
+        response.headers.pop("content-encoding", None)
+        if response.charset_encoding and not CHARSETS.fullmatch(response.charset_encoding):
+            response.encoding = "utf-8"
+
+    def _spend(self, part: bytes) -> None:
+        if self._budget:
+            self._read += len(part)
+            self._values += value_count(part)
+            if self._read > self._budget or self._values > self._budget // 16:
+                raise TooMuchData(f"the answers together have more than {self._budget // MIB} MB or {self._budget // 16:,} values - not evaluated")
+
+    async def send(self, request: httpx.Request, **kw: Any) -> httpx.Response:
+        request.extensions = {**request.extensions, "novashield_end": time.monotonic() + self._total}
+        try:
+            async with asyncio.timeout(self._total):
+                return await super().send(request, **kw)
+        except TimeoutError:
+            raise httpx.ReadTimeout(f"no complete answer within {self._total:.0f} s", request=request) from None

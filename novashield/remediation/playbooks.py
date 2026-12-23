@@ -1957,7 +1957,7 @@ PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
              "medium", "exposure", build_honeypot_sensor,
              params=[Param("action", "Action", "choice", "install", ["install", "remove"]),
                      Param("ssh_port", "SSH honeypot port (0 = none)", "int", 2222),
-                     Param("tcp_ports", "Decoy TCP ports", "str", "2323, 5900",
+                     Param("tcp_ports", "Decoy TCP ports", "str", "1723, 2323, 5900",
                            help="Comma separated, 1024-65535. Nothing legitimate connects to them.")], timeout=180),
     Playbook("release_upgrade", "OS release upgrade (Ubuntu / Debian)",
              "Upgrades the system in place to the next distribution release (Ubuntu: do-release-upgrade non-interactive; "

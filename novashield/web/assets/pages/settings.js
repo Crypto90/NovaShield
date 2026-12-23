@@ -51,12 +51,16 @@ export default {
     async delChannel(el) { if (await confirmDialog("Delete channel?", "Alerts will no longer be sent there.", { danger: true, ok: "Delete" })) { await del(`/notifications/${el.dataset.id}`); reload(); } },
     async newChannel(el) { openChannel(el.dataset.kind); },
     async editChannel(el) { const ch = state.data.notify.channels.find((c) => c.id === Number(el.dataset.id)); openChannel(ch.kind, ch); },
-    async resetUser(el) {
-      if (await confirmDialog(`Reset sign-in factors of ${el.dataset.name}?`, "Removes 2FA, passkeys, all sessions and API tokens of this user. They sign in with their password and set up 2FA again.", { danger: true, ok: "Reset" })) {
-        await patch(`/users/${el.dataset.id}`, { reset_factors: true }); toast("Factors reset", "ok"); reload();
-      }
+    resetUser(el) {
+      confirmWithPassword(`Reset sign-in factors of ${el.dataset.name}?`, "Removes 2FA, passkeys, all sessions and API tokens of this user. They sign in with their password and set up 2FA again.", "Reset", async (pw) => {
+        await patch(`/users/${el.dataset.id}`, { reset_factors: true, confirm_password: pw }); toast("Factors reset", "ok"); reload();
+      });
     },
-    async delUser(el) { if (await confirmDialog("Delete user?", el.dataset.name, { danger: true, ok: "Delete" })) { await del(`/users/${el.dataset.id}`); reload(); } },
+    delUser(el) {
+      confirmWithPassword(`Delete user ${el.dataset.name}?`, "Their sessions, passkeys and API tokens stop working at once.", "Delete", async (pw) => {
+        await del(`/users/${el.dataset.id}`, { confirm_password: pw }); toast("User deleted", "ok"); reload();
+      });
+    },
     async delCred(el) { if (await confirmDialog("Delete credential?", el.dataset.name, { danger: true, ok: "Delete" })) { await del(`/credentials/${el.dataset.id}`); reload(); } },
     async showInstall(el) {
       const r = await get(`/credentials/${el.dataset.id}/install`);
@@ -68,24 +72,13 @@ export default {
       el.disabled = true; toast("Downloading GeoIP/ASN dataset (~7 MB) ...");
       try { const r = await post("/intel/geo/refresh"); toast(`Loaded ${r.ranges.toLocaleString()} address ranges`, "ok"); reload(); } catch (e) { toast(e.message, "err"); el.disabled = false; }
     },
-    async restoreSnapshot(el) {
+    restoreSnapshot(el) {
       const name = el.dataset.name;
-      const m = modal(html`<h2>Restore snapshot ${name}?</h2>
-        <p class="muted">All current data is replaced by this snapshot and NovaShield restarts. The current database is kept as a pre-restore snapshot.</p>
-        <div class="field"><label>Your password</label><input id="snap-pw" type="password" autocomplete="current-password"></div>
-        <div class="foot"><button class="btn" data-c="no">Cancel</button><button class="btn danger" data-c="yes">Restore</button></div>`);
-      m.querySelector('[data-c="no"]').onclick = closeModal;
-      m.querySelector('[data-c="yes"]').onclick = async () => {
-        let res;
-        try { res = await post(`/backup/snapshots/${encodeURIComponent(name)}/restore`, { password: m.querySelector("#snap-pw").value || null }); }
-        catch (e) { toast(e.message, "err"); return; }
-        closeModal();
+      confirmWithPassword(`Restore snapshot ${name}?`, "All current data is replaced by this snapshot and NovaShield restarts. The current database is kept as a pre-restore snapshot.", "Restore", async (password) => {
+        const res = await post(`/backup/snapshots/${encodeURIComponent(name)}/restore`, { password });
         toast(res.note, "ok");
-        for (let i = 0; i < 60; i++) {
-          await new Promise((ok) => setTimeout(ok, 3000));
-          try { if ((await fetch("/api/status")).ok && i > 1) { location.reload(); return; } } catch { /* restarting */ }
-        }
-      };
+        waitForRestart();
+      });
     },
     async clearKey(el) { await put("/intel", { [el.dataset.k]: "" }); toast("Key removed", "ok"); reload(); },
     async checkUpdates() {
@@ -93,11 +86,23 @@ export default {
       state.status.update = { latest: r.latest, available: r.available, url: r.url };
       toast(r.available ? `NovaShield ${r.latest} is available` : r.latest ? "You are up to date" : "Could not reach GitHub", r.available ? "" : "ok"); reload();
     },
-    async delPasskey(el) {
-      if (await confirmDialog(`Remove passkey "${el.dataset.name}"?`, "You can no longer sign in with it.", { danger: true, ok: "Remove" })) { await del(`/auth/passkeys/${el.dataset.id}`); reload(); }
+    delPasskey(el) {
+      confirmWithPassword(`Remove passkey "${el.dataset.name}"?`, "You can no longer sign in with it.", "Remove", async (password) => {
+        await del(`/auth/passkeys/${el.dataset.id}`, { password }); toast("Passkey removed", "ok"); reload();
+      });
     },
     async offsiteTest() { const r = await post("/backup/offsite/test"); toast(r.ok ? "Connection works (write, list, delete)" : `Failed: ${r.error}`, r.ok ? "ok" : "err"); },
-    async offsiteRun(el) { el.disabled = true; try { const r = await post("/backup/offsite/run"); toast(r.ok ? `Uploaded ${r.key} (${(r.size / 1048576).toFixed(1)} MB)` : `Failed: ${r.error}`, r.ok ? "ok" : "err"); } finally { el.disabled = false; reload(); } },
+    async offsiteRun(el) {
+      const show = (r) => { toast(r.ok ? `Uploaded ${r.key} (${(r.size / 1048576).toFixed(1)} MB)` : `Failed: ${r.error}`, r.ok ? "ok" : "err"); reload(); };
+      el.disabled = true;
+      try {
+        const r = await post("/backup/offsite/run");
+        if (!r.outdated) return show(r);
+        confirmWithPassword(`Delete ${r.outdated} outdated ${r.outdated === 1 ? "copy" : "copies"}?`, "There is no room for another backup by hand. Outdated are the copies the automatic upload deletes: too old, and not among the newest ones to keep.", "Delete and back up", async (pw) => {
+          show(await post("/backup/offsite/run", { clean_up: true, confirm_password: pw }));
+        });
+      } finally { el.disabled = false; }
+    },
     async delToken(el) { await del(`/tokens/${el.dataset.id}`); reload(); },
     async delRisk(el) { await del(`/acceptances/${el.dataset.id}`); toast("Risk acceptance revoked - applies from the next scan", "ok"); reload(); },
     async totpSetup() {
@@ -107,7 +112,7 @@ export default {
         <div class="field"><label>Secret key</label><pre class="copy" data-action="copy" data-text="${r.secret}">${r.secret.match(/.{1,4}/g).join(" ")}</pre></div>
         <details><summary class="small muted">otpauth:// URI</summary><pre class="small">${r.uri}</pre></details>
         <form data-form="totpEnable" style="margin-top:12px"><div class="field"><label>Code from the app</label><input name="code" inputmode="numeric" maxlength="6" required></div>
-        <div class="field"><label>Your password</label><input name="password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
+        ${passwordField("Your password", "password")}
         <div class="foot"><button type="button" class="btn" data-action="close">Cancel</button><button class="btn primary">Verify & enable</button></div></form>`);
     },
   },
@@ -139,10 +144,7 @@ export default {
       const res = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(res.detail || `HTTP ${r.status}`);
       toast(res.note, "ok");
-      for (let i = 0; i < 60; i++) {
-        await new Promise((ok) => setTimeout(ok, 3000));
-        try { if ((await fetch("/api/status")).ok && i > 1) { location.reload(); return; } } catch { /* restarting */ }
-      }
+      await waitForRestart();
     },
     async offsite(form) {
       const d = formData(form);
@@ -155,7 +157,7 @@ export default {
     },
     async backupAuto(form) {
       const d = formData(form);
-      await put("/settings", { backup_auto: d.backup_auto, backup_keep: Number(d.backup_keep) || 7 }); toast("Saved", "ok"); reload();
+      await put("/settings", { backup_auto: d.backup_auto, backup_keep: Number(d.backup_keep) || 7, confirm_password: d.confirm_password || null }); toast("Saved", "ok"); reload();
     },
     async passkeyAdd(form) {
       const d = formData(form);
@@ -171,7 +173,9 @@ export default {
         role_claim: d.role_claim.trim(), admin_values: csv(d.admin_values), operator_values: csv(d.operator_values), default_role: d.default_role,
         auto_create: d.auto_create, allowed_domains: csv(d.allowed_domains) };
       if (d.client_secret) body.client_secret = d.client_secret;
-      await put("/sso", body); toast("Single sign-on saved", "ok"); reload();
+      confirmWithPassword("Save the single sign-on settings?", "These settings decide who can sign in.", "Save", async (pw) => {
+        await put("/sso", { ...body, confirm_password: pw }); toast("Single sign-on saved", "ok"); reload();
+      }, "primary");
     },
     async intel(form) {
       const d = formData(form);
@@ -224,7 +228,12 @@ export default {
       else await post("/notifications", { ...body, kind: form.dataset.kind });
       closeModal(); toast("Channel saved - use 'Test' to check it", "ok"); reload();
     },
-    async user(form) { const d = formData(form); await post("/users", d); toast("User created", "ok"); reload(); },
+    async user(form) {
+      const d = formData(form);
+      confirmWithPassword(`Create ${d.role} ${d.username}?`, "The new user can sign in at once.", "Create", async (pw) => {
+        await post("/users", { ...d, confirm_password: pw }); toast("User created", "ok"); reload();
+      }, "primary");
+    },
     async cred(form) { const d = formData(form); await post("/credentials", d); toast("Credential stored (encrypted)", "ok"); reload(); },
     async genkey(form) { const d = formData(form); await post("/credentials/generate", d); toast("Key pair generated", "ok"); reload(); },
     async token(form) {
@@ -236,28 +245,47 @@ export default {
     },
     async password(form) { const d = formData(form); if (d.new !== d.new2) throw new Error("Passwords do not match"); await post("/auth/password", { current: d.current, new: d.new }); form.reset(); toast("Password changed - other sessions were signed out", "ok"); },
     async totpEnable(form) { const d = formData(form); await post("/auth/totp/enable", { code: d.code, password: d.password || null }); closeModal(); state.me.totp_enabled = true; toast("2FA enabled ✓", "ok"); reload(); },
-    async totpDisable(form) { const d = formData(form); await post("/auth/totp/disable", d); state.me.totp_enabled = false; toast("2FA disabled", "ok"); reload(); },
+    async totpDisable(form) { const d = formData(form); await post("/auth/totp/disable", { password: d.password || null }); state.me.totp_enabled = false; toast("2FA disabled", "ok"); reload(); },
   },
 };
+
+const MASK = "********";
+const DESTINATION = ["server", "url", "webhook_url", "smtp_host", "smtp_port", "security"];
 
 function openChannel(kind, ch) {
   const n = state.data.notify;
   const spec = n.kinds[kind];
   const cfg = ch ? ch.config : spec.defaults || {};
   const evs = ch ? ch.events : ["*"];
+  const secret = spec.fields.filter((f) => cfg[f] === MASK && !DESTINATION.includes(f));
   modal(html`<h2>${ch ? "Edit" : "New"} ${spec.label} channel</h2><div class="notice small">${KIND_HELP[kind]}</div>
     <form data-form="channel" data-kind="${kind}" data-id="${ch ? ch.id : ""}">
       <div class="field"><label>Name</label><input name="name" required value="${ch ? ch.name : spec.label.split(" (")[0]}"></div>
-      <div class="grid g2">${spec.fields.map((f) => html`<div class="field"><label>${FIELD_LABELS[f] || f}</label><input name="c_${f}" value="${cfg[f] || ""}" ${["password", "secret", "token", "app_token", "bot_token"].includes(f) ? raw('type="password"') : ""}></div>`)}</div>
+      <div class="grid g2">${spec.fields.map((f) => html`<div class="field"><label>${FIELD_LABELS[f] || f}</label><input name="c_${f}" value="${cfg[f] || ""}" ${["password", "secret", "token", "app_token", "bot_token"].includes(f) ? raw('type="password" autocomplete="new-password"') : ""}></div>`)}</div>
+      ${ch ? html`<div class="small muted" style="margin:-4px 0 10px">Saved values are shown as ${MASK} and stay as they are. Empty a field to remove its value.</div>` : ""}
+      <div class="notice warn small" data-moved hidden>The messages will go to another address: enter ${secret.map((f) => FIELD_LABELS[f] || f).join(" and ")} again (or leave it empty for none). A saved secret is never sent to a new address.</div>
       <div class="field"><label>Minimum severity</label><select name="min_severity">${["info", "low", "medium", "high", "critical"].map((s) => html`<option ${(ch ? ch.min_severity : "medium") === s ? "selected" : ""}>${s}</option>`)}</select></div>
       <label>Events (none selected = all)</label><div class="grid g2" style="gap:0 16px">${Object.entries(n.events).filter(([k]) => k !== "test").map(([k, l]) => html`<label class="check small"><input type="checkbox" name="ev_${k}" ${evs.includes(k) ? "checked" : ""}> ${l}</label>`)}</div>
-      <div class="foot"><button type="button" class="btn" data-action="close">Cancel</button><button class="btn primary">Save</button></div></form>`, { wide: true });
+      <div class="foot"><button type="button" class="btn" data-action="close">Cancel</button><button class="btn primary">Save</button></div></form>`, { wide: true, onMount: (m) => {
+    if (!secret.length) return;
+    const input = (f) => m.querySelector(`[name="c_${f}"]`);
+    m.addEventListener("input", () => {
+      const moved = DESTINATION.some((f) => input(f) && input(f).value !== (cfg[f] || ""));
+      m.querySelector("[data-moved]").hidden = !moved;
+      for (const f of secret) {
+        if (moved && input(f).value === MASK) input(f).value = "";
+        else if (!moved && input(f).value === "" && !input(f).dataset.typed) input(f).value = MASK;
+      }
+    });
+    for (const f of secret) input(f).addEventListener("input", () => { input(f).dataset.typed = "1"; });
+  } });
 }
 
 function offsiteCard(o) {
   return html`<form data-form="offsite" class="card" style="grid-column:1/-1"><h3>Off-site backup (S3-compatible)</h3>
     <p class="small muted">An encrypted backup (scrypt + AES-256-GCM, your passphrase) is uploaded to AWS S3, MinIO, Backblaze B2, Wasabi, Cloudflare R2,
-      Hetzner Object Storage ... - the provider only sees ciphertext. Use a bucket and key only for this (write + list + delete in that folder).</p>
+      Hetzner Object Storage ... - the provider only sees ciphertext. Use a bucket and key only for this (write + list + delete in that folder).
+      Versioning or object lock in the bucket keeps the copies even if somebody gets this key.</p>
     <label class="check"><input type="checkbox" name="enabled" ${o.enabled ? "checked" : ""}> Upload automatically</label>
     <div class="grid g3"><div class="field"><label>Endpoint</label><input name="endpoint" value="${o.endpoint || ""}" placeholder="https://s3.eu-central-1.amazonaws.com"></div>
       <div class="field"><label>Region</label><input name="region" value="${o.region || "us-east-1"}" placeholder="eu-central-1 (R2: auto)"></div>
@@ -269,13 +297,35 @@ function offsiteCard(o) {
       <div class="field"><label>Secret access key</label><input name="secret_access_key" type="password" autocomplete="new-password" placeholder="${o.secret_access_key_set ? "•••••• (saved)" : ""}"></div>
       <div class="field"><label>Backup passphrase (min. 12)</label><input name="passphrase" type="password" autocomplete="new-password" placeholder="${o.passphrase_set ? "•••••• (saved)" : ""}"></div></div>
     <label class="check"><input type="checkbox" name="include_key" ${o.include_key ? "checked" : ""}> Include the vault key (restore anywhere with the passphrase alone - otherwise keep NOVASHIELD_SECRET_KEY safe yourself)</label>
-    <div class="field"><label>Your password (needed when the target or its keys change)</label><input name="confirm_password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
+    <div class="field"><label>Your password (needed when the target, its keys, the interval or the number of copies change)</label><input name="confirm_password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
     <div class="row"><button class="btn primary">Save</button><button type="button" class="btn" data-action="offsiteTest">Test connection</button><button type="button" class="btn" data-action="offsiteRun">Back up now</button>
       <span class="small muted">${o.last_upload ? `Last upload ${ago(o.last_upload)} · ${(o.last_size / 1048576).toFixed(1)} MB` : "No upload yet"}${o.last_error ? html` · <span class="pill bad">${o.last_error}</span>` : ""}</span></div></form>`;
 }
 
 // single-sign-on accounts confirm with a fresh sign-in instead of a password
 const confirmHint = () => (state.me && state.me.sso ? "SSO account: leave empty right after signing in" : "");
+// the user's own password; browsers fill in the account name with it, into the field without a name. Not in a form with
+// other passwords: browsers would offer to save those for this account
+const passwordField = (label, name = "confirm_password", cls = "") => html`<input type="text" autocomplete="username" value="${state.me.username}" hidden readonly tabindex="-1"><div class="field ${cls}"><label>${label}</label><input name="${name}" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>`;
+
+// a question that needs the user's own password; it stays open until `run` succeeded or the user cancels
+function confirmWithPassword(title, text, ok, run, style = "danger") {
+  const m = modal(html`<h2>${title}</h2><p class="muted">${text}</p>${passwordField("Your password")}
+    <div class="foot"><button class="btn" data-action="close">Cancel</button><button class="btn ${style}" data-c="yes">${ok}</button></div>`);
+  const pw = m.querySelector("[name=confirm_password]"), yes = m.querySelector('[data-c="yes"]');
+  yes.onclick = async () => {
+    yes.disabled = true;
+    try { await run(pw.value || null); if (m.isConnected) closeModal(); } catch (e) { toast(e.message, "err"); yes.disabled = false; pw.select(); }
+  };
+  pw.onkeydown = (e) => { if (e.key === "Enter") yes.click(); };
+}
+
+async function waitForRestart() {
+  for (let i = 0; i < 60; i++) {
+    await new Promise((ok) => setTimeout(ok, 3000));
+    try { if ((await fetch("/api/status")).ok && i > 1) { location.reload(); return; } } catch { /* restarting */ }
+  }
+}
 const num = (label, name, v, help = "") => html`<div class="field"><label>${label}</label><input name="${name}" type="number" step="any" value="${v}">${help ? html`<div class="help">${help}</div>` : ""}</div>`;
 const chk = (label, name, v) => html`<label class="check"><input type="checkbox" name="${name}" ${v ? "checked" : ""}> ${label}</label>`;
 const admin = () => state.me.role === "admin";
@@ -327,7 +377,7 @@ const VIEWS = {
       <div class="card"><h3>Automation & retention</h3>
         <div class="field"><label>Maintenance window (server local time)</label><input name="maintenance_window" value="${s.maintenance_window}" placeholder="02:00-05:00">
           <div class="help">Auto-patching, auto-hardening and auto-reboots only run inside this window.</div></div>
-        ${num("Keep history (days)", "retention_days", s.retention_days)}
+        ${num("Keep history (days)", "retention_days", s.retention_days, "Of the SSH honeypot at most the newest 5,000 sessions with a login and 20,000 without one are kept.")}
         ${num("Repeat identical alerts after (minutes)", "notify_cooldown_minutes", s.notify_cooldown_minutes)}
         ${num("Blocked attackers & honeypot hits: one summary every (minutes)", "notify_summary_minutes", s.notify_summary_minutes, "Instead of one message per attacker. 0 = one message each (very noisy). Critical alerts are never held back.")}
         ${num("At most messages per channel and hour", "notify_max_per_hour", s.notify_max_per_hour, "Critical alerts always go out; the next message says how many were held back. 0 = no limit.")}
@@ -345,13 +395,13 @@ const VIEWS = {
   shield(d) {
     const s = d.settings.values;
     return html`<form data-form="shield" class="grid g2">
-      <div class="card"><h3>Detection & blocking</h3>${num("Block threshold (threat score)", "shield_threshold", s.shield_threshold, "≈20 failed SSH logins, 4 exploit probes, 2 injection attempts or 1 honeypot hit.")}
+      <div class="card"><h3>Detection & blocking</h3>${num("Block threshold (threat score)", "shield_threshold", s.shield_threshold, "≈20 failed SSH logins, 4 exploit probes, 2 injection attempts, 1 login attempt at the SSH honeypot or 1 visitor of a decoy port who answers it or speaks another protocol (details below).")}
         <div class="field"><label>Ban durations in hours (escalating)</label><input name="shield_ban_hours" value="${(s.shield_ban_hours || []).join(", ")}"></div>
         ${num("Score half-life (hours)", "shield_score_decay_hours", s.shield_score_decay_hours)}
         ${num("L7 flood: requests per IP in 5 minutes", "shield_web_flood_requests", s.shield_web_flood_requests)}
         <div class="field"><label>IPv6 attackers count per</label><select name="shield_ipv6_prefix">${[[64, "/64 network (recommended)"], [56, "/56 network"], [48, "/48 network"], [128, "single address"]].map(([v, l]) => html`<option value="${v}" ${Number(s.shield_ipv6_prefix || 64) === v ? "selected" : ""}>${l}</option>`)}</select>
           <div class="help">One IPv6 host usually owns a whole /64 and can use a new address for every request - scores, blocks and AI incidents add up per network.</div></div>
-        ${num("Blocks per server and hour", "shield_single_host_block_limit", s.shield_single_host_block_limit, "How many addresses the logs of one single server may block fleet-wide per hour (0 = no limit). Whoever has root on a server can write any log line - this keeps one server from blocking large parts of the internet for all others.")}
+        ${num("Blocks per server and hour", "shield_single_host_block_limit", s.shield_single_host_block_limit, "How many addresses the reports of one single server (logs, honeypot sensor) may block fleet-wide per hour (0 = no limit). One network gets only a part of them (an IPv4 /24 a quarter, an IPv6 /48 a tenth), and the last fifth is kept for the strongest attackers. Whoever has root on a server can write any log line - this keeps one server from blocking large parts of the internet for all others.")}
         ${chk("Block AI crawlers / scrapers (GPTBot, ClaudeBot, CCBot, Bytespider ...)", "shield_block_ai_crawlers", s.shield_block_ai_crawlers)}
         ${chk("Realtime protection: stream logs from servers (blocks within seconds)", "realtime_enabled", s.realtime_enabled)}
         <h3 style="margin-top:14px">Distributed scrapers</h3>
@@ -371,9 +421,9 @@ const VIEWS = {
           <div class="help">Has the last word everywhere: the firewall, web protection, the WAF, the scraper rule and fail2ban never block these addresses. After a change NovaShield writes those rules again on every server where it installed them. Behind a proxy or CDN the web server must see the visitor's real address (real_ip / mod_remoteip).</div></div>
         ${chk("Private / reserved ranges (LAN, VPN, CGNAT)", "shield_protect_private", s.shield_protect_private)}
         ${chk("IP addresses admins logged in from (last 30 days)", "shield_allowlist_admin_ips", s.shield_allowlist_admin_ips)}
-        <p class="small faint">Always protected: your managed systems, NovaShield's own address and Cloudflare's edge network.</p>
+        <p class="small faint">Always protected: your managed systems (at the address you entered, or where NovaShield logs in to them), NovaShield's own address and Cloudflare's edge network. If only one server sees NovaShield's address, or only the DNS names an address for a system, the Active Shield page asks you whether it is yours; until then it is not blocked automatically.</p>
         <h3 style="margin-top:14px">Honeypot</h3><div class="field"><label>Decoy TCP ports on the NovaShield machine</label><input name="honeypot_ports" value="${(s.honeypot_ports || []).join(", ")}" placeholder="23, 2323, 3389, 5900">
-          <div class="help">Nothing legitimate connects to these. Any touch = alert (internal devices) and a block (internet scanners). Needs host networking for LAN coverage. Listening now: ${d.settings.honeypot_ports.join(", ") || "none"}.</div></div>
+          <div class="help">Nothing legitimate connects to these. Whoever answers them, speaks another protocol or says nothing on a port that no browser opens (such as 23, 587 or 1723): alert (internal devices) and a block (internet scanners). A web request, a TLS greeting or a connection without a word to another port is recorded but never blocks alone, however many there are (browsers and services do that too); from an internal device it is an alert as well. To catch plain port scans too, keep one of the ports that no browser opens in the list. Needs host networking for LAN coverage. Listening now: ${d.settings.honeypot_ports.join(", ") || "none"}.</div></div>
         ${num("SSH honeypot port (0 = off)", "honeypot_ssh_port", s.honeypot_ssh_port, `Looks like an Ubuntu OpenSSH server and records every login attempt. Use 2222, or 22 if this machine's own SSH runs elsewhere (ports below 1024 need the NET_BIND_SERVICE capability). ${d.settings.ssh_honeypot ? (d.settings.ssh_honeypot.listening ? `Listening on ${d.settings.ssh_honeypot.port}.` : d.settings.ssh_honeypot.error ? `Error: ${d.settings.ssh_honeypot.error}` : "Not listening.") : ""}`)}
         ${chk("Fake shell: weak passwords 'work' and every command is recorded (nothing is executed, downloads are never fetched)", "honeypot_ssh_shell", s.honeypot_ssh_shell)}
         ${chk("Question AI agents and keep them busy in the fake shell", "honeypot_ssh_ai", s.honeypot_ssh_ai)}
@@ -490,7 +540,7 @@ const VIEWS = {
         <div class="field"><label>Key passphrase (optional)</label><input name="passphrase" type="password"></div><button class="btn primary">Store encrypted</button></form></div>` : ""}`;
   },
   tokens(d) {
-    return html`<div class="grid g2"><div class="card"><h3>API tokens</h3><p class="small muted">For scripts, CI/CD and integrations: <code>Authorization: Bearer ns_...</code> against <code>/api/...</code> with your role's permissions.</p>
+    return html`<div class="grid g2"><div class="card"><h3>API tokens</h3><p class="small muted">For scripts, CI/CD and integrations: <code>Authorization: Bearer ns_...</code> against <code>/api/...</code> with your role's permissions. A token cannot change accounts or sign-in settings, use API tokens, passkeys or AI chats, or do anything that asks for your password.</p>
       ${d.tokens.length ? html`<table><thead><tr><th>Name</th><th>Prefix</th><th>Created</th><th>Expires</th><th>Last used</th><th></th></tr></thead><tbody>${d.tokens.map((t) => html`<tr><td>${t.name}${t.read_only ? html` <span class="badge">read-only</span>` : ""}</td><td class="mono">${t.prefix}…</td>
         <td class="small">${dt(t.created_at)}</td><td class="small">${t.expires_at ? dt(t.expires_at) : "never (old token - replace it)"}</td><td class="small muted">${ago(t.last_used)}</td><td><button class="btn sm ghost" data-action="delToken" data-id="${t.id}">Revoke</button></td></tr>`)}</tbody></table>` : html`<div class="empty">No tokens</div>`}</div>
       <div class="card" style="grid-column:1/-1"><h3>Prometheus / Grafana</h3><p class="small muted">Metrics for every system (scores, health, findings, CVEs, access and gate state, Active Shield, uptime monitors, AI) at
@@ -505,7 +555,7 @@ const VIEWS = {
       <form data-form="token" class="card"><h3>New token</h3><div class="field"><label>Name</label><input name="name" required placeholder="ci-pipeline"></div>
         <div class="field"><label>Valid for</label><select name="days">${[[30, "30 days"], [90, "90 days"], [180, "180 days"], [365, "1 year"]].map(([v, l]) => html`<option value="${v}" ${v === 90 ? "selected" : ""}>${l}</option>`)}</select></div>
         <label class="check"><input type="checkbox" name="read_only"> Read-only (viewer permissions, whatever your role)</label>
-        <div class="field"><label>Your password</label><input name="password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
+        ${passwordField("Your password", "password")}
         <button class="btn primary">Create token</button></form></div>`;
   },
   backup(d) {
@@ -526,8 +576,9 @@ const VIEWS = {
         <div class="field"><label>Your password</label><input name="password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
         <button class="btn danger">Restore backup</button></form>
       <form data-form="backupAuto" class="card"><h3>Automatic snapshots</h3>
-        <label class="check"><input type="checkbox" name="backup_auto" ${b.auto ? "checked" : ""}> Daily database snapshot in the maintenance window (in data/backups, encrypted with the vault key - keep NOVASHIELD_SECRET_KEY outside the data volume)</label>
-        <div class="field"><label>Keep the last</label><input name="backup_keep" type="number" min="1" max="60" value="${b.keep}"></div>
+        <label class="check"><input type="checkbox" name="backup_auto" ${b.auto ? "checked" : ""}> Daily database snapshot in the maintenance window, after two days without one at any time (in data/backups, encrypted with the vault key - keep NOVASHIELD_SECRET_KEY outside the data volume)</label>
+        <div class="field"><label>Keep the last</label><input name="backup_keep" type="number" min="1" max="365" value="${b.keep}"></div>
+        ${passwordField("Your password (needed to keep fewer or to switch it off)")}
         <button class="btn">Save</button>
         ${b.snapshots.length ? html`<table style="margin-top:12px"><thead><tr><th>Snapshot</th><th>Size</th><th>Created</th><th></th></tr></thead><tbody>${b.snapshots.map((x) => html`<tr>
           <td><a class="mono small" href="/api/backup/snapshots/${encodeURIComponent(x.name)}">${x.name}</a>${x.encrypted ? "" : html` <span class="pill warn">unencrypted</span>`}</td><td class="small">${(x.size / 1048576).toFixed(1)} MB</td><td class="small muted">${ago(x.created)}</td>
@@ -548,14 +599,14 @@ const VIEWS = {
           <td>${k.name} ${k.backed_up ? html`<span class="pill cyan" title="synced to your account (e.g. iCloud / Google)">synced</span>` : ""}</td><td class="small mono">${k.rp_id}</td>
           <td class="small">${dt(k.created_at)}</td><td class="small muted">${ago(k.last_used)}</td><td><button class="btn sm ghost" data-action="delPasskey" data-id="${k.id}" data-name="${k.name}">Remove</button></td></tr>`)}</tbody></table>` : ""}
         ${passkeysSupported() ? html`<form data-form="passkeyAdd" class="row" style="align-items:end;margin-top:10px"><div class="field grow"><label>Name</label><input name="name" placeholder="MacBook Touch ID" maxlength="64"></div>
-          <div class="field grow"><label>Your password</label><input name="password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
+          ${passwordField("Your password", "password", "grow")}
           <div class="field"><button class="btn primary">Add passkey</button></div></form>` : html`<div class="notice warn small">This browser does not support passkeys.</div>`}</div>
-      <form data-form="password" class="card"><h3>Change password</h3>
+      ${state.me.sso ? html`<div class="card"><h3>Password</h3><p class="small muted">This account signs in through single sign-on - its password is changed at your provider.</p></div>` : html`<form data-form="password" class="card"><h3>Change password</h3>
       <div class="field"><label>Current password</label><input name="current" type="password" required autocomplete="current-password"></div>
       <div class="field"><label>New password</label><input name="new" type="password" required autocomplete="new-password"></div>
-      <div class="field"><label>Repeat new password</label><input name="new2" type="password" required autocomplete="new-password"></div><button class="btn primary">Change password</button></form>
+      <div class="field"><label>Repeat new password</label><input name="new2" type="password" required autocomplete="new-password"></div><button class="btn primary">Change password</button></form>`}
       <div class="card"><h3>Two-factor authentication</h3>${state.me.totp_enabled ? html`<div class="notice ok">2FA is enabled for your account.</div>
-        <form data-form="totpDisable"><div class="field"><label>Password to disable 2FA</label><input name="password" type="password" required></div><button class="btn danger">Disable 2FA</button></form>`
+        <form data-form="totpDisable">${passwordField("Password to disable 2FA", "password")}<button class="btn danger">Disable 2FA</button></form>`
         : html`<div class="notice warn">Protect your NovaShield account with an authenticator app - this account controls all your servers.</div><button class="btn primary" data-action="totpSetup">Enable 2FA</button>`}</div></div>`;
   },
   risks(d) {

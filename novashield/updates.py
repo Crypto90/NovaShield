@@ -8,10 +8,9 @@ import os
 import re
 import time
 
-import httpx
-
 from . import __version__
 from .config import get_settings
+from .netutil import MIB, Client
 from .notify import notify
 
 log = logging.getLogger("novashield.updates")
@@ -29,7 +28,7 @@ async def check() -> dict:
     if not m:
         return state
     try:
-        async with httpx.AsyncClient(timeout=15, headers={"User-Agent": "NovaShield", "Accept": "application/vnd.github+json"}) as c:
+        async with Client(limit=2 * MIB, total=30, timeout=15, headers={"User-Agent": "NovaShield", "Accept": "application/vnd.github+json"}) as c:
             r = await c.get(f"https://api.github.com/repos/{m.group(1)}/{m.group(2)}/releases/latest")
         state["checked"] = time.time()
         if r.status_code == 404:

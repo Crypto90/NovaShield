@@ -14,20 +14,27 @@ import hmac
 import logging
 import re
 import secrets
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
 from .. import engine, gate, realtime
 from ..audit import audit
+from ..auth import client_ip, note_signed_in
 from ..db import session_scope
 from ..models import Host, utcnow
 from ..notify import notify
+from ..settings_store import all_settings
 
 log = logging.getLogger("novashield.agent")
 router = APIRouter(prefix="/api/agent/v1", include_in_schema=False)
 MAX_REPORT = 32 * 1024 * 1024
 MAX_STREAM = 8 * 1024 * 1024
+# What one server may send within so many seconds (counted in realtime.Watcher). An agent introduces itself at its start, when
+# asked and after a failed update, and sends a probe a minute at most. Of the scans, which are all stored, only those count that
+# come early: not the ones at the interval in the settings, nor one somebody asked for on the server's page
+LIMITS = {"hello": (6, 60), "probe": (20, 600), "scan": (6, 86400)}
 _tasks: set[asyncio.Task] = set()
 _busy: set[tuple[int, str]] = set()  # (host, endpoint) requests in progress - one at a time per server
 _pushed: dict[int, asyncio.Task] = {}  # the collector report being evaluated for each server
@@ -55,6 +62,7 @@ def agent_host(request: Request) -> int:
             if stored and hmac.compare_digest(stored, h):
                 if not host.enabled:
                     raise HTTPException(403, "monitoring of this server is paused")
+                note_signed_in("agent", host.id, client_ip(request))
                 return host.id
     raise HTTPException(401, "unknown agent token")
 
@@ -84,6 +92,11 @@ class _One:
         _busy.discard(self.key)
 
 
+def _too_many(w: realtime.Watcher, what: str) -> bool:
+    most, seconds = LIMITS[what]
+    return len(w.sent[what]) >= most and time.monotonic() - w.sent[what][-most] < seconds
+
+
 def _kv(d: dict) -> PlainTextResponse:
     return PlainTextResponse("".join(f"{k}={v}\n" for k, v in d.items()))
 
@@ -98,13 +111,22 @@ def _spawn(coro) -> asyncio.Task:
 @router.post("/hello")
 async def hello(request: Request, hid: int = Depends(agent_host)):
     """The agent introduces itself with `novashield-gate version` (gate version, tier, file hashes)."""
-    text = await _body(request, 64 * 1024)
+    with _One(hid, "hello"):
+        w = realtime.agent_watcher(hid)
+        if _too_many(w, "hello"):
+            raise HTTPException(429, "too many introductions - try again in a minute")
+        w.sent["hello"].append(time.monotonic())
+        _introduce(hid, await _body(request, 64 * 1024))
+    return _kv({"ok": 1})
+
+
+def _introduce(hid: int, text: str) -> None:
     info = gate.parse_version(text)
     rec = {"mode": "agent", "tier": "monitor", "checked": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")}
     if info:
         rec.update(tier=info["tier"] if info["tier"] in gate.TIERS else "monitor", version=info["version"],
                    state=gate.state_of(info), shield_disabled=info.get("shield_disabled", False),
-                   cover=info.get("cover") or list(gate.DEFAULT_COVER), shield_gate=info.get("shield_gate"),
+                   cover=info.get("cover") or list(gate.DEFAULT_COVER), pg=info.get("pg") or [], shield_gate=info.get("shield_gate"),
                    release=info.get("release", ""), seq=info.get("seq", 0), updates=info.get("updates", ""))
     failed = re.search(r"^NOVASHIELD-UPDATE-FAILED (.{1,300})$", text, re.M)
     if failed:
@@ -112,13 +134,13 @@ async def hello(request: Request, hid: int = Depends(agent_host)):
         rec.update(update_error=failed.group(1).strip(), update_error_at=rec["checked"])
         if prev.get("update_error") != rec["update_error"]:  # once per new reason, not at every hourly attempt
             with session_scope() as db:
-                name = db.get(Host, hid).name
-                audit(db, "system", "gate.update_failed", name, rec["update_error"])
-            notify("gate", "medium", f"Gate update failed on {name}",
-                   f"The push agent could not install the signed gate release: {rec['update_error']}. "
-                   "The server keeps its current gate; its page shows how to update it by hand.", host=name)
+                host = db.get(Host, hid)
+                name, noted = host.name, engine.agent_note(db, host, "gate.update_failed", rec["update_error"])
+            if noted:
+                notify("gate", "medium", f"Gate update failed on {name}",
+                       f"The push agent could not install the signed gate release: {rec['update_error']}. "
+                       "The server keeps its current gate; its page shows how to update it by hand.", host=name)
     engine._store_access(hid, rec)
-    return _kv({"ok": 1})
 
 
 @router.post("/stream")
@@ -138,10 +160,27 @@ async def report(request: Request, mode: str = "probe", hid: int = Depends(agent
     with _One(hid, "report"):
         running = _pushed.get(hid)
         if running is not None and not running.done():
-            raise HTTPException(429, "the previous report is still being evaluated")
+            raise HTTPException(503, "the previous report is still being evaluated")  # (a scan refused with 429 is not made again)
+        w, now, counts = realtime.agent_watcher(hid), time.monotonic(), True
+        if mode == "scan":
+            with session_scope() as db:
+                usual = realtime.scan_minutes(all_settings(db)) * 60
+            punctual = now - w.scanned >= usual
+            counts = not punctual and not realtime.scan_asked(hid)
+        if counts and _too_many(w, mode):
+            most, seconds = LIMITS[mode]
+            realtime.report_refused(hid, f"{mode}s", f"{most} in 24 hours besides the usual ones" if mode == "scan" else
+                                    f"{most} in {seconds // 60} minutes")
+            raise HTTPException(429, "too many reports - try again later")
         text = await _body(request, MAX_REPORT)
-        if not has_meta(text):
+        if not await asyncio.to_thread(has_meta, text):
             raise HTTPException(400, "not collector output")
+        if counts:
+            w.sent[mode].append(time.monotonic())
+        if mode == "scan":
+            w.scan_ordered = 0.0
+            if punctual:  # counted on from the time it was due: one scan may take much longer than the next
+                w.scanned = max(w.scanned + usual, now - usual)
         task = _spawn(engine.scan_host(hid, trigger="agent", pushed=text) if mode == "scan" else
                       engine.probe_host(hid, pushed=text))
         _pushed[hid] = task
@@ -163,8 +202,11 @@ async def gate_bundle(hid: int = Depends(agent_host)):
 
 @router.get("/shield")
 async def shield_data(hid: int = Depends(agent_host)):
-    h, data = engine.agent_shield(hid)
-    return PlainTextResponse(data, headers={"X-Shield-Hash": h})
+    with _One(hid, "shield"):
+        h, data = await asyncio.to_thread(engine.agent_shield, hid)
+        if not h:  # the rules cannot be prepared right now - the agent keeps the ones it has
+            raise HTTPException(503, "no firewall rules available")
+        return PlainTextResponse(data, headers={"X-Shield-Hash": h})
 
 
 @router.post("/shield")

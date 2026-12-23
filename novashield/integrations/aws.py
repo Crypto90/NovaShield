@@ -18,7 +18,8 @@ from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 
-from .base import ApiError, ApiTarget, section_kv, section_table
+from ..netutil import MIB, Client
+from .base import ApiError, ApiTarget, parse_xml, section_kv, section_table
 
 LABEL = "AWS (EC2 & Elastic Beanstalk)"
 DEFAULTS = {"port": 443, "scheme": "https", "verify_tls": True, "address": "eu-central-1"}
@@ -87,7 +88,7 @@ async def query(c: httpx.AsyncClient, api: ApiTarget, service: str, version: str
                             session_token=str(api.options.get("session_token") or ""))
     r = await c.post(url, content=body, headers=headers)
     try:
-        root = _strip_ns(ET.fromstring(r.content))
+        root = _strip_ns(parse_xml(r.content))
     except ET.ParseError as exc:
         raise ApiError(f"{service} {action}: HTTP {r.status_code}, unreadable answer") from exc
     if r.status_code >= 400:
@@ -168,7 +169,8 @@ async def collect(api: ApiTarget) -> dict:
     public_amis: list[str] = []
     idle_eips: list[str] = []
     envs: list[dict[str, Any]] = []
-    async with httpx.AsyncClient(timeout=30, transport=api.transport, headers={"User-Agent": "NovaShield"}) as c:
+    async with Client(limit=50 * MIB, timeout=30, transport=api.transport,
+                      headers={"User-Agent": "NovaShield", "Accept-Encoding": "gzip"}) as c:
         for it in await _paged(c, api, "DescribeInstances", {"MaxResults": 1000}, "reservationSet/item/instancesSet/item"):
             tags = _tags(it)
             md = it.find("metadataOptions")
@@ -288,7 +290,7 @@ async def enforce_imdsv2(api: ApiTarget, params: dict) -> str:
     iid = str(params.get("instance_id", ""))
     if not re.match(r"^i-[0-9a-f]{8,17}$", iid):
         raise ApiError("invalid instance id")
-    async with httpx.AsyncClient(timeout=30, transport=api.transport) as c:
+    async with Client(limit=50 * MIB, timeout=30, transport=api.transport) as c:
         await query(c, api, "ec2", EC2_VERSION, "ModifyInstanceMetadataOptions",
                     {"InstanceId": iid, "HttpTokens": "required", "HttpEndpoint": "enabled"})
     return f"{iid}: IMDSv2 is now required"
@@ -298,7 +300,7 @@ async def restart_app_server(api: ApiTarget, params: dict) -> str:
     env = str(params.get("environment", ""))
     if not re.match(r"^[A-Za-z0-9-]{4,40}$", env):
         raise ApiError("invalid environment name")
-    async with httpx.AsyncClient(timeout=30, transport=api.transport) as c:
+    async with Client(limit=50 * MIB, timeout=30, transport=api.transport) as c:
         await query(c, api, "elasticbeanstalk", EB_VERSION, "RestartAppServer", {"EnvironmentName": env})
     return f"{env}: app servers are restarting"
 

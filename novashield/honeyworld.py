@@ -222,7 +222,7 @@ SERVICES = {22: "ssh", 80: "http", 443: "https", 445: "microsoft-ds", 3306: "mys
 
 def nmap(seed: str, target: str) -> str:
     parts = target.split("/")[0].split(".")
-    if len(parts) != 4 or parts[:2] != net(seed).split(".") or not parts[2].isdigit():
+    if len(parts) != 4 or parts[:2] != net(seed).split(".") or not (parts[2].isascii() and parts[2].isdigit() and len(parts[2]) < 4):
         return f"Starting Nmap 7.94SVN\nNote: Host seems down. If it is really up, but blocking our ping probes, try -Pn\nNmap done: 1 IP address (0 hosts up) scanned in 3.05 seconds"
     found = hosts(seed, int(parts[2]))
     if parts[3] not in ("0", "*") and "/" not in target:

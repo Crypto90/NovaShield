@@ -11,13 +11,13 @@ from sqlalchemy.orm import Session
 
 from .. import ai
 from ..audit import audit
-from ..auth import Principal, current_principal, require
-from ..db import get_db
+from ..auth import Principal, current_principal, require, session_principal
+from ..db import DbRoute, get_db
 from ..models import AIConversation, AIIncident, AIPendingAction, Host, utcnow
 from ..remediation import playbooks as pbs
 from .common import iso, model_dict
 
-router = APIRouter(prefix="/api/ai")
+router = APIRouter(prefix="/api/ai", route_class=DbRoute)
 
 PROVIDERS = {
     "anthropic": {"label": "Anthropic Claude (cloud API)", "default_model": "claude-opus-5-5", "base_url": "",
@@ -59,7 +59,7 @@ class ChatIn(BaseModel):
     conversation_id: int | None = None
 
 
-@router.post("/chat")
+@router.post("/chat", dependencies=[Depends(session_principal)])
 async def chat(body: ChatIn, p: Principal = Depends(require("operator"))):
     try:
         return await ai.chat(p.user_id, p.username, body.message, body.conversation_id)
@@ -67,7 +67,7 @@ async def chat(body: ChatIn, p: Principal = Depends(require("operator"))):
         raise HTTPException(400, str(exc)) from exc
 
 
-@router.post("/analyze/host/{hid}")
+@router.post("/analyze/host/{hid}", dependencies=[Depends(session_principal)])  # its answer begins a chat
 async def analyze_host(hid: int, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
     h = db.get(Host, hid)
     if not h:
@@ -82,7 +82,7 @@ async def analyze_host(hid: int, p: Principal = Depends(require("operator")), db
 
 
 @router.get("/conversations")
-def conversations(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+def conversations(p: Principal = Depends(session_principal), db: Session = Depends(get_db)):
     rows = (db.query(AIConversation).filter(AIConversation.user_id == p.user_id)
             .order_by(AIConversation.updated_at.desc()).limit(100).all())
     return [{"id": c.id, "title": c.title, "provider": c.provider, "updated_at": iso(c.updated_at),
@@ -90,7 +90,7 @@ def conversations(p: Principal = Depends(current_principal), db: Session = Depen
 
 
 @router.get("/conversations/{cid}")
-def conversation(cid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+def conversation(cid: int, p: Principal = Depends(session_principal), db: Session = Depends(get_db)):
     c = db.get(AIConversation, cid)
     if not c or c.user_id != p.user_id:
         raise HTTPException(404, "not found")
@@ -98,7 +98,7 @@ def conversation(cid: int, p: Principal = Depends(current_principal), db: Sessio
 
 
 @router.delete("/conversations/{cid}")
-def delete_conversation(cid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+def delete_conversation(cid: int, p: Principal = Depends(session_principal), db: Session = Depends(get_db)):
     c = db.get(AIConversation, cid)
     if not c or c.user_id != p.user_id:
         raise HTTPException(404, "not found")

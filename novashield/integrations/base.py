@@ -5,14 +5,30 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import ssl
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any
 
 import httpx
 
+from ..netutil import MIB, Client
+
+MAX_TEXT, MAX_ITEMS = 2000, 5000  # characters of one text and entries of one list that are kept from a device
+
 
 class ApiError(Exception):
     pass
+
+
+class _Plain(ET.TreeBuilder):
+    def doctype(self, *_: Any) -> None:
+        raise ET.ParseError("the answer declares a document type")
+
+
+def parse_xml(data: bytes) -> ET.Element:
+    """An XML answer, without a document type (and entities of its own): devices send none."""
+    return ET.fromstring(data, parser=ET.XMLParser(target=_Plain()))
 
 
 @dataclass
@@ -26,6 +42,7 @@ class ApiTarget:
     options: dict[str, Any] = field(default_factory=dict)
     transport: httpx.AsyncBaseTransport | None = None  # tests inject a mock transport
     tls_pin_pem: str = ""  # devices with their own certificate: exactly this certificate is accepted
+    cut: bool = False  # set by first() and keep() when something was longer than NovaShield keeps
 
     @property
     def base_url(self) -> str:
@@ -44,8 +61,27 @@ class ApiTarget:
             if not self.tls_pin_pem and self.transport is None:
                 raise ApiError("the device's certificate is not pinned yet")
             verify = pinned_context(self.tls_pin_pem) if self.tls_pin_pem else False
-        return httpx.AsyncClient(base_url=self.base_url, verify=verify, timeout=kw.pop("timeout", 20),
-                                 transport=self.transport, headers={"User-Agent": "NovaShield"}, **kw)
+        timeout = kw.pop("timeout", 20)
+        kw.setdefault("budget", 20 * MIB)
+        return Client(total=2 * timeout, base_url=self.base_url, verify=verify, timeout=timeout,
+                      transport=self.transport, headers={"User-Agent": "NovaShield"}, **kw)
+
+    def first(self, items: list[Any] | None) -> list[Any]:
+        """The entries of a list that are looked at."""
+        self.cut |= len(items or []) > MAX_ITEMS
+        return (items or [])[:MAX_ITEMS]
+
+    def keep(self, value: Any) -> Any:
+        """What is stored of a device's facts: texts and lists end at a normal length."""
+        if isinstance(value, str) and len(value) > MAX_TEXT:
+            self.cut = True
+            return value[:MAX_TEXT] + "..."
+        if isinstance(value, dict):
+            self.cut |= len(value) > MAX_ITEMS
+            return {self.keep(k): self.keep(v) for k, v in islice(value.items(), MAX_ITEMS)}
+        if isinstance(value, list):
+            return [self.keep(v) for v in self.first(value)]
+        return value
 
 
 def pinned_context(pem: str) -> ssl.SSLContext:

@@ -31,6 +31,7 @@ import httpx
 from .crypto import get_vault
 from .db import session_scope
 from .models import NotificationChannel, utcnow
+from .netutil import MIB, Client
 
 log = logging.getLogger("novashield.notify")
 
@@ -48,7 +49,7 @@ EVENTS: dict[str, str] = {
     "attack_blocked": "Attacker blocked by Active Shield",
     "job": "Automation / remediation job result",
     "login": "SSH logins (root, new source address, after brute force)",
-    "account": "User / group / sudo changes",
+    "account": "User / group / sudo changes on servers, changes of NovaShield accounts",
     "change": "System changes (new SSH keys, ports, services, SUID files)",
     "new_device": "New device on the local network",
     "honeypot": "Honeypot port touched",
@@ -60,7 +61,7 @@ EVENTS: dict[str, str] = {
     "integration": "Integration findings (router, Portainer, firewall ...)",
     "gate": "Server access & firewall safety (gate tier changes, tampering, shield rollbacks)",
     "report": "Weekly security report",
-    "backup": "Off-site backups (failures, target changes)",
+    "backup": "Off-site backups (failures, target or schedule changes)",
     "token": "API tokens (expiring soon, lifetime limited)",
     "test": "Test notification",
 }
@@ -433,7 +434,7 @@ def _prio5(sev: str) -> int:
 
 
 async def send(kind: str, cfg: dict, n: Notification) -> None:
-    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+    async with Client(limit=MIB // 4, cut=True, total=60, timeout=15, cookies=0, follow_redirects=False) as client:
         if kind == "ntfy":
             server = (cfg.get("server") or "https://ntfy.sh").rstrip("/")
             headers = {"Authorization": f"Bearer {cfg['token']}"} if cfg.get("token") else {}

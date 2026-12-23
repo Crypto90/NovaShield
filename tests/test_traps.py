@@ -820,7 +820,7 @@ def test_tarpit_keeps_bots_waiting(monkeypatch, sent):
     from novashield import honeypot
 
     monkeypatch.setattr(honeypot, "TARPIT_EVERY_S", 0.05)
-    monkeypatch.setattr(honeypot, "record", lambda *a, **k: None)
+    monkeypatch.setattr(honeypot, "note", lambda *a, **k: None)
 
     async def scenario():
         port = _free_port()
@@ -859,13 +859,10 @@ def test_typos_show_on_the_terminal(sent, monkeypatch):
 
     import random
 
-    class Unlucky(random.Random):
-        def random(self):  # every line is "mistyped" - but never more than twice in a row
-            return 0.1
-
     monkeypatch.setattr(ssh_honeypot, "AI_GRACE_S", 60)
     honeyshell._visitors.pop("127.0.0.1", None)
-    honeyshell.visitor("127.0.0.1").rng = Unlucky(3)
+    # the first line is "mistyped" - and never more than two in a row
+    honeyshell.visitor("127.0.0.1").rng = random.Random(next(n for n in range(999) if random.Random(n).random() < 0.3))
 
     async def scenario():
         await ssh_honeypot.reconfigure(28024, shell=True, ai=False, world=honeyworld.Options(questions=False, typos=True))

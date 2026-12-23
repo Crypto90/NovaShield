@@ -25,6 +25,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from . import portguard
+
 HERE = Path(__file__).parent / "scanner"
 LIB = "/usr/local/lib/novashield"
 GATE_CMD = "novashield-gate"
@@ -52,6 +54,28 @@ AGENT_URL_RE = re.compile(r"^https://[A-Za-z0-9.:\[\]-]+(:\d+)?(/[A-Za-z0-9._~/-
 AGENT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 PIN_RE = re.compile(r"^sha256//[A-Za-z0-9+/]{43}=$")
 EOF_MARK = "NOVASHIELD_FILE_EOF"
+
+
+# Key files (sh): a key is a whole word of its line, and a new file takes the place of the old one only when it is complete -
+# on a full disk the old one stays. Owner and mode are kept; the group may become the account's own when it cannot set the old one.
+# like OLD NEW: NEW gets owner and mode of OLD. PUT_FILE runs as "sh -c": stdin becomes FILE when it has SIZE bytes.
+LIKE = r"""like() { m=$(stat -c "%u:%g %a" "$1") && { chown "${m% *}" "$2" 2>/dev/null || [ "$(stat -c %u "$2")" = "${m%%:*}" ]; } && chmod "${m#* }" "$2" 2>/dev/null; }
+"""
+PUT_FILE = LIKE + r"""umask 077; n=$(mktemp "${1%/*}/.novashield.XXXXXX") || exit 1
+cat > "$n"; [ "$(wc -c < "$n")" -eq "$2" ] && { [ ! -f "$1" ] || like "$1" "$n"; } && mv -f "$n" "$1" || { rm -f "$n"; exit 1; }"""
+KEY_FILES = LIKE + r"""keys_without() { awk -v b="$2" '{ for (i = 1; i <= NF; i++) if ($i == b) next; print }' "$1"; }
+drop_key() {  # FILE KEY - status 0 when the key was in the file and is gone
+  [ -f "$1" ] && awk -v b="$2" '{ for (i = 1; i <= NF; i++) if ($i == b) hit = 1 } END { exit !hit }' "$1" || return 1
+  n=$(mktemp "${1%/*}/.novashield.XXXXXX") || { echo "could not write next to $1 - NovaShield's key is still in it"; return 1; }
+  keys_without "$1" "$2" > "$n" || :
+  if [ "$(keys_without "$1" "$2" | wc -c)" -ne "$(wc -c < "$n")" ]; then
+    rm -f "$n"; echo "could not write the new $1 (is the disk full?) - NovaShield's key is still in it"; return 1
+  fi
+  if [ ! -L "$1" ] && like "$1" "$n"; then mv -f "$n" "$1"
+  elif cat "$n" > "$1" && [ "$(wc -c < "$1")" -eq "$(wc -c < "$n")" ]; then rm -f "$n"  # a link (Proxmox VE): written through it
+  else echo "could not write $1 - a complete copy of the new file: $n"; return 1; fi
+}
+"""
 
 
 class GateError(Exception):
@@ -140,7 +164,7 @@ def installer(user: str = "", tier: str = "", from_: str = "", key: str = "", pr
             raise GateError("file contains the heredoc marker")
         out.append(f"cat > \"$L/.{name}.new\" <<'{EOF_MARK}'\n{body}{'' if body.endswith(chr(10)) else chr(10)}{EOF_MARK}\n")
     out.append(_release_block())
-    out.append(_INSTALL_TAIL.replace("@@VERSION@@", v))
+    out.append(_INSTALL_TAIL.replace("@@VERSION@@", v).replace("@@KEY_FILES@@", KEY_FILES).replace("@@PUT_FILE@@", PUT_FILE))
     return "".join(out)
 
 
@@ -193,7 +217,7 @@ def self_update_command(base_url: str) -> str:
     return f"sudo novashield-gate self-update {base}"
 
 
-_INSTALL_TAIL = r"""for f in gate collect.sh watch.sh agent.sh; do mv -f "$L/.$f.new" "$L/$f"; done
+_INSTALL_TAIL = r"""@@KEY_FILES@@for f in gate collect.sh watch.sh agent.sh; do mv -f "$L/.$f.new" "$L/$f"; done
 chown root:root "$L" "$L/gate" "$L/collect.sh" "$L/watch.sh" "$L/agent.sh" 2>/dev/null || chown 0:0 "$L" "$L"/*
 chmod 755 "$L/gate"; chmod 644 "$L/collect.sh" "$L/watch.sh" "$L/agent.sh"
 mkdir -p /usr/local/bin && ln -sf "$L/gate" /usr/local/bin/novashield-gate
@@ -235,7 +259,7 @@ if [ -n "$NS_KEY" ]; then
   AK=$H/.ssh/authorized_keys
   for p in "$H" "$H/.ssh" "$AK"; do [ ! -L "$p" ] || { echo "NovaShield: $p is a symbolic link - not touching it"; exit 1; }; done
   rootdir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -n "$(find "$1" -maxdepth 0 -user 0 ! -perm -0020 ! -perm -0002 2>/dev/null)" ]; }
-  asuser() { (cd / && su -s /bin/sh -c "$1" "$U" sh "$AK"); }
+  asuser() { (cd / && su -s /bin/sh -c "$1" "$U" sh "$AK" "${2:-}"); }
   [ -d "$H" ] || { mkdir -p "$H"; chown 0:0 "$H"; chmod 755 "$H"; }
   if rootdir "$H"; then mkdir -p "$H/.ssh"; else asuser 'mkdir -p "${1%/*}"' </dev/null; fi
   T=$(mktemp "$E/.keys.XXXXXX")
@@ -250,9 +274,14 @@ if [ -n "$NS_KEY" ]; then
   B=$(printf '%s\n' "$NS_KEY" | awk '{print $2}')
   O="restrict,command=\"$L/gate\""
   [ -n "$NS_FROM" ] && O="$O,from=\"$NS_FROM\""
-  { grep -vF "$B" "$T" || true; printf '%s %s\n' "$O" "$NS_KEY"; } > "$T.new"
-  OTHER=$(grep -vF "$B" "$T.new" | grep -v ' novashield-honeypot-sensor$' | grep -cv '^[[:space:]]*\(#\|$\)' || true)
-  if [ "$ROOTOWNED" = 1 ]; then cat "$T.new" > "$AK"; else asuser 'umask 077; cat > "$1"' < "$T.new"; fi
+  { keys_without "$T" "$B"; printf '%s %s\n' "$O" "$NS_KEY"; } > "$T.new"
+  SIZE=$(wc -c < "$T.new" | tr -d ' ')
+  [ "$SIZE" = "$({ keys_without "$T" "$B"; printf '%s %s\n' "$O" "$NS_KEY"; } | wc -c | tr -d ' ')" ] || \
+    { rm -f "$T" "$T.new"; echo "NovaShield: could not write to $E (is the disk full?) - the keys of $U were not changed"; exit 1; }
+  OTHER=$(keys_without "$T.new" "$B" | grep -v ' novashield-honeypot-sensor$' | grep -cv '^[[:space:]]*\(#\|$\)' || true)
+  PUT='@@PUT_FILE@@'
+  if [ "$ROOTOWNED" = 1 ]; then sh -c "$PUT" sh "$AK" "$SIZE" < "$T.new"; else asuser "$PUT" "$SIZE" < "$T.new"; fi || \
+    { rm -f "$T" "$T.new"; echo "NovaShield: could not write $AK (is the disk full, or does it belong to another account than $U?) - it was not changed"; exit 1; }
   rm -f "$T" "$T.new"
   if [ "${OTHER:-0}" = 0 ]; then
     # only NovaShield logs in here: root owns home, .ssh and the key file, so the account can't lift its
@@ -268,11 +297,7 @@ if [ -n "$NS_KEY" ]; then
     echo "NOTE: $U has other SSH keys too - a dedicated account for NovaShield is safer"
   fi
   command -v restorecon >/dev/null 2>&1 && restorecon -R "$H/.ssh" || true
-  if [ "$NS_KEEP_ROOT_KEY" != 1 ] && [ -f /root/.ssh/authorized_keys ] && grep -qF "$B" /root/.ssh/authorized_keys; then
-    grep -vF "$B" /root/.ssh/authorized_keys > /root/.ssh/.novashield.tmp || true
-    cat /root/.ssh/.novashield.tmp > /root/.ssh/authorized_keys && rm -f /root/.ssh/.novashield.tmp
-    echo "removed the NovaShield key from root"
-  fi
+  if [ "$NS_KEEP_ROOT_KEY" != 1 ] && drop_key /root/.ssh/authorized_keys "$B"; then echo "removed the NovaShield key from root"; fi
   A=$(sshd -T 2>/dev/null | grep -iE '^(allowusers|allowgroups) ' || true)
   [ -z "$A" ] || echo "NOTE: sshd only allows some users ($A) - add $U there"
   R=$(cd / && su -s /bin/sh "$U" -c "SSH_ORIGINAL_COMMAND='novashield-gate version' SSH_CLIENT='127.0.0.1 1 22' HOME='$H' $L/gate" 2>&1 || true)
@@ -370,12 +395,17 @@ AK=$H/.ssh/authorized_keys
 if [ -f "$E/backup.sudoers" ]; then cat "$E/backup.sudoers" > /etc/sudoers.d/$U; chmod 440 /etc/sudoers.d/$U; elif [ -f "$E/backup.sudoers.none" ]; then rm -f /etc/sudoers.d/$U; fi
 # root writes in the account's home only where root owns the directories; elsewhere the account does it itself
 rootdir() {{ [ -d "$1" ] && [ ! -L "$1" ] && [ -n "$(find "$1" -maxdepth 0 -user 0 ! -perm -0020 ! -perm -0002 2>/dev/null)" ]; }}
+PUT='{PUT_FILE}'
+OK=1
+if [ -f "$E/backup.authorized_keys" ]; then SIZE=$(wc -c < "$E/backup.authorized_keys" | tr -d ' '); fi
 if [ -n "$H" ] && rootdir "$H" && rootdir "$H/.ssh"; then
-  if [ -f "$E/backup.authorized_keys" ]; then [ ! -L "$AK" ] && cat "$E/backup.authorized_keys" > "$AK"; elif [ -f "$E/backup.authorized_keys.none" ]; then rm -f "$AK"; fi
+  if [ -f "$E/backup.authorized_keys" ]; then [ ! -L "$AK" ] && sh -c "$PUT" sh "$AK" "$SIZE" < "$E/backup.authorized_keys" || OK=0
+  elif [ -f "$E/backup.authorized_keys.none" ]; then rm -f "$AK"; fi
 elif [ -n "$H" ]; then
-  if [ -f "$E/backup.authorized_keys" ]; then (cd / && su -s /bin/sh -c 'cat > "$1"' "$U" sh "$AK" < "$E/backup.authorized_keys")
+  if [ -f "$E/backup.authorized_keys" ]; then (cd / && su -s /bin/sh -c "$PUT" "$U" sh "$AK" "$SIZE" < "$E/backup.authorized_keys") || OK=0
   elif [ -f "$E/backup.authorized_keys.none" ]; then (cd / && su -s /bin/sh -c 'rm -f "$1"' "$U" sh "$AK" </dev/null); fi
 fi
+if [ $OK = 0 ]; then echo "could not write $AK - the previous keys are in $E/backup.authorized_keys"; exit 1; fi
 rm -f "$E"/backup.*
 echo "restored the previous access"
 """
@@ -456,27 +486,43 @@ def cover_dropped(sets: dict[str, list[str]], cover: list[int] | tuple[int, int]
 
 def shield_data(sets: dict[str, list[str]], ssh_ports: list[int], ratelimit: bool, drop_invalid: bool,
                 port_guard: list[dict[str, Any]] | None = None, observe: bool = False,
-                cover: list[int] | tuple[int, int] | None = None) -> str:
-    """The Active Shield as data for `novashield-gate shield-sync` (the server renders the nftables rules)."""
+                cover: list[int] | tuple[int, int] | None = None, access: dict[str, Any] | None = None) -> str:
+    """The Active Shield as data for `novashield-gate shield-sync` (the server renders the nftables rules).
+
+    Stored Port Guard rules never stop the blocklist: what this server's gate cannot take is left out (port_guard_notes)."""
     cover = list(cover or DEFAULT_COVER)
     lines = [f"mode {'observe' if observe else 'drop'}", f"ratelimit {int(bool(ratelimit))}",
              f"invalid {int(bool(drop_invalid))}",
-             "ssh_ports " + ",".join(str(int(p)) for p in sorted(set(ssh_ports or [22])) if 0 < int(p) < 65536)]
+             "ssh_ports " + (",".join(str(int(p)) for p in sorted(set(ssh_ports or [])) if 0 < int(p) < 65536) or "22")]
     for name in ("allow4", "allow6", "block4", "block6"):
         v = 6 if name.endswith("6") else 4
         nets = _fit(sets.get(name) or [], v)
         if name.startswith("block"):
             nets = fit_cover(nets, v, cover[0 if v == 4 else 1])[0]
         lines += [f"{name} {n}" for n in nets]
-    for r in port_guard or []:
-        ports = ",".join(str(int(p)) for p in str(r.get("ports", "")).split(",") if p.strip())
-        if not ports:
-            continue
-        if r.get("proto") == "udp":
-            lines.append(f"pg udp {ports} {int(r.get('pps') or 200)}")
-        else:
-            lines.append(f"pg tcp {ports} {int(r.get('new_per_sec') or 20)} {int(r.get('max_conns') or 0)}")
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines + port_guard_lines(port_guard, access)) + "\n"
+
+
+def port_ranges(access: dict[str, Any] | None) -> bool:
+    """The gate that renders the server's rules understands port ranges: it reports its Port Guard minimum (since 0.6.2)."""
+    access = access or {}
+    return access.get("mode") not in ("gate", "agent") or bool(access.get("pg"))
+
+
+def pg_minimum(access: dict[str, Any] | None) -> tuple[int, int, int]:
+    """Lowest Port Guard limits on this server (new TCP connections/s, open TCP connections, UDP packets/s)."""
+    pg = (access or {}).get("pg") or []
+    return (pg[0], pg[1], pg[2]) if len(pg) == 3 else portguard.MINIMUM
+
+
+def port_guard_lines(rules: list[dict[str, Any]] | None, access: dict[str, Any] | None) -> list[str]:
+    """The stored rules as this server's gate takes them."""
+    return portguard.gate_lines(rules, pg_minimum(access), port_ranges(access))[0]
+
+
+def port_guard_notes(rules: list[dict[str, Any]] | None, access: dict[str, Any] | None) -> list[str]:
+    """What this server does not apply as written: rules left out, limits raised to its minimum."""
+    return portguard.gate_lines(rules, pg_minimum(access), port_ranges(access))[1]
 
 
 # --------------------------------------------------------------------------- state
@@ -484,7 +530,7 @@ def shield_data(sets: dict[str, list[str]], ssh_ports: list[int], ratelimit: boo
 
 def parse_version(text: str) -> dict[str, Any] | None:
     """Parse `novashield-gate version` output. None when the gate did not answer."""
-    line = next((l for l in (text or "").splitlines() if l.startswith("NOVASHIELD-GATE ")), None)
+    line = next((l for l in (text or "").split("\n") if l.startswith("NOVASHIELD-GATE ")), None)
     if not line:
         return None
     kv = dict(p.split("=", 1) for p in line.split()[1:] if "=" in p)
@@ -493,11 +539,13 @@ def parse_version(text: str) -> dict[str, Any] | None:
             "files": kv.get("files", ""), "root_ok": "root=ok" in text,
             "shield_disabled": "shield=disabled-on-host" in text, "sudo_full": "sudo=full" in text.split(),
             "cover": _cover(kv.get("cover", "")),
+            # lowest Port Guard limits of this server; [] = a gate that does not know port ranges either
+            "pg": [int(x) for x in kv["pg"].split(",")] if re.fullmatch(r"\d{1,7},\d{1,7},\d{1,7}", kv.get("pg", "")) else [],
             # gate version that rendered the loaded ruleset; "old" = before gates recorded it; None = gate does not report it
             "shield_gate": (kv["shield"] if re.fullmatch(r"[a-z0-9]{1,32}|-", kv["shield"]) else None) if "shield" in kv else None,
             # pinned release key (signed updates), installed release sequence, whether the server accepts signed updates
             "release": kv["release"] if re.fullmatch(r"[0-9a-f]{16}", kv.get("release", "")) else "",
-            "seq": int(kv["seq"]) if kv.get("seq", "").isdigit() else 0,
+            "seq": int(kv["seq"]) if re.fullmatch(r"[0-9]{1,12}", kv.get("seq", "")) else 0,
             # off: switched off on the server; nocheck: it cannot check signatures (OpenSSL < 3 and no python3)
             "updates": kv["updates"] if kv.get("updates") in ("off", "nocheck") else "signed" if "updates" in kv else ""}
 
@@ -527,7 +575,7 @@ def access_record(info: dict[str, Any] | None, checked: str) -> dict[str, Any]:
         return {"mode": "gate", "tier": info["tier"] if info["tier"] in TIERS else "monitor", "version": info["version"],
                 "state": state_of(info), "from": info.get("from", ""), "user": info.get("user", ""),
                 "shield_disabled": info.get("shield_disabled", False), "sudo_full": info.get("sudo_full", False),
-                "cover": info.get("cover") or list(DEFAULT_COVER), "shield_gate": info.get("shield_gate"),
+                "cover": info.get("cover") or list(DEFAULT_COVER), "pg": info.get("pg") or [], "shield_gate": info.get("shield_gate"),
                 "release": info.get("release", ""), "seq": info.get("seq", 0), "updates": info.get("updates", ""),
                 "checked": checked}
     return {"mode": "legacy", "gate_installed": bool(info), "checked": checked}

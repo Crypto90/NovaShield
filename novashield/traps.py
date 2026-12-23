@@ -631,7 +631,7 @@ def read_line(db: "Session", host: Host, line: str, now: datetime | None = None)
     now = now or utcnow()
     parts = line.split(" ", 2)
     files = state(host).get("files") or {}
-    if len(parts) != 3 or not parts[0].isdigit() or parts[1] not in ("direct", "bulk") or parts[2] not in (files.get("paths") or []):
+    if len(parts) != 3 or not re.fullmatch(r"[0-9]{1,12}", parts[0]) or parts[1] not in ("direct", "bulk") or parts[2] not in (files.get("paths") or []):
         return
     at = datetime.fromtimestamp(min(int(parts[0]), int(now.replace(tzinfo=timezone.utc).timestamp())), timezone.utc).replace(tzinfo=None)
     if files.get("at") and at <= datetime.strptime(files["at"], "%Y-%m-%dT%H:%M:%SZ"):

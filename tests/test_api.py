@@ -27,7 +27,9 @@ def test_setup_login_csrf_and_roles(client):
     assert client.post("/api/scan-all").status_code == 403
     assert client.post("/api/scan-all", headers=H).status_code == 200
     # viewer cannot change anything
-    assert client.post("/api/users", headers=H, json={"username": "viewer1", "password": "Viewer-Pass-123", "role": "viewer"}).status_code == 200
+    viewer = {"username": "viewer1", "password": "Viewer-Pass-123", "role": "viewer"}
+    assert client.post("/api/users", headers=H, json=viewer).status_code == 400  # needs the admin's own password
+    assert client.post("/api/users", headers=H, json={**viewer, "confirm_password": "Adm1n-Password!"}).status_code == 200
     v = TestClient(client.app, base_url="https://testserver")
     assert v.post("/api/auth/login", json={"username": "viewer1", "password": "wrong-password"}).status_code == 401
     assert v.post("/api/auth/login", json={"username": "viewer1", "password": "Viewer-Pass-123"}).status_code == 200
@@ -43,6 +45,15 @@ def test_security_headers_and_host_validation(client):
     r = client.post("/api/hosts", headers=H, json={"name": "edge-router", "kind": "endpoint", "address": "192.0.2.1", "expected_ports": [80, 443]})
     assert r.status_code == 200 and r.json()["kind"] == "endpoint"
     assert client.patch(f"/api/hosts/{r.json()['id']}", headers=H, json={"port_guard": [{"proto": "tcp", "ports": "80;x"}]}).status_code == 400
+
+
+def test_browsers_ask_whether_their_page_is_current(client):
+    for path in ("/", "/assets/app.js", "/assets/pages/settings.js", "/assets/style.css", "/sw.js", "/status", "/favicon.svg"):
+        assert client.get(path).headers["cache-control"] == "no-cache", path
+    r = client.get("/assets/app.js")
+    r = client.get("/assets/app.js", headers={"If-None-Match": r.headers["etag"]})
+    assert r.status_code == 304 and r.headers["cache-control"] == "no-cache" and not r.content
+    assert client.get("/api/status").headers["cache-control"] == "no-store"
 
 
 def test_api_token_auth(client):
@@ -180,7 +191,7 @@ def test_dedicated_user_setup_script_and_verified_fingerprints(client):
     blob = r["public_key"].split()[1]
     assert r["setup"].startswith("sh -es <<'NOVASHIELD'\nU=opsbot\n") and r["setup"].endswith("NOVASHIELD")
     assert "NOPASSWD:ALL" in r["setup"] and "visudo -cf" in r["setup"] and "ssh-keygen -lf" in r["setup"]
-    assert f"grep -vF '{blob}' /root/.ssh/authorized_keys" in r["setup"]  # NovaShield's key is removed from root
+    assert f"drop_key /root/.ssh/authorized_keys '{blob}'" in r["setup"]  # NovaShield's key is removed from root
     assert client.get(f"/api/credentials/{managed['id']}/install?user=root").status_code == 400
     assert client.get(f"/api/credentials/{managed['id']}/install?user=bad;rm").status_code == 400
     out = "256 SHA256:/qEkF823rQHQFLC8wE/0/lENyKdlrneCBcj/vpfden0 root@vm (ED25519)\n3072 SHA256:3+RQFc+YeVX7FnaIcUqF313RbEKXd9QlOaRT4c/6EUg root@vm (RSA)"

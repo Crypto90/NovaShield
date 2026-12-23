@@ -35,7 +35,7 @@ async def collect(api: ApiTarget) -> dict:
                 pass
         fw = await get("/api/core/firmware/status")
         try:
-            services = (await get("/api/core/service/search")).get("rows", [])
+            services = api.first((await get("/api/core/service/search")).get("rows", []))
         except (httpx.HTTPError, ApiError, ValueError):
             services = []
     product = fw.get("product") or {}
@@ -56,4 +56,4 @@ async def collect(api: ApiTarget) -> dict:
                                 "Reboot needed": "yes" if o["needs_reboot"] else "no"}),
         section_table("Services", ["Service", "Running", "Description"], [[s["name"], "yes" if s["running"] else "no", s["description"]] for s in o["services"]]),
     ]}
-    return facts
+    return api.keep(facts)

@@ -3,11 +3,13 @@
 """Push agents: the server reports to NovaShield, NovaShield never logs in."""
 from fastapi.testclient import TestClient
 
-from novashield import gate, realtime
+from novashield import engine, gate, realtime
 from novashield.api import agent_routes
 from novashield.db import session_scope
 from novashield.main import create_app
 from novashield.models import Host
+from scan_helpers import add_host
+from web_helpers import add_user, browser, drop_user
 
 
 def _kv(text: str) -> dict:
@@ -64,3 +66,26 @@ def test_push_agent_endpoints(monkeypatch):
         assert _kv(c.post("/api/agent/v1/stream", headers=auth, content="").text)["scan"] == "1"
         realtime.reconcile()  # agent servers never get an SSH watcher
         assert realtime._watchers[hid].push and realtime._watchers[hid].task is None
+
+
+def test_a_new_system_does_not_inherit_the_reports_of_a_deleted_one(monkeypatch):
+    async def nothing(*a, **k):
+        return None
+
+    monkeypatch.setattr(engine, "scan_host", nothing)
+    app = create_app()
+    with TestClient(app, base_url="https://testserver") as c:
+        def sent(what):
+            return [c.post(f"/api/agent/v1/{what}", headers=auth, content="@@NS:meta\nhostname=nas\n").status_code for _ in range(9)]
+
+        admin, seen = browser(app, add_user("agent-admin")), []
+        for _ in range(2):
+            tok, th = agent_routes.new_token()
+            hid = add_host("agent-again", options={"agent_token_hash": th, "access": {"mode": "agent", "tier": "monitor"}})
+            auth = {"Authorization": f"Bearer {tok}"}
+            seen.append((hid, sent("report?mode=scan"), sent("hello")))
+            assert "more scans" in realtime.skipped_note(hid)
+            assert admin.delete(f"/api/hosts/{hid}").status_code == 200
+            assert realtime.skipped_note(hid) == ""
+    drop_user("agent-admin")
+    assert seen[0] == seen[1] == (hid, [200] * 8 + [429], [200] * 6 + [429] * 3)  # SQLite gives the same number out again

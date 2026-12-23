@@ -4,9 +4,13 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Any, Callable, Iterator
 
+from fastapi import Depends
+from fastapi.routing import APIRoute
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
@@ -23,6 +27,11 @@ _SessionLocal: sessionmaker[Session] | None = None
 # threads (sync endpoints, dependencies) may wait longer.
 LOOP_BUSY_MS = 5000
 THREAD_BUSY_MS = 30000
+# Connections that stay open. Requests, worker threads and the event loop share them; code on the event loop must
+# never wait for a free one (it would stand still, and with it the requests that hold them). A SQLite connection
+# is only a few open files, so more are opened whenever they are needed; a database server has a limit of its own.
+POOL_SIZE = 20
+POOL_EXTRA = 60
 
 
 def _on_event_loop() -> bool:
@@ -38,7 +47,10 @@ def init_engine(url: str) -> Engine:
     kwargs: dict = {"pool_pre_ping": True}
     if url.startswith("sqlite"):
         kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
+    else:
+        kwargs.update(pool_size=POOL_SIZE, max_overflow=POOL_EXTRA, pool_timeout=10)
     if url.startswith("sqlite:///"):
+        kwargs.update(pool_size=POOL_SIZE, max_overflow=-1)
         from pathlib import Path
 
         from .backup import activate_pending_restore, encrypt_plain_snapshots
@@ -69,10 +81,7 @@ def init_engine(url: str) -> Engine:
                 info["busy_ms"] = want
 
     _SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False)
-    from . import models  # noqa: F401  (register tables)
-
-    Base.metadata.create_all(_engine)
-    _add_missing_columns(_engine)
+    update_schema(_engine)
     from . import migrations
 
     with session_scope() as db:
@@ -80,8 +89,16 @@ def init_engine(url: str) -> Engine:
     return _engine
 
 
+def update_schema(engine: Engine) -> None:
+    """Bring a database of any earlier version to the tables, columns and indexes of this one (its data stays as it is)."""
+    from . import models  # noqa: F401  (register tables)
+
+    Base.metadata.create_all(engine)
+    _add_missing_columns(engine)
+
+
 def _add_missing_columns(engine: Engine) -> None:
-    """Minimal forward migration: add columns introduced by newer NovaShield versions."""
+    """Minimal forward migration: add columns and indexes introduced by newer NovaShield versions."""
     from sqlalchemy import inspect, text
 
     insp = inspect(engine)
@@ -100,6 +117,8 @@ def _add_missing_columns(engine: Engine) -> None:
                 elif isinstance(default, str):
                     ddl += " DEFAULT '" + default.replace("'", "''") + "'"
                 conn.execute(text(ddl))
+            for index in table.indexes:
+                index.create(conn, checkfirst=True)
 
 
 def get_engine() -> Engine:
@@ -122,15 +141,48 @@ def session_scope() -> Iterator[Session]:
         db.close()
 
 
-def get_db() -> Iterator[Session]:
-    """FastAPI dependency."""
-    assert _SessionLocal is not None, "database not initialised"
-    db = _SessionLocal()
-    try:
+def _request_session() -> Iterator[Session]:
+    with session_scope() as db:
         yield db
-        db.commit()
-    except Exception:
-        db.rollback()
+
+
+async def get_db(db: Session = Depends(_request_session, scope="function")) -> Session:
+    """FastAPI dependency: one session per request. It is committed (or rolled back) and closed when the endpoint
+    returns, before the answer is sent (scope "function"): "ok" means saved, a failed commit is an error, and a
+    slow client keeps no database connection. (Routes: DbRoute)"""
+    return db
+
+
+class DbRoute(APIRoute):
+    """The route class of every router whose endpoints use get_db. A request that has written something holds SQLite's write
+    lock until its transaction ends, and code on the event loop may be waiting for that lock - then the loop never gets to the
+    end of the request. So the transaction ends in the same call as the endpoint: a sync endpoint is committed in its worker
+    thread, and after an error everything is taken back at once. An async endpoint that has flushed something commits it by
+    itself, before its next await and before it returns; what it only adds or changes is written when its session closes."""
+
+    def __init__(self, path: str, endpoint: Callable[..., Any], **options: Any) -> None:
+        if inspect.iscoroutinefunction(endpoint):
+            @functools.wraps(endpoint)
+            async def run(**values: Any) -> Any:
+                with _transaction(values, commit=False):
+                    return await endpoint(**values)
+        else:
+            @functools.wraps(endpoint)
+            def run(**values: Any) -> Any:
+                with _transaction(values, commit=True):
+                    return endpoint(**values)
+        run.__signature__ = inspect.signature(endpoint, eval_str=True)  # older FastAPI versions would look for its types in this file
+        super().__init__(path, run, **options)
+
+
+@contextmanager
+def _transaction(values: dict[str, Any], commit: bool) -> Iterator[None]:
+    sessions = [v for v in values.values() if isinstance(v, Session)]
+    try:
+        yield
+        for db in sessions if commit else ():
+            db.commit()
+    except BaseException:
+        for db in sessions:
+            db.rollback()
         raise
-    finally:
-        db.close()

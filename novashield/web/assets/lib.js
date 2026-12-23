@@ -43,7 +43,7 @@ export const get = (p) => api(p);
 export const post = (p, body = {}) => api(p, { method: "POST", body });
 export const put = (p, body = {}) => api(p, { method: "PUT", body });
 export const patch = (p, body = {}) => api(p, { method: "PATCH", body });
-export const del = (p) => api(p, { method: "DELETE" });
+export const del = (p, body) => api(p, { method: "DELETE", body });
 
 // ------------------------------------------------------------------ formatting
 export function ago(iso) {
@@ -163,7 +163,7 @@ export function modal(content, { wide = false, onMount } = {}) {
   const m = bg.querySelector(".modal");
   applyBars(m);
   if (onMount) onMount(m);
-  const first = m.querySelector("input:not([type=hidden]),select,textarea");
+  const first = m.querySelector("input:not([type=hidden],[hidden]),select,textarea");
   if (first) first.focus();
   return m;
 }

@@ -21,15 +21,16 @@ from sqlalchemy.orm import Session
 from .. import engine, gate
 from ..audit import audit
 from ..auth import Principal, require
-from ..db import get_db, session_scope
+from ..db import DbRoute, get_db, session_scope
 from ..models import Host, Job, Scan, ThreatEvent, utcnow
 from ..remediation import playbooks as pbs
 from ..remediation import runner
 from ..settings_store import get_setting, set_settings
 from .common import iso
 
-router = APIRouter(prefix="/api/waf")
+router = APIRouter(prefix="/api/waf", route_class=DbRoute)
 SAMPLE_RE = re.compile(r"^(\S+) (\S+) -> (\d+) \[([^\]]*)\]")
+RULE_RE = re.compile(r"[0-9]{1,9}")
 
 
 def _servers(db: Session, want: str) -> list[dict[str, Any]]:
@@ -58,7 +59,7 @@ def _hits(db: Session, days: int = 7) -> list[dict[str, Any]]:
         if not m:
             continue
         path = m.group(2).split("?")[0][:120]
-        for rid in [r.strip() for r in m.group(4).split(",") if r.strip().isdigit()][:3]:
+        for rid in [r.strip() for r in m.group(4).split(",") if RULE_RE.fullmatch(r.strip())][:3]:
             g = groups[(rid, path)]
             g["count"] += ev.count or 1
             g["ips"].add(ev.ip)

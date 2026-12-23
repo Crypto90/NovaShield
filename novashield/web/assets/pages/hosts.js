@@ -258,7 +258,7 @@ export async function hostFormView(h, prefill = {}) {
         <div class="help">Anything else reachable is reported as unexpected.</div></div>
     </div>
     <div class="field"><label>Websites to check (optional, one per line)</label><textarea name="web_urls" placeholder="https://shop.example.com">${(h.web_urls || []).join("\n")}</textarea>
-      <div class="help">Linux servers: domains configured in nginx/apache are discovered automatically.</div></div>
+      <div class="help">Linux servers: domains configured in nginx/apache are discovered automatically when they point to this server. Sites behind a CDN or at another address: enter them here - then only the websites in this list are checked.</div></div>
     <div data-kinds="linux" ${show(["linux"])}>
       <div class="grid g2">
         <div class="card"><h4>Automation (maintenance window)</h4>

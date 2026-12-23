@@ -39,16 +39,16 @@ async def collect(api: ApiTarget) -> dict:
             upd = data[-1] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
         except (httpx.HTTPError, ValueError):
             upd = {}
-        services = await get("/ip/service", []) or []
-        users = await get("/user", []) or []
+        services = api.first(await get("/ip/service", []))
+        users = api.first(await get("/user", []))
         dns = await get("/ip/dns", {}) or {}
-        fw = await get("/ip/firewall/filter", []) or []
+        fw = api.first(await get("/ip/firewall/filter", []))
         upnp = await get("/ip/upnp", {}) or {}
         socks = await get("/ip/socks", {}) or {}
         proxy = await get("/ip/proxy", {}) or {}
         snmp = await get("/snmp", {}) or {}
-        snmp_comm = await get("/snmp/community", []) or []
-        groups = await get("/user/group", []) or []
+        snmp_comm = api.first(await get("/snmp/community", []))
+        groups = api.first(await get("/user/group", []))
     t = lambda v: str(v).lower() == "true"  # noqa: E731
     version = res.get("version", "")
     me = next((u for u in users if u.get("name") == api.username), {})
@@ -77,4 +77,4 @@ async def collect(api: ApiTarget) -> dict:
                       [[i, r.get("action"), r.get("protocol", ""), r.get("dst-port", ""), r.get("in-interface", r.get("in-interface-list", "")),
                         r.get("src-address", r.get("src-address-list", "")), r.get("comment", "")] for i, r in enumerate(mk["input_rules"])]),
     ]}
-    return facts
+    return api.keep(facts)

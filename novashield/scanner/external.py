@@ -6,14 +6,17 @@ from __future__ import annotations
 import asyncio
 import re
 import socket
+import time
 import warnings
 import ssl
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Awaitable, Iterable
 
 import httpx
 
 from .. import selfaddr, traps
+from ..netutil import Client
 
 SCAN_PORTS = sorted({
     21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 465, 587, 873, 993, 995, 1433, 1521, 2049, 2375,
@@ -22,6 +25,10 @@ SCAN_PORTS = sorted({
     50070,
 })
 UA = "NovaShield-Scanner/0.1 (+security self-assessment)"
+SCAN_S, PORTS_S = 240, 90  # the whole external scan, and its port scan: whatever does not answer by then is left out
+PROBE_BYTES = 65536  # of every page or file that is read
+# blocking TLS and SMB checks have threads of their own: the default pool also resolves names and reads the live logs
+TLS_POOL = ThreadPoolExecutor(8, thread_name_prefix="tls-check")
 
 
 async def tcp_open(host: str, port: int, timeout: float = 2.5) -> bool:
@@ -38,15 +45,29 @@ async def tcp_open(host: str, port: int, timeout: float = 2.5) -> bool:
     return True
 
 
-async def scan_ports(host: str, ports: list[int], concurrency: int = 64) -> list[int]:
+async def _until(end: float, jobs: Iterable[Awaitable[Any]]) -> tuple[list[Any], int]:
+    """Results of the jobs that are done by ``end`` (monotonic time), in order, and how many were given up."""
+    tasks = [asyncio.ensure_future(j) for j in jobs]
+    if not tasks:
+        return [], 0
+    try:
+        done, late = await asyncio.wait(tasks, timeout=max(0.0, end - time.monotonic()))
+    finally:
+        for t in tasks:
+            t.cancel()
+    return [t.result() for t in tasks if t in done], len(late)
+
+
+async def scan_ports(host: str, ports: list[int], end: float, concurrency: int = 64) -> tuple[list[int], int]:
+    """(open ports, number of ports not reached in time)."""
     sem = asyncio.Semaphore(concurrency)
 
     async def one(p: int) -> int | None:
         async with sem:
             return p if await tcp_open(host, p) else None
 
-    res = await asyncio.gather(*(one(p) for p in sorted(set(ports))))
-    return [p for p in res if p is not None]
+    res, late = await _until(end, (one(p) for p in sorted(set(ports))))
+    return [p for p in res if p is not None], late
 
 
 def _cert_name(parts: Any) -> str:
@@ -61,9 +82,18 @@ TLS_PORTS: dict[int, str | None] = {465: None, 636: None, 853: None, 993: None, 
                                     8443: None, 9443: None, 25: "smtp", 587: "smtp", 143: "imap", 110: "pop3"}
 
 
-def _readline(sock: socket.socket, limit: int = 4096) -> bytes:
+def _left(end: float) -> float:
+    """Seconds until ``end`` (monotonic time) for the next socket call; raises TimeoutError when it has passed."""
+    left = end - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("timed out")
+    return left
+
+
+def _readline(sock: socket.socket, end: float, limit: int = 4096) -> bytes:
     buf = b""
     while not buf.endswith(b"\n") and len(buf) < limit:
+        sock.settimeout(_left(end))
         ch = sock.recv(1)
         if not ch:
             break
@@ -71,33 +101,35 @@ def _readline(sock: socket.socket, limit: int = 4096) -> bytes:
     return buf
 
 
-def _starttls(sock: socket.socket, proto: str) -> None:
-    """Plaintext preamble that switches a mail connection to TLS. Raises if the server does not offer it."""
+def _reply(sock: socket.socket, end: float, max_lines: int = 100) -> bytes:
+    """One SMTP reply: every line up to the one without "-" after the code."""
+    lines = []
+    for _ in range(max_lines):
+        lines.append(_readline(sock, end))
+        if lines[-1][3:4] != b"-":
+            return b"".join(lines)
+    raise ssl.SSLError("the server's reply does not end")
+
+
+def _starttls(sock: socket.socket, proto: str, end: float) -> None:
+    """Plaintext preamble that switches a mail connection to TLS. Raises if the server does not offer it by ``end``."""
     if proto == "smtp":
-        line = _readline(sock)
-        while line[3:4] == b"-":
-            line = _readline(sock)
+        _reply(sock, end)
         sock.sendall(b"EHLO novashield.check\r\n")
-        caps = b""
-        while True:
-            line = _readline(sock)
-            caps += line
-            if not line or line[3:4] != b"-":
-                break
-        if b"STARTTLS" not in caps.upper():
+        if b"STARTTLS" not in _reply(sock, end).upper():
             raise ssl.SSLError("server does not offer STARTTLS")
         sock.sendall(b"STARTTLS\r\n")
-        if not _readline(sock).startswith(b"220"):
+        if not _readline(sock, end).startswith(b"220"):
             raise ssl.SSLError("STARTTLS refused")
     elif proto == "imap":
-        _readline(sock)
+        _readline(sock, end)
         sock.sendall(b"a1 STARTTLS\r\n")
-        if b"OK" not in _readline(sock).upper():
+        if b"OK" not in _readline(sock, end).upper():
             raise ssl.SSLError("STARTTLS refused")
     elif proto == "pop3":
-        _readline(sock)
+        _readline(sock, end)
         sock.sendall(b"STLS\r\n")
-        if not _readline(sock).startswith(b"+OK"):
+        if not _readline(sock, end).startswith(b"+OK"):
             raise ssl.SSLError("STLS refused")
 
 
@@ -127,14 +159,26 @@ def _cert_details(der: bytes) -> dict[str, Any]:
             "self_signed": c.issuer == c.subject}
 
 
-def _tls_handshake(host: str, port: int, sni: str | None, verify: bool, timeout: float,
+def _connect(host: str, port: int, timeout: float, end: float, starttls: str | None) -> socket.socket:
+    """A connection ready for the TLS handshake, which gets the time that is left (at most twice ``timeout``)."""
+    sock = socket.create_connection((host, port), timeout=min(timeout, _left(end)))
+    try:
+        end = min(end, time.monotonic() + 2 * timeout)  # mail servers may let a client wait for the greeting
+        if starttls:
+            _starttls(sock, starttls, end)
+        sock.settimeout(_left(end))  # Python applies it to the whole handshake
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def _tls_handshake(host: str, port: int, sni: str | None, verify: bool, timeout: float, end: float,
                    starttls: str | None = None) -> dict[str, Any]:
     ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()  # noqa: S323
     if verify and not sni:
         ctx.check_hostname = False  # only an IP to talk to: verify the chain, the name cannot be checked
-    with socket.create_connection((host, port), timeout=timeout) as sock:
-        if starttls:
-            _starttls(sock, starttls)
+    with _connect(host, port, timeout, end, starttls) as sock:
         with ctx.wrap_socket(sock, server_hostname=sni if sni else None) as ss:
             info: dict[str, Any] = {"protocol": ss.version(), "cipher": (ss.cipher() or [""])[0]}
             der = ss.getpeercert(binary_form=True)
@@ -143,7 +187,7 @@ def _tls_handshake(host: str, port: int, sni: str | None, verify: bool, timeout:
             return info
 
 
-def _legacy_versions(host: str, port: int, sni: str | None, timeout: float, starttls: str | None = None) -> list[str]:
+def _legacy_versions(host: str, port: int, sni: str | None, timeout: float, end: float, starttls: str | None = None) -> list[str]:
     accepted = []
     for name, ver in (("TLSv1.0", ssl.TLSVersion.TLSv1), ("TLSv1.1", ssl.TLSVersion.TLSv1_1)):
         try:
@@ -153,9 +197,7 @@ def _legacy_versions(host: str, port: int, sni: str | None, timeout: float, star
                 warnings.simplefilter("ignore", DeprecationWarning)
                 ctx.minimum_version = ver
                 ctx.maximum_version = ver
-            with socket.create_connection((host, port), timeout=timeout) as sock:
-                if starttls:
-                    _starttls(sock, starttls)
+            with _connect(host, port, timeout, end, starttls) as sock:
                 with ctx.wrap_socket(sock, server_hostname=sni) as ss:
                     if ss.version() in ("TLSv1", "TLSv1.1"):
                         accepted.append(name)
@@ -165,17 +207,19 @@ def _legacy_versions(host: str, port: int, sni: str | None, timeout: float, star
 
 
 def tls_info(host: str, port: int, sni: str | None, timeout: float = 8, starttls: str | None = None) -> dict[str, Any]:
+    """Certificate and TLS versions of a port. Up to four connections, together at most five times ``timeout``."""
+    end = time.monotonic() + 5 * timeout
     out: dict[str, Any] = {"host": sni or host, "port": port, "hostname_checked": bool(sni)}
     if starttls:
         out["starttls"] = starttls
     try:
-        out.update(_tls_handshake(host, port, sni, True, timeout, starttls))
+        out.update(_tls_handshake(host, port, sni, True, timeout, end, starttls))
         out["valid"] = True
     except ssl.SSLCertVerificationError as exc:
         out["valid"] = False
         out["verify_error"] = exc.verify_message or str(exc)
         try:
-            out.update(_tls_handshake(host, port, sni, False, timeout, starttls))
+            out.update(_tls_handshake(host, port, sni, False, timeout, end, starttls))
         except Exception as exc2:  # noqa: BLE001
             out["error"] = str(exc2)
     except Exception as exc:  # noqa: BLE001
@@ -188,13 +232,13 @@ def tls_info(host: str, port: int, sni: str | None, timeout: float = 8, starttls
             out["days_left"] = (exp - datetime.now(timezone.utc)).days
         except ValueError:
             pass
-    out["legacy_tls"] = _legacy_versions(host, port, sni, timeout, starttls)
+    out["legacy_tls"] = _legacy_versions(host, port, sni, timeout, end, starttls)
     return out
 
 
 def _parse_cookies(headers: httpx.Headers) -> list[dict[str, Any]]:
     out = []
-    for raw in headers.get_list("set-cookie"):
+    for raw in headers.get_list("set-cookie")[:50]:
         name = raw.split("=", 1)[0].strip()
         attrs = raw.lower()
         out.append({"name": name, "secure": "; secure" in attrs, "httponly": "httponly" in attrs,
@@ -202,17 +246,37 @@ def _parse_cookies(headers: httpx.Headers) -> list[dict[str, Any]]:
     return out
 
 
-async def http_info(client: httpx.AsyncClient, url: str) -> dict[str, Any]:
+def _request(url: str, ip: str | None) -> dict[str, Any]:
+    """Arguments of a GET request. With ``ip`` it goes to exactly that address, whatever the name in the URL resolves to now."""
+    u = httpx.URL(url)
+    if not ip:
+        return {"method": "GET", "url": u, "follow_redirects": False}
+    return {"method": "GET", "url": u.copy_with(host=ip), "headers": {"Host": u.netloc.decode("ascii")},
+            "extensions": {"sni_hostname": u.raw_host.decode("ascii")}, "follow_redirects": False}
+
+
+def user_agent(tag: str) -> str:
+    """The scanner's user agent with the tag of one scan (selfaddr.scan_window)."""
+    return f"{UA[:-1]}; {tag})" if tag else UA
+
+
+def _root(url: str) -> str:
+    """Where the files of a website are looked for: its address without a query and without the slash at the end."""
+    return str(httpx.URL(url).copy_with(query=None, fragment=None)).rstrip("/")
+
+
+async def http_info(client: httpx.AsyncClient, url: str, ip: str | None = None) -> dict[str, Any]:
     try:
-        r = await client.get(url, follow_redirects=False)
-        return {"url": url, "status": r.status_code, "headers": dict(r.headers), "cookies": _parse_cookies(r.headers)}
+        async with client.stream(**_request(url, ip)) as r:  # status and headers only, the page is not read
+            return {"url": url, "status": r.status_code, "headers": dict(r.headers), "cookies": _parse_cookies(r.headers)}
     except Exception as exc:  # noqa: BLE001
         return {"url": url, "error": str(exc) or type(exc).__name__}
 
 
-# Paths bots probe all day. Each has a validator so "soft 404" pages are not false positives.
+# Paths bots probe all day. Each has a validator so "soft 404" pages are not false positives. The patterns take the same time
+# for every content of a file: nothing in them can run over several lines or start again at every character of a long one.
 SENSITIVE_PATHS: list[tuple[str, Any]] = [
-    ("/.env", re.compile(rb"^\s*[A-Z][A-Z0-9_]{2,}\s*=", re.M)),
+    ("/.env", re.compile(rb"^[ \t]*[A-Z][A-Z0-9_]{2,}[ \t]*=", re.M)),
     ("/.git/HEAD", re.compile(rb"^ref: refs/")),
     ("/.git/config", re.compile(rb"\[core\]")),
     ("/.svn/entries", re.compile(rb"^\d+\s*$|dir\n", re.M)),
@@ -239,30 +303,30 @@ SENSITIVE_PATHS: list[tuple[str, Any]] = [
     ("/docker-compose.yml", re.compile(rb"^services:\s*$", re.M)),
     ("/actuator/env", re.compile(rb"propertySources|activeProfiles")),
     ("/.vscode/sftp.json", re.compile(rb"\"password\"|\"host\"")),
-    ("/storage/logs/laravel.log", re.compile(rb"\[\d{4}-\d{2}-\d{2} .*\] \w+\.(ERROR|INFO)")),
+    ("/storage/logs/laravel.log", re.compile(rb"\[\d{4}-\d{2}-\d{2} [^\]\n]{0,40}\] \w{1,40}\.(ERROR|INFO)")),
 ]
 
 
-async def probe_sensitive(client: httpx.AsyncClient, base: str) -> list[dict[str, Any]]:
+FILES = tuple(path for path, _ in SENSITIVE_PATHS)  # what a scan asks a website for besides its start page
+
+
+async def probe_sensitive(client: httpx.AsyncClient, base: str, ip: str | None = None) -> list[dict[str, Any]]:
     found = []
+    root = _root(base)
     sem = asyncio.Semaphore(6)
 
     async def one(path: str, validator: re.Pattern) -> None:
         async with sem:
             try:
-                async with client.stream("GET", base.rstrip("/") + path, follow_redirects=False) as r:
+                async with client.stream(**_request(root + path, ip)) as r:
                     if r.status_code != 200:
                         return
-                    body = b""
-                    async for chunk in r.aiter_bytes():
-                        body += chunk
-                        if len(body) > 65536:
-                            break
+                    body = await r.aread()  # the client reads at most PROBE_BYTES
                     ctype = r.headers.get("content-type", "")
-                    if validator.search(body[:65536]) and not (b"<html" in body[:500].lower() and "html" in ctype and path not in ("/phpinfo.php", "/info.php", "/server-status")):
+                    if validator.search(body) and not (b"<html" in body[:500].lower() and "html" in ctype and path not in ("/phpinfo.php", "/info.php", "/server-status")):
                         if traps.is_bait_body(body):
                             return  # NovaShield's own fake file
-                        found.append({"url": base.rstrip("/") + path, "status": r.status_code, "size": len(body)})
+                        found.append({"url": root + path, "status": r.status_code, "size": len(body)})
             except Exception:  # noqa: BLE001
                 return
 
@@ -284,10 +348,11 @@ def smb1_enabled(host: str, port: int = 445, timeout: float = 5) -> bool | None:
     False if it refuses SMB1, None if it could not be determined."""
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
-            sock.settimeout(timeout)
+            end = time.monotonic() + timeout
             sock.sendall(_smb1_negotiate())
             data = b""
             while len(data) < 39:
+                sock.settimeout(_left(end))
                 chunk = sock.recv(512)
                 if not chunk:
                     break
@@ -307,50 +372,66 @@ def smb1_enabled(host: str, port: int = 445, timeout: float = 5) -> bool | None:
     return status == 0 and data[36] >= 1 and dialect != 0xFFFF
 
 
-async def external_scan(address: str, extra_ports: list[int], expected_ports: list[int],
-                        web_targets: list[str], probe_files: bool = True) -> dict[str, Any]:
-    """web_targets: hostnames/URLs to check over HTTP(S) in addition to the address."""
+async def _reachable(name: str, ips: list[str]) -> tuple[str, str]:
+    """(name, the first of its addresses that answers on a web port)."""
+    for ip in ips[:4]:
+        if await tcp_open(ip, 443) or await tcp_open(ip, 80):
+            return name, ip
+    return name, ips[0]
+
+
+async def external_scan(address: str, extra_ports: list[int], expected_ports: list[int], web_targets: list[str],
+                        probe_files: bool = True, pins: dict[str, list[str]] | None = None, ua: str = UA) -> dict[str, Any]:
+    """web_targets: hostnames/URLs to check over HTTP(S) in addition to the address. ``pins``: addresses for host names
+    among them - these are checked only there. Takes at most SCAN_S; "incomplete" says what was left out then."""
     loop = asyncio.get_running_loop()
-    open_ports = await scan_ports(address, SCAN_PORTS + list(extra_ports) + list(expected_ports))
+    end = time.monotonic() + SCAN_S
+    open_ports, late = await scan_ports(address, SCAN_PORTS + list(extra_ports) + list(expected_ports), time.monotonic() + PORTS_S)
     result: dict[str, Any] = {"address": address, "open_ports": open_ports, "expected_ports": expected_ports,
                               "tls": [], "http": [], "sensitive_files": [], "sensitive_probed": 0}
+    missing = [f"{late} ports"] if late else []
     if 445 in open_ports:
-        result["smb1"] = await loop.run_in_executor(None, smb1_enabled, address, 445, 6)
-    bases: list[str] = []
+        result["smb1"] = next(iter((await _until(end, [loop.run_in_executor(TLS_POOL, smb1_enabled, address, 445, 6)]))[0]), None)
+    pins = pins or {}
+    pinned = {n: ips[0] for n, ips in pins.items()}
+    pinned.update((await _until(end, (_reachable(n, ips) for n, ips in pins.items() if len(ips) > 1)))[0])
+    bases: dict[str, str | None] = {}  # URL -> the address it is checked at, if it is fixed
     for t in web_targets:
         t = t.strip()
         if not t:
             continue
         if t.startswith(("http://", "https://")):
-            bases.append(t.rstrip("/"))
+            bases[t.rstrip("/")] = None
         else:
-            bases += [f"https://{t}", f"http://{t}"]
+            bases[f"https://{t}"] = bases[f"http://{t}"] = pinned.get(t)
     if not web_targets:
         if 443 in open_ports:
-            bases.append(f"https://{address}")
+            bases[f"https://{address}"] = None
         if 80 in open_ports:
-            bases.append(f"http://{address}")
-    bases = list(dict.fromkeys(bases))[:24]
-    async with httpx.AsyncClient(verify=False, timeout=10, headers={"User-Agent": UA},  # noqa: S501
-                                 event_hooks={"response": [selfaddr.record_response]}) as client:
-        result["http"] = list(await asyncio.gather(*(http_info(client, b) for b in bases)))
+            bases[f"http://{address}"] = None
+    bases = dict(list(bases.items())[:24])
+    async with Client(limit=PROBE_BYTES, cut=True, total=15, cookies=0, verify=False, timeout=10, headers={"User-Agent": ua},  # noqa: S501
+                      event_hooks={"request": [selfaddr.record_request], "response": [selfaddr.record_response]}) as client:
+        result["http"], late = await _until(end, (http_info(client, b, ip) for b, ip in bases.items()))
+        missing += [f"{late} websites"] if late else []
         tls_targets = []
-        for b in bases:
+        for b, ip in bases.items():
             if b.startswith("https://"):
-                hostport = b[8:].split("/")[0]
+                hostport = re.split(r"[/?#]", b[8:])[0]
                 host, _, port = hostport.partition(":")
                 sni = host if not re.match(r"^[\d.:\[\]]+$", host) else None
-                tls_targets.append((address if host == address else host, int(port or 443), sni))
+                tls_targets.append((address if host == address else ip or host, int(port or 443), sni))
         tls_targets = list(dict.fromkeys(tls_targets))[:12]
         covered = {p for _, p, _ in tls_targets}
-        names = [t.split("://", 1)[-1].split("/")[0].split(":")[0] for t in web_targets]
+        names = [re.split(r"[/?#:]", t.split("://", 1)[-1])[0] for t in web_targets]
         sni_name = next((n for n in names if n and not re.match(r"^[\d.:\[\]]+$", n)), None)
         if not re.match(r"^[\d.:\[\]]+$", address):
             sni_name = address
         jobs = [(h, p, s, None) for h, p, s in tls_targets]
         jobs += [(address, p, sni_name, TLS_PORTS[p]) for p in open_ports if p in TLS_PORTS and p not in covered][:8]
-        result["tls"] = [t for t in await asyncio.gather(*(loop.run_in_executor(None, tls_info, h, p, s, 8, st) for h, p, s, st in jobs))
-                         if not (t.get("starttls") and t.get("error") and not t.get("not_after"))]
+        checked, late = await _until(end, (loop.run_in_executor(TLS_POOL, tls_info, h, p, s, 8, st) for h, p, s, st in jobs))
+        missing += [f"{late} TLS checks"] if late else []
+        result["tls"] = [t for t in checked if not (t.get("starttls") and t.get("error") and not t.get("not_after"))]
         if probe_files:
             reachable = [h["url"] for h in result["http"] if not h.get("error") and h.get("status", 500) < 500]
             https_first = [u for u in reachable if u.startswith("https://")] or reachable
@@ -361,7 +442,10 @@ async def external_scan(address: str, extra_ports: list[int], expected_ports: li
                 if hostpart not in seen_hosts:
                     seen_hosts.add(hostpart)
                     targets.append(u)
-            for leaks in await asyncio.gather(*(probe_sensitive(client, u) for u in targets[:10])):
-                result["sensitive_files"].extend(leaks)
-            result["sensitive_probed"] = len(SENSITIVE_PATHS) * len(targets[:10])
+            leaks, late = await _until(end, (probe_sensitive(client, u, bases[u]) for u in targets[:10]))
+            missing += [f"the search for public files on {late} websites"] if late else []
+            result["sensitive_files"] = [leak for found in leaks for leak in found]
+            result["sensitive_probed"] = len(SENSITIVE_PATHS) * len(leaks)
+    if missing:
+        result["incomplete"] = f"ended without {', '.join(missing)}: no answer in time"
     return result

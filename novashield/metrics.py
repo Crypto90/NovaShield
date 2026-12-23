@@ -30,6 +30,13 @@ def _esc(value: Any) -> str:
     return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
 
 
+def _num(value: Any) -> str | None:
+    try:
+        return f"{float(value):g}"
+    except (ArithmeticError, TypeError, ValueError):  # what one server reported must not take the metrics of all away
+        return None
+
+
 class _Out:
     def __init__(self) -> None:
         self.lines: list[str] = []
@@ -37,13 +44,13 @@ class _Out:
 
     def metric(self, name: str, kind: str, help_: str, samples: Iterable[tuple[dict[str, Any], float | int | None]]) -> None:
         name = f"novashield_{name}"
-        rows = [(labels, v) for labels, v in samples if v is not None]
+        rows = [(labels, n) for labels, v in samples if (n := _num(v)) is not None]
         if name not in self.declared:
             self.lines += [f"# HELP {name} {help_}", f"# TYPE {name} {kind}"]
             self.declared.add(name)
         for labels, v in rows:
             lab = ",".join(f'{k}="{_esc(val)}"' for k, val in labels.items())
-            self.lines.append(f"{name}{{{lab}}} {float(v):g}" if lab else f"{name} {float(v):g}")
+            self.lines.append(f"{name}{{{lab}}} {v}" if lab else f"{name} {v}")
 
     def text(self) -> str:
         return "\n".join(self.lines) + "\n"

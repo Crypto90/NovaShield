@@ -5,13 +5,18 @@ Hetzner Object Storage ...).
 
 The upload is the same file as a manual backup: the database (and, only if chosen, the vault key) encrypted
 with the off-site passphrase (scrypt + AES-256-GCM) - the storage provider sees nothing but ciphertext.
-Old backups beyond `keep` are deleted. Changing the target needs the admin's password: it decides where a copy
-of everything goes.
+The scheduled upload deletes copies beyond the newest `keep` once they are older than `keep` intervals; copies less than
+an interval apart count as one. An upload by hand deletes nothing, and there can be about as many of them as regular ones -
+deleting the outdated copies along with it needs the admin's password. So does changing the target (it decides where a
+copy of everything goes), the interval and the number of copies.
 """
 from __future__ import annotations
 
+import asyncio
+import calendar
 import hashlib
 import logging
+import re
 import time
 import xml.etree.ElementTree as ET
 from typing import Any
@@ -21,7 +26,9 @@ import httpx
 
 from .crypto import get_vault
 from .db import session_scope
+from .integrations.base import parse_xml
 from .models import Setting, utcnow
+from .netutil import MIB
 
 log = logging.getLogger("novashield.offsite")
 DEFAULT: dict[str, Any] = {
@@ -31,6 +38,7 @@ DEFAULT: dict[str, Any] = {
 }
 SECRETS = ("secret_access_key", "passphrase")
 TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests inject a mock
+ANSWER_MAX, UPLOAD_S = 8 * MIB, 6 * 3600  # bytes of one answer (a list of copies), seconds for one request (a large backup over a slow line)
 
 
 class OffsiteError(Exception):
@@ -55,6 +63,22 @@ def target_changed(cfg: dict[str, Any], values: dict[str, Any]) -> bool:
         if k in values and values[k] != cfg.get(k):
             return True
     return any(values.get(k) for k in SECRETS)
+
+
+def schedule_change(cfg: dict[str, Any], values: dict[str, Any]) -> str:
+    """Does this change how many backups there are and how far back they go (switched off, copies to keep, interval)?
+    What changes, or ""."""
+    new = {**cfg, **values}
+    out = ["off-site backups switched off"] if cfg.get("enabled") and not new["enabled"] else []
+    for k, what in (("keep", "copies to keep"), ("interval_hours", "hours between two uploads")):
+        if (a := clean_number(k, cfg[k])) != (b := clean_number(k, new[k])):
+            out.append(f"{what}: {a} -> {b}")
+    return ", ".join(out)
+
+
+def clean_number(key: str, value: Any) -> int:
+    default, top = {"keep": (14, 365), "interval_hours": (24, 168)}[key]
+    return max(1, min(top, int(value or default)))
 
 
 def save_config(db, values: dict[str, Any]) -> dict[str, Any]:
@@ -86,10 +110,8 @@ def save_config(db, values: dict[str, Any]) -> dict[str, Any]:
             v = "virtual" if v == "virtual" else "path"
         elif k in ("enabled", "include_key"):
             v = bool(v)
-        elif k == "keep":
-            v = max(1, min(365, int(v or 14)))
-        elif k == "interval_hours":
-            v = max(1, min(168, int(v or 24)))
+        elif k in ("keep", "interval_hours"):
+            v = clean_number(k, v)
         elif k == "access_key_id":
             v = str(v or "").strip()
         else:
@@ -110,6 +132,11 @@ def _store(db, cfg: dict[str, Any]) -> None:
         row.value = dict(cfg)
 
 
+def _save_status(status: dict[str, Any]) -> None:
+    with session_scope() as db:
+        _store(db, {**get_config(db), **status})
+
+
 def _url(cfg: dict[str, Any], key: str = "", query: str = "") -> str:
     ep = urlsplit(cfg["endpoint"])
     path = "/" + quote(key, safe="/-_.~") if key else "/"
@@ -123,7 +150,7 @@ def _url(cfg: dict[str, Any], key: str = "", query: str = "") -> str:
 
 async def _request(cfg: dict[str, Any], method: str, url: str, body: bytes = b"") -> httpx.Response:
     from .integrations.aws import sigv4_headers
-    from .netutil import guard_request
+    from .netutil import Client, guard_request
 
     secret = get_vault().decrypt(cfg["secret_access_key_enc"], "offsite:secret_access_key")
     sha = hashlib.sha256(body).hexdigest()
@@ -131,13 +158,13 @@ async def _request(cfg: dict[str, Any], method: str, url: str, body: bytes = b""
                             headers={"x-amz-content-sha256": sha})
     if body:
         headers["content-type"] = "application/octet-stream"
-    async with httpx.AsyncClient(timeout=300, transport=TRANSPORT, event_hooks={"request": [guard_request]},
+    async with Client(limit=ANSWER_MAX, total=UPLOAD_S, timeout=300, transport=TRANSPORT, event_hooks={"request": [guard_request]},
                                  headers={"User-Agent": "NovaShield"}) as c:
         r = await c.request(method, url, content=body, headers=headers)
     if r.status_code >= 300:
         code = ""
         try:
-            code = ET.fromstring(r.text).findtext("Code") or ""
+            code = parse_xml(r.content).findtext("Code") or ""
         except ET.ParseError:
             pass
         raise OffsiteError(f"{method} {urlsplit(url).path} -> HTTP {r.status_code} {code}".strip())
@@ -147,30 +174,76 @@ async def _request(cfg: dict[str, Any], method: str, url: str, body: bytes = b""
 async def _list(cfg: dict[str, Any]) -> list[str]:
     q = f"list-type=2&prefix={quote(cfg['prefix'] + 'novashield-', safe='')}"
     r = await _request(cfg, "GET", _url(cfg, query=q))
-    root = ET.fromstring(r.text)
+    root = parse_xml(r.content)
     keys = [el.text or "" for el in root.iter() if el.tag.endswith("}Key") or el.tag == "Key"]
     return sorted(k for k in keys if k.endswith(".nsbackup"))
 
 
-async def upload(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Create an encrypted backup, upload it, delete the oldest beyond `keep`."""
-    import asyncio
+def outdated(cfg: dict[str, Any], keys: list[str], now: float | None = None) -> list[str]:
+    """The copies to delete: older than `keep` intervals and not among the newest `keep` (by the time in their name).
+    Copies less than an interval apart count as one, so extra ones do not take the place of older ones."""
+    keep, hours = clean_number("keep", cfg.get("keep")), clean_number("interval_hours", cfg.get("interval_hours"))
+    limit = (time.time() if now is None else now) - (keep - 0.5) * hours * 3600
+    out, counted, last = [], 0, 0.0
+    for key in sorted(keys, reverse=True):
+        m = re.search(r"novashield-(\d{8}-\d{6})\.nsbackup$", key)
+        try:
+            t = calendar.timegm(time.strptime(m.group(1), "%Y%m%d-%H%M%S")) if m else None
+        except ValueError:
+            t = None
+        if t is None:
+            continue
+        if not counted or last - t >= 0.9 * hours * 3600:  # the regular ones come up to 5 minutes early
+            counted, last = counted + 1, t
+        if counted > keep and t < limit:
+            out.append(key)
+    return sorted(out)
 
+
+def too_many(cfg: dict[str, Any], n: int) -> str:
+    """With `n` copies in the bucket: why there is no room for an upload by hand (twice as many as are kept, at least 10
+    more), or ""."""
+    keep, hours = clean_number("keep", cfg.get("keep")), clean_number("interval_hours", cfg.get("interval_hours"))
+    if n < (most := keep + max(keep, 10)):
+        return ""
+    return (f"there are {n} copies in the bucket, and uploads by hand stop at {most} because they delete none. Delete some in the "
+            f"bucket, or let the automatic upload do it (all but the newest {keep} once they are {keep * hours / 24:.3g} days old)")
+
+
+_turn = asyncio.Lock()
+
+
+async def upload(cfg: dict[str, Any] | None = None, by_hand: bool = False, clean_up: bool = False) -> dict[str, Any]:
+    """Create an encrypted backup, upload it, delete outdated copies (by hand only with `clean_up`). One at a time: the
+    scheduled upload waits for its turn, another one by hand is refused."""
+    if by_hand and _turn.locked():
+        raise OffsiteError("an off-site backup is being uploaded right now")
+    async with _turn:
+        if cfg is None:
+            with session_scope() as db:
+                cfg = get_config(db)
+        if not (cfg.get("endpoint") and cfg.get("bucket") and cfg.get("secret_access_key_enc") and cfg.get("passphrase_enc")):
+            raise OffsiteError("off-site backup is not configured")
+        return await _upload(cfg, by_hand, clean_up or not by_hand)
+
+
+async def _upload(cfg: dict[str, Any], by_hand: bool, clean_up: bool) -> dict[str, Any]:
     from . import backup
 
-    with session_scope() as db:
-        cfg = cfg or get_config(db)
-    if not (cfg.get("endpoint") and cfg.get("bucket") and cfg.get("secret_access_key_enc") and cfg.get("passphrase_enc")):
-        raise OffsiteError("off-site backup is not configured")
     passphrase = get_vault().decrypt(cfg["passphrase_enc"], "offsite:passphrase")
-    blob = await asyncio.to_thread(backup.create_backup, passphrase, bool(cfg.get("include_key")))
-    key = f"{cfg['prefix']}novashield-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.nsbackup"
     try:
+        if by_hand:
+            old = outdated(cfg, keys := await _list(cfg))
+            if full := too_many(cfg, len(keys) - (len(old) if clean_up else 0)):
+                if not cfg.get("enabled"):  # nothing else makes room: shown on the page until the next upload
+                    _save_status({"last_error": full})
+                return {"ok": False, "error": full, "outdated": len(old)}
+        blob = await asyncio.to_thread(backup.create_backup, passphrase, bool(cfg.get("include_key")))
+        key = f"{cfg['prefix']}novashield-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.nsbackup"
         await _request(cfg, "PUT", _url(cfg, key), blob)
         removed = 0
-        keys = await _list(cfg)
-        for old in keys[: max(0, len(keys) - int(cfg.get("keep") or 14))]:
-            await _request(cfg, "DELETE", _url(cfg, old))
+        for name in outdated(cfg, await _list(cfg)) if clean_up else []:
+            await _request(cfg, "DELETE", _url(cfg, name))
             removed += 1
         status = {"last_upload": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), "last_key": key, "last_size": len(blob),
                   "last_error": ""}
@@ -178,10 +251,7 @@ async def upload(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     except (OffsiteError, httpx.HTTPError, ET.ParseError) as exc:
         status = {"last_error": str(exc)[:300]}
         result = {"ok": False, "error": str(exc)[:300]}
-    with session_scope() as db:
-        cur = get_config(db)
-        cur.update(status)
-        _store(db, cur)
+    _save_status(status)
     if not result["ok"]:
         from .notify import notify
 

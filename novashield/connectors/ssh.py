@@ -9,7 +9,9 @@ import re
 import secrets
 import shlex
 import time
+from collections import deque
 from dataclasses import dataclass, field
+from typing import Any
 
 import asyncssh
 
@@ -20,10 +22,26 @@ log = logging.getLogger("novashield.ssh")
 ssh_mldsa.register()  # post-quantum ssh-mldsa44-ed25519 keys (OpenSSH 10.6+), if the crypto library supports ML-DSA
 
 SUDO_MARKER = "__NOVASHIELD_BEGIN__"
+MAX_OUTPUT = 2 * 1024 * 1024  # bytes one command may print
+MAX_REPORT = 2 * 1024 * 1024 * 1024  # the same for a collector report: scanner.parse.Report keeps a small part of long logs
+MAX_TAIL = 1_000_000  # characters of a streamed command's output that are kept
 
 
 class SSHError(Exception):
     """Connection or authentication problem."""
+
+
+class ConnectionLost(SSHError):
+    """The connection broke while a command was running: how it ended is unknown and its output is incomplete."""
+
+    def __init__(self) -> None:
+        super().__init__("the connection was lost before the command had finished")
+
+
+class OutputTooLarge(SSHError):
+    def __init__(self, what: str | int) -> None:
+        """what: the limit - a number of bytes, or a description."""
+        super().__init__(f"the server sent more than {what if isinstance(what, str) else f'{what / 1024 / 1024:.0f} MB'} - not evaluated")
 
 
 class HostKeyMismatch(SSHError):
@@ -127,6 +145,15 @@ async def fetch_host_key(address: str, port: int, timeout: float = 15, algs: lis
     return key.export_public_key("openssh").decode().strip()
 
 
+def _feed(proc: asyncssh.SSHClientProcess, data: str | bytes) -> None:
+    """Send a command its whole input. One that ended without reading it has said why: output and exit status follow."""
+    try:
+        proc.stdin.write(data)
+        proc.stdin.write_eof()
+    except BrokenPipeError:
+        pass
+
+
 class Connection:
     """An authenticated SSH connection to a target."""
 
@@ -139,17 +166,45 @@ class Connection:
     def is_root(self) -> bool:
         return self.target.username == "root"
 
-    async def run(self, command: str, input: str | None = None, timeout: float = 120) -> RunResult:
+    def _error(self, exc: Exception) -> SSHError:
+        return ConnectionLost() if self.conn.is_closed() else SSHError(str(exc) or type(exc).__name__)
+
+    async def run(self, command: str, input: str | None = None, timeout: float = 120, limit: int | None = None,
+                  out: Any = None) -> RunResult:
+        """Run a command to its end. Raises SSHError when it takes longer than ``timeout``, prints more than ``limit``
+        bytes (MAX_OUTPUT) or the connection breaks - a result always has the exit status the server reported.
+        ``out``: takes the output in place of a bytearray (extend, decode), e.g. a scanner.parse.Report."""
+        limit = limit or MAX_OUTPUT
         start = time.monotonic()
+        out, err = bytearray() if out is None else out, bytearray()
+        size = 0
+        proc = None
+
+        async def read(stream, into: Any) -> None:
+            nonlocal size
+            while data := await stream.read(65536):
+                size += len(data)
+                into.extend(data)
+                if size > limit or len(err) > MAX_OUTPUT:
+                    raise OutputTooLarge(limit if size > limit else MAX_OUTPUT)
+
         try:
-            res = await self.conn.run(command, input=input, check=False, timeout=timeout,
-                                      encoding="utf-8", errors="replace")
-        except asyncssh.TimeoutError as exc:
+            async with asyncio.timeout(timeout):
+                proc = await self.conn.create_process(command, encoding=None)
+                if input:
+                    _feed(proc, input.encode())
+                await asyncio.gather(read(proc.stdout, out), read(proc.stderr, err))
+                await proc.wait_closed()
+        except TimeoutError as exc:
             raise SSHError(f"command timed out after {timeout:.0f}s") from exc
         except (OSError, asyncssh.Error) as exc:
-            raise SSHError(str(exc) or type(exc).__name__) from exc
-        status = res.exit_status if res.exit_status is not None else (255 if res.exit_signal else 0)
-        return RunResult(status, res.stdout or "", res.stderr or "", time.monotonic() - start)
+            raise self._error(exc) from exc
+        finally:
+            if proc is not None:
+                proc.close()
+        if proc.exit_status is None:
+            raise ConnectionLost()
+        return RunResult(proc.exit_status, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"), time.monotonic() - start)
 
     def wrap(self, script: str, privileged: bool = True, env: dict[str, str] | None = None) -> tuple[str, str]:
         """Return (command, stdin payload) to run a POSIX sh script, optionally as root.
@@ -174,9 +229,9 @@ class Connection:
         return f"{inner_env} sh -s", script
 
     async def run_script(self, script: str, privileged: bool = True, timeout: float = 300,
-                         env: dict[str, str] | None = None) -> RunResult:
+                         env: dict[str, str] | None = None, limit: int | None = None, out: Any = None) -> RunResult:
         cmd, payload = self.wrap(script, privileged, env)
-        return await self.run(cmd, input=payload, timeout=timeout)
+        return await self.run(cmd, input=payload, timeout=timeout, limit=limit, out=out)
 
     async def stream_script(self, script: str, on_output, privileged: bool = True, timeout: float = 1800) -> RunResult:
         """Run a script and call ``on_output(text)`` with output chunks as they arrive."""
@@ -184,22 +239,24 @@ class Connection:
         return await self.stream(cmd, payload, on_output, timeout)
 
     async def stream(self, cmd: str, payload: str, on_output, timeout: float = 1800) -> RunResult:
-        """Run a command with ``payload`` on stdin, calling ``on_output(text)`` with output as it arrives."""
+        """Run a command with ``payload`` on stdin, calling ``on_output(text)`` with output as it arrives. The result has
+        only the last MAX_TAIL characters: a long job is not stopped because it prints much."""
         start = time.monotonic()
-        chunks: list[str] = []
+        chunks: deque[str] = deque()
+        size = 0
         try:
             proc = await self.conn.create_process(cmd, encoding="utf-8", errors="replace", stderr=asyncssh.STDOUT)
         except (OSError, asyncssh.Error) as exc:
-            raise SSHError(str(exc) or type(exc).__name__) from exc
-        proc.stdin.write(payload)
-        proc.stdin.write_eof()
+            raise self._error(exc) from exc
+        _feed(proc, payload)
 
         async def pump() -> None:
-            while True:
-                data = await proc.stdout.read(4096)
-                if not data:
-                    break
+            nonlocal size
+            while data := await proc.stdout.read(4096):
                 chunks.append(data)
+                size += len(data)
+                while size > MAX_TAIL:
+                    size -= len(chunks.popleft())
                 await on_output(data)
 
         try:
@@ -209,9 +266,10 @@ class Connection:
             proc.close()
             raise SSHError(f"timed out after {timeout:.0f}s") from exc
         except (OSError, asyncssh.Error) as exc:
-            raise SSHError(str(exc) or type(exc).__name__) from exc
-        status = proc.exit_status if proc.exit_status is not None else 255
-        return RunResult(status, "".join(chunks), "", time.monotonic() - start)
+            raise self._error(exc) from exc
+        if proc.exit_status is None:
+            raise ConnectionLost()
+        return RunResult(proc.exit_status, "".join(chunks), "", time.monotonic() - start)
 
     async def root_shell(self) -> "RootShell":
         sh = RootShell(self)
@@ -314,18 +372,22 @@ class RootShell:
         if prefix:
             self.proc.stdin.write(prefix)
         r = await self.run("id -u", timeout=60)
-        if r.stdout.strip().splitlines()[-1:] != ["0"]:
+        if r.stdout.strip().split("\n")[-1].strip() != "0":
             raise SSHError(f"could not open a root shell: {r.stdout.strip()[-200:]}")
 
     async def run(self, script: str, timeout: float = 300) -> RunResult:
         marker = "NS_DONE_" + secrets.token_hex(6)
         start = time.monotonic()
-        self.proc.stdin.write(f"sh -s <<'{marker}_EOF'\n{script.rstrip()}\n{marker}_EOF\necho \"{marker} $?\"\n")
         out: list[str] = []
+        size = 0
 
         async def read() -> int:
+            nonlocal size
             while True:
                 line = await self.proc.stdout.readline()
+                size += len(line)
+                if size > MAX_OUTPUT:
+                    raise OutputTooLarge(MAX_OUTPUT)
                 if not line:
                     raise SSHError("root shell closed: " + "".join(out)[-300:])
                 if line.startswith(marker):
@@ -333,9 +395,12 @@ class RootShell:
                 out.append(line)
 
         try:
+            self.proc.stdin.write(f"sh -s <<'{marker}_EOF'\n{script.rstrip()}\n{marker}_EOF\necho \"{marker} $?\"\n")
             code = await asyncio.wait_for(read(), timeout)
         except asyncio.TimeoutError as exc:
             raise SSHError(f"timed out after {timeout:.0f}s") from exc
+        except (OSError, asyncssh.Error) as exc:
+            raise self.conn._error(exc) from exc
         return RunResult(code, "".join(out), "", time.monotonic() - start)
 
     async def close(self) -> None:

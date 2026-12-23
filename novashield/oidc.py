@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from .crypto import get_vault
 from .models import Setting
+from .netutil import MIB, Client
 
 TRANSPORT: httpx.AsyncBaseTransport | None = None
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -118,7 +119,7 @@ def set_config(db: Session, values: dict[str, Any]) -> dict[str, Any]:
 # ------------------------------------------------------------------ provider metadata & keys
 
 async def _get_json(url: str) -> dict[str, Any]:
-    async with httpx.AsyncClient(timeout=15, transport=TRANSPORT, headers={"User-Agent": "NovaShield"}) as c:
+    async with Client(limit=MIB, total=20, timeout=15, transport=TRANSPORT, headers={"User-Agent": "NovaShield"}) as c:
         r = await c.get(url)
     if r.status_code != 200:
         raise OIDCError(f"{url} -> HTTP {r.status_code}")
@@ -248,7 +249,7 @@ async def finish(cfg: dict[str, Any], code: str, state: str, browser: str = "") 
             "client_id": cfg["client_id"], "code_verifier": pend["verifier"]}
     if secret:
         form["client_secret"] = secret
-    async with httpx.AsyncClient(timeout=20, transport=TRANSPORT, headers={"User-Agent": "NovaShield", "Accept": "application/json"}) as c:
+    async with Client(limit=MIB, total=30, timeout=20, transport=TRANSPORT, headers={"User-Agent": "NovaShield", "Accept": "application/json"}) as c:
         r = await c.post(meta["token_endpoint"], data=form)
     if r.status_code != 200:
         raise OIDCError(f"token exchange failed (HTTP {r.status_code}): {r.text[:200]}")

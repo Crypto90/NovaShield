@@ -64,4 +64,7 @@ $r.failedLogons = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 
   ForEach-Object { [string]$_.Properties[19].Value } | Where-Object { $_ -and $_ -ne '-' } | Group-Object |
   Sort-Object Count -Descending | Select-Object -First 50 | ForEach-Object { [ordered]@{ ip = $_.Name; count = $_.Count } })
 $r.now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-$r | ConvertTo-Json -Depth 6 -Compress
+# Pure ASCII, everything else as \u00e4: the output does not depend on the code page of the console. Half of a surrogate pair is not a
+# character (file names may contain one): U+FFFD takes its place
+$json = ($r | ConvertTo-Json -Depth 6 -Compress) -replace '[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]', [string][char]0xFFFD
+[regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })

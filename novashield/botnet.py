@@ -28,6 +28,7 @@ import re
 import statistics
 import threading
 import time
+from array import array
 from collections import Counter
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -38,10 +39,13 @@ from .netutil import ip_obj
 log = logging.getLogger("novashield.botnet")
 
 BUCKET_S = 60  # one bucket per minute of log time
-KEEP_MIN = 60  # minutes of buckets kept per server
-MAX_FAMILIES = 2000  # browser signatures per bucket; more fall into one "other" group (bounded memory)
-MAX_MEMBERS = 50  # exact User-Agents remembered per signature and bucket
-MAX_NETS = 4096  # /16 networks per signature and bucket (the rarest are dropped beyond)
+KEEP_MIN = 60  # minutes of buckets kept per server until check() knows how many the judged window needs
+MAX_FAMILIES = 200  # browser signatures per bucket; beyond, the rarest makes room and only its totals are kept
+MAX_MEMBERS = 50  # exact User-Agents and paths remembered per signature and bucket (the rarest are dropped beyond)
+MAX_NETS = 512  # /16 networks per signature and bucket (the rarest are dropped beyond)
+PACK_EVERY = 20000  # requests after which minutes that are over are packed again (late lines)
+PACKED = 50  # signatures kept of a minute that is over ...
+PACKED_ALL = 20000  # ... and at most this many of all minutes and servers together
 CHECK_EVERY_S = 30  # the realtime stream judges a server at most this often
 
 ASSET = re.compile(r"\.(css|js|mjs|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|map|mp4|webm)(\?|$)", re.I)
@@ -52,7 +56,7 @@ BROWSER = [  # (name, pattern, reference major, reference date, days per major r
     ("Chrome", re.compile(r"\b(?:Chrome|CriOS|Edg|EdgA|EdgiOS)/(\d+)\."), 120, date(2023, 12, 5), 31.5),
     ("Firefox", re.compile(r"\b(?:Firefox|FxiOS)/(\d+)\."), 121, date(2023, 12, 19), 29.0),
 ]
-OTHER = "(other user agents)"
+OTHER = "(other user agents, group 0)"  # with a digit: family() leaves none, so no User-Agent has this name
 
 
 # --------------------------------------------------------------------------- small building blocks
@@ -66,7 +70,7 @@ class Distinct:
     __slots__ = ("vals", "full")
 
     def __init__(self) -> None:
-        self.vals: set[int] = set()
+        self.vals: set[int] | array = set()
         self.full = False  # values were dropped: the K smallest stand for all of them
 
     @staticmethod
@@ -77,12 +81,23 @@ class Distinct:
         if len(self.vals) > 2 * self.K:
             self.vals, self.full = set(sorted(self.vals)[: self.K]), True
 
+    def pack(self) -> None:
+        """The same in a tenth of the memory."""
+        self.full = self.full or len(self.vals) > self.K
+        self.vals = array("Q", sorted(self.vals)[: self.K])
+
+    def _open(self) -> None:
+        if not isinstance(self.vals, set):
+            self.vals = set(self.vals)
+
     def add(self, key: str) -> None:
+        self._open()
         self.vals.add(self._h(key))
         self._prune()
 
     def update(self, other: "Distinct") -> None:
-        self.vals |= other.vals
+        self._open()
+        self.vals.update(other.vals)
         self.full = self.full or other.full
         self._prune()
 
@@ -127,13 +142,27 @@ def browser_age(ua: str, today: date) -> tuple[str, int, int] | None:
     return None
 
 
+def _count(c: Counter, key: str, limit: int) -> None:
+    c[key] += 1
+    if len(c) > limit:
+        _most(c, limit // 2)
+
+
+def _most(c: Counter, n: int) -> None:
+    if len(c) > n:
+        keep = c.most_common(n)
+        c.clear()
+        c.update(dict(keep))
+
+
 class _Group:
     """One browser signature within one minute."""
 
-    __slots__ = ("req", "noref", "assets", "sid", "err5", "ips", "nets", "members", "paths", "trap")
+    __slots__ = ("req", "noref", "assets", "sid", "err5", "ips", "nets", "members", "paths", "trap", "base")
 
     def __init__(self) -> None:
         self.req = self.noref = self.assets = self.sid = self.err5 = self.trap = 0
+        self.base = 0  # rank of the signature that made room for this one (see _Bucket.group)
         self.ips = Distinct()
         self.nets: Counter = Counter()
         self.members: Counter = Counter()
@@ -147,48 +176,86 @@ class _Group:
         self.sid += bool(SESSION_IN_URL.search(path))
         self.err5 += status >= 500
         self.ips.add(ip)
-        self.nets[network(ip)] += 1
-        if len(self.nets) > MAX_NETS:
-            self.nets = Counter(dict(self.nets.most_common(MAX_NETS // 2)))
-        if ua in self.members or len(self.members) < MAX_MEMBERS:
-            self.members[ua] += 1
-        script = path.split("?")[0][:80]
-        if script in self.paths or len(self.paths) < 50:
-            self.paths[script] += 1
+        _count(self.nets, network(ip), MAX_NETS)
+        _count(self.members, ua, MAX_MEMBERS)
+        _count(self.paths, path.split("?")[0][:80], MAX_MEMBERS)
 
-    def update(self, o: "_Group") -> None:
+    def totals(self, o: "_Group") -> None:
         self.req += o.req
         self.noref += o.noref
         self.assets += o.assets
         self.sid += o.sid
         self.err5 += o.err5
         self.trap += o.trap
+
+    def update(self, o: "_Group") -> None:
+        self.totals(o)
         self.ips.update(o.ips)
         self.nets.update(o.nets)
         self.members.update(o.members)
         self.paths.update(o.paths)
 
+    def pack(self) -> None:
+        self.ips.pack()
+        _most(self.nets, 20)
+        _most(self.members, 10)
+        _most(self.paths, 10)
+
 
 class _Bucket:
-    __slots__ = ("total", "ips", "err5", "e503", "groups")
+    """One minute. The requests of signatures that had to make room are in the group OTHER, as totals only."""
+
+    __slots__ = ("total", "ips", "err5", "e503", "groups", "packed")
 
     def __init__(self) -> None:
         self.total = self.err5 = self.e503 = 0
         self.ips = Distinct()
         self.groups: dict[str, _Group] = {}
+        self.packed = False
+
+    def _drop(self, fam: str) -> _Group:
+        g = self.groups.pop(fam)
+        self.groups.setdefault(OTHER, _Group()).totals(g)
+        return g
+
+    def group(self, fam: str) -> _Group:
+        """The group of a signature. When all places are taken, the one with the lowest rank makes room and the new one
+        starts with that rank: a signature with a real share of the requests stays, however many rare ones come."""
+        g = self.groups.get(fam)
+        if g is None:
+            g = _Group()
+            named = [f for f in self.groups if f != OTHER]
+            if len(named) >= MAX_FAMILIES:
+                last = self._drop(min(named, key=lambda f: self.groups[f].base + self.groups[f].req))
+                g.base = last.base + last.req
+            self.groups[fam] = g
+        return g
+
+    def pack(self, keep: int) -> None:
+        """The minute is over: its biggest signatures, each with its most frequent values."""
+        named = sorted((f for f in self.groups if f != OTHER), key=lambda f: -self.groups[f].req)
+        for fam in named[keep:]:
+            self._drop(fam)
+        for g in self.groups.values():
+            g.pack()
+        self.ips.pack()
+        self.packed = True
 
 
 # --------------------------------------------------------------------------- per-server window
 
 
 class Traffic:
-    """The last hour of one server's web requests, per minute and browser signature."""
+    """The recent web requests of one server, per minute and browser signature."""
 
     def __init__(self, host_id: int) -> None:
         self.host_id = host_id
+        self.keep = KEEP_MIN  # minutes of buckets: check() lowers it to what the window needs
+        self.watched: dict[str, int] = {}  # exact User-Agents seen() was asked for -> minute of their last request
         self.buckets: dict[int, _Bucket] = {}
         self.hours: Counter = Counter()  # hour (epoch // 3600) -> requests not yet written to the database
         self.latest = 0
+        self.unpacked = 0  # requests since the last _tidy()
         self.last_check = 0.0
         self.lock = threading.Lock()
 
@@ -199,12 +266,14 @@ class Traffic:
         ua = str(info.get("ua") or "")[:512]
         with self.lock:
             self.hours[minute * BUCKET_S // 3600] += 1
-            if minute < self.latest - KEEP_MIN:
+            if ua in self.watched:
+                self.watched[ua] = max(self.watched[ua], minute)
+            if minute < self.latest - self.keep:
                 return  # older than the window: counts for the hourly baseline only
-            if minute > self.latest:
-                self.latest = minute
-                for k in [k for k in self.buckets if k < minute - KEEP_MIN]:
-                    del self.buckets[k]
+            self.unpacked += 1
+            if minute > self.latest or self.unpacked >= PACK_EVERY:
+                self.latest = max(self.latest, minute)
+                self._tidy()
             b = self.buckets.get(minute)
             if b is None:
                 b = self.buckets[minute] = _Bucket()
@@ -212,15 +281,18 @@ class Traffic:
             b.ips.add(info["ip"])
             b.err5 += status >= 500
             b.e503 += status == 503
-            fam = family(ua)
-            g = b.groups.get(fam)
-            if g is None:
-                if len(b.groups) >= MAX_FAMILIES:
-                    fam = OTHER
-                    g = b.groups.get(fam)
-                if g is None:
-                    g = b.groups[fam] = _Group()
-            g.add(info["ip"], ua, str(info.get("ref") or ""), str(info.get("path") or ""), status, bool(info.get("trap")))
+            b.packed = False
+            b.group(family(ua)).add(info["ip"], ua, str(info.get("ref") or ""), str(info.get("path") or ""), status, bool(info.get("trap")))
+
+    def _tidy(self) -> None:
+        """Forget the minutes that are too old and pack those that are over."""
+        self.unpacked = 0
+        share = max(10, min(PACKED, PACKED_ALL // (max(1, len(_traffic)) * self.keep)))
+        for k in list(self.buckets):
+            if k < self.latest - self.keep:
+                del self.buckets[k]
+            elif k < self.latest and not self.buckets[k].packed:
+                self.buckets[k].pack(share)
 
     def window(self, now: datetime, minutes: float) -> dict[str, Any]:
         """Everything seen in the last `minutes` before `now`, merged."""
@@ -245,10 +317,13 @@ class Traffic:
         return {"total": total, "err5": err5, "e503": e503, "ips": ips.count(), "groups": groups}
 
     def seen(self, uas: list[str]) -> bool:
-        """Whether any of these exact User-Agents sent requests in the kept hour (blocked 403s count too)."""
-        want = set(uas)
+        """Whether any of these exact User-Agents sent requests in the last hour (blocked 403s count too)."""
         with self.lock:
-            return any(want & g.members.keys() for b in self.buckets.values() for g in b.groups.values())
+            for ua in uas:
+                if ua not in self.watched:  # first question: what the minutes still know, from now on every request counts
+                    self.watched[ua] = max((k for k, b in self.buckets.items() if any(ua in g.members for g in b.groups.values())), default=0)
+            self.watched = {ua: self.watched[ua] for ua in uas}
+            return any(m and m >= self.latest - KEEP_MIN for m in self.watched.values())
 
     def take_hours(self) -> dict[int, int]:
         with self.lock:
@@ -466,6 +541,8 @@ def check(db, host: Host, settings: dict[str, Any], now: datetime | None = None,
         _store_hours(db, host.id, hours, now)
         db.flush()
     minutes = max(1.0, min(float(KEEP_MIN), _num(settings, "shield_botnet_window_minutes", 10)))
+    ahead = t.latest - int((now - EPOCH).total_seconds() // BUCKET_S)  # the server's clock, in minutes
+    t.keep = int(minutes) + 5 + max(0, min(KEEP_MIN, ahead))  # minutes are kept by its clock and judged by this one
     det = analyse(t.window(now, minutes), settings, now.date(), _baseline(db, host.id, now), minutes)
     _apply(db, host, det, now, settings)
     _expire(db, host, t, settings, now)

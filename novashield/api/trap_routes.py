@@ -13,13 +13,13 @@ from sqlalchemy.orm import Session
 from .. import engine, gate, ssh_honeypot, traps
 from ..audit import audit
 from ..auth import Principal, require
-from ..db import get_db
+from ..db import DbRoute, get_db
 from ..models import HoneypotSession, Host, Job, TrapBait, TrapHit
 from ..remediation import playbooks as pbs
 from ..remediation import runner
 from .common import iso, model_dict
 
-router = APIRouter(prefix="/api/shield/traps", tags=["traps"])
+router = APIRouter(prefix="/api/shield/traps", tags=["traps"], route_class=DbRoute)
 
 
 def clean_settings(values: dict[str, Any]) -> None:

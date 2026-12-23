@@ -14,6 +14,7 @@ import httpx
 
 from ..db import session_scope
 from ..models import VulnCache, utcnow
+from ..netutil import MIB, Client
 
 log = logging.getLogger("novashield.vulns")
 
@@ -133,7 +134,7 @@ async def _fetch_detail(client: httpx.AsyncClient, vid: str, eco_base: str) -> d
 async def lookup(packages: dict[str, str], ecosystem: str, client: httpx.AsyncClient | None = None) -> list[dict[str, Any]]:
     """Return vulnerability matches for installed packages (deduplicated, noise filtered)."""
     own = client is None
-    client = client or httpx.AsyncClient(timeout=30, headers={"User-Agent": "NovaShield"})
+    client = client or Client(limit=32 * MIB, timeout=30, headers={"User-Agent": "NovaShield", "Accept-Encoding": "gzip"})
     try:
         names = sorted(packages)
         ids_by_pkg: dict[str, list[str]] = {}

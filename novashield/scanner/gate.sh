@@ -14,8 +14,8 @@
 #             here, loaded with a dead-man rollback; NovaShield's own address is always allowed
 #   manage    + playbooks: scripts run as root, every one logged with its SHA-256 (syslog tag novashield-gate)
 #
-# As root on this server:  novashield-gate status | set-tier <tier> | set-cover <v4> <v6> | shield-off | shield-on
-#                          | self-update <NovaShield URL> | set-updates signed|off | uninstall | agent
+# As root on this server:  novashield-gate status | set-tier <tier> | set-cover <v4> <v6> | set-pg-min <tcp/s> <conns> <udp/s>
+#                          | shield-off | shield-on | self-update <NovaShield URL> | set-updates signed|off | uninstall | agent
 #
 # Updates of these files are accepted only as a release signed with NovaShield's release key, pinned on this
 # server at the first installation (/etc/novashield/release.pub) - NovaShield cannot install code of its own.
@@ -32,22 +32,32 @@ LANG=C
 export PATH LC_ALL LANG
 
 conf() { [ -f "$CONF" ] && sed -n "s/^$1=\([A-Za-z0-9_.:\/, -]*\)\$/\1/p" "$CONF" | tail -1; }
-TIER=$(conf TIER)
-case "$TIER" in monitor|protect|manage) ;; *) TIER=monitor ;; esac
-PROTECT=$(conf PROTECT)          # never-block networks of your own (admin, VPN), comma separated
-CONFIRM_S=$(conf CONFIRM_SECONDS)
-case "$CONFIRM_S" in ''|*[!0-9]*) CONFIRM_S=90 ;; esac
 MIN4=8                           # broadest networks the shield may block: IPv4 /8, IPv6 /16
 MIN6=16
-# All blocked networks together may cover at most as many addresses as one IPv4 /COVER4 and one IPv6 /COVER6
-# network (default: an eighth of all IPv4 addresses, a quarter of a regional registry's IPv6 block). Raise it
-# only here, as root: novashield-gate set-cover 2 12
-COVER4=$(conf COVER4)
-case "$COVER4" in [1-9]|[12][0-9]|3[0-2]) ;; *) COVER4=3 ;; esac
-COVER6=$(conf COVER6)
-case "$COVER6" in [1-9]|[1-9][0-9]|1[01][0-9]|12[0-8]) ;; *) COVER6=14 ;; esac
+settings() {  # what this server allows; read again when a session has its data (it may have changed while the session waited)
+  TIER=$(conf TIER)
+  case "$TIER" in monitor|protect|manage) ;; *) TIER=monitor ;; esac
+  PROTECT=$(conf PROTECT)        # never-block networks of your own (admin, VPN), comma separated
+  CONFIRM_S=$(conf CONFIRM_SECONDS)
+  case "$CONFIRM_S" in ''|*[!0-9]*) CONFIRM_S=90 ;; esac
+  # All blocked networks together may cover at most as many addresses as one IPv4 /COVER4 and one IPv6 /COVER6
+  # network (default: an eighth of all IPv4 addresses, a quarter of a regional registry's IPv6 block). Raise it
+  # only here, as root: novashield-gate set-cover 2 12
+  COVER4=$(conf COVER4)
+  case "$COVER4" in [1-9]|[12][0-9]|3[0-2]) ;; *) COVER4=3 ;; esac
+  COVER6=$(conf COVER6)
+  case "$COVER6" in [1-9]|[1-9][0-9]|1[01][0-9]|12[0-8]) ;; *) COVER6=14 ;; esac
+  # Port Guard limits apply to every address, so they have a lower end: new TCP connections/s, open TCP connections, UDP
+  # packets/s per address. Lower values are raised to it. Change it only here, as root: novashield-gate set-pg-min 2 10 100
+  PG_MIN=$(conf PG_MIN)
+  case "$PG_MIN" in *[!0-9,]*|*,*,*,*|,*|*,,*|*,|????????????????????????*) PG_MIN="" ;; *,*,*) ;; *) PG_MIN="" ;; esac
+  [ -n "$PG_MIN" ] || PG_MIN=2,10,100
+}
+settings
 CLIENT=""
+SPORT=""                         # port of this server NovaShield's SSH connection came in on
 LOCAL=0
+AGENT=0
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'NOVASHIELD-GATE: %s\n' "$1" >&2; exit "${2:-126}"; }
@@ -56,6 +66,12 @@ isint() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ ${#1} -le 10 ]; }
 isip() { case "$1" in ''|*[!0-9a-fA-F:.]*) return 1 ;; esac; [ ${#1} -le 45 ]; }
 rank() { case "$1" in monitor) echo 1 ;; protect) echo 2 ;; manage) echo 3 ;; *) echo 9 ;; esac; }
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -c1-64; else openssl dgst -sha256 | sed 's/.*= *//'; fi; }
+limit() {  # SECONDS -> LIM: the words that give a command this time limit (none without a timeout tool; busybox before 1.30 wants -t)
+  LIM=""
+  command -v timeout >/dev/null 2>&1 || return 0
+  for t in "timeout -k 5" timeout "timeout -t"; do $t 5 true 2>/dev/null && { LIM="$t $1"; break; }; done
+  return 0
+}
 files_hash() { cat "$LIB/gate" "$LIB/collect.sh" "$LIB/watch.sh" "$LIB/agent.sh" 2>/dev/null | sha; }
 
 need() {  # command -> lowest tier that allows it
@@ -73,6 +89,31 @@ need() {  # command -> lowest tier that allows it
   fi
 }
 
+# A session may wait for its data as long as it likes. Once the data is complete, the tier and the switches of this server are
+# read again: set-tier, shield-off and uninstall count for the sessions that are open already.
+still_allowed() {  # VERB
+  settings
+  [ "$LOCAL" = 1 ] || [ -f "$LIB/gate" ] || die "NovaShield was removed from this server" 126
+  need "$1"
+}
+shield_allowed() {  # VERB
+  still_allowed "$1"
+  [ ! -f "$ETC/shield.disabled" ] || die "the Active Shield was switched off on this server (novashield-gate shield-on enables it again)" 7
+}
+
+# Data is stored before it is checked: for at most 10 minutes, and for at most 4 sessions at the same time.
+receive() {  # FILE BYTES - stdin -> FILE (made by mktemp: $ETC/<kind>.XXXXXX)
+  k=${1##*/}; k=${k%.*}
+  find "$ETC" -maxdepth 1 -name "$k.*" -mmin +60 -exec rm -rf {} \; 2>/dev/null  # left over from a session that was killed
+  n=0; for x in "$ETC/$k".??????; do n=$((n + 1)); done
+  [ $n -le 4 ] || die "other sessions are sending the same kind of data right now - try again in a few minutes" 5
+  limit 600
+  # shellcheck disable=SC2086
+  $LIM head -c $(($2 + 1)) > "$1"
+  case $? in 0) ;; 124|137|143) die "the data did not arrive within 10 minutes" 5 ;; *) die "could not store the data (is the disk full?)" 5 ;; esac
+  [ ! -f "$1" ] || [ "$(wc -c < "$1")" -le "$2" ] || die "refused: more than $(($2 / 1000000)) MB of data" 4
+}
+
 # ------------------------------------------------------------------------------------------ info
 cmd_version() {
   forced=0
@@ -80,13 +121,14 @@ cmd_version() {
   fr=""
   [ -r "${HOME:-/nonexistent}/.ssh/authorized_keys" ] && \
     fr=$(grep -F "command=\"$LIB/gate\"" "$HOME/.ssh/authorized_keys" 2>/dev/null | sed -n 's/.*from="\([^"]*\)".*/\1/p' | head -1)
+  # pg=<lowest Port Guard limits>: this gate also understands port ranges (27015-27020)
   # shield=<gate version that rendered the confirmed ruleset> | old (rendered before gates recorded it) | - (none)
   sg=-
   if [ -s "$ETC/shield.gate" ]; then sg=$(tr -cd 'a-z0-9' < "$ETC/shield.gate" | cut -c1-32); elif [ -s "$ETC/shield.nft" ]; then sg=old; fi
   rs=$(cat "$ETC/release.seq" 2>/dev/null); isint "${rs:-x}" || rs=-
   up=$(conf UPDATES); [ "$up" = off ] || up=signed
   [ "$up" = signed ] && [ -s "$ETC/release.pub" ] && [ "$(sig_tool)" = none ] && up=nocheck  # cannot check signatures
-  say "NOVASHIELD-GATE version=$GATE_VERSION tier=$TIER forced=$forced user=$(id -un 2>/dev/null) from=${fr:--} files=$(files_hash) cover=$COVER4,$COVER6 shield=${sg:--} release=$(release_id) seq=$rs updates=$up"
+  say "NOVASHIELD-GATE version=$GATE_VERSION tier=$TIER forced=$forced user=$(id -un 2>/dev/null) from=${fr:--} files=$(files_hash) cover=$COVER4,$COVER6 pg=$PG_MIN shield=${sg:--} release=$(release_id) seq=$rs updates=$up"
   if [ "$(id -u)" = 0 ]; then say "root=ok"; else
     sudo -n "$LIB/gate" __root - ping 2>&1 | head -3
     # any other sudo rule that gives this account full root makes the gate pointless - NovaShield reports it
@@ -112,8 +154,13 @@ cmd_collect() {  # MODE SINCE_SSH SINCE_WEB REFRESH TRIVY
   case "${1:-}" in scan|probe) ;; *) die "collect: mode must be scan or probe" ;; esac
   for a in "${2:-0}" "${3:-0}" "${4:-0}" "${5:-0}"; do isint "$a" || die "collect: invalid number"; done
   [ -f "$LIB/collect.sh" ] || die "collector missing - reinstall the gate" 5
+  # NovaShield waits 2 minutes for a probe and 15 for a scan: a collector that hangs does not stay behind after that (the
+  # agent watches its collector itself)
+  MAX=125; [ "$1" = scan ] && MAX=905
+  LIM=""; [ "$AGENT" = 1 ] || limit $MAX
+  # shellcheck disable=SC2086
   exec env NS_MODE="$1" NS_SINCE_SSH="${2:-0}" NS_SINCE_WEB="${3:-0}" NS_REFRESH="${4:-0}" NS_TRIVY="${5:-0}" \
-    NS_SSH_CLIENT="${CLIENT:-} 0 0" NS_GATE="$GATE_VERSION" NS_TIER="$TIER" sh "$LIB/collect.sh"
+    NS_SSH_CLIENT="${CLIENT:-} 0 0" NS_GATE="$GATE_VERSION" NS_TIER="$TIER" $LIM sh "$LIB/collect.sh"
 }
 
 cmd_watch() {
@@ -125,9 +172,11 @@ cmd_watch() {
 # Shield data (stdin, one item per line) - anything else is refused:
 #   mode drop|observe        ratelimit 0|1        invalid 0|1        ssh_ports 22,2222
 #   allow4|block4 <IPv4 or CIDR>    allow6|block6 <IPv6 or CIDR>
-#   pg tcp <ports> <new connections/s> <max connections>      pg udp <ports> <packets/s>
+#   pg tcp <ports> <new connections/s> <max connections>      pg udp <ports> <packets/s>      ports: 80,443,27015-27020
+SSHD_PORTS=""                    # the login limit applies to these ports only (empty: to all ports in the data)
 render() {
-  awk -v client="$CLIENT" -v protect="$PROTECT" -v min4="$MIN4" -v min6="$MIN6" -v cover4="$COVER4" -v cover6="$COVER6" '
+  awk -v client="$CLIENT" -v protect="$PROTECT" -v min4="$MIN4" -v min6="$MIN6" -v cover4="$COVER4" -v cover6="$COVER6" \
+    -v pgmin="$PG_MIN" -v sshd="$SSHD_PORTS" '
   function fail(m) { if (!bad) printf "NOVASHIELD-GATE: refused line %d: %s\n", NR, m > "/dev/stderr"; bad = 1; exit 1 }
   function v4(s,   a, o, n, i) {
     if (s !~ /^[0-9.]+(\/[0-9]+)?$/) return 0
@@ -142,29 +191,48 @@ render() {
     if (n == 2 && (a[2] + 0 > 128 || a[2] + 0 < min6)) return 0
     return 1
   }
-  function ports(s,   p, n, i) {
-    if (s !~ /^[0-9]+(,[0-9]+)*$/) return 0
-    n = split(s, p, ","); if (n > 30) return 0
-    for (i = 1; i <= n; i++) if (p[i] + 0 < 1 || p[i] + 0 > 65535) return 0
-    return 1
+  # "443,80,27015-27020" -> "80,443,27015-27020": sorted, overlapping parts joined (nft refuses those); "" = not valid
+  function ports(s, ranges,   p, q, lo, hi, n, m, i, j, k, x, y, out) {
+    if (s !~ /^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$/) return ""
+    n = split(s, p, ","); if (n > 30) return ""
+    for (i = 1; i <= n; i++) {
+      k = split(p[i], q, "-"); x = q[1] + 0; y = (k == 2 ? q[2] : q[1]) + 0
+      if ((k == 2 && !ranges) || length(p[i]) > 11 || x < 1 || y > 65535 || x > y) return ""
+      for (j = i; j > 1 && lo[j - 1] > x; j--) { lo[j] = lo[j - 1]; hi[j] = hi[j - 1] }
+      lo[j] = x; hi[j] = y
+    }
+    for (i = 1; i <= n; i++) if (m && lo[i] <= hi[m]) { if (hi[i] > hi[m]) hi[m] = hi[i] } else { m++; lo[m] = lo[i]; hi[m] = hi[i] }
+    for (i = 1; i <= m; i++) out = out (i > 1 ? "," : "") lo[i] (hi[i] > lo[i] ? "-" hi[i] : "")
+    return out
+  }
+  function atleast(v, min, what) {
+    if (v + 0 >= min + 0) return v + 0
+    notes = notes "# note: Port Guard rule " (npg + 1) ": " what " raised from " v " to " min ", the minimum of this server (set-pg-min)\n"
+    return min + 0
   }
   function num(s, lo, hi) { return s ~ /^[0-9]+$/ && length(s) <= 7 && s + 0 >= lo && s + 0 <= hi }
   function add(set, v) { if (cnt[set] >= 500000) fail("too many entries"); el[set] = el[set] (cnt[set]++ ? ", " : "") v }
-  function size(v, bits,   a) { return split(v, a, "/") == 2 ? 2 ^ (bits - a[2]) : 1 }
+  function size(v, bits,   a) { return split(v, a, "/") == 2 ? P2[bits - a[2]] : 1 }
   function elements(set) { return cnt[set] ? " elements = { " el[set] " };" : "" }
-  BEGIN { mode = "drop"; rl = 0; inv = 0; sshp = "22"; npg = 0 }
+  BEGIN { mode = "drop"; rl = 0; inv = 0; sshp = "22"; npg = 0; split(pgmin, low, ",")
+    P2[0] = 1; for (i = 1; i <= 128; i++) P2[i] = 2 * P2[i - 1] }  # (some busybox builds have no powers)
   /^[ \t]*$/ { next }
   NF > 5 { fail("too many fields") }
   $1 == "mode" { if ($2 != "drop" && $2 != "observe") fail("mode"); mode = $2; next }
   $1 == "ratelimit" { if ($2 != "0" && $2 != "1") fail("ratelimit"); rl = $2 + 0; next }
   $1 == "invalid" { if ($2 != "0" && $2 != "1") fail("invalid"); inv = $2 + 0; next }
-  $1 == "ssh_ports" { if (!ports($2)) fail("ports"); sshp = $2; next }
+  $1 == "ssh_ports" { sshp = ports($2, 0); if (sshp == "") fail("ports"); next }
   $1 == "allow4" || $1 == "block4" { if (NF != 2 || !v4($2)) fail("not an IPv4 address/network, or broader than /" min4); add($1, $2)
-    if ($1 == "block4" && (c4 += size($2, 32)) > 2 ^ (32 - cover4)) fail("the blocked IPv4 networks add up to more than a /" cover4 " (novashield-gate set-cover)"); next }
+    if ($1 == "block4" && (c4 += size($2, 32)) > P2[32 - cover4]) fail("the blocked IPv4 networks add up to more than a /" cover4 " (novashield-gate set-cover)"); next }
   $1 == "allow6" || $1 == "block6" { if (NF != 2 || !v6($2)) fail("not an IPv6 address/network, or broader than /" min6); add($1, $2)
-    if ($1 == "block6" && (c6 += size($2, 128)) > 2 ^ (128 - cover6)) fail("the blocked IPv6 networks add up to more than a /" cover6 " (novashield-gate set-cover)"); next }
-  $1 == "pg" && $2 == "tcp" { if (NF != 5 || !ports($3) || !num($4, 1, 100000) || !num($5, 0, 100000)) fail("port guard"); if (npg >= 20) fail("too many port guard rules"); pg[npg++] = $0; next }
-  $1 == "pg" && $2 == "udp" { if (NF != 4 || !ports($3) || !num($4, 1, 10000000)) fail("port guard"); if (npg >= 20) fail("too many port guard rules"); pg[npg++] = $0; next }
+    if ($1 == "block6" && (c6 += size($2, 128)) > P2[128 - cover6]) fail("the blocked IPv6 networks add up to more than a /" cover6 " (novashield-gate set-cover)"); next }
+  $1 == "pg" && $2 == "tcp" { if (NF != 5 || (p = ports($3, 1)) == "" || !num($4, 1, 100000) || !num($5, 0, 100000)) fail("port guard")
+    if (npg >= 20) fail("too many port guard rules")
+    pgr[npg] = atleast($4, low[1], "new connections/s"); pgc[npg] = ($5 + 0 ? atleast($5, low[2], "open connections") : 0)
+    pgt[npg] = "tcp"; pgp[npg++] = p; next }
+  $1 == "pg" && $2 == "udp" { if (NF != 4 || (p = ports($3, 1)) == "" || !num($4, 1, 10000000)) fail("port guard")
+    if (npg >= 20) fail("too many port guard rules")
+    pgr[npg] = atleast($4, low[3], "packets/s"); pgt[npg] = "udp"; pgp[npg++] = p; next }
   { fail("unknown item") }
   END {
     if (bad) exit 1
@@ -172,6 +240,11 @@ render() {
     if (v4(client)) add("allow4", client); else if (v6(client)) add("allow6", client)
     gsub(/[ \t]/, "", protect); np = split(protect, pr, ","); for (i = 1; i <= np; i++) { if (v4(pr[i])) add("allow4", pr[i]); else if (v6(pr[i])) add("allow6", pr[i]) }
     D = (mode == "observe") ? "" : " drop"
+    if (sshd != "") {  # only ports the SSH server of this machine uses
+      n = split(sshp, sp, ","); sshp = ""
+      for (i = 1; i <= n; i++) if (index("," sshd ",", "," sp[i] ",")) sshp = sshp (sshp == "" ? "" : ",") sp[i]
+      if (sshp == "") rl = 0
+    }
     gsub(",", ", ", sshp)
     print "table inet novashield"
     print "delete table inet novashield"
@@ -187,10 +260,9 @@ render() {
       print "  set sshm6 { type ipv6_addr; flags dynamic,timeout; timeout 2m; }"
     }
     for (i = 0; i < npg; i++) {
-      split(pg[i], r, " ")
-      if (r[2] == "tcp") {
+      if (pgt[i] == "tcp") {
         printf "  set pg%dr4 { type ipv4_addr; flags dynamic,timeout; timeout 1m; }\n  set pg%dr6 { type ipv6_addr; flags dynamic,timeout; timeout 1m; }\n", i, i
-        if (r[5] + 0 > 0) printf "  set pg%dc4 { type ipv4_addr; flags dynamic; }\n  set pg%dc6 { type ipv6_addr; flags dynamic; }\n", i, i
+        if (pgc[i] > 0) printf "  set pg%dc4 { type ipv4_addr; flags dynamic; }\n  set pg%dc6 { type ipv6_addr; flags dynamic; }\n", i, i
       } else printf "  set pg%du4 { type ipv4_addr; flags dynamic,timeout; timeout 1m; }\n  set pg%du6 { type ipv6_addr; flags dynamic,timeout; timeout 1m; }\n", i, i
     }
     # after conntrack (-200): answers to connections this server opened itself (DNS, updates, ACME) always pass
@@ -223,24 +295,32 @@ render() {
       print "    iif \"lo\" accept"
       print "    ip saddr @allow4 accept"
       print "    ip6 saddr @allow6 accept"
+      print "    ct direction reply accept"  # a range can cover the ports this server uses for its own connections
       for (i = 0; i < npg; i++) {
-        split(pg[i], r, " "); p = r[3]; gsub(",", ", ", p)
-        if (r[2] == "tcp") {
-          printf "    tcp dport { %s } ct state new add @pg%dr4 { ip saddr limit rate over %d/second burst %d packets } counter%s comment \"pg%d rate\"\n", p, i, r[4], r[4] * 2, D, i
-          printf "    tcp dport { %s } ct state new add @pg%dr6 { ip6 saddr limit rate over %d/second burst %d packets } counter%s comment \"pg%d rate6\"\n", p, i, r[4], r[4] * 2, D, i
-          if (r[5] + 0 > 0) {
-            printf "    tcp dport { %s } ct state new add @pg%dc4 { ip saddr ct count over %d } counter%s comment \"pg%d conns\"\n", p, i, r[5], D, i
-            printf "    tcp dport { %s } ct state new add @pg%dc6 { ip6 saddr ct count over %d } counter%s comment \"pg%d conns6\"\n", p, i, r[5], D, i
+        p = pgp[i]; gsub(",", ", ", p); r = pgr[i]
+        if (pgt[i] == "tcp") {
+          printf "    tcp dport { %s } ct state new add @pg%dr4 { ip saddr limit rate over %d/second burst %d packets } counter%s comment \"pg%d rate\"\n", p, i, r, r * 2, D, i
+          printf "    tcp dport { %s } ct state new add @pg%dr6 { ip6 saddr limit rate over %d/second burst %d packets } counter%s comment \"pg%d rate6\"\n", p, i, r, r * 2, D, i
+          if (pgc[i] > 0) {
+            printf "    tcp dport { %s } ct state new add @pg%dc4 { ip saddr ct count over %d } counter%s comment \"pg%d conns\"\n", p, i, pgc[i], D, i
+            printf "    tcp dport { %s } ct state new add @pg%dc6 { ip6 saddr ct count over %d } counter%s comment \"pg%d conns6\"\n", p, i, pgc[i], D, i
           }
         } else {
-          printf "    udp dport { %s } add @pg%du4 { ip saddr limit rate over %d/second burst %d packets } counter%s comment \"pg%d pps\"\n", p, i, r[4], r[4] * 2, D, i
-          printf "    udp dport { %s } add @pg%du6 { ip6 saddr limit rate over %d/second burst %d packets } counter%s comment \"pg%d pps6\"\n", p, i, r[4], r[4] * 2, D, i
+          printf "    udp dport { %s } add @pg%du4 { ip saddr limit rate over %d/second burst %d packets } counter%s comment \"pg%d pps\"\n", p, i, r, r * 2, D, i
+          printf "    udp dport { %s } add @pg%du6 { ip6 saddr limit rate over %d/second burst %d packets } counter%s comment \"pg%d pps6\"\n", p, i, r, r * 2, D, i
         }
       }
       print "  }"
     }
     print "}"
+    printf "%s", notes
   }'
+}
+
+sshd_ports() {  # ports the SSH server here uses (its own settings, and where NovaShield's connection came in), comma separated
+  { sshd -T 2>/dev/null || { cat /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null; echo "port 22"; }; } | \
+    awk -v own="$SPORT" '{ k = tolower($1) } k == "port" { p = $2 } k == "listenaddress" { n = split($2, a, ":"); p = a[n] }
+      p ~ /^[0-9]+$/ { l = l (l == "" ? "" : ",") p } { p = "" } END { print l (own == "" ? "" : (l == "" ? "" : ",") own) }'
 }
 
 token() {
@@ -273,17 +353,25 @@ UNIT
 
 cmd_shield_sync() {  # ruleset data on stdin
   command -v nft >/dev/null 2>&1 || die "nft (nftables) is not installed" 3
-  [ -f "$ETC/shield.disabled" ] && die "the Active Shield was switched off on this server (novashield-gate shield-on enables it again)" 7
+  shield_allowed shield-sync
   mkdir -p "$ETC" && chmod 755 "$ETC"
-  T=$(mktemp "$ETC/.shield.XXXXXX") || die "mktemp failed" 5
-  if ! render > "$T"; then rm -f "$T"; log "refused invalid shield data from ${CLIENT:-?}"; die "refused: invalid shield data" 4; fi
-  if ! nft -c -f "$T"; then rm -f "$T"; die "ruleset validation failed" 4; fi
-  nft -f "$T" || { rm -f "$T"; die "loading the ruleset failed" 5; }
+  D=$(mktemp "$ETC/.shield.XXXXXX") || die "mktemp failed" 5
+  trap 'rm -f "$D" "$D.nft" "$D.token"' EXIT
+  trap 'exit 1' HUP INT TERM
+  receive "$D" 80000000  # 500,000 entries in each of the four lists need less
+  shield_allowed shield-sync
+  [ "$LOCAL" = 1 ] || SSHD_PORTS=$(sshd_ports)
+  ( umask 077; : > "$D.nft" )  # nft lists the rules for root only, and so does this file (shield.pending, then shield.nft)
+  if ! render < "$D" > "$D.nft"; then log "refused invalid shield data from ${CLIENT:-?}"; die "refused: invalid shield data" 4; fi
+  nft -c -f "$D.nft" || die "ruleset validation failed" 4
   TK=$(token)
   [ -n "$TK" ] || TK="t$(date +%s)"
-  mv -f "$T" "$ETC/shield.pending"
+  # without the token there is no way back: written before the rules are loaded
+  echo "$TK" > "$D.token" && [ "$(cat "$D.token")" = "$TK" ] || die "could not write to $ETC (is the disk full?)" 5
+  nft -f "$D.nft" || die "loading the ruleset failed" 5
+  mv -f "$D.nft" "$ETC/shield.pending"
   echo "$GATE_VERSION" > "$ETC/shield.pending.gate"
-  echo "$TK" > "$ETC/shield.token"
+  mv -f "$D.token" "$ETC/shield.token"
   # Dead-man switch: unless a NEW NovaShield connection confirms within CONFIRM_SECONDS, the last confirmed
   # ruleset comes back (or the table is removed when there is none).
   RB="if [ \"\$(cat $ETC/shield.token 2>/dev/null)\" = $TK ]; then if [ -s $ETC/shield.nft ]; then nft -f $ETC/shield.nft; else nft delete table inet novashield; fi; rm -f $ETC/shield.token $ETC/shield.pending $ETC/shield.pending.gate; logger -t novashield-gate 'shield change was not confirmed - rolled back' 2>/dev/null; fi"
@@ -293,18 +381,26 @@ cmd_shield_sync() {  # ruleset data on stdin
   else
     nohup /bin/sh -c "sleep $CONFIRM_S; $RB" >/dev/null 2>&1 &
   fi
+  # switched off, lowered or removed while the rules were being loaded: they go again
+  if ! ( shield_allowed shield-sync ); then
+    if [ -f "$ETC/shield.disabled" ] || [ ! -f "$LIB/gate" ]; then cmd_shield_remove >/dev/null; else sh -c "$RB" >/dev/null 2>&1; fi
+    exit 7
+  fi
   log "shield ruleset loaded from ${CLIENT:-?}, waiting for confirmation ($TK)"
+  sed -n 's/^# note: /NOVASHIELD: /p' "$ETC/shield.pending" 2>/dev/null
   say "NOVASHIELD: shield loaded - confirm token=$TK within ${CONFIRM_S}s"
 }
 
 cmd_shield_confirm() {
   case "${1:-}" in ''|*[!a-z0-9]*) die "invalid token" ;; esac
+  shield_allowed shield-confirm
   [ "$(cat "$ETC/shield.token" 2>/dev/null)" = "$1" ] || die "no change waiting for this token (rolled back already?)" 6
   mv -f "$ETC/shield.pending" "$ETC/shield.nft"
   if [ -f "$ETC/shield.pending.gate" ]; then mv -f "$ETC/shield.pending.gate" "$ETC/shield.gate"; else rm -f "$ETC/shield.gate"; fi
   rm -f "$ETC/shield.token"
   command -v systemctl >/dev/null 2>&1 && systemctl stop "novashield-rollback-$1.timer" >/dev/null 2>&1
   persist
+  if [ -f "$ETC/shield.disabled" ]; then cmd_shield_remove >/dev/null; die "the Active Shield was just switched off on this server" 7; fi
   say "NOVASHIELD: shield confirmed ($(grep -c . "$ETC/shield.nft") lines)"
 }
 
@@ -323,6 +419,7 @@ cmd_block() {  # SECONDS IP [IP ...]  (instant blocks between syncs)
   isint "${1:-}" && [ "$1" -ge 1 ] && [ "$1" -le 2592000 ] || die "block: seconds"
   s=$1; shift
   [ $# -ge 1 ] && [ $# -le 500 ] || die "block: 1-500 addresses"
+  [ ! -f "$ETC/shield.disabled" ] || die "the Active Shield is switched off on this server" 7
   nft list table inet novashield >/dev/null 2>&1 || die "shield table not loaded" 6
   e4=""; e6=""
   for ip in "$@"; do
@@ -462,7 +559,7 @@ cmd_update() {  # FILE: signed release bundle - manifest, Ed25519 signature, fil
   done
   chmod 755 "$LIB/.gate.new"
   for f in gate collect.sh watch.sh agent.sh; do mv -f "$LIB/.$f.new" "$LIB/$f"; done  # new files; running copies keep theirs
-  echo "$NSEQ" > "$ETC/release.seq"
+  echo "$NSEQ" > "$W/seq" && [ "$(cat "$W/seq")" = "$NSEQ" ] && mv -f "$W/seq" "$ETC/release.seq"
   log "gate updated to $NV (signed release $NSEQ) by ${CLIENT:-root on this server}"
   say "NOVASHIELD: gate updated to $NV (signed release $NSEQ, key $(release_id))"
 }
@@ -470,35 +567,135 @@ cmd_update() {  # FILE: signed release bundle - manifest, Ed25519 signature, fil
 # ------------------------------------------------------------------------------------------ manage
 cmd_run() {  # script on stdin, runs as root
   T=$(mktemp) || die "mktemp failed" 5
-  cat > "$T"
+  trap 'rm -f "$T"' EXIT
+  cat > "$T" || die "could not store the script (is the disk full?) - nothing was run" 5
+  still_allowed run
   log "run script sha256=$(sha < "$T") ($(wc -c < "$T" | tr -d ' ') bytes) from ${CLIENT:-?}"
   # the script may use the gate itself (e.g. set-tier) - as root, not as the sudo caller
   ( unset SUDO_UID SUDO_GID SUDO_USER SUDO_COMMAND; NS_SSH_CLIENT="${CLIENT:-} 0 0" sh "$T" )
-  rc=$?
-  rm -f "$T"
-  exit $rc
+  exit $?
 }
 
 # ------------------------------------------------------------------------------------------ removal
 # a directory root may write in: root owns it, it is no link and neither group nor others may change it
 rootdir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -n "$(find "$1" -maxdepth 0 -user 0 ! -perm -0020 ! -perm -0002 2>/dev/null)" ]; }
-# removes lines from a key file (FILE MATCH [KEY]); prints "removed" when it changed and "other=<lines left>"
-AK_EDIT='f=$1; m=$2; b=${3:-}
-[ -f "$f" ] && [ ! -L "$f" ] || { echo other=0; exit 0; }
-if grep -qF "$m" "$f" || { [ -n "$b" ] && grep -qF "$b" "$f"; }; then
-  t=$(mktemp "${f%/*}/.novashield.XXXXXX") || exit 1
-  grep -vF "$m" "$f" | { if [ -n "$b" ]; then grep -vF "$b"; else cat; fi; } > "$t"
-  cat "$t" > "$f" || { rm -f "$t"; exit 1; }
-  rm -f "$t"; echo removed
-fi
-echo "other=$(grep -cv "^[[:space:]]*\(#\|\$\)" "$f")"'
+# Takes lines out of a key file (FILE GATE [KEY]): the ones whose options start the gate, NovaShield's honeypot sensor key, and
+# the ones with exactly this key. Prints "removed" and "key=<keys that were bound to the gate>" when it changed, and always
+# "other=<lines left>". The new file is written next to the old one and takes its place only when it is complete - on a full
+# disk the old one stays.
+ak_edit() {
+  cat <<'NSAK'
+set -f; f=$1; g=$2; b=${3:-}; LC_ALL=C; export LC_ALL
+[ -f "$f" ] && [ ! -L "$f" ] || exit 1
+[ "$(ls -lnd "$f" | awk '{ print $5 }')" -le 4000000 ] || exit 1
+keep() {  # NEW-FILE or "" -> "<lines taken out> <bytes left> <key lines left> <keys bound to the gate>"
+  awk -v g="command=\"$g\"" -v b="$b" -v out="$1" '{
+      l = $0; o = ""; sub(/\r$/, "", l); sub(/^[ \t]+/, "", l); gone = 0; key = (l != "" && l !~ /^#/)
+      if (key) {
+        if (l !~ /^(ssh-|ecdsa-|sk-)/) {  # options first: up to the first blank outside quotes (all of it when a quote does not end)
+          n = match(l, /^([^ \t"\\]|\\+"|\\+[^ \t"\\]|"([^"\\]|\\+"|\\+[^"\\])*")*\\*/) ? RLENGTH : 0
+          if (substr(l, n + 1, 1) !~ /^[ \t]?$/) n = length(l)
+          o = "," substr(l, 1, n) ","; l = substr(l, n + 1); sub(/^[ \t]+/, "", l)
+        }
+        split(substr(l, 1, 20000), k, /[ \t]+/)  # the type and the key stand in front
+        gone = index(o, "," g ","); if (gone && length(k[2]) < 4000 && ++m <= 20) keys = keys k[2] ","
+        gone = gone || (b != "" && k[2] == b) || (k[3] == "novashield-honeypot-sensor" && index(o, ",command=\"/bin/false\","))
+      }
+      if (gone) { r++; next }
+      if (key) left++
+      size += length($0) + 1
+      if (out != "") print > out
+    } END { print r + 0, size + 0, left + 0, keys }' "$f"
+}
+set -- $(keep "")
+[ "${1:-0}" != 0 ] || { echo "other=${3:-0}"; exit 0; }
+n=$(mktemp "${f%/*}/.novashield.XXXXXX") || exit 1
+keep "$n" >/dev/null
+[ "$(wc -c < "$n")" -eq "$2" ] || { rm -f "$n"; exit 1; }
+# owner and mode of the old file (an account may not set every group: then its own); where the file system does not allow
+# that, the text is written into the old file
+if m=$(stat -c '%u:%g %a' "$f") && { chown "${m% *}" "$n" 2>/dev/null || [ "$(stat -c %u "$n")" = "${m%%:*}" ]; } && chmod "${m#* }" "$n" 2>/dev/null; then
+  mv -f "$n" "$f" || { rm -f "$n"; exit 1; }
+else cat "$n" > "$f" && [ "$(wc -c < "$f")" -eq "$2" ] || { echo "kept=$n"; exit 1; }; rm -f "$n"; fi
+command -v restorecon >/dev/null 2>&1 && restorecon "$f" >/dev/null 2>&1
+echo removed; echo "key=${4:-}"; echo "other=$3"
+NSAK
+}
+AK_EDIT=$(ak_edit)
+
+# Takes NovaShield's own rule (what the installer writes) out of a sudoers file: the line that allows an account the gate, and that
+# account's Defaults line when nothing else in the file is about it. Everything else in the file stays.
+sudo_edit() {  # FILE
+  r=$(sudo_keep "$1" "")
+  [ "${r%% *}" != 0 ] || return 0
+  if [ "${r##* }" = 0 ]; then rm -f "$1" && say "removed $1"; return 0; fi
+  x=${r#* }
+  # (sudo skips files with a dot in the name)
+  if t=$(mktemp "${1%/*}/.novashield.XXXXXX") && sudo_keep "$1" "$t" >/dev/null && [ "$(wc -c < "$t")" -eq "${x%% *}" ] && \
+     visudo -cf "$t" >/dev/null 2>&1 && chmod "$(stat -c %a "$1" 2>/dev/null || echo 440)" "$t" && mv -f "$t" "$1"; then
+    say "removed the line with $LIB/gate from $1 (the other rules in it stay)"
+  else rm -f "$t"; say "could not edit $1 - remove the line with $LIB/gate yourself"; fi
+}
+sudo_keep() {  # FILE NEW-FILE or "" -> "<lines taken out> <bytes left> <lines left that are not blank>"
+  awk -v g="$LIB/gate" -v out="$2" '
+    { t[NR] = $0; w = $1
+      if (last !~ /\\$/ && NF == 4 && w ~ /^[a-z_][a-z0-9_-]*$/ && $2 == "ALL=(root)" && $3 == "NOPASSWD:" && $4 == g) { own[w] = 1; gone[NR] = 1 }
+      else if (last !~ /\\$/ && NF == 2 && w ~ /^Defaults:/ && $2 == "!requiretty") def[NR] = substr(w, 10)
+      else used[w] = 1
+      last = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (gone[i] || ((i in def) && own[def[i]] && !used[def[i]])) { r++; continue }
+        size += length(t[i]) + 1; if (t[i] !~ /^[ \t]*$/) left++
+        if (out != "") print t[i] > out
+      }
+      print r + 0, size + 0, left + 0
+    }' "$1"
+}
+
+sensor_remove() {  # honeypot sensor: its firewall openings and sshd settings (its key goes with NovaShield's other keys)
+  ST=/var/lib/novashield-sensor
+  DROP=/etc/ssh/sshd_config.d/50-novashield-sensor.conf
+  [ -e "$ST" ] || [ -e "$DROP" ] || return 0
+  if [ -f "$ST/opened" ]; then
+    FW=0
+    while read -r kind p x; do
+      isint "$p" && [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || continue
+      case "$kind" in
+        ufw) ufw delete allow "$p/tcp" </dev/null ;;
+        firewalld) firewall-cmd --permanent --remove-port="$p/tcp" </dev/null; FW=1 ;;
+      esac
+    done < "$ST/opened" >/dev/null 2>&1
+    [ "$FW" = 1 ] && firewall-cmd --reload >/dev/null 2>&1
+    rm -f "$ST/opened"
+  fi
+  rmdir "$ST" 2>/dev/null
+  if [ -f "$DROP" ]; then
+    rm -f "$DROP"
+    mkdir -p /run/sshd 2>/dev/null
+    if "$(command -v sshd || echo /usr/sbin/sshd)" -t 2>/dev/null; then
+      systemctl reload ssh || systemctl reload sshd || rc-service sshd reload || service ssh reload || kill -HUP "$(head -1 /run/sshd.pid)"
+    else say "sshd -t reports an error - sshd was not reloaded, check its configuration"; fi 2>/dev/null
+  fi
+  say "removed the honeypot sensor (sshd settings and open ports)"
+}
+
 cmd_uninstall() {  # [ACCOUNT] [KEY] - remove everything NovaShield put on this server; the account itself stays
   U=${1:-}
   B=${2:-}
   case "$U" in -|root) U="" ;; *[!a-z0-9_-]*) die "uninstall: invalid account name" ;; esac
   case "$B" in -) B="" ;; *[!A-Za-z0-9+/=]*) die "uninstall: invalid key" ;; esac
   [ -z "$B" ] || [ ${#B} -ge 40 ] || die "uninstall: invalid key"
+  if [ "$LOCAL" = 0 ]; then
+    # over SSH both are only words of the caller: the account is the one sudo was called by, its key is the one bound to the gate
+    U=${SUDO_USER:-}
+    B=""
+    case "$U" in root|*[!a-z0-9_-]*) U="" ;; esac
+  fi
+  trap '' HUP PIPE  # once begun it goes on to the end, also when the connection ends
+  limit 30  # (an account's own file, read and written with its rights)
   log "NovaShield removed from this server (requested by ${CLIENT:-root on this server})"
+  touch "$ETC/shield.disabled" 2>/dev/null  # sessions that are open already load no rules any more
   cmd_cleanup  # Active Shield table, its boot service, isolation
   if [ -f /etc/systemd/system/novashield-agent.service ]; then
     systemctl disable --now novashield-agent.service >/dev/null 2>&1
@@ -506,15 +703,18 @@ cmd_uninstall() {  # [ACCOUNT] [KEY] - remove everything NovaShield put on this 
     systemctl daemon-reload >/dev/null 2>&1
     say "removed the NovaShield agent service"
   fi
-  # NovaShield's key: lines bound to the gate, and (legacy setups) the line with NovaShield's public key.
-  # Accounts own their ~/.ssh: root edits a key file only where root owns every directory on the way, and
+  sensor_remove
+  # NovaShield's keys: lines bound to the gate, the honeypot sensor's line, and (legacy setups) the line with NovaShield's
+  # public key. Accounts own their ~/.ssh: root edits a key file only where root owns every directory on the way, and
   # anywhere else the account edits its own file with its own rights - a link planted there cannot
   # redirect a write by root.
   OTHER=""
   OURS=0
   UH=""
+  LEFT=""
+  FILES=""
+  MINE=""
   [ -n "$U" ] && UH=$(awk -F: -v u="$U" '$1==u{print $6}' /etc/passwd)
-  M="command=\"$LIB/gate\""
   SEEN=" "
   while IFS=: read -r name h; do
     case "$h" in ''|/) continue ;; esac
@@ -524,23 +724,43 @@ cmd_uninstall() {  # [ACCOUNT] [KEY] - remove everything NovaShield put on this 
     for a in "$h/.ssh/authorized_keys" "$h/.ssh/authorized_keys2"; do
       [ -e "$a" ] || [ -L "$a" ] || continue
       if rootdir "$h" && rootdir "$h/.ssh"; then
-        R=$(sh -c "$AK_EDIT" sh "$a" "$M" "$B" </dev/null 2>/dev/null)
+        # a link made by root (Proxmox VE keeps root's keys in /etc/pve): the file it leads to
+        [ -L "$a" ] && l=$(readlink -f "$a" 2>/dev/null) && [ -f "$l" ] && rootdir "${l%/*}" && a=$l
+        FILES="$FILES$a
+"
+        R=$(sh -c "$AK_EDIT" sh "$a" "$LIB/gate" "$B" </dev/null 2>/dev/null)
       elif [ "$name" != root ]; then
-        R=$(cd / && su -s /bin/sh -c "$AK_EDIT" "$name" sh "$a" "$M" "$B" </dev/null 2>/dev/null)
+        # shellcheck disable=SC2086
+        R=$(cd / && $LIM su -s /bin/sh -c "$AK_EDIT" "$name" sh "$a" "$LIB/gate" "$B" </dev/null 2>/dev/null)
       else
         R=""
       fi
       case "$R" in
         *other=*) ;;
-        *) grep -qF "$M" "$a" 2>/dev/null && say "could not edit $a - remove the line with $LIB/gate yourself"; continue ;;
+        *) [ "$h" = "$UH" ] && OTHER="${OTHER}1"  # not known: not an account that only NovaShield used
+           # shellcheck disable=SC2086
+           if [ -f "$a" ] && $LIM grep -qF -e "command=\"$LIB/gate\"" ${B:+-e "$B"} "$a" 2>/dev/null; then
+             LEFT="$LEFT $a"
+             case "$R" in *kept=*) say "could not write $a - a complete copy of the new file: ${R##*kept=}" ;; esac
+           fi
+           continue ;;
       esac
-      case "$R" in *removed*) say "removed NovaShield's key from $a"; [ "$h" = "$UH" ] && OURS=1 ;; esac
+      case "$R" in *removed*) say "removed NovaShield's key from $a"
+        [ "$h" = "$UH" ] && OURS=1
+        if [ -z "$U" ] || [ "$h" = "$UH" ]; then MINE="$MINE$(printf '%s\n' "$R" | sed -n 's/^key=//p')"; fi ;; esac
       [ "$h" = "$UH" ] && OTHER="$OTHER${R##*other=}"
     done
   done <<PASSWD
 $(awk -F: '{print $1 ":" $6}' /etc/passwd)
 PASSWD
-  # sudo rules: the gate-only rule, and the full-sudo rule of a legacy account that only NovaShield used:
+  # root's file with the same key, but without the gate (it may also be somebody's own key): only named
+  while IFS= read -r a; do
+    [ -n "$MINE" ] && [ -f "$a" ] && awk -v k=",$MINE" '{ for (i = 1; i <= NF; i++) if (length($i) > 40 && index(k, "," $i ",")) hit = 1 }
+      END { exit !hit }' "$a" 2>/dev/null && say "NOTE: $a has the same key without the gate - remove that line if only NovaShield uses the key"
+  done <<FILES
+$FILES
+FILES
+  # sudo rules: the gate-only rule, and (called by root) the full-sudo rule of a legacy account that only NovaShield used:
   # NovaShield's key was in it, no other SSH key is left and it has no usable password. Personal admin
   # accounts keep their sudo rights.
   dedicated=0
@@ -548,17 +768,28 @@ PASSWD
   [ -n "$U" ] && [ "$OURS" = 1 ] && [ "$(printf '%s' "$OTHER" | tr -d '0')" = "" ] && { [ "$pw" = "!" ] || [ "$pw" = "*" ]; } && dedicated=1
   for f in /etc/sudoers.d/*; do
     [ -f "$f" ] || continue
-    if grep -qF "$LIB/gate" "$f"; then
-      rm -f "$f" && say "removed $f"
-    elif [ "$dedicated" = 1 ] && ! grep -v '^[[:space:]]*\(#\|$\)' "$f" | grep -qvE "^[[:space:]]*(Defaults:$U[[:space:]]|$U[[:space:]])"; then
+    grep -qF "$LIB/gate" "$f" && sudo_edit "$f"
+    [ "$dedicated" = 1 ] && [ "$LOCAL" = 1 ] && [ -f "$f" ] || continue
+    if ! grep -v '^[[:space:]]*\(#\|$\)' "$f" | grep -qvE "^[[:space:]]*(Defaults:$U[[:space:]]|$U[[:space:]])"; then
       grep -qE "^[[:space:]]*$U[[:space:]]" "$f" && rm -f "$f" && say "removed $f (sudo rule of $U)"
     fi
   done
-  [ "$dedicated" = 0 ] && [ -n "$U" ] && say "kept the sudo rights of $U (it is not an account only NovaShield used: other keys or a password)"
-  rm -f /usr/local/bin/novashield-gate "$ETC/agent.conf" "$ETC/agent.header" "$ETC/gate.conf" "$ETC"/shield.* "$ETC"/backup.* "$ETC"/release.*
+  if [ -n "$U" ] && grep -qsE "^[[:space:]]*$U[[:space:]]" /etc/sudoers /etc/sudoers.d/*; then
+    say "kept the other sudo rights of $U"; dedicated=0
+  fi
+  KEPT=""
+  for f in /var/lib/novashield-traps /etc/nginx/novashield-waf /etc/modsecurity/novashield-waf.conf /etc/httpd/modsecurity.d/novashield-waf.conf; do
+    [ -e "$f" ] && KEPT="$KEPT $f"
+  done
+  [ -z "$KEPT" ] || say "not removed, set up by playbooks:$KEPT"
+  # the gate goes first, then the switch above: a session that is still open finds one or the other
+  rm -f /usr/local/bin/novashield-gate
   rm -rf "$LIB"
+  rm -f "$ETC/agent.conf" "$ETC/agent.header" "$ETC/gate.conf" "$ETC"/shield.* "$ETC"/backup.* "$ETC"/release.* "$ETC"/.shield.* "$ETC"/.bundle.* "$ETC"/.conf.*
   rmdir "$ETC" 2>/dev/null
-  if [ "$dedicated" = 1 ]; then
+  if [ -n "$LEFT" ]; then
+    say "NovaShield removed from this server, except its key: remove the line yourself (is the disk full?) in$LEFT"
+  elif [ "$dedicated" = 1 ]; then
     say "NovaShield removed from this server - the account $U is left without key and sudo rule (delete it with: userdel -r $U)"
   else
     say "NovaShield removed from this server"
@@ -567,25 +798,38 @@ PASSWD
 }
 
 # ------------------------------------------------------------------------------------------ local admin
-set_conf() {  # KEY VALUE
-  mkdir -p "$ETC"
-  touch "$CONF"
-  { grep -v "^$1=" "$CONF" 2>/dev/null; echo "$1=$2"; } > "$CONF.tmp" && mv -f "$CONF.tmp" "$CONF"
-  chmod 644 "$CONF"
+set_conf() {  # KEY VALUE - complete or not at all (full disk)
+  mkdir -p "$ETC" && N=$(mktemp "$ETC/.conf.XXXXXX") || return 1
+  # (awk ends the last line, whatever an editor left there)
+  if { [ ! -f "$CONF" ] || awk -v k="$1=" 'index($0, k) != 1' "$CONF"; } > "$N" && echo "$1=$2" >> "$N" && [ "$(tail -n 1 "$N")" = "$1=$2" ] && \
+     chmod 644 "$N" && mv -f "$N" "$CONF"; then return 0; fi
+  rm -f "$N"
+  return 1
 }
+unsaved() { die "could not write $CONF (is the disk full?) - nothing was changed" 5; }
 
 local_cmd() {
   case "$1" in
     status) cmd_status ;;
     set-tier)
-      case "${2:-}" in monitor|protect|manage) set_conf TIER "$2"; log "tier set to $2 by root"; say "NovaShield access tier: $2" ;;
+      case "${2:-}" in monitor|protect|manage) set_conf TIER "$2" || unsaved; log "tier set to $2 by root"; say "NovaShield access tier: $2" ;;
         *) die "usage: novashield-gate set-tier monitor|protect|manage" 2 ;; esac ;;
     set-cover)  # COVER4 COVER6: how many addresses all blocked networks together may cover
       case "${2:-}" in [1-9]|[12][0-9]|3[0-2]) ;; *) die "usage: novashield-gate set-cover <IPv4 prefix 1-32> <IPv6 prefix 1-128>" 2 ;; esac
       case "${3:-}" in [1-9]|[1-9][0-9]|1[01][0-9]|12[0-8]) ;; *) die "usage: novashield-gate set-cover <IPv4 prefix 1-32> <IPv6 prefix 1-128>" 2 ;; esac
-      set_conf COVER4 "$2"; set_conf COVER6 "$3"; log "shield coverage limit set to /$2 and /$3 by root"
+      set_conf COVER4 "$2" && set_conf COVER6 "$3" || unsaved
+      log "shield coverage limit set to /$2 and /$3 by root"
       say "The Active Shield may block at most a /$2 worth of IPv4 and a /$3 worth of IPv6 addresses" ;;
-    shield-off) mkdir -p "$ETC"; touch "$ETC/shield.disabled"; cmd_shield_remove; log "shield switched off by root"
+    set-pg-min)  # lowest Port Guard limits NovaShield may set, per address
+      for a in "${2:-}" "${3:-}" "${4:-}"; do
+        isint "$a" && [ "$a" -ge 1 ] && [ "$a" -le 100000 ] || die "usage: novashield-gate set-pg-min <new TCP connections/s> <open TCP connections> <UDP packets/s>" 2
+      done
+      set_conf PG_MIN "$2,$3,$4" || unsaved
+      log "lowest Port Guard limits set to $2,$3,$4 by root"
+      say "Port Guard limits are at least $2 new TCP connections/s, $3 open TCP connections and $4 UDP packets/s per address - NovaShield loads its rules again within minutes" ;;
+    shield-off) mkdir -p "$ETC"; touch "$ETC/shield.disabled"; cmd_shield_remove
+      [ -f "$ETC/shield.disabled" ] || die "the rules were removed, but NovaShield can load them again: could not write $ETC/shield.disabled (is the disk full?)" 5
+      log "shield switched off by root"
       say "Active Shield switched off on this server. NovaShield cannot load it again until: novashield-gate shield-on" ;;
     shield-on) rm -f "$ETC/shield.disabled"; say "Active Shield allowed again - NovaShield loads it at its next sync" ;;
     agent) [ -f "$LIB/agent.sh" ] || die "agent missing - reinstall the gate" 5; exec sh "$LIB/agent.sh" ;;
@@ -599,10 +843,10 @@ local_cmd() {
       [ -s "$T" ] || { rm -f "$T"; die "no signed release at ${U%/} (NovaShield must be an official, signed build)" 6; }
       ( cmd_update "$T" ); rc=$?
       rm -f "$T"
-      [ "$rc" = 0 ] && set_conf UPDATE_URL "${U%/}"
+      [ "$rc" = 0 ] && { set_conf UPDATE_URL "${U%/}" || say "could not remember ${U%/} in $CONF (is the disk full?)"; }
       exit "$rc" ;;
     set-updates)
-      case "${2:-}" in signed|off) set_conf UPDATES "$2"; log "signed updates set to $2 by root"; say "Signed gate updates: $2" ;;
+      case "${2:-}" in signed|off) set_conf UPDATES "$2" || unsaved; log "signed updates set to $2 by root"; say "Signed gate updates: $2" ;;
         *) die "usage: novashield-gate set-updates signed|off" 2 ;; esac ;;
     uninstall) cmd_uninstall "${2:-}" "${3:-}" ;;
     *) return 1 ;;
@@ -628,12 +872,15 @@ dispatch() {
     block) cmd_block "$@" ;;
     cleanup) log "cleanup by ${CLIENT:-?}"; cmd_cleanup ;;
     run) cmd_run ;;
-    update) T=$(mktemp "$ETC/.bundle.XXXXXX") || die "mktemp failed" 5; head -c 4000000 > "$T"; ( cmd_update "$T" ); rc=$?; rm -f "$T"; exit "$rc" ;;
+    update) T=$(mktemp "$ETC/.bundle.XXXXXX") || die "mktemp failed" 5
+      trap 'rm -f "$T"' EXIT; trap 'exit 1' HUP INT TERM
+      receive "$T" 4000000; ( still_allowed update; cmd_update "$T" ); exit $? ;;
     uninstall) cmd_uninstall "$@" ;;
     lower)  # NovaShield may give up access at any tier - never gain it
       case "${1:-}" in monitor|protect|manage) ;; *) die "lower: tier" ;; esac
       [ "$(rank "$1")" -lt "$(rank "$TIER")" ] || die "lower: '$1' is not below '$TIER'" 77
-      set_conf TIER "$1"; log "NovaShield lowered its access from $TIER to $1"; say "NovaShield access tier: $1" ;;
+      set_conf TIER "$1" || unsaved
+      log "NovaShield lowered its access from $TIER to $1"; say "NovaShield access tier: $1" ;;
   esac
 }
 
@@ -655,9 +902,11 @@ if [ "$(id -u)" != 0 ]; then
     render)  # preview: shield data on stdin -> the nftables ruleset this server would load (changes nothing)
       if [ -z "${SSH_ORIGINAL_COMMAND+x}" ]; then C=${NS_CLIENT:-}; CLIENT=${C%% *}; isip "$CLIENT" || CLIENT=""; render; exit $?; fi ;;
   esac
-  C=${SSH_CLIENT:-}
+  C=${SSH_CLIENT:-}  # "<address> <its port> <port here>"
+  P=${C##* }
   C=${C%% *}
   isip "$C" || C=-
+  isint "$P" && C="$C,$P"
   exec sudo -n "$LIB/gate" __root "$C" "$@"
 fi
 
@@ -672,12 +921,15 @@ case "$0" in
 esac
 if [ "${1:-}" = __root ]; then
   [ $# -ge 2 ] || die "usage"
-  CLIENT=${2:-}
+  CLIENT=${2%%,*}
+  SPORT=${2#*,}
+  isint "$SPORT" || SPORT=""
   isip "$CLIENT" || CLIENT=""
   shift 2
 elif [ "${1:-}" = __agent ]; then
   # the push agent acts for NovaShield: the access tier applies, and only what the agent needs
   [ $# -ge 3 ] || die "usage"
+  AGENT=1
   CLIENT=$2
   isip "$CLIENT" || CLIENT=""
   shift 2

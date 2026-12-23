@@ -15,13 +15,13 @@ from sqlalchemy.orm import Session
 from .. import monitors, report
 from ..audit import audit
 from ..auth import Principal, current_principal, require
-from ..db import get_db
+from ..db import DbRoute, get_db
 from ..models import Host, Monitor, utcnow
 from ..settings_store import all_settings
 from .common import iso, model_dict
 from .host_routes import spawn
 
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", route_class=DbRoute)
 
 FIELDS = ["id", "name", "kind", "target", "interval_s", "timeout_s", "expect_status", "expect_text", "verify_tls", "enabled",
           "public", "host_id", "created_at", "status", "last_check", "last_change", "last_latency_ms", "last_error",
@@ -96,7 +96,11 @@ def list_monitors(p: Principal = Depends(current_principal), db: Session = Depen
         for u in urls:
             u = u if u.startswith(("http://", "https://")) else f"https://{u}"
             if u.rstrip("/") not in have and len(suggestions) < 30:
-                suggestions.append({"name": urlsplit(u).hostname or u, "target": u, "host_id": h.id, "host": h.name})
+                try:
+                    name = urlsplit(u).hostname
+                except ValueError:  # a stored name that is no address
+                    continue
+                suggestions.append({"name": name or u, "target": u, "host_id": h.id, "host": h.name})
                 have.add(u.rstrip("/"))
     settings = all_settings(db)
     return {"monitors": [monitor_out(db, m) for m in rows], "suggestions": suggestions,

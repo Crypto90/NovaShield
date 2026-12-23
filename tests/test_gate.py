@@ -269,7 +269,7 @@ def test_remove_from_host_per_access_mode(monkeypatch):
 
     line = f"NOVASHIELD-GATE version={gate.version()} tier=protect forced=1 user=novashield from=- files={gate.files_hash()}\nroot=ok"
     out = run(host({"mode": "gate", "tier": "protect"}), line)
-    assert ("run", f"novashield-gate uninstall novashield {blob}", "") in calls and "removed /etc/sudoers.d/novashield" in out
+    assert ("run", "novashield-gate uninstall novashield -", "") in calls and "removed /etc/sudoers.d/novashield" in out
     out = run(host({"mode": "legacy"}), "")
     script = next(c[2] for c in calls if c[0] == "script")
     assert f"uninstall novashield {blob}" in script and "NS_GATE_COPY=1" in script and "removed NovaShield's key" in out

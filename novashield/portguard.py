@@ -36,38 +36,131 @@ GAME_PROCESSES = {"srcds_linux": "Source dedicated server", "srcds_run": "Source
                   "murmurd": "Mumble", "bedrock_server": "Minecraft Bedrock", "enshrouded_server": "Enshrouded",
                   "TerrariaServer": "Terraria", "DayZServer": "DayZ"}
 
-PORTS_RE = re.compile(r"^\d{1,5}(-\d{1,5})?(,\s*\d{1,5}(-\d{1,5})?)*$")
+PORTS_RE = re.compile(r"^\d{1,5}(-\d{1,5})?(,\d{1,5}(-\d{1,5})?)*$")
+MAX_RULES, MAX_PORTS = 20, 30  # what the gate takes: lines, and ports or ranges in each of them
+# Lowest limits per address: new TCP connections/s, open TCP connections, UDP packets/s. A limit applies to everybody, so a
+# lower one would slow the service down for its users. The gate enforces its own (on the server: novashield-gate set-pg-min).
+MINIMUM = (2, 10, 100)
 
 
-def clean_rules(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def parse_ports(text: Any) -> list[tuple[int, int]]:
+    """"443,80,27015-27020" -> [(80, 80), (443, 443), (27015, 27020)]: sorted, overlapping parts joined."""
+    ports = ",".join("-".join(p.strip() for p in part.split("-")) for part in str(text or "").split(","))
+    if not PORTS_RE.match(ports):
+        raise ValueError(f"invalid ports {ports[:80]!r} (use 80,443 or 27015-27020)")
+    found = []
+    for part in ports.split(","):
+        a, _, b = part.partition("-")
+        lo, hi = int(a), int(b or a)
+        if not 0 < lo <= hi < 65536:
+            raise ValueError(f"invalid port range {part}")
+        found.append((lo, hi))
+    out: list[tuple[int, int]] = []
+    for lo, hi in sorted(found):
+        if out and lo <= out[-1][1]:
+            out[-1] = (out[-1][0], max(hi, out[-1][1]))
+        else:
+            out.append((lo, hi))
+    return out
+
+
+def format_ports(parts: list[tuple[int, int]]) -> str:
+    return ",".join(str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in parts)
+
+
+def _about(rule: Any) -> tuple | None:
+    """Protocol and ports of a stored rule (None: not valid)."""
+    try:
+        return "udp" if rule.get("proto") == "udp" else "tcp", *parse_ports(rule.get("ports"))
+    except (ValueError, AttributeError):
+        return None
+
+
+def _limit(value: Any, default: int, low: int, high: int) -> int:
+    try:
+        return max(low, min(int(value or default), high))
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError(f"{str(value)[:20]!r} is not a number") from None
+
+
+def gate_lines(rules: list[dict[str, Any]] | None, minimum: Any = MINIMUM, ranges: bool = True) -> tuple[list[str], list[str], dict[int, str]]:
+    """Stored rules as data for the gate, what could not be passed on as written (short sentences for the owner), and which
+    rules were left out (their place in the list, with the sentence).
+
+    ranges=False: a gate that only knows single ports (before 0.6.2) - small ranges are written out port by port.
+    """
+    rate, conns, pps = minimum
+    lines: list[str] = []
+    notes: list[str] = []
+    left_out: dict[int, str] = {}
+    needed = 0  # lines on a gate that knows ranges
+    for i, r in enumerate(rules or []):
+        try:
+            udp = r.get("proto") == "udp"
+            parts = parse_ports(r.get("ports"))
+            name = f"{'udp' if udp else 'tcp'}/{format_ports(parts)}"[:80]
+            if udp:
+                asked = [_limit(r.get("pps"), 200, 1, 1000000)]
+                sent = [max(asked[0], pps)]
+            else:
+                asked = [_limit(r.get("new_per_sec"), 20, 1, 100000), _limit(r.get("max_conns"), 0, 0, 100000)]
+                sent = [max(asked[0], rate), max(asked[1], conns) if asked[1] else 0]
+        except (ValueError, AttributeError) as exc:
+            left_out[i] = f"a rule was left out: {exc}"
+            notes.append(left_out[i])
+            continue
+        size = len(parts) if ranges else sum(hi - lo + 1 for lo, hi in parts)
+        needed += -(-len(parts) // MAX_PORTS)
+        if len(lines) - (-size // MAX_PORTS) > MAX_RULES:
+            left_out[i] = f"{name} was left out: " + (f"a server takes {MAX_RULES} rules with {MAX_PORTS} ports or ranges each"
+                                                      if ranges or needed > MAX_RULES else "the gate on this server does not know port ranges yet - update the gate")
+            notes.append(left_out[i])
+            continue
+        if not ranges:
+            parts = [(p, p) for lo, hi in parts for p in range(lo, hi + 1)]
+        chunks = [parts[n:n + MAX_PORTS] for n in range(0, len(parts), MAX_PORTS)]
+        lines += [f"pg {'udp' if udp else 'tcp'} {format_ports(c)} {' '.join(map(str, sent))}" for c in chunks]
+        if sent != asked:
+            units = ["packets/s"] if udp else ["new connections/s", "open connections"]
+            notes.append(f"{name}: raised to the minimum of " + " and ".join(f"{s} {u}" for a, s, u in zip(asked, sent, units) if a != s))
+    return lines, notes, left_out
+
+
+def clean_rules(rules: list[dict[str, Any]], minimum: Any = MINIMUM, ranges: bool = True,
+                stored: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Rules as they are stored. Limits below the server's minimum are raised to it. ValueError when a rule is not valid or the
+    server could not take it - except for ports in ``stored``, the rules so far, when no more are left out than now: so rules
+    from earlier can always be removed one by one."""
     out = []
     for r in rules or []:
         proto = r.get("proto", "tcp")
         if proto not in ("tcp", "udp"):
             raise ValueError("proto must be tcp or udp")
-        ports = re.sub(r"\s+", "", str(r.get("ports", "")))
-        if not PORTS_RE.match(ports):
-            raise ValueError(f"invalid ports {ports!r} (use 80,443 or 27015-27020)")
-        for part in ports.split(","):
-            a, _, b = part.partition("-")
-            if not 0 < int(a) < 65536 or (b and not int(a) <= int(b) < 65536):
-                raise ValueError(f"invalid port range {part}")
         profile = r.get("profile", "custom") if r.get("profile") in PROFILES else "custom"
-        rule = {"proto": proto, "ports": ports, "profile": profile, "label": str(r.get("label", ""))[:60]}
+        rule = {"proto": proto, "ports": format_ports(parse_ports(r.get("ports", ""))), "profile": profile, "label": str(r.get("label", ""))[:60]}
         if proto == "tcp":
-            rule["new_per_sec"] = max(1, min(int(r.get("new_per_sec") or PROFILES[profile].get("new_per_sec", 20)), 100000))
-            rule["max_conns"] = max(0, min(int(r.get("max_conns") or 0), 100000))
+            rule["new_per_sec"] = _limit(r.get("new_per_sec"), PROFILES[profile].get("new_per_sec", 20), minimum[0], 100000)
+            conns = _limit(r.get("max_conns"), 0, 0, 100000)
+            rule["max_conns"] = max(conns, minimum[1]) if conns else 0  # 0: no limit
         else:
-            rule["pps"] = max(10, min(int(r.get("pps") or PROFILES[profile].get("pps", 400)), 1000000))
+            rule["pps"] = _limit(r.get("pps"), PROFILES[profile].get("pps", 400), minimum[2], 1000000)
         out.append(rule)
-    return out[:40]
+    left_out = gate_lines(out, minimum, ranges)[2]
+    if left_out:
+        known = {_about(r) for r in stored or []}
+        unfit = [n for i, n in left_out.items() if _about(out[i]) not in known]
+        if len(left_out) > len(gate_lines(stored, minimum, ranges)[2]):
+            unfit += left_out.values()
+        if unfit:
+            raise ValueError(unfit[0].replace(" was left out:", " does not fit:"))
+    return out
 
 
 def render(rules: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
     """Return (set definitions, chain rules) for the novashield nft table."""
     sets, chain = [], []
     for i, r in enumerate(rules):
-        ports = "{ " + ", ".join(r["ports"].split(",")) + " }"
+        ports = "{ " + format_ports(parse_ports(r["ports"])).replace(",", ", ") + " }"
         if r["proto"] == "tcp":
             sets += [f"  set pg{i}r4 {{ type ipv4_addr; flags dynamic,timeout; timeout 1m; }}",
                      f"  set pg{i}r6 {{ type ipv6_addr; flags dynamic,timeout; timeout 1m; }}"]

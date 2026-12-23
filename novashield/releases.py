@@ -9,11 +9,14 @@ own release upgrader (do-release-upgrade -c), which is authoritative for what th
 from __future__ import annotations
 
 import logging
+import re
 import time
 from datetime import date
 from typing import Any
 
 import httpx
+
+from .netutil import MIB, Client
 
 log = logging.getLogger("novashield.releases")
 
@@ -45,7 +48,7 @@ async def refresh(os_ids: list[str] | None = None) -> int:
     """Fetch release data for the given distributions (default: all known). Returns how many were updated."""
     wanted = {PRODUCTS[o] for o in (os_ids or PRODUCTS) if o in PRODUCTS}
     done = 0
-    async with httpx.AsyncClient(timeout=20, transport=TRANSPORT, headers={"User-Agent": "NovaShield", "Accept": "application/json"}) as c:
+    async with Client(limit=2 * MIB, total=40, timeout=20, transport=TRANSPORT, headers={"User-Agent": "NovaShield", "Accept": "application/json"}) as c:
         for product in sorted(wanted):
             hit = _cache.get(product)
             if hit and time.time() - hit["fetched"] < CACHE_SECONDS:
@@ -77,7 +80,7 @@ def latest(os_id: str, current: str, today: date | None = None) -> str | None:
     today = today or date.today()
     cycles = [c for c in _cycles(os_id) if _released(c, today)]
     if os_id == "ubuntu":
-        lts = str(current).endswith(".04") and int(str(current).split(".")[0] or 0) % 2 == 0
+        lts = bool(re.fullmatch(r"[0-9]?[02468]\.04", str(current)))  # 24.04, 26.04 ...
         if cycles:
             pool = [c for c in cycles if c.get("lts")] if lts else cycles
             # the upgrade path to a new LTS opens with its first point release (.1), roughly 3-4 months after release

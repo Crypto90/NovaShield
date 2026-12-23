@@ -10,11 +10,15 @@ Checks for each kind live in novashield/scanner/checks_integrations.py.
 """
 from __future__ import annotations
 
+import asyncio
+
 from . import aws, fritzbox, mikrotik, opnsense, portainer
+from ..netutil import TooMuchData
 from .base import ApiError, ApiTarget
 
 MODULES = {"fritzbox": fritzbox, "portainer": portainer, "opnsense": opnsense, "mikrotik": mikrotik, "aws": aws}
 API_KINDS = set(MODULES)
+COLLECT_S = 900  # all requests of one scan together, like the collector of a server
 
 
 def meta() -> dict:
@@ -23,7 +27,16 @@ def meta() -> dict:
 
 
 async def collect(kind: str, api: ApiTarget) -> dict:
-    return await MODULES[kind].collect(api)
+    api.cut = False
+    try:
+        facts = await asyncio.wait_for(MODULES[kind].collect(api), COLLECT_S)
+    except asyncio.TimeoutError as exc:
+        raise ApiError(f"not finished after {COLLECT_S // 60} minutes - the device answers too slowly") from exc
+    except TooMuchData as exc:
+        raise ApiError(str(exc)) from exc
+    if api.cut:
+        facts["meta"]["_warning"] = "The device reported very long texts or lists - only their beginning is kept."
+    return facts
 
 
 async def action(kind: str, api: ApiTarget, name: str, params: dict) -> str:

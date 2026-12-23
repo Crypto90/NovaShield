@@ -11,6 +11,7 @@ import secrets
 import struct
 import threading
 import time
+from contextlib import contextmanager
 from urllib.parse import quote
 
 from cryptography.hazmat.primitives import hashes
@@ -70,13 +71,35 @@ def reset_vault() -> None:
 _SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**15, 8, 1
 
 
-# scrypt needs 32 MiB per call: at most a few at once, whatever arrives in parallel
+# scrypt needs 32 MiB per call: at most a few at once, whatever arrives in parallel. A few more may wait a moment;
+# everything beyond that is told to come back, so password checks never occupy all worker threads.
 _KDF_SLOTS = threading.BoundedSemaphore(4)
+_KDF_PLACES = threading.BoundedSemaphore(12)  # running or waiting
+KDF_WAIT_S = 2.0
+
+
+class KdfBusy(Exception):
+    """Too many password checks at the same time: nothing was checked, the caller may try again."""
+
+
+@contextmanager
+def _kdf_slot():
+    if not _KDF_PLACES.acquire(blocking=False):
+        raise KdfBusy
+    try:
+        if not _KDF_SLOTS.acquire(timeout=KDF_WAIT_S):
+            raise KdfBusy
+        try:
+            yield
+        finally:
+            _KDF_SLOTS.release()
+    finally:
+        _KDF_PLACES.release()
 
 
 def hash_password(password: str) -> str:
     salt = os.urandom(16)
-    with _KDF_SLOTS:
+    with _kdf_slot():
         dk = hashlib.scrypt(password.encode(), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, maxmem=64 * 1024 * 1024)
     b64 = lambda b: base64.b64encode(b).decode()  # noqa: E731
     return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${b64(salt)}${b64(dk)}"
@@ -85,19 +108,17 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, encoded: str) -> bool:
     try:
         algo, n, r, p, salt, dk = encoded.split("$")
-        if algo != "scrypt":
+        if algo != "scrypt" or len(password) > 1024:
             return False
         expected = base64.b64decode(dk)
-        if len(password) > 1024 or not _KDF_SLOTS.acquire(timeout=30):
-            return False
-        try:
+        with _kdf_slot():
             got = hashlib.scrypt(
                 password.encode(), salt=base64.b64decode(salt), n=int(n), r=int(r), p=int(p),
                 maxmem=64 * 1024 * 1024, dklen=len(expected),
             )
-        finally:
-            _KDF_SLOTS.release()
         return hmac.compare_digest(got, expected)
+    except KdfBusy:
+        raise
     except Exception:
         return False
 

@@ -8,9 +8,9 @@ from sqlalchemy.orm import Session
 
 from .. import actions
 from ..auth import current_principal
-from ..db import get_db
+from ..db import DbRoute, get_db
 
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", route_class=DbRoute)
 
 
 def _principal(request: Request, db: Session):
