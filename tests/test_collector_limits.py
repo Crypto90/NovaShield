@@ -156,6 +156,9 @@ def test_key_files_that_do_not_answer_are_skipped(lab):
 
 def test_services_and_ports_that_took_too_long_are_not_new_next_time(lab):
     (lab.root / "no-systemd").mkdir()
+    suid = lab.root / "usrbin/passwd"
+    suid.write_text("")
+    suid.chmod(0o4755)
     units = 'case "$1" in list-unit-files) echo "ssh.service enabled"; {} echo "nginx.service enabled" ;; esac'
     ports = 'echo "tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*"; {} echo "tcp LISTEN 0 128 0.0.0.0:443 0.0.0.0:*"'
     part = lambda t: _part("listening", "persistence")(t).replace("lim 60 systemctl", "lim 2 systemctl").replace("lim 60 ss ", "lim 2 ss ")  # noqa: E731
@@ -165,6 +168,7 @@ def test_services_and_ports_that_took_too_long_are_not_new_next_time(lab):
         lab.tool("ss", ports.format(wait), log=False)
         scans.append(_collect(lab, "scan", part))
     before, during, after = (s[0] for s in scans)
+    assert before["persistence"]["suid"] == during["persistence"]["suid"] == [str(suid)]
     assert before["incomplete"] == {} and [l["port"] for l in before["listening"]] == [22, 443] and before["persistence"]["enabled_units"] == ["nginx.service", "ssh.service"]
     assert during["incomplete"] == {"persistence": ["enabled_units"], "listening": ["tcp", "udp"]} and [l["port"] for l in during["listening"]] == [22]
     assert [n.partition(":")[0] for n in scans[1][2]["notes"]] == ["open ports", "autostart services"]

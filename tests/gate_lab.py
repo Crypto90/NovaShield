@@ -79,7 +79,7 @@ class Lab:
                      ("/etc/passwd", str(self.passwd)), ("/etc/shadow", f"{r}/etc/shadow"), ("/etc/sudoers.d", str(self.sudoers)),
                      ("/etc/sudoers ", f"{r}/etc/sudoers "), ("/etc/ssh/", f"{r}/etc/ssh/"), ("/var/lib/novashield", f"{r}/var/lib/novashield"),
                      ("/usr/local/bin/novashield-gate", f"{r}/usrbin/novashield-gate"), ("/etc/systemd/system/", f"{r}/units/"),
-                     ("/run/systemd/system", f"{r}/no-systemd"), ("mkdir -p /run/sshd", "true"), ("/var/log/", f"{r}/var/log/"), ("-user 0", f"-user {self.me}"),
+                     ("/run/systemd/system", f"{r}/no-systemd"), ("find /usr /bin /sbin /opt ", f"find {r}/usrbin "), ("mkdir -p /run/sshd", "true"), ("/var/log/", f"{r}/var/log/"), ("-user 0", f"-user {self.me}"),
                      ("su -s /bin/sh", "su -s sh"), ("SPOOL=/run/novashield-agent", f"SPOOL={r}/spool")):
             text = text.replace(a, b)
         return text
