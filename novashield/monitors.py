@@ -4,6 +4,9 @@
 
 A monitor goes "down" after two failed checks in a row (one blip is not an outage) and "up" again
 on the first success. HTTPS monitors also track how many days the certificate has left.
+
+The timeout of a monitor counts for every single step (connect, wait for the answer); the whole check - with
+redirects and up to MAX_BODY of the page - has GRACE_S more. A page that is still not there then counts as failed.
 """
 from __future__ import annotations
 
@@ -25,6 +28,9 @@ log = logging.getLogger("novashield.monitors")
 
 DOWN_AFTER = 2
 CERT_EVERY = timedelta(hours=12)
+GRACE_S = 10
+MAX_BODY = 200_000  # bytes of a page that are read (for the keyword)
+STREAMS = ("text/event-stream", "multipart/x-mixed-replace")  # live streams never end: their headers are the answer
 TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests inject a mock
 _running: set[int] = set()
 _sem: dict[int, asyncio.Semaphore] = {}
@@ -55,13 +61,15 @@ def status_ok(code: int, expect: str) -> bool:
 async def check_http(target: str, timeout: float, verify: bool, expect: str, text: str) -> tuple[bool, int | None, int | None, str]:
     t0 = time.monotonic()
     try:
-        from .netutil import guard_request
+        from .netutil import Client, guard_request
 
-        async with httpx.AsyncClient(timeout=timeout, verify=verify, follow_redirects=True, transport=TRANSPORT,
-                                     headers={"User-Agent": "NovaShield-Monitor/1.0"},
-                                     event_hooks={"request": [guard_request]}) as c:  # every redirect is checked too
-            r = await c.get(target)
-            body = r.text[:200000] if text else ""
+        async with Client(limit=MAX_BODY, cut=True, total=timeout + GRACE_S, timeout=timeout, verify=verify, follow_redirects=True,
+                          transport=TRANSPORT, headers={"User-Agent": "NovaShield-Monitor/1.0"},
+                          event_hooks={"request": [guard_request]}) as c:  # every redirect is checked too
+            async with c.stream("GET", target) as r:
+                if text or not r.headers.get("content-type", "").lower().startswith(STREAMS):
+                    await r.aread()
+            body = r.text if text else ""
     except httpx.TimeoutException:
         return False, None, None, "timeout"
     except httpx.HTTPError as exc:
@@ -69,11 +77,14 @@ async def check_http(target: str, timeout: float, verify: bool, expect: str, tex
         if "CERTIFICATE_VERIFY_FAILED" in msg:
             msg = "TLS certificate invalid"
         return False, None, None, msg[:200]
+    except Exception as exc:  # noqa: BLE001 - e.g. a redirect to something that is no address: a failed check as well
+        return False, None, None, f"{type(exc).__name__}: {exc}"[:200]
     ms = int((time.monotonic() - t0) * 1000)
     if not status_ok(r.status_code, expect):
         return False, ms, r.status_code, f"HTTP {r.status_code}"
     if text and text not in body:
-        return False, ms, r.status_code, f"keyword '{text[:40]}' not found"
+        return False, ms, r.status_code, f"keyword '{text[:40]}' not found" + (
+            f" in the first {MAX_BODY // 1000} KB" if len(r.content) >= MAX_BODY else "")
     return True, ms, r.status_code, ""
 
 
@@ -95,10 +106,10 @@ async def _cert_days(target: str) -> int | None:
     u = urlsplit(target)
     if u.scheme != "https" or not u.hostname:
         return None
-    from .scanner.external import tls_info
+    from .scanner.external import TLS_POOL, tls_info
 
     sni = u.hostname if not re.match(r"^[\d.:]+$", u.hostname) else None
-    info = await asyncio.get_running_loop().run_in_executor(None, tls_info, u.hostname, u.port or 443, sni, 10)
+    info = await asyncio.get_running_loop().run_in_executor(TLS_POOL, tls_info, u.hostname, u.port or 443, sni, 10)
     return info.get("days_left")
 
 
@@ -109,6 +120,7 @@ async def run_check(mid: int) -> dict[str, Any] | None:
         if m is None:
             return None
         spec = (m.kind, m.target, m.timeout_s, m.verify_tls, m.expect_status, m.expect_text, m.cert_checked, m.host_id)
+        m.last_check = utcnow()  # already now: if NovaShield stops during a check, it does not start with the same one again
     kind, target, timeout, verify, expect, text, cert_checked, mon_host = spec
     async with _semaphore():
         if kind == "tcp":

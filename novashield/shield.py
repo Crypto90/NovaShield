@@ -3,23 +3,30 @@
 """Active Shield: attack detection from logs, fleet-wide threat scoring and nftables enforcement."""
 from __future__ import annotations
 
+import functools
 import hashlib
+import heapq
 import ipaddress
 import json
 import logging
 import re
+import threading
 import time
-from collections import defaultdict, deque
+from bisect import bisect_right
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
 from urllib.parse import unquote_plus
 
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from . import selfaddr
 from .netutil import clean_ip, ip_obj, net_obj, single_host_net
 from .models import BlockFeed, Host, ThreatEvent, ThreatIP, User, utcnow
 from .notify import notify
+from .scanner.parse import split_lines
 
 log = logging.getLogger("novashield.shield")
 
@@ -74,6 +81,53 @@ class LogEvent:
     user: str = ""
     status: int = 0
     extra: dict = field(default_factory=dict)
+    dated: bool = True  # False: the line carries no usable time, ts is when it was read
+
+
+LINE_MAX = {"ssh": 4096, "app": 4096, "web": 32768, "json": 262144, "metrics": 32768}  # characters of one line
+FIELD_MAX = 4096  # ... and of one field of a web log or JSON line that is longer
+LETTER = {"S": "ssh", "A": "app", "W": "web", "M": "metrics"}  # the stream's first letter of a line
+JSON_STATUS = re.compile(r'[,{]"(?:http_code|status)":[0-9]{3}[,}]')  # the answer's status in a web server's or WAF's JSON line
+
+
+def clip_line(source: str, line: str) -> str:
+    """One log line, not longer than its parser needs. source: "ssh", "app", "web" or the stream's letter; the letter may still
+    be in front of the line. A web log line and a JSON line (Caddy, WAF audit, Docker, Nextcloud) get shorter fields, so all of them
+    stay. A JSON line with very many fields loses its middle, except for the status, which stands at the end."""
+    kind = LETTER.get(source, source)
+    if kind in ("app", "web") and line.startswith(("{", "A {", "W {")):
+        kind = "json"
+    limit = LINE_MAX.get(kind, 4096)
+    if len(line) <= limit:
+        return line
+    if kind == "json":
+        line = WEB_FIELD.sub(_shorter_text, line)
+        if len(line) <= limit:
+            return line
+        status = JSON_STATUS.search(line)
+        middle = f" {status.group()} " if status else " "  # a space: the texts on both sides stay apart
+        return line[: limit // 2 - len(middle)] + middle + line[-(limit // 2):]
+    return (_shorter_fields(line) if kind == "web" else line)[:limit]
+
+
+def _one_line(source: str, nothing: Any) -> Callable:
+    """Every parser of a log line runs through this: the line is cut to its limit, and whatever is in it that cannot be
+    read skips this one line, never the rest of the batch."""
+    def wrap(parse: Callable) -> Callable:
+        @functools.wraps(parse)
+        def run(line: str, *args: Any, **kw: Any) -> Any:
+            try:
+                return parse(clip_line(source, line), *args, **kw)
+            except Exception:  # noqa: BLE001 - see above
+                log.debug("one %s log line skipped", source, exc_info=True)
+                return nothing
+        return run
+    return wrap
+
+
+def _text(v: Any) -> str:
+    """Text of a JSON field: half of a character pair (possible in JSON, not in the database) becomes "?"."""
+    return ("" if v is None else str(v)).encode("utf-8", "replace").decode()
 
 
 def valid_ip(tok: str) -> str | None:
@@ -91,138 +145,221 @@ MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", 
 
 def _tz(offset: str) -> timezone:
     m = re.match(r"([+-])(\d{2}):?(\d{2})", offset or "")
-    if not m:
+    delta = timedelta(hours=int(m.group(2)), minutes=int(m.group(3))) if m else timedelta(0)
+    if delta >= timedelta(hours=24):
         return timezone.utc
-    delta = timedelta(hours=int(m.group(2)), minutes=int(m.group(3)))
-    return timezone(delta if m.group(1) == "+" else -delta)
+    return timezone(delta if not m or m.group(1) == "+" else -delta)
 
 
 def parse_syslog_ts(line: str, host_tz: str, now: datetime) -> datetime | None:
-    m = ISO_TS.match(line)
-    if m:
-        dt = datetime.fromisoformat(m.group(1))
-        tz = timezone.utc if m.group(2) in (None, "Z") else _tz(m.group(2))
-        if m.group(2) is None:
-            tz = _tz(host_tz)
-        return dt.replace(tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
-    m = SYSLOG_TS.match(line)
-    if m:
-        month = MONTHS.get(m.group(1))
-        if not month:
-            return None
-        local = datetime(now.year, month, int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), tzinfo=_tz(host_tz))
-        dt = local.astimezone(timezone.utc).replace(tzinfo=None)
-        if dt - now > timedelta(days=2):  # December logs read in January
-            dt = dt.replace(year=dt.year - 1)
-        return dt
+    """The time in front of a log line as naive UTC - None if there is none or it is no real time."""
+    try:
+        m = ISO_TS.match(line)
+        if m:
+            tz = _tz(host_tz) if m.group(2) is None else timezone.utc if m.group(2) == "Z" else _tz(m.group(2))
+            return datetime.fromisoformat(m.group(1)).replace(tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
+        m = SYSLOG_TS.match(line)
+        if m and m.group(1) in MONTHS:
+            day = [MONTHS[m.group(1)], *(int(m.group(i)) for i in range(2, 6))]
+            read = lambda year: datetime(year, *day, tzinfo=_tz(host_tz)).astimezone(timezone.utc).replace(tzinfo=None)  # noqa: E731
+            dt = read(now.year)
+            return read(now.year - 1) if dt - now > timedelta(days=2) else dt  # December logs read in January
+    except (ValueError, OverflowError):
+        pass
     return None
 
 
-SSH_RULES: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"Failed password for invalid user|Invalid user "), "ssh_invalid_user"),
-    (re.compile(r"Failed password for |authentication failure;.*rhost="), "ssh_failed"),
-    (re.compile(r"maximum authentication attempts exceeded|Connection closed by (authenticating|invalid) user|Disconnected from (authenticating|invalid) user"), "ssh_preauth"),
-    (re.compile(r"Did not receive identification|banner exchange|Unable to negotiate|Bad protocol version|invalid format"), "ssh_probe"),
-]
-SSH_ACCEPT = re.compile(r"Accepted (password|publickey|keyboard-interactive/pam|keyboard-interactive) for (\S+) from (\S+) port \d+")
-# sshd writes the client address as "<ip> port <n>" AFTER anything the client chose (the user name can contain
-# spaces and look like an address) - so the address is the LAST "<ip> port <n>" of the message, never a guess.
-SSH_SOURCE = re.compile(r"(?:^|\s)(?:from\s+)?(\S+) port (\d{1,5})(?=$|[\s:])")
+def _when(ts: datetime | None, now: datetime) -> tuple[datetime, bool]:
+    """(time of a line, whether the line has one). More than a day ahead of NovaShield's clock is no time: it would move
+    the cursor there and every later line would count as already read. Nor is a number that is no date (1970)."""
+    if ts is None or ts - now > timedelta(days=1) or ts.year < 2000:
+        return now, False
+    return ts, True
 
 
-def ssh_source(body: str) -> str | None:
-    found = SSH_SOURCE.findall(body)
-    return valid_ip(found[-1][0]) if found else None
+# sshd's messages, each matched from its first word and with its own place for the address: a client chooses its user name,
+# its version text, its algorithm list and its goodbye text, and all of them are logged. Whatever is not listed is ignored.
+_FROM = r"(?P<ip>\S+) port \d+"
+_FROM_OLD = r"(?P<ip>\S+)(?: port \d+)?"  # old OpenSSH versions name no port here
+_END = r"(?: \[preauth\])?$"
+SSH_BODY = re.compile(r"(?:\S*[^\s:]\s+){0,7}?sshd(?:-session|-auth)?(?:\[\d+\])?: (?:message repeated \d+ times: \[ ?(?P<rep>.*)\]$|(?P<msg>.*))")
+SSH_RULES: list[tuple[re.Pattern, str]] = [(re.compile(r"(?:error: |fatal: )?" + rx), kind) for rx, kind in (
+    # the user name comes first, the address is the last one of the message
+    (rf"Failed password for invalid user (?P<user>.*) from {_FROM} ssh2{_END}", "ssh_invalid_user"),
+    (rf"Failed password for (?P<user>.*) from {_FROM} ssh2{_END}", "ssh_failed"),
+    (rf"Invalid user (?P<user>.*) from {_FROM_OLD}{_END}", "ssh_invalid_user"),
+    (rf"maximum authentication attempts exceeded for (?:invalid user )?(?P<user>.*) from {_FROM} ssh2{_END}", "ssh_preauth"),
+    (rf"(?:Connection closed by|Disconnected from) (?:authenticating|invalid) user (?P<user>.*) {_FROM}{_END}", "ssh_preauth"),
+    (rf"Bad protocol version identification '.*' from {_FROM}{_END}", "ssh_probe"),
+    # the address comes first
+    (rf"Did not receive identification string from {_FROM_OLD}{_END}", "ssh_probe"),
+    (r"Unable to negotiate with (?P<ip>\S+) port \d+: ", "ssh_probe"),
+    (r"banner exchange: Connection from (?P<ip>\S+) port \d+: ", "ssh_probe"),
+    (r"\w+: Connection from (?P<ip>\S+) port \d+: invalid format", "ssh_probe"),
+)]
+# an account that exists has no space in its name; what follows "ssh2:" describes the key or certificate
+SSH_ACCEPT = re.compile(r"Accepted (password|publickey|keyboard-interactive/pam|keyboard-interactive) for (\S+) from (\S+) port \d+ ssh2(?::|$)")
 
 
+@_one_line("ssh", None)
 def parse_ssh_line(line: str, host_tz: str, now: datetime) -> LogEvent | None:
-    ts = parse_syslog_ts(line, host_tz, now) or now
-    body = line.split("]: ", 1)[-1] if "]: " in line else line
-    m = SSH_ACCEPT.search(body)
-    if m:
-        ip = ssh_source(body)
-        if ip:
-            return LogEvent(ts, ip, "ssh_login", line[:300], user=m.group(2), extra={"method": m.group(1)})
+    b = SSH_BODY.match(line.rstrip())
+    if not b:
         return None
+    body = b.group("rep") or b.group("msg") or ""
+    ts, dated = _when(parse_syslog_ts(line, host_tz, now), now)
+    m = SSH_ACCEPT.match(body)
+    if m:
+        ip = valid_ip(m.group(3))
+        return LogEvent(ts, ip, "ssh_login", line[:300], user=m.group(2), extra={"method": m.group(1)}, dated=dated) if ip else None
     for rx, kind in SSH_RULES:
-        if rx.search(line):
-            ip = ssh_source(body)
-            if not ip:
-                return None
-            user = ""
-            um = re.search(r"(?:invalid user|for|user) (\S+) from", body)
-            if um:
-                user = um.group(1)
-            return LogEvent(ts, ip, kind, line[:300], user=user)
+        m = rx.match(body)
+        if m:
+            ip = valid_ip(m.group("ip"))
+            return LogEvent(ts, ip, kind, line[:300], user=m.groupdict().get("user", "")[:128], dated=dated) if ip else None
     return None
 
 
 # --------------------------------------------------------------------------- logins of self-hosted services
 # Lines come from the journal of the service's own unit (set by journald from the cgroup - a local user cannot log
 # into another service's unit), from the JSON log of the app's Docker container, or from Nextcloud's own log.
+# Every message is matched from its first word, with everything the service writes in front of it: other lines (requests, HELO
+# names, message IDs, the user names of an access log) can contain the same words, chosen by a client.
 _IP = r"([0-9A-Fa-f:.]{3,45})"
+_TAGS = r"(?:\[[^\]]{0,200}\]\s?){0,8}"  # [time][module][level] of Vaultwarden, [php:notice] [pid 7] ... of a container
+APP_TAG = re.compile(r"(?:\S*[^\s:]\s+){0,7}?[^\s:\[]+(?:\[\d+\])?:\s+")  # "<time> <host> <program>[<pid>]: "
 APP_RULES: list[tuple[re.Pattern, str, int]] = [
-    (re.compile(r"\[" + _IP + r"\]:? SASL \S+ authentication failed"), "mail_auth", 1),  # Postfix
-    (re.compile(r"\(auth failed[^)]*\):.*\brip=" + _IP), "mail_auth", 1),  # Dovecot: connection closed after failures
+    (re.compile(r"warning: \S+\[" + _IP + r"\](?::\d+)?:? SASL \S+ authentication failed"), "mail_auth", 1),  # Postfix
+    # Dovecot: connection closed after failures; the user name comes before the address, 2.4 adds a reason in brackets
+    (re.compile(r"[\w-]+-login: (?:(?!\(auth failed).)*\(auth failed[^)]*\)(?: \(\w+\))?:.*\brip=" + _IP), "mail_auth", 1),
     (re.compile(r"authentication failure; rhost=\[?(?:::ffff:)?" + _IP), "proxmox_auth", 1),  # PVE, PBS
-    (re.compile(r"Username or password is incorrect\. Try again\. IP: " + _IP), "vaultwarden_auth", 1),
-    (re.compile(r"Invalid admin token\. IP: " + _IP), "vaultwarden_auth", 3),
-    (re.compile(r"invalid authentication from " + _IP), "homeassistant_auth", 1),
-    (re.compile(r"Login failed: .*\(Remote IP: '?" + _IP), "nextcloud_auth", 1),
-    (re.compile(r'Bruteforce attempt from \\?"' + _IP), "nextcloud_auth", 3),
+    (re.compile(_TAGS + r"Username or password is incorrect\. Try again\. IP: " + _IP), "vaultwarden_auth", 1),
+    (re.compile(_TAGS + r"Invalid admin token\. IP: " + _IP), "vaultwarden_auth", 3),
+    (re.compile(r"(?:\x1b\[[\d;]*m)*\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:[.,]\d+)? [A-Z]{1,10} \([^()\[\]]{1,60}\) \[homeassistant\.components\.http\.ban\] "
+                r"Login attempt or request with invalid authentication from (?P<text>.{0,330})"), "homeassistant_auth", 1),
+    (re.compile(r"(?:NOTICE: PHP message: )?" + _TAGS + r"Login failed: (?P<text>.*)"), "nextcloud_auth", 1),
+    (re.compile(r"(?:NOTICE: PHP message: )?" + _TAGS + r'Bruteforce attempt from (?:"' + _IP + ")?"), "nextcloud_auth", 3),
 ]
+# Where the address stands when a text of any form comes before it. Home Assistant: behind the reverse name (at most 255
+# characters), in front of URL and User-Agent - the first address counts. Nextcloud: behind the user name, at the end or in front
+# of the referer that Apache adds - a message with two different addresses in such a place counts for neither of them.
+APP_PLACE = {"homeassistant_auth": re.compile(r"\(" + _IP + r"(?:%[\w.-]{1,32})?\)\. (?:Requested URL: '|\()"),
+             "nextcloud_auth": re.compile(r"\(Remote IP: '?" + _IP + r"'?\)(?=, referer: |$)")}
+JOURNAL_ONLY = {"mail_auth", "proxmox_auth"}  # read from the journal of their own units, never from a container
+QUOTE_END = re.compile(r'(?<!\\)(?:\\\\)*"$')  # the last field of an access log line, up to its closing quote
 APP_HINT = re.compile(r"authentication fail|auth failed|Username or password is incorrect|Invalid admin token|"
                       r"invalid authentication|Login failed|Bruteforce attempt", re.I)
+# Nextcloud's entry in a container's log, behind what PHP and Apache write in front of it - and its first fields, in the
+# order Nextcloud writes them, for an entry that was cut
+NEXTCLOUD_FRONT = re.compile(r"(?:NOTICE: PHP message: )?" + _TAGS + r"(?=\{)")
+NEXTCLOUD_HEAD = re.compile(r'\{"reqId":"[^"]*","level":\d,"time":"([^"]*)","remoteAddr":"([^"]*)",.*?"message":"(Login failed: |Bruteforce attempt from )')
 _JSON_TIME = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?$")
 
 
-def _json_ts(value: Any, now: datetime) -> datetime:
+def _json_ts(value: Any) -> datetime | None:
     m = _JSON_TIME.match(str(value or "").strip())
     if not m:
-        return now
-    tz = timezone.utc if m.group(2) in (None, "Z") else _tz(m.group(2))
-    return datetime.fromisoformat(m.group(1)).replace(tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
-
-
-def parse_app_line(line: str, host_tz: str, now: datetime) -> LogEvent | None:
-    """A failed login of a self-hosted service: journal line, Docker JSON log line or Nextcloud log line."""
-    line = line[:MAX_SCAN]
-    if not APP_HINT.search(line):
         return None
-    ts, msg, remote = None, line, None
-    if line.startswith("{"):
+    try:
+        tz = timezone.utc if m.group(2) in (None, "Z") else _tz(m.group(2))
+        return datetime.fromisoformat(m.group(1)).replace(tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _nextcloud(text: str) -> tuple[str, str | None, datetime | None]:
+    """(message, address, time) of a Nextcloud entry: {"time": "...", "remoteAddr": "...", "message": "Login failed: ..."}
+    remoteAddr is set by Nextcloud, not part of the user's input."""
+    try:
+        d = json.loads(text)
+        at, addr, msg = d.get("time"), d.get("remoteAddr"), _text(d.get("message"))
+    except ValueError:
+        m = NEXTCLOUD_HEAD.match(text)
+        at, addr, msg = m.groups() if m else ("", "", "")
+    return msg, valid_ip(str(addr or "")), _json_ts(at)
+
+
+def _app_ip(text: str) -> str | None:
+    text = text.rstrip(".,;:")
+    if text.count(":") == 1 and "." in text:  # address:port (Proxmox Backup Server)
+        text = text.split(":")[0]
+    return valid_ip(text)
+
+
+class DockerParts:
+    """Which entries of a container's log are no message of their own: Docker writes a message of more than 16 KB as several
+    entries with the same time, and only the last one ends with a line feed. "parts" in an entry: the server sends the time of
+    every beginning (watch.sh, collect.sh). Without it (older gates) the beginning of a message may be missing, so an entry
+    without a line feed can be a later part and does not count."""
+
+    def __init__(self) -> None:
+        self.open: deque[str] = deque(maxlen=64)  # the times of the messages whose end has not come yet
+
+    def continues(self, line: str) -> bool:
+        if not line.startswith('{"log":'):
+            return False
         try:
             d = json.loads(line)
-        except ValueError:
+            text, at = str(d["log"]), str(d["time"])[:40]
+        except (ValueError, KeyError, RecursionError):
+            return False
+        if at in self.open:
+            if text.endswith("\n"):
+                self.open.remove(at)
+            return True
+        if at and not text.endswith("\n"):
+            self.open.append(at)
+            return not d.get("parts")
+        return False
+
+
+@_one_line("app", None)
+def parse_app_line(line: str, host_tz: str, now: datetime) -> LogEvent | None:
+    """A failed login of a self-hosted service: journal line, Docker JSON log line or Nextcloud log line."""
+    if not APP_HINT.search(line):
+        return None
+    remote, whole, container, nextcloud = None, True, line.startswith('{"log":'), False
+    if container:  # Docker json-file: {"log": "...", "stream": "stdout", "time": "..."}
+        d = json.loads(line)
+        msg, ts = _text(d.get("log")), _json_ts(d.get("time"))
+        msg, whole = msg.rstrip("\r\n"), msg.endswith("\n")
+        front = NEXTCLOUD_FRONT.match(msg)
+        if front:
+            nextcloud = True
+            msg, remote, _ = _nextcloud(msg[front.end():])
+        elif whole and QUOTE_END.search(msg):  # the end of an access log line - no login message ends like this
             return None
-        if not isinstance(d, dict):
-            return None
-        if "log" in d:  # Docker json-file: {"log": "...", "stream": "stdout", "time": "..."}
-            msg, ts = str(d.get("log", "")), _json_ts(d.get("time"), now)
-        else:  # Nextcloud: {"time": "...", "remoteAddr": "...", "message": "Login failed: ..."}
-            msg, ts = str(d.get("message", "")), _json_ts(d.get("time"), now)
-            remote = valid_ip(str(d.get("remoteAddr") or ""))  # set by Nextcloud, not part of the user's input
+    elif line.startswith("{"):
+        nextcloud = True
+        msg, remote, ts = _nextcloud(line)
     else:
         ts = parse_syslog_ts(line, host_tz, now)
-    msg = msg[:MAX_SCAN]
+        tag = APP_TAG.match(line)
+        msg = line[tag.end():] if tag else line
     for rx, kind, count in APP_RULES:
-        m = rx.search(msg)
+        m = None if container and kind in JOURNAL_ONLY or nextcloud and kind != "nextcloud_auth" else rx.match(msg)
         if not m:
             continue
-        cand = m.group(1).rstrip(".,;:")
-        if cand.count(":") == 1 and "." in cand:  # address:port (Proxmox Backup Server)
-            cand = cand.split(":")[0]
-        ip = remote if kind == "nextcloud_auth" and remote else valid_ip(cand)
+        if kind == "nextcloud_auth" and remote:
+            ip = remote
+        elif "text" in rx.groupindex:
+            named = [a for a in map(_app_ip, APP_PLACE[kind].findall(m.group("text"))) if a]
+            if kind == "nextcloud_auth" and (len(set(named)) > 1 or not whole):
+                return None
+            ip = named[0] if named else None
+        else:
+            ip = _app_ip(m.group(1) or "")
         if not ip:
             return None
-        sample = re.sub(r"\s+", " ", msg.strip())[:300]
-        return LogEvent(ts or now, ip, kind, sample, extra={"count": count} if count > 1 else {})
+        ts, dated = _when(ts, now)
+        sample = re.sub(r"\s+", " ", msg[:MAX_SCAN].strip())[:300]
+        return LogEvent(ts, ip, kind, sample, extra={"count": count} if count > 1 else {}, dated=dated)
     return None
 
 
 EXPLOIT_PATHS = re.compile(
     r"(/\.env(\.|$|\?|/)|/\.git/|/\.svn/|/\.hg/|/\.aws/|/\.ssh/|/\.htpasswd|/\.DS_Store|/\.vscode/|/\.idea/|"
-    r"/\.(bash_)?history|wp-config\.php(\.|~)|/phpmyadmin|/pma/|/myadmin/|/vendor/phpunit|/cgi-bin/.*\.(sh|cgi)|"
+    r"/\.(bash_)?history|wp-config\.php(\.|~)|/phpmyadmin|/pma/|/myadmin/|/vendor/phpunit|/cgi-bin/(?:(?!/cgi-bin/).)*\.(sh|cgi)|"
     r"/boaform|/HNAP1|/GponForm|/setup\.cgi|/shell\?|/actuator/(env|heapdump|gateway)|/solr/admin|/console/login|"
     r"/manager/html|/jmx-console|/(admin|backup|db|database|dump|sql|site|www)\.(sql|zip|tar|tar\.gz|tgz|rar|7z|bak)$|"
     r"/server-status|/(phpinfo|info|test|php_info)\.php|/docker-compose\.ya?ml|/containers/json|/v2/_catalog|"
@@ -234,17 +371,17 @@ EXPLOIT_PATHS = re.compile(
 )
 MAX_SCAN = 2048
 INJECTION = re.compile(
-    # SQL comments are matched linearly (a /*...*/ alternative with .*? backtracks exponentially over many blocks)
-    r"(union(?:\s|\+|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)+(?:all(?:\s|\+)+)?select\s|select\s.{0,200}?from\s+information_schema|"
+    # linear: what may be of any length (a SQL comment, a tag) ends where the same pattern could start again
+    r"(union(?:[\s+]|/\*(?:(?!union[\s+]*/\*[^/])[^*]|\*(?!/))*\*/)+(?:all[\s+]+)?select\s|select\s.{0,200}?from\s+information_schema|"
     r"sleep\(\s*\d+\s*\)|benchmark\(|"
     r"\bwaitfor\s+delay\b|extractvalue\(|updatexml\(|'\s*or\s+'?\d+'?\s*=\s*'?\d|\bor\s+1\s*=\s*1\b|"
-    r"<script|javascript:|onerror\s*=|onload\s*=|<svg[^>]*\bon\w+=|document\.cookie|"
+    r"<script|javascript:|onerror\s*=|onload\s*=|<svg(?:(?!<svg)[^>])*\bon\w+=|document\.cookie|"
     r"\.\./\.\./|/proc/self/environ|php://(filter|input)|file://|expect://|data://text|"
     r"\$\{jndi:|\$\{(\$\{|env:|lower:|upper:|::-)|;\s*(wget|curl)\s|\|\s*(sh|bash)\b|`(wget|curl|id|uname)|"
     r"\$\((wget|curl|id|uname|cat)|cmd\.exe|/bin/(ba)?sh|base64_decode\(|\beval\(|\bsystem\(|shell_exec|"
     r"passthru\(|eval-stdin\.php|\bnc\s+-e\b|allow_url_include|auto_prepend_file|169\.254\.169\.254|"
     r"metadata\.google\.internal|class\.module\.classloader|\{\{\s*\d+\s*\*\s*\d+\s*\}\}|\$\{\d+\*\d+\}|"
-    r"<!entity|<!doctype[^>]*\bsystem\b|\[\$(ne|gt|lt|regex|where|nin)\]|\{\s*\"\$(ne|gt|where|regex)\"|"
+    r"<!entity|<!doctype(?:(?!<!doctype)[^>])*\bsystem\b|\[\$(ne|gt|lt|regex|where|nin)\]|\{\s*\"\$(ne|gt|where|regex)\"|"
     r"__proto__|constructor\[prototype\]|\r\n(set-cookie|location|content-length)\s*:|"
     r"\.\.[/\\](etc|windows|boot\.ini|proc|var/log)|%c0%ae|%252e%252e|\.\.;/|/\.\.\\)",
     re.I,
@@ -270,10 +407,55 @@ WEB_LOGIN_PATHS = re.compile(r"(/wp-login\.php|/xmlrpc\.php|/user/login|/adminis
 # any application's login/auth endpoint: repeated 401/403 answers there are password guessing / credential stuffing
 AUTH_PATHS = re.compile(r"(login|log-in|signin|sign-in|sign_in|auth|session|token|oauth|account|password|/admin)", re.I)
 BAD_METHODS = {"TRACE", "TRACK", "CONNECT", "DEBUG", "PROPPATCH", "SEARCH"}
-COMBINED = re.compile(r'(\S+) \S+ (?P<user>\S+) \[([^\]]+)\] "([^"]*)" (\d{3}) (\S+)(?: "([^"]*)" "([^"]*)")?')
+# access log line (nginx, Apache, Traefik): [<server name>] <address> - <user> [<date>] "<request>" <status> <bytes> "<referer>" "<agent>"
+WEB_DATE = re.compile(r' \[([^\[\]"]{1,64})\] "')  # a quote inside the user name has a backslash in front
+_IN_QUOTES = r'[^"\\]*(?:\\.[^"\\]*)*'  # up to the closing quote: a quote inside has a backslash in front (Apache, JSON)
+WEB_QUOTED = re.compile(_IN_QUOTES)
+WEB_FIELD = re.compile(f'"{_IN_QUOTES}(?:"|\\\\?$)', re.S)
+JSON_CHARS = re.compile(r'"(?:[^"\\]|\\u[0-9a-fA-F]{4}|\\[^u])*')
+WEB_STATUS = re.compile(r'" ([0-9]{3})(?: \S+ "|(?= |$))')
+# For a JSON line that is not whole: its first fields, in the order Caddy and ModSecurity write them. All others are found by
+# their name in quotes behind a comma or bracket - a quote that belongs to a text has a backslash in front.
+_JSON_STR = f'"({_IN_QUOTES})'
+CADDY_HEAD = re.compile(r'\{"level":"\w*","ts":"?([^",]{1,40})"?,"logger":"[^"\\]{0,100}","msg":"[^"\\]{0,100}","request":\{"remote_ip":"([^"]{1,60})"'
+                        r'(?:,"remote_port":"\d*")?(?:,"client_ip":"([^"]{1,60})")?,')
+WAF_HEAD = re.compile(r'\{"transaction":\{(?:"client_ip":"([^"]{1,60})","time_stamp":"([^"]{1,40})"|'
+                      r'"time":"([^"]{1,60})","transaction_id":"[^"]{0,60}","remote_address":"([^"]{1,60})")')
+WAF_RULE = re.compile(r'(?:"ruleId":|\[id \\)"([0-9]{1,9})\\?"')
 
 
 WAF_SCORE_RULES = {"949110", "980130", "980170", "959100"}  # CRS anomaly evaluation / correlation rules
+
+
+def _rule_id(v: Any) -> str:
+    return str(v) if re.fullmatch(r"[0-9]{1,9}", str(v)) else ""
+
+
+def _status(v: Any) -> int:
+    return int(v) if re.fullmatch(r"[1-9][0-9]{2}", str(v)) else 0
+
+
+def _json_field(line: str, name: str) -> str:
+    """The text with this name in a JSON line that is not whole (of a list: its first one)."""
+    m = re.search(f'[,{{]"{name}":\\[?{_JSON_STR}', line)
+    return _json_text(m.group(1)) if m else ""
+
+
+def _json_status(line: str, name: str) -> int:
+    m = re.search(f'[,{{]"{name}":([0-9]{{3}})[,}}]', line)
+    return _status(m.group(1)) if m else 0
+
+
+def _json_text(text: str) -> str:
+    try:
+        return _text(json.loads(f'"{text}"'))
+    except ValueError:  # it ends inside an escape
+        return text
+
+
+def _part(d: Any, key: str) -> dict[str, Any]:
+    v = d.get(key) if isinstance(d, dict) else None
+    return v if isinstance(v, dict) else {}
 
 
 def parse_waf_entry(d: dict[str, Any], now: datetime, host_tz: str = "+0000") -> tuple[LogEvent | None, dict[str, Any] | None]:
@@ -282,40 +464,39 @@ def parse_waf_entry(d: dict[str, Any], now: datetime, host_tz: str = "+0000") ->
     Only transactions the WAF blocked or whose anomaly score crossed the threshold count as attacks - CRS also logs
     low-score notices (e.g. a numeric Host header) for ordinary visitors.
     """
-    t = d.get("transaction") or {}
+    t = _part(d, "transaction")
     if "client_ip" in t:  # libmodsecurity 3 (nginx)
         ip = valid_ip(str(t.get("client_ip", "")))
-        req = t.get("request") or {}
-        method, uri = str(req.get("method", "")), str(req.get("uri", ""))
-        code = int((t.get("response") or {}).get("http_code") or 0)
-        msgs = [(str((m.get("details") or {}).get("ruleId", "")), str(m.get("message", ""))) for m in t.get("messages") or []]
+        req = _part(t, "request")
+        method, uri = _text(req.get("method")), _text(req.get("uri"))
+        code = _status(_part(t, "response").get("http_code"))
+        msgs = [(_rule_id(_part(m, "details").get("ruleId")), _text(m.get("message"))) for m in t.get("messages") or [] if isinstance(m, dict)]
         try:
             ts = datetime.strptime(" ".join(str(t.get("time_stamp", "")).split()), "%a %b %d %H:%M:%S %Y")
             ts = ts.replace(tzinfo=_tz(host_tz)).astimezone(timezone.utc).replace(tzinfo=None)
-        except ValueError:
-            ts = now
+        except (ValueError, OverflowError):
+            ts = None
     else:  # mod_security 2 (Apache)
         ip = valid_ip(str(t.get("remote_address", "")))
-        rl = str((d.get("request") or {}).get("request_line", "")).split(" ")
-        method, uri = (rl[0] if rl else ""), (rl[1] if len(rl) > 1 else "")
-        code = int((d.get("response") or {}).get("status") or 0)
+        req = _part(d, "request")
+        rl = _text(req.get("request_line")).split(" ")
+        method, uri = rl[0], (rl[1] if len(rl) > 1 else "")
+        code = _status(_part(d, "response").get("status"))
         msgs = []
-        for m in (d.get("audit_data") or {}).get("messages") or []:
-            rid = re.search(r'\[id "(\d+)"\]', str(m))
-            txt = re.search(r'\[msg "([^"]*)"\]', str(m))
-            msgs.append((rid.group(1) if rid else "", txt.group(1) if txt else str(m)[:120]))
+        for m in (_text(x) for x in _part(d, "audit_data").get("messages") or []):
+            rid = re.search(r'\[id "([0-9]{1,9})"\]', m)
+            txt = re.search(r'\[msg "([^"]*)"\]', m)
+            msgs.append((rid.group(1) if rid else "", txt.group(1) if txt else m[:120]))
         try:
             ts = datetime.strptime(str(t.get("time", "")).split(".")[0] + " " + str(t.get("time", "")).split(" ")[-1], "%d/%b/%Y:%H:%M:%S %z")
             ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
-        except ValueError:
-            ts = now
+        except (ValueError, OverflowError):
+            ts = None
     if not ip:
         return None, None
-    hdrs = ((t.get("request") or {}) if "client_ip" in t else (d.get("request") or {})).get("headers") or {}
-    ua = ""
-    if isinstance(hdrs, dict):
-        ua = next((str(v) for k, v in hdrs.items() if str(k).lower() == "user-agent"), "")[:MAX_SCAN]
-    info = {"ip": ip, "ts": ts, "status": code, "waf": True, "ua": ua}
+    ts, dated = _when(ts, now)
+    ua = next((_text(v) for k, v in _part(req, "headers").items() if str(k).lower() == "user-agent"), "")[:MAX_SCAN]
+    info = {"ip": ip, "ts": ts, "dated": dated, "status": code, "waf": True, "ua": ua, "method": method, "url": uri[:MAX_SCAN]}
     blocked = code == 403 and bool(msgs)
     exceeded = any(rid in WAF_SCORE_RULES for rid, _ in msgs)
     if not (blocked or exceeded):
@@ -323,80 +504,172 @@ def parse_waf_entry(d: dict[str, Any], now: datetime, host_tz: str = "+0000") ->
     reasons = [m for rid, m in msgs if rid not in WAF_SCORE_RULES | {"920350"} and m][:3]  # 920350: numeric Host header (noise)
     rules = [rid for rid, _ in msgs if rid and rid not in WAF_SCORE_RULES][:6]
     sample = f"{method} {uri[:160]} -> {code} [{', '.join(rules)}] {'; '.join(reasons)}"[:400]
-    return LogEvent(ts, ip, "waf_block" if code == 403 else "waf_alert", sample, status=code), info
+    return LogEvent(ts, ip, "waf_block" if code == 403 else "waf_alert", sample, status=code, dated=dated), info
 
 
-def parse_web_line(line: str, now: datetime, host_tz: str = "+0000") -> tuple[LogEvent | None, dict[str, Any] | None]:
-    """Return (attack event or None, request info for rate/404 accounting)."""
-    ip = ts = None
-    method = path = ua = ref = ""
-    status = 0
-    if line.startswith('{"transaction"'):
-        try:
-            return parse_waf_entry(json.loads(line), now, host_tz)
-        except (ValueError, TypeError, AttributeError):
-            return None, None
-    if line.startswith("{"):
-        try:
-            d = json.loads(line)
-            req = d.get("request", {})
-            ip = valid_ip(str(req.get("client_ip") or req.get("remote_ip") or ""))
-            uri = req.get("uri", "")
-            method = req.get("method", "")
-            path = uri
-            ua = ((req.get("headers") or {}).get("User-Agent") or [""])[0]
-            ref = ((req.get("headers") or {}).get("Referer") or [""])[0]
-            user = str(d.get("user_id") or "")
-            status = int(d.get("status", 0))
-            ts = datetime.fromtimestamp(float(d.get("ts", 0)), timezone.utc).replace(tzinfo=None)
-        except (ValueError, TypeError, AttributeError):
-            return None, None
-    else:
-        m = COMBINED.search(line)
-        if not m:
-            return None, None
-        ip = valid_ip(m.group(1))
-        user = "" if m.group("user") == "-" else m.group("user")
-        try:
-            ts = datetime.strptime(m.group(3), "%d/%b/%Y:%H:%M:%S %z").astimezone(timezone.utc).replace(tzinfo=None)
-        except ValueError:
-            ts = now
-        req = m.group(4).split(" ")
-        method = req[0] if req else ""
-        path = req[1] if len(req) > 1 else m.group(4)
-        status = int(m.group(5))
-        ua = m.group(8) or ""
-        ref = "" if m.group(7) in (None, "-") else m.group(7)
+def _waf_entry(line: str) -> dict[str, Any]:
+    """The WAF entry in a line. One that is not whole has the numbers of the rules it still names, without their texts."""
+    try:
+        return json.loads(line)
+    except ValueError:
+        m = WAF_HEAD.match(line)
+    if not m:
+        return {}
+    rules = list(dict.fromkeys(WAF_RULE.findall(line)))
+    if m.group(1):
+        return {"transaction": {"client_ip": m.group(1), "time_stamp": m.group(2), "request": {"method": _json_field(line, "method"), "uri": _json_field(line, "uri")},
+                                "response": {"http_code": _json_status(line, "http_code")}, "messages": [{"details": {"ruleId": r}} for r in rules]}}
+    return {"transaction": {"time": m.group(3), "remote_address": m.group(4)}, "request": {"request_line": _json_field(line, "request_line")},
+            "response": {"status": _json_status(line, "status")}, "audit_data": {"messages": [f'[id "{r}"] [msg ""]' for r in rules]}}
+
+
+def _caddy_time(v: Any) -> datetime | None:
+    """Caddy's ts: seconds since 1970, or an ISO time if the log format says so."""
+    try:
+        return datetime.fromtimestamp(float(v), timezone.utc).replace(tzinfo=None)
+    except (ValueError, OverflowError, OSError, TypeError):
+        return _json_ts(v)
+
+
+def _caddy_request(line: str) -> dict[str, Any] | None:
+    try:
+        d = json.loads(line)
+    except ValueError:
+        m = CADDY_HEAD.match(line)
+        return m and {"ip": valid_ip(m.group(3) or m.group(2)), "time": _caddy_time(m.group(1)), "method": _json_field(line, "method"), "path": _json_field(line, "uri"),
+                      "status": _json_status(line, "status"), "ua": _json_field(line, "User-Agent"), "ref": _json_field(line, "Referer"),
+                      "user": _json_field(line, "user_id")}
+    req = _part(d, "request")
+
+    def header(name: str) -> str:
+        v = _part(req, "headers").get(name)
+        return _text(v[0] if isinstance(v, list) and v else v or "")
+
+    return {"ip": valid_ip(str(req.get("client_ip") or req.get("remote_ip") or "")), "time": _caddy_time(d.get("ts")),
+            "method": _text(req.get("method")), "path": _text(req.get("uri")), "status": _status(d.get("status")),
+            "ua": header("User-Agent"), "ref": header("Referer"), "user": _text(d.get("user_id"))}
+
+
+def _shorter_fields(line: str) -> str:
+    """An access log line in which no field is longer than FIELD_MAX: user name, request, referer and user agent."""
+    m = WEB_DATE.search(line)
+    if not m:
+        return line
+    cut = lambda f: f.group() if len(f.group()) <= FIELD_MAX else f.group()[:FIELD_MAX].rstrip("\\") + '"'  # noqa: E731
+    return line[: m.start()][:FIELD_MAX] + line[m.start(): m.end() - 1] + WEB_FIELD.sub(cut, line[m.end() - 1:])
+
+
+def _shorter_text(m: re.Match) -> str:
+    """A text of a JSON line, not longer than FIELD_MAX and not cut inside an escape: the line stays complete."""
+    return m.group() if len(m.group()) <= FIELD_MAX else JSON_CHARS.match(m.group(), 0, FIELD_MAX).group() + '"'
+
+
+def _clf_time(text: str) -> datetime | None:
+    """08/Dec/2026:11:58:00 +0000 - or, as some log formats have it, with parts of a second, an ISO time or seconds since 1970."""
+    try:
+        return datetime.strptime(re.sub(r"(:\d\d)\.\d+", r"\1", text), "%d/%b/%Y:%H:%M:%S %z").astimezone(timezone.utc).replace(tzinfo=None)
+    except (ValueError, OverflowError):
+        return _caddy_time(text)
+
+
+def _clf_client(head: str) -> tuple[str | None, str]:
+    """(address, user name) from what stands in front of the date: the address is the word before the first "-" field.
+    Some formats put the server name in front of it, syslog the time, the server and the program. Everything after the "-" is
+    the user name, which a client chooses."""
+    words = head.split(" ", 10)
+    if len(words) == 3:
+        return valid_ip(words[0]), words[2]
+    for i in range(1, min(len(words), 10)):
+        if words[i] == "-":
+            return valid_ip(words[i - 1]), " ".join(words[i + 1:])
+    return None, ""
+
+
+def _clf_request(line: str) -> dict[str, Any] | None:
+    m = WEB_DATE.search(line)
+    if not m:
+        return None
+    ip, user = _clf_client(line[: m.start()])
     if not ip:
+        return None
+
+    def quoted(pos: int) -> tuple[str, int]:
+        end = WEB_QUOTED.match(line, pos).end()
+        return re.sub(r'\\(["\\])', r"\1", line[pos:min(end, pos + FIELD_MAX)]), end
+
+    request, end = quoted(m.end())
+    status, ref, ua = 0, "", ""  # a line that ends inside the request has no status: the request still counts
+    st = WEB_STATUS.match(line, end)
+    if st:
+        status = int(st.group(1))
+        if st.group(0).endswith(' "'):
+            ref, end = quoted(st.end())
+            if line.startswith('" "', end):
+                ua, _ = quoted(end + 3)
+    request, ref = ("" if v == "-" else v for v in (request, ref))  # "-": the connection brought no request (Apache, 408)
+    parts = request.split() or [""]  # the URL may contain spaces, and more than one can stand in front of it
+    url = " ".join(parts[1:-1] if parts[-1].startswith("HTTP/") else parts[1:])
+    return {"ip": ip, "time": _clf_time(m.group(1)), "method": parts[0], "path": url or request, "status": status,
+            "ua": ua, "ref": ref, "user": "" if user == "-" else user}
+
+
+@_one_line("web", (None, None))
+def parse_web_line(line: str, now: datetime, host_tz: str = "+0000", after: datetime | None = None) -> tuple[LogEvent | None, dict[str, Any] | None]:
+    """Return (attack event or None, request info for rate/404 accounting).
+
+    after: an access log line that is not newer was counted before and is not looked at any further."""
+    if line.startswith('{"transaction"'):
+        return parse_waf_entry(_waf_entry(line), now, host_tz)
+    r = _caddy_request(line) if line.startswith("{") else _clf_request(line)
+    if not r or not r["ip"]:
         return None, None
-    path, ua = (path or "")[:MAX_SCAN], ua[:MAX_SCAN]  # a log line cannot make the patterns work on megabytes
+    ts, dated = _when(r["time"], now)
+    if after is not None and ts <= after:
+        return None, None
+    ip, status, user = r["ip"], r.get("status", 0), r.get("user", "")
+    method, path, ua = r["method"][:MAX_SCAN], r["path"][:MAX_SCAN], r.get("ua", "")[:MAX_SCAN]  # the patterns never see more
     decoded = unquote_plus(unquote_plus(path))[:MAX_SCAN]
     # rejected login *submissions* only: apps polling a session endpoint while logged out also get 401 on GET
-    info = {"ip": ip, "ts": ts, "status": status, "ua": ua, "ref": str(ref or "")[:300], "path": path[:300], "user": user[:128],
+    info = {"ip": ip, "ts": ts, "dated": dated, "status": status, "ua": ua, "ref": r.get("ref", "")[:300], "method": method, "url": path, "path": path[:300], "user": user[:128],
             "auth": method in ("POST", "PUT", "PATCH") and status in (401, 403) and bool(AUTH_PATHS.search(decoded.split("?")[0]))}
-    sample = f'{method} {path[:200]} -> {status} "{ua[:80]}"'
+    kind = _web_kind(method, path, decoded, ua, status)
+    sample = f'{method[:200]} {path[:200]} -> {status} "{ua[:80]}"'
+    return LogEvent(ts, ip, kind, sample, status=status, dated=dated) if kind else None, info
+
+
+def _web_kind(method: str, path: str, decoded: str, ua: str, status: int) -> str:
+    """What kind of attack one request is ("" = none)."""
     # binary / foreign protocol on the HTTP port (TLS ClientHello, SSH banner, RDP cookie ...), odd methods, open-proxy tests
-    first = method or path or ""
-    if first.startswith("\\x") or first.startswith("SSH-") or "mstshash" in (path or "") or method in BAD_METHODS \
-            or re.match(r"^https?://", path or "", re.I):
-        return LogEvent(ts, ip, "web_probe", sample, status=status), info
-    if INJECTION.search(decoded) or INJECTION.search(path or "") or INJECTION.search(ua) or (method and not re.match(r"^[A-Z]{3,10}$", method)):
-        return LogEvent(ts, ip, "web_injection", sample, status=status), info
+    first = method or path
+    if first.startswith("\\x") or first.startswith("SSH-") or "mstshash" in path or method in BAD_METHODS or re.match(r"^https?://", path, re.I):
+        return "web_probe"
+    if INJECTION.search(decoded) or INJECTION.search(path) or INJECTION.search(ua) or (method and not re.match(r"^[A-Z]{3,10}$", method)):
+        return "web_injection"
     if SCANNER_UA.search(ua):
-        return LogEvent(ts, ip, "web_scanner", sample, status=status), info
+        return "web_scanner"
     if EXPLOIT_PATHS.search(decoded) and status not in (200, 206, 304):
-        return LogEvent(ts, ip, "web_exploit", sample, status=status), info
+        return "web_exploit"
     if AI_CRAWLER_UA.search(ua):
-        return LogEvent(ts, ip, "web_ai_crawler", sample, status=status), info
+        return "web_ai_crawler"
     if method == "POST" and WEB_LOGIN_PATHS.search(decoded):
-        return LogEvent(ts, ip, "web_bruteforce", sample, status=status), info
-    return None, info
+        return "web_bruteforce"
+    return ""
+
+
+# refused requests of one source within five minutes: event, from how many on, what the event says (a few typos and dead links are normal)
+RATES = {"web_404": (20, "x 404"), "web_errors": (30, "x 400/403/405"), "web_auth_fail": (5, "rejected logins (401/403)")}
+
+
+def rate_kind(info: dict[str, Any]) -> str:
+    """Which of these a request counts for ("" = none)."""
+    return ("web_auth_fail" if info.get("auth") else "web_404" if info["status"] == 404 else
+            "web_errors" if info["status"] in (400, 403, 405) else "")
 
 
 def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, now: datetime,
                     ssh_cursor: float, web_cursor: float, flood_threshold: int = 1500,
                     window_s: float = 300, cursors: dict[str, float] | None = None,
-                    own_probe: Callable[[str, datetime, str], bool] | None = None,
+                    own_probe: Callable[[str, datetime, str, str, str], bool] | None = None,
                     app_lines: Iterable[str] = (),
                     traffic: Callable[[dict[str, Any]], None] | None = None,
                     trap: Any = None) -> tuple[list[LogEvent], float, float]:
@@ -404,7 +677,8 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
 
     WAF audit entries have their own cursor (cursors["waf"], read and updated in place): they carry the same
     timestamps as the access log lines of the same requests, so a shared cursor would skip them.
-    own_probe(ip, ts, user_agent): True for NovaShield's own scan requests - they count for nothing.
+    own_probe(ip, ts, user_agent, url, method): True for NovaShield's own scan requests - they count for nothing. It is
+    asked once for every new line: it counts them.
     app_lines: logins of self-hosted services (mail, Proxmox, Nextcloud ...) - own cursor cursors["app"].
     traffic(info): called with every new access log request (the cross-address statistics of novashield.botnet).
     trap: a traps.Lookup that recognizes bait logins and fake files.
@@ -417,65 +691,59 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
     waf_cursor = float((cursors or {}).get("waf", 0) or 0)
     waf_after = max(datetime.fromtimestamp(waf_cursor, timezone.utc).replace(tzinfo=None), floor) if waf_cursor else floor
     max_waf = waf_after
+    # a line without a usable time is left to the live stream: here it would count again at every probe
     for line in ssh_lines:
         if line.startswith("#"):
             continue
         ev = parse_ssh_line(line, host_tz, now)
-        if ev and ev.ts > ssh_after:
+        if ev and ev.dated and ev.ts > ssh_after:
             events.append(ev)
             max_ssh = max(max_ssh, ev.ts)
             hit = trap.line(ev, line, "SSH login") if trap is not None else None
             if hit:
                 events.append(hit)
-    per_ip_404: dict[str, int] = defaultdict(int)
-    per_ip_err: dict[str, int] = defaultdict(int)
-    per_ip_auth: dict[str, int] = defaultdict(int)
+    refused: dict[tuple[str, str], list[datetime]] = defaultdict(list)
     per_ip_req: dict[str, list[datetime]] = defaultdict(list)
     for line in web_lines:
         if line.startswith("#"):
             continue
-        ev, info = parse_web_line(line, now, host_tz)
-        if not info:
+        ev, info = parse_web_line(line, now, host_tz, web_after)
+        if not info or not info["dated"]:
             continue
-        if own_probe is not None and info.get("ua") and own_probe(info["ip"], info["ts"], info["ua"]):
-            if info.get("waf"):  # NovaShield's own scan request: moves the cursor, counts for nothing
-                max_waf = max(max_waf, info["ts"]) if info["ts"] > waf_after else max_waf
-            elif info["ts"] > web_after:
-                max_web = max(max_web, info["ts"])
+        waf = info.get("waf")
+        if info["ts"] <= (waf_after if waf else web_after):
             continue
-        if info.get("waf"):  # own cursor; the access log already counts the same request for 404/error/flood statistics
-            if info["ts"] > waf_after:
-                max_waf = max(max_waf, info["ts"])
-                if ev:
-                    events.append(ev)
+        if waf:
+            max_waf = max(max_waf, info["ts"])
+        else:
+            max_web = max(max_web, info["ts"])
+        if own_probe is not None and info.get("ua") and own_probe(info["ip"], info["ts"], info["ua"], info["url"], info["method"]):
+            continue  # NovaShield's own scan request: moves the cursor, counts for nothing
+        if waf:  # the access log already counts the same request for 404/error/flood statistics
+            if ev:
+                events.append(ev)
             continue
-        if info["ts"] <= web_after:
-            continue
-        max_web = max(max_web, info["ts"])
         if ev:
             events.append(ev)
         hit = trap.web(info) if trap is not None else None
         if hit:
             events.append(hit)
-        if info["status"] == 404:
-            per_ip_404[info["ip"]] += 1
-        elif info["status"] in (400, 403, 405) and not info.get("auth"):
-            per_ip_err[info["ip"]] += 1
-        if info.get("auth"):
-            per_ip_auth[info["ip"]] += 1
+        kind = rate_kind(info)
+        if kind:
+            refused[kind, info["ip"]].append(info["ts"])
         per_ip_req[info["ip"]].append(info["ts"])
         if traffic is not None:
             traffic(info)
-    events += aggregate_web(per_ip_404, per_ip_req, flood_threshold, window_s, per_ip_err, per_ip_auth)
+    events += aggregate_web(refused, per_ip_req, flood_threshold, window_s)
     to_epoch = lambda d: d.replace(tzinfo=timezone.utc).timestamp()  # noqa: E731
     app_cursor = float((cursors or {}).get("app", 0) or 0)
     app_after = max(datetime.fromtimestamp(app_cursor, timezone.utc).replace(tzinfo=None), floor) if app_cursor else floor
-    max_app = app_after
+    max_app, parts = app_after, DockerParts()
     for line in app_lines:
-        if line.startswith("#"):
+        if line.startswith("#") or parts.continues(line):
             continue
         ev = parse_app_line(line, host_tz, now)
-        if ev and ev.ts > app_after:
+        if ev and ev.dated and ev.ts > app_after:
             events.append(ev)
             max_app = max(max_app, ev.ts)
             hit = trap.line(ev, line, "login to a service") if trap is not None else None
@@ -487,19 +755,29 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
     return events, to_epoch(max_ssh), to_epoch(max_web)
 
 
-def aggregate_web(per_ip_404: dict[str, int], per_ip_req: dict[str, list[datetime]], flood_threshold: int,
-                  window_s: float, per_ip_err: dict[str, int] | None = None, per_ip_auth: dict[str, int] | None = None) -> list[LogEvent]:
+def _bursts(stamps: list[datetime], limit: int, window_s: float) -> tuple[int, datetime]:
+    """(how many of these moments lie in a window of this length that has at least so many of them, the last of those). A report
+    can cover a day: what is spread over it is no burst."""
+    stamps.sort()
+    first = done = n = 0
+    for i, t in enumerate(stamps):
+        while (t - stamps[first]).total_seconds() > window_s:
+            first += 1
+        if i + 1 - first >= limit:
+            n += i + 1 - max(first, done)
+            done = i + 1
+    return n, stamps[done - 1]
+
+
+def aggregate_web(refused: dict[tuple[str, str], list[datetime]], per_ip_req: dict[str, list[datetime]], flood_threshold: int,
+                  window_s: float) -> list[LogEvent]:
+    """Bursts of refused requests (event, source -> their times) and floods, by the time of the log lines."""
     events = []
-    last = lambda ip: max(per_ip_req[ip]) if per_ip_req.get(ip) else utcnow()  # noqa: E731
-    for ip, n in per_ip_404.items():
-        if n >= 20:
-            events.append(LogEvent(last(ip), ip, "web_404", f"{n} x 404", extra={"count": n}))
-    for ip, n in (per_ip_err or {}).items():
-        if n >= 30:
-            events.append(LogEvent(last(ip), ip, "web_errors", f"{n} x 400/403/405", extra={"count": n}))
-    for ip, n in (per_ip_auth or {}).items():
-        if n >= 5:  # a few typos are normal, a stream of rejected logins is not
-            events.append(LogEvent(last(ip), ip, "web_auth_fail", f"{n} rejected logins (401/403)", extra={"count": n}))
+    for (kind, ip), stamps in refused.items():
+        limit, what = RATES[kind]
+        n, last = _bursts(stamps, limit, window_s)
+        if n:
+            events.append(LogEvent(last, ip, kind, f"{n} {what}", extra={"count": n}))
     for ip, stamps in per_ip_req.items():
         stamps.sort()
         # sliding window: max requests within window_s
@@ -530,25 +808,32 @@ def _nets(items: Iterable[str]) -> list[IPNet]:
     return out
 
 
+class NetSet:
+    """Networks as sorted ranges: one lookup tells whether an address or a network touches any of them."""
+
+    def __init__(self, nets: Iterable[IPNet]) -> None:
+        self.ranges: dict[int, tuple[list[int], list[int]]] = {4: ([], []), 6: ([], [])}
+        for lo, hi, v in sorted((int(n.network_address), int(n.broadcast_address), n.version) for n in nets):
+            starts, ends = self.ranges[v]
+            if ends and lo <= ends[-1] + 1:
+                ends[-1] = max(ends[-1], hi)
+            else:
+                starts.append(lo)
+                ends.append(hi)
+
+    def touches(self, net: IPNet) -> bool:
+        starts, ends = self.ranges[net.version]
+        i = bisect_right(starts, int(net.broadcast_address)) - 1
+        return i >= 0 and ends[i] >= int(net.network_address)
+
+
 def protected_entries(db: Session, settings: dict[str, Any]) -> list[tuple[IPNet, str]]:
     """Every network the Active Shield never blocks, with the reason shown in the UI."""
-    from . import selfaddr
-
     out: list[tuple[IPNet, str]] = [(n, "on the allowlist") for n in _nets(settings.get("shield_allowlist") or [])]
     if settings.get("shield_protect_private", True):
         out += [(n, "private or special address range") for n in PRIVATE]
     out += [(n, "CDN / proxy range") for n in _nets(CDN_RANGES)]
-    # NovaShield's own outbound addresses (its scans must never block NovaShield or, over IPv6, its whole network)
-    out += selfaddr.own_networks()
-    # values reported by hosts or set by logins never widen to networks - except IPv6 to the /64 the address lives
-    # in: privacy addresses rotate inside it, and attackers are grouped per /64 anyway
-    for h in db.query(Host).all():
-        n = _own_net(h.observed_source_ip)
-        if n is not None:
-            out.append((n, f"NovaShield's address as {h.name} sees it"))
-        n = single_host_net(h.address) if h.kind in ("linux", "windows") and h.host_key else None
-        if n is not None:
-            out.append((n, f"address of your system {h.name}"))
+    out += own_entries(db)
     if settings.get("shield_allowlist_admin_ips", True):
         cutoff = utcnow() - timedelta(days=30)
         for u in db.query(User).filter(User.last_login >= cutoff, User.role == "admin").all():
@@ -558,12 +843,17 @@ def protected_entries(db: Session, settings: dict[str, Any]) -> list[tuple[IPNet
     return out
 
 
-def _own_net(value: Any) -> IPNet | None:
-    """NovaShield's source address seen by a server: the address itself, for IPv6 the /64 around it."""
-    n = single_host_net(value)
-    if n is not None and n.version == 6:
-        n = ipaddress.ip_network(f"{n.network_address}/64", strict=False)
-    return n
+def own_entries(db: Session) -> list[tuple[IPNet, str]]:
+    """NovaShield's own addresses (its scans must never block NovaShield or, over IPv6, its whole network) and those
+    of the systems it manages. What a single server reports about NovaShield's address, or only the DNS says about a
+    system's, is not enough to get here without an admin."""
+    hosts, said = selfaddr.host_rows(db), selfaddr.answers(db)
+    out = selfaddr.own_networks() + selfaddr.confirmed_networks(hosts, said)
+    for h in hosts:
+        nets = (single_host_net(a) for a in selfaddr.system_addresses(h))
+        out += [(n, f"address of your system {h.name}") for n in nets if n is not None]
+        out += [(n, f"address of your system {h.name}, confirmed by an admin") for n in selfaddr.dns_networks(h) if said.get(str(n))]
+    return out
 
 
 def protected_networks(db: Session, settings: dict[str, Any]) -> list[IPNet]:
@@ -643,74 +933,333 @@ class IngestResult:
     logins: list[LogEvent] = field(default_factory=list)
     suspicious: list[str] = field(default_factory=list)
     attack_events: int = 0
+    lines: int = 0  # log lines the report was too long for
+    skipped: int = 0  # sources it was too long for
+    waiting: int = 0  # new sources beyond NEW_SOURCES_HOUR: only remembered with their points
+    networks: Counter = field(default_factory=Counter)  # ... and the networks they lie in
+    unlisted: int = 0  # events beyond EVENT_ROWS_HOUR: they count, but are not listed
+
+    def note(self) -> str:
+        """What a report was too long for, in one line for the server's page ("" = everything was read)."""
+        parts = [f"{self.lines:,} log lines"] * bool(self.lines) + [f"{self.skipped:,} source addresses"] * bool(self.skipped)
+        cut = (f"The last report was longer than NovaShield reads from one server: {' and '.join(parts)} left out "
+               "(the newest lines and the strongest attackers are read first).") if parts else ""
+        return " ".join(t for t in (cut, self.crowd()) if t)
+
+    def crowd(self) -> str:
+        """The same for more new sources or events within the hour than NovaShield records one by one."""
+        out = []
+        if self.waiting:
+            net, n = self.networks.most_common(1)[0]
+            out.append(f"This server names more new source addresses within an hour than NovaShield records: {self.waiting:,} of the last ones"
+                       f"{f', most of them from {net},' if n > self.waiting / 2 else ''} are only remembered with their points. Whoever reaches the "
+                       "block threshold is recorded and blocked all the same.")
+        if self.unlisted:
+            out.append(f"{self.unlisted:,} of its last attack events count, but are not listed: there are too many within the hour.")
+        return " ".join(out)
 
 
-def ingest(db: Session, host: Host, events: list[LogEvent], settings: dict[str, Any], now: datetime | None = None) -> IngestResult:
-    """Persist attack events and update fleet-wide IP scores."""
-    now = now or utcnow()
-    res = IngestResult()
+# What one server may deliver. Normal servers stay far below; for the others the newest lines and the sources with the
+# most points come first, and the rest is counted (IngestResult.note).
+MAX_LINES = {"ssh": 20000, "web": 60000, "app": 20000}  # log lines per report (the collector sends at most 48,000 web lines)
+MAX_SOURCES = 5000  # sources scored per report: this many of web requests and as many of logins, so neither hides the other
+NEW_SOURCES_HOUR = 10000  # sources nobody has reported before, per server and hour (_new_source) ...
+NEW_PER_NETWORK = 1000  # ... of which one IPv6 /48 gets this many
+MAX_REMEMBERED = 100000  # sources beyond that, remembered with their points
+SOURCES_PER_WRITE = 200  # sources per transaction: the write lock is held for some milliseconds, then others have a turn
+ROWS_PER_NETWORK = 10  # event rows per IPv6 network and kind; further addresses of it share one row
+EVENT_ROWS_HOUR = 5000  # event rows per server and hour, for web requests and for logins; then a source gets one row per kind and
+# hour, up to twice this number
+EVIDENCE_H = 24  # reports that arrived earlier do not count as what a second server saw
+STRONG = 5  # times the block threshold: a source far above it
+
+_turns: dict[int, threading.Lock] = defaultdict(threading.Lock)  # one reader per server (stream, probe and scan overlap)
+_named: dict[int, dict[str, Any]] = {}  # server -> the new sources it named in the current hour
+_storing: set[int] = set()  # servers whose long report is being stored
+_event_rows: dict[int, dict[str, Any]] = {}  # server -> the event rows of the current hour, and the failed logins without one (_rows_of)
+
+
+def host_turn(host_id: int) -> threading.Lock:
+    """Hold this while reading what a server delivered - and take it before a database session is open."""
+    return _turns[host_id]
+
+
+def newest_lines(source: str, lines: list[str], res: IngestResult) -> list[str]:
+    """The lines of one log that are read, cut to length; the ones too many are counted in the result."""
+    limit = MAX_LINES[source]
+    res.lines += max(0, len(lines) - limit)
+    return [clip_line(source, l) for l in lines[-limit:]]
+
+
+def _give_way(db: Session, since: float) -> None:
+    """End a transaction and leave the write lock to others for as long as it was held - longer while several servers' long
+    reports are stored at once: together they use it half of the time at most."""
+    db.commit()
+    time.sleep(min(0.25, max(0.005, time.monotonic() - since)) * max(1, 2 * len(_storing) - 1))
+
+
+def _weights(settings: dict[str, Any]) -> dict[str, float]:
     weights = dict(WEIGHTS)
     if not settings.get("shield_block_ai_crawlers", True):
         weights["web_ai_crawler"] = 0.0
     weights["trap_use"] = max(weights["trap_use"], float(settings.get("shield_threshold", 20) or 20) + 5)
-    half_life = float(settings.get("shield_score_decay_hours", 24) or 24)
-    grouped: dict[tuple[str, str], list[LogEvent]] = defaultdict(list)
-    from . import selfaddr
+    return weights
 
+
+def _near(key: str) -> str:
+    """The network a source shares with its neighbours: IPv6 /48, IPv4 /24."""
+    first = key.split(":", 3)[:3]
+    if len(first) == 3 and not {"", "0"} & set(first):  # the usual form, without the cost of parsing
+        return f"{':'.join(first)}::/48"
+    addr = ip_obj(key)
+    return str(ipaddress.ip_network(f"{addr}/{48 if addr.version == 6 else 24}", strict=False)) if addr else ""
+
+
+def _is_web(kinds: Iterable[str]) -> bool:
+    return all(k.startswith(("web_", "waf_", "trap_")) for k in kinds)
+
+
+def _new_source(host_id: int, key: str, web: bool, points: float, events: int, threshold: float, now_ts: float) -> tuple[float, int] | None:
+    """A source nobody has reported before: its points and events, or None when the server has named too many within this hour.
+
+    Web requests and logins have their own number of places. So have sources that reach the block threshold and those far
+    above it, and those beyond the number are remembered with their points until they do: a flood of sources that send one
+    request each - from one network or from everywhere - does not hide an attacker who goes on."""
+    cur, hour = _named.get(host_id), int(now_ts // 3600)
+    if cur is None or cur["hour"] != hour:
+        old = cur["waiting"] if cur and cur["hour"] == hour - 1 else {}  # half of the points last another hour
+        cur = _named[host_id] = {"hour": hour, "n": Counter(), "waiting": {
+            w: {k: (p / 2, n) for k, (p, n) in old.get(w, {}).items() if p >= 1} for w in (False, True)}}
+    n, waiting, near = cur["n"], cur["waiting"][web], _near(key) if ":" in key else ""
+    before = waiting.pop(key, (0.0, 0))
+    points, events = points + before[0], events + before[1]
+    for level in range(1 + (points >= threshold) + (points >= STRONG * threshold)):
+        if n[web, level] < NEW_SOURCES_HOUR and not (near and n[web, level, near] >= NEW_PER_NETWORK):
+            n[web, level] += 1
+            n[web, level, near] += 1
+            return points, events
+    waiting[key] = (points, events)
+    if len(waiting) > MAX_REMEMBERED:  # the half with the most points stays, of equal ones the last named
+        cur["waiting"][web] = dict(sorted(waiting.items(), key=lambda kv: kv[1][0])[len(waiting) // 2:])
+    return None
+
+
+def _not_listed(key: str) -> int:
+    """Failed logins of a source without an event row: it is only remembered so far, or there were too many rows."""
+    return (sum(cur["waiting"][False].get(key, (0, 0))[1] for cur in list(_named.values()))
+            + sum(cur["failed"].get(key, (0, 0))[0] for cur in list(_event_rows.values())))
+
+
+def _chunks(items: list, n: int) -> Iterable[list]:
+    return (items[i:i + n] for i in range(0, len(items), n))
+
+
+def _epoch(t: datetime) -> float:
+    return t.replace(tzinfo=timezone.utc).timestamp()
+
+
+def credit(t: ThreatIP, host_id: int | None, points: float, at: datetime, now: datetime, half_life: float) -> None:
+    """Give an entry points for what happened at a time (of the log line), and keep whose word they are: the server's, or
+    NovaShield's own decoys' (None). That part goes by the time the report arrived - a server chooses what its lines say."""
+    stamp, me, shares, more = round(_epoch(now)), str(host_id or 0), dict(t.shares or {}), 0.0
+    if host_id and host_id not in (t.host_ids or []):
+        if points and any(h not in ("0", me) and p > 0 and stamp - s < EVIDENCE_H * 3600 for h, (p, s) in shares.items()):
+            more = 10.0  # the same source attacks several of your systems: part of the score, but nobody's word
+        t.host_ids = [*(t.host_ids or []), host_id]
+    if points:
+        p, s = shares.get(me, (0.0, stamp))
+        t.shares = {**shares, me: [round(decayed(p, now - timedelta(seconds=stamp - s), now, half_life) + points, 2), stamp]}
+    last = max(t.last_seen or at, at)
+    t.score = round(decayed(t.score or 0.0, t.last_seen, last, half_life) + decayed(points + more, at, last, half_life), 2)
+    t.last_seen = last
+
+
+def ingest(db: Session, host: Host, events: list[LogEvent], settings: dict[str, Any], now: datetime | None = None,
+           marks: dict[str, Any] | None = None) -> IngestResult:
+    """Persist attack events and update fleet-wide IP scores. ``marks``: how far the logs are read with these events; stored with
+    the first part of them, so that a report that ends halfway is not counted a second time.
+
+    A long report is written in several short transactions, so this runs in a worker thread. An error is raised only
+    while nothing has been stored yet; after that the parts written so far stay and the result counts the missing ones."""
+    now, marks = now or utcnow(), marks or {}
+    res = IngestResult()
+    weights = _weights(settings)
+    with db.no_autoflush:  # nothing is written - and nobody waits for it - until the points are added up
+        scans = selfaddr.ScanTraffic(db)
+    view = selfaddr.view_of(host)  # where this server sees NovaShield: its word is enough for its own reports
+    groups: dict[str, dict[tuple[str, str], list[LogEvent]]] = {}
+    keys: dict[str, str] = {}
+    here: set[str] = set()
     for ev in events:
-        if ev.kind != "ssh_login" and selfaddr.own_traffic(ev.ip, ev.ts):
-            continue  # NovaShield's own scan (ports, TLS, SMB) from its own address
         if ev.kind == "ssh_login":
             res.logins.append(ev)
-        else:
-            grouped[(ev.ip, ev.kind)].append(ev)
-    for (ip, kind), evs in grouped.items():
-        count = sum(int(e.extra.get("count", 1)) for e in evs)
-        last_ts = max(e.ts for e in evs)
-        db.add(ThreatEvent(ip=ip, host_id=host.id, kind=kind, count=count, ts=last_ts, sample=evs[-1].sample[:500]))
-        key, prefix = threat_key(ip, settings)  # the event keeps the real address, the score adds up per IPv6 /64
-        t = db.query(ThreatIP).filter(ThreatIP.ip == key).first()
-        if t is None:
-            t = ThreatIP(ip=key, prefix_len=prefix, score=0.0, first_seen=last_ts, last_seen=last_ts, kinds={}, host_ids=[])
-            db.add(t)
-        ip = key
-        base = decayed(t.score or 0.0, t.last_seen, now, half_life)
-        add = weights.get(kind, 1.0) * count
-        hosts = list(t.host_ids or [])
-        if host.id not in hosts:
-            if hosts:
-                add += 10.0  # the same source attacks several of your systems
-            hosts.append(host.id)
-        t.host_ids = hosts
-        t.score = round(base + add, 2)
-        kinds = dict(t.kinds or {})
-        kinds[kind] = kinds.get(kind, 0) + count
-        t.kinds = kinds
-        t.events_total = (t.events_total or 0) + count
-        t.last_seen = max(t.last_seen or last_ts, last_ts)
-        res.touched.add(ip)
-        res.attack_events += count
-    db.flush()
-    _handle_logins(db, host, res, now)
-    from . import traps
-
-    traps.record(db, host, events, settings, now)
+            continue
+        if scans.own(ev.ip, ev.ts, ev.kind):
+            continue  # NovaShield's own scan (ports, TLS, SMB)
+        key = keys.get(ev.ip)
+        if key is None:
+            key = keys[ev.ip] = threat_key(ev.ip, settings)[0]  # the event keeps the real address, the score adds up per IPv6 /64
+            if view is not None and is_protected(ev.ip, [view]):
+                here.add(ev.ip)
+        groups.setdefault(key, {}).setdefault((ev.ip, ev.kind), []).append(ev)
+    counts = {key: {k: min(10 ** 6, sum(int(e.extra.get("count", 1)) for e in evs)) for k, evs in g.items()} for key, g in groups.items()}
+    points = {key: sum(weights.get(kind, 1.0) * n for (ip, kind), n in c.items() if ip not in here) for key, c in counts.items()}
+    entered = {threat_key(ip, settings)[0] for ip in {e.ip for e in res.logins}}  # who logged in comes first: did it guess before?
+    order: list[str] = []
+    for web in (False, True):
+        some = sorted((k for k, c in counts.items() if _is_web(kind for _, kind in c) == web), key=lambda k: (k in entered, points[k]), reverse=True)
+        res.skipped += max(0, len(some) - MAX_SOURCES)
+        order += some[:MAX_SOURCES]
+    stored, long = False, len(order) > SOURCES_PER_WRITE
+    if long:
+        _storing.add(host.id)
+    try:
+        for part in _chunks(order, SOURCES_PER_WRITE):
+            _writing(db, host)
+            since = time.monotonic()
+            set_marks(db, host, marks)
+            _store_sources(db, host, part, groups, counts, points, settings, now, res)
+            if long:
+                _give_way(db, since)
+                stored = True
+    except Exception as exc:  # noqa: BLE001 - e.g. the database was busy for too long
+        if not stored:
+            raise
+        db.rollback()
+        missing = len(order) - order.index(part[0])
+        res.skipped += missing
+        log.warning("%s sources reported by host %s not stored: %s", missing, host.id, str(exc)[:300])
+    finally:
+        _storing.discard(host.id)
+    try:
+        set_marks(db, host, marks)
+        _handle_logins(db, host, res, settings, now)
+        _record_traps(db, host, events, settings, now)
+    except Exception as exc:  # noqa: BLE001
+        if not stored:
+            raise
+        db.rollback()
+        log.warning("logins and traps reported by host %s not stored: %s", host.id, str(exc)[:300])
     return res
 
 
-def _handle_logins(db: Session, host: Host, res: IngestResult, now: datetime) -> None:
+FAILED_LOGIN = ("ssh_failed", "ssh_invalid_user", "ssh_preauth")
+
+
+def _rows_of(host_id: int) -> dict[str, Any]:
+    """What was written of a server within this hour: n - event rows of web requests (True) and of logins (False), failed - the
+    failed logins of the last 24 hours that got no row: source -> (number, hour)."""
+    cur, hour = _event_rows.get(host_id), int(time.time() // 3600)
+    if cur is None or cur["hour"] != hour:
+        failed = {k: v for k, v in cur["failed"].items() if hour - v[1] < 24} if cur else {}
+        cur = _event_rows[host_id] = {"hour": hour, "n": {True: 0, False: 0}, "failed": failed}
+    return cur
+
+
+def _without_row(cur: dict[str, Any], key: str, n: int) -> None:
+    failed = cur["failed"]
+    failed[key] = (failed.pop(key, (0, 0))[0] + n, cur["hour"])
+    if len(failed) > MAX_REMEMBERED:  # the half with the most failures stays, of equal ones the last
+        cur["failed"] = dict(sorted(failed.items(), key=lambda kv: kv[1][0])[len(failed) // 2:])
+
+
+def _writing(db: Session, host: Host) -> None:
+    """Take the database's write lock now: what is read from here to the commit is not changed by another server's report meanwhile."""
+    db.flush()
+    db.query(Host).filter(Host.id == host.id).update({"name": Host.name}, synchronize_session=False)
+
+
+def set_marks(db: Session, host: Host, marks: dict[str, Any]) -> None:
+    """Change some of what is remembered of a server in log_cursors: how far its logs are read, who logged in, a planned reboot,
+    the jobs of the day, the last external scan. Worker threads and the event loop do that at the same time: what others have
+    written meanwhile stays."""
+    if any((host.log_cursors or {}).get(k) != v for k, v in marks.items()):
+        _writing(db, host)
+        db.refresh(host, ["log_cursors"])
+        host.log_cursors = {**(host.log_cursors or {}), **marks}
+
+
+def _store_sources(db: Session, host: Host, part: list[str], groups: dict, counts: dict, points: dict[str, float], settings: dict[str, Any],
+                   now: datetime, res: IngestResult) -> None:
+    half_life = float(settings.get("shield_score_decay_hours", 24) or 24)
+    threshold = float(settings.get("shield_threshold", 20) or 20)
+    rows = _rows_of(host.id)
+    shared: dict[tuple[str, str], ThreatEvent] = {}  # rows that take more than one event: (source, kind) -> row
+    with db.no_autoflush:
+        known = {t.ip: t for t in db.query(ThreatIP).filter(ThreatIP.ip.in_(part)).populate_existing().all()}
+        if max(rows["n"].values()) >= EVENT_ROWS_HOUR:
+            last = (db.query(func.max(ThreatEvent.id)).filter(ThreatEvent.ip.in_(part), ThreatEvent.host_id == host.id,
+                                                              ThreatEvent.ts >= now - timedelta(hours=1)).group_by(ThreatEvent.ip, ThreatEvent.kind))
+            shared = {(e.ip, e.kind): e for e in db.query(ThreatEvent).filter(ThreatEvent.id.in_([i for i, in last])).all()}
+    for key in part:
+        last_ts = min(now, max(e.ts for evs in groups[key].values() for e in evs))
+        t, add, waited = known.get(key), points[key], 0
+        if t is None:
+            n = sum(counts[key].values())
+            new = _new_source(host.id, key, _is_web(kind for _, kind in counts[key]), add, n, threshold, time.time())
+            if new is None:
+                res.waiting += 1
+                res.networks[_near(key)] += 1
+                continue
+            add, waited = new[0], new[1] - n
+            t = ThreatIP(ip=key, prefix_len=threat_key(key, settings)[1], score=0.0, first_seen=last_ts, last_seen=last_ts, kinds={},
+                         host_ids=[], shares={})
+            db.add(t)
+        own_rows, kinds, total = Counter(), dict(t.kinds or {}), 0
+        for (ip, kind), evs in groups[key].items():
+            n, at = counts[key][ip, kind] + waited, min(now, max(e.ts for e in evs))  # what was only remembered counts with the first kind
+            waited = 0
+            total += n
+            kinds[kind] = kinds.get(kind, 0) + n
+            own_rows[kind] += 1
+            web = _is_web([kind])
+            alone = rows["n"][web] < EVENT_ROWS_HOUR and own_rows[kind] <= ROWS_PER_NETWORK
+            row = None if alone else shared.get((key, kind))
+            if row is not None:
+                row.count, row.ts = row.count + n, max(row.ts, at)
+            elif rows["n"][web] < 2 * EVENT_ROWS_HOUR:
+                rows["n"][web] += 1
+                row = ThreatEvent(ip=ip if alone else key, host_id=host.id, kind=kind, count=n, ts=at, sample=evs[-1].sample[:500])
+                db.add(row)
+                if not alone:
+                    shared[key, kind] = row
+            else:
+                res.unlisted += n
+                if kind in FAILED_LOGIN:
+                    _without_row(rows, key, n)
+        credit(t, host.id, add, last_ts, now, half_life)
+        t.kinds, t.events_total = kinds, (t.events_total or 0) + total
+        res.touched.add(key)
+        res.attack_events += total
+    db.flush()
+
+
+def _record_traps(db: Session, host: Host, events: list[LogEvent], settings: dict[str, Any], now: datetime) -> None:
+    from . import traps
+
+    hits = [e for e in events if e.kind in traps.KINDS]
+    if len(hits) > 100:  # the same source with the same bait again tells nothing new
+        hits = list({(e.kind, e.ip, e.extra.get("tag"), e.extra.get("served")): e for e in hits}.values())[:1000]
+    for part in _chunks(hits, 100):
+        since = time.monotonic()
+        traps.record(db, host, part, settings, now)
+        if len(hits) > 100:
+            _give_way(db, since)
+
+
+MAX_LOGINS = 200  # different logins judged per report
+
+
+def _handle_logins(db: Session, host: Host, res: IngestResult, settings: dict[str, Any], now: datetime) -> None:
     if not res.logins:
         return
-    cursors = dict(host.log_cursors or {})
-    known: list[str] = list(cursors.get("login_ips", []))
-    src = host.observed_source_ip
-    for ev in res.logins:
-        if ev.ip == src:
-            continue
-        fails = db.query(ThreatEvent).filter(
-            ThreatEvent.ip == ev.ip, ThreatEvent.kind.in_(["ssh_failed", "ssh_invalid_user", "ssh_preauth"]),
-            ThreatEvent.ts >= now - timedelta(hours=24)).all()
-        nfail = sum(f.count for f in fails)
+    known: list[str] = list((host.log_cursors or {}).get("login_ips", []))
+    own = selfaddr.expected_logins(db, host)
+    for ev in list({(e.user, e.ip): e for e in res.logins if not own(e.user, e.ip, e.ts)}.values())[-MAX_LOGINS:]:
+        key = threat_key(ev.ip, settings)[0]
+        nfail = _not_listed(key) + (db.query(func.sum(ThreatEvent.count)).filter(
+            ThreatEvent.ip.in_({ev.ip, key}), ThreatEvent.kind.in_(FAILED_LOGIN),
+            ThreatEvent.ts >= now - timedelta(hours=24)).scalar() or 0)
         if nfail >= 5:
             msg = f"{ev.user}@{ev.ip} logged in via {ev.extra.get('method')} after {nfail} failed attempts in 24h"
             res.suspicious.append(msg)
@@ -724,30 +1273,129 @@ def _handle_logins(db: Session, host: Host, res: IngestResult, now: datetime) ->
                    dedup_key=f"login:{host.id}:{ev.ip}", link_path=f"/#/hosts/{host.id}")
         if ev.ip not in known:
             known.append(ev.ip)
-    cursors["login_ips"] = known[-100:]
-    host.log_cursors = cursors
+    set_marks(db, host, {"login_ips": known[-100:]})
 
 
-_single_host_blocks: dict[int, deque] = defaultdict(deque)  # host -> times of blocks only its logs justified
+class Budget:
+    """The blocks that only one server's reports justified within the last hour, in total and per network (_near).
+
+    So that one network cannot use the hour up for all other attackers, an IPv6 /48 gets a tenth of the limit and an IPv4 /24
+    a quarter. The last fifth is kept for sources far above the threshold, which also get half as much again per network."""
+
+    def __init__(self) -> None:
+        self.blocks: deque[tuple[float, str]] = deque()
+        self.near: Counter = Counter()
+        self.looked = 0.0  # when the sources that wait for this server's next blocks were last looked through
+
+    def __len__(self) -> int:
+        return len(self.blocks)
+
+    def room(self, limit: int, now_ts: float, strong: bool = False) -> bool:
+        while self.blocks and now_ts - self.blocks[0][0] > 3600:
+            near = self.blocks.popleft()[1]
+            self.near[near] -= 1
+            if self.near[near] <= 0:
+                del self.near[near]
+        return len(self.blocks) < limit - (0 if strong else limit // 5)
+
+    def fits(self, limit: int, now_ts: float, near: str, strong: bool) -> bool:
+        share = max(10, limit // (10 if ":" in near else 4))
+        return self.room(limit, now_ts, strong) and self.near[near] < share + (max(5, share // 2) if strong else 0)
+
+    def take(self, now_ts: float, near: str) -> None:
+        self.blocks.append((now_ts, near))
+        self.near[near] += 1
 
 
-def _single_host_budget(host_id: int, limit: int, now_ts: float) -> bool:
-    """One server's logs alone may block at most `limit` addresses an hour fleet-wide.
+_single_host_blocks: dict[int, Budget] = defaultdict(Budget)
+_budget_lock = threading.Lock()
+
+
+def _single_host_budget(host_id: int, limit: int, now_ts: float, near: str = "", strong: bool = False) -> bool:
+    """One server's reports alone may block at most `limit` addresses an hour fleet-wide.
 
     Whoever has root on one server can write any log line; this keeps such a server from blocking half
     the internet for every other server. Evidence from two or more servers is not limited."""
-    dq = _single_host_blocks[host_id]
-    while dq and now_ts - dq[0] > 3600:
-        dq.popleft()
-    if len(dq) >= limit:
-        return False
-    dq.append(now_ts)
-    return True
+    with _budget_lock:
+        b = _single_host_blocks[host_id]
+        if not b.fits(limit, now_ts, near, strong):
+            return False
+        b.take(now_ts, near)
+        return True
+
+
+_BRIEF = (ThreatIP.id, ThreatIP.ip, ThreatIP.score, ThreatIP.last_seen)
+_WHOLE = (*_BRIEF, ThreatIP.prefix_len, ThreatIP.host_ids, ThreatIP.shares, ThreatIP.note, ThreatIP.held_by)
+
+
+def _above(db: Session, threshold: float, half_life: float, now: datetime, *conds: Any, most: int | None = None, cols: tuple = _WHOLE) -> list[tuple[float, Any]]:
+    """(current score, row) of the observed entries over the threshold, the highest score first."""
+    q = (db.query(*cols).filter(ThreatIP.status == "observed", ThreatIP.score >= threshold, *conds))
+    if half_life > 0:  # scores only fall: after n half-lives an entry needs 2^n times the threshold to be still above it
+        step = timedelta(hours=min(half_life, 24 * 3650))  # with more than ten years every entry is still above it
+        q = q.filter(or_(ThreatIP.score >= threshold * 2 ** 16, *(
+            (ThreatIP.score >= threshold * 2 ** n) & (ThreatIP.last_seen >= now - step * (n + 1)) for n in range(16))))
+    if most is not None:
+        q = q.order_by(ThreatIP.score.desc()).limit(most)
+    cur = [(decayed(r.score, r.last_seen, now, half_life), r) for r in q.all()]
+    return sorted((c for c in cur if c[0] >= threshold), key=lambda c: (c[0], c[1].last_seen), reverse=True)
+
+
+HELD_EVERY_S = 60  # the sources that wait for one server's next blocks are looked through at most this often
+
+
+def _held_back(db: Session, limit: int, above: Callable[..., list], strong: float, now_ts: float) -> list[Iterable[tuple[float, Any]]]:
+    """For each server whose hour is not used up: the sources held back so far, until it is. Strongest first."""
+    def room(b: Budget) -> bool:
+        with _budget_lock:
+            return b.room(limit, now_ts, True)
+
+    def rows(hid: int, b: Budget) -> Iterable[tuple[float, Any]]:
+        for score, brief in above(ThreatIP.held_by == hid, cols=_BRIEF):
+            near = _near(brief.ip)
+            with _budget_lock:
+                if not b.room(limit, now_ts, True):
+                    return
+                fits = b.fits(limit, now_ts, near, score >= strong)
+            yield from above(ThreatIP.id == brief.id) if fits else ()
+    out = []
+    for hid, in db.query(ThreatIP.held_by).filter(ThreatIP.held_by.isnot(None)).distinct().all():
+        b = _single_host_blocks[hid]
+        if now_ts - b.looked >= HELD_EVERY_S and room(b):
+            b.looked = now_ts
+            out.append(rows(hid, b))
+    return out
+
+
+def _supplier(r: Any, threshold: float, now_ts: float) -> int | None:
+    """The one server whose reports carry an entry - None when another one, or NovaShield's own decoys, saw a real share of it.
+    Only reports that arrived within EVIDENCE_H count; when there are none, it is the server that reported last."""
+    shares = {int(h): (p, s) for h, (p, s) in (r.shares or {}).items()}
+    recent = {h: p for h, (p, s) in shares.items() if now_ts - s < EVIDENCE_H * 3600}
+    top = max((h for h in recent if h), key=recent.__getitem__, default=0)
+    if top:
+        return None if sum(recent.values()) - recent[top] >= threshold / 4 else top
+    if recent:
+        return None
+    last = max(shares, key=lambda h: shares[h][1], default=0) if shares else (list(r.host_ids or []) or [0])[-1]
+    return last or None
+
+
+MAX_BLOCKS = 500  # new blocks per run; the next run (seconds later) takes the next ones
+MAX_DECIDED = 5000  # undecided entries the periodic run looks at
+OWN_NOTE, OWN_BLOCKED = "held: perhaps your own address", "perhaps your own address"
+_reported: dict[int, float] = {}  # entry -> when it was reported in monitor mode
+
+
+def _mark(db: Session, ids: list[int], note: str, held_by: int | None = None) -> None:
+    for part in _chunks(ids, 500):
+        db.query(ThreatIP).filter(ThreatIP.id.in_(part)).update({"note": note, "held_by": held_by})
 
 
 def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = None,
              now: datetime | None = None) -> list[ThreatIP]:
-    """Apply block decisions. Returns newly blocked entries."""
+    """Apply block decisions: about the given entries, or - the periodic run, in a worker thread - about all that are still
+    undecided or held back. Returns newly blocked entries."""
     now = now or utcnow()
     mode = settings.get("shield_mode", "monitor")
     threshold = float(settings.get("shield_threshold", 20) or 20)
@@ -760,48 +1408,67 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
         t.score = round(decayed(t.score, t.last_seen, now, half_life), 2)
     if ips is None:  # the periodic run (scheduler): blocks NovaShield's own addresses never should have had
         release_own(db)
+        _ask_about_blocked(db)
     if mode == "off":
         return []
-    q = db.query(ThreatIP).filter(ThreatIP.status == "observed")
-    if ips is not None:
-        ips = list(ips)
-        if not ips:
-            return []
-        q = q.filter(ThreatIP.ip.in_(ips))
-    candidates = [t for t in q.all() if decayed(t.score, t.last_seen, now, half_life) >= threshold]
-    if not candidates:
-        return []
-    entries = protected_entries(db, settings)
     try:
-        limit = max(0, int(float(settings.get("shield_single_host_block_limit", 200) or 0)))
+        limit = max(0, int(float(settings.get("shield_single_host_block_limit", 200) or 0))) if mode == "protect" else 0
     except (TypeError, ValueError):
         limit = 200
-    newly = []
-    for t in candidates:
+
+    def above(*conds: Any, **kw: Any) -> list[tuple[float, Any]]:
+        return _above(db, threshold, half_life, now, *conds, **kw)
+    if ips is not None:
+        candidates: Iterable[tuple[float, Any]] = heapq.merge(*(above(ThreatIP.ip.in_(part)) for part in _chunks(list(ips), 500)), key=lambda c: c[0], reverse=True)
+    else:  # an entry found protected is looked at again when something new is reported about it
+        candidates = heapq.merge(above(~ThreatIP.note.like("protected%"), *([ThreatIP.held_by.is_(None)] if limit else []), most=MAX_DECIDED),
+                                 *(_held_back(db, limit, above, STRONG * threshold, time.time()) if limit else []), key=lambda c: c[0], reverse=True)
+    lists: tuple[NetSet, ...] = ()
+    newly: list[ThreatIP] = []
+    protected: list[int] = []
+    unsure: list[Any] = []
+    held: dict[int, list[Any]] = defaultdict(list)
+    told = 0
+    for score, r in candidates:
+        if not lists:
+            named = selfaddr.unconfirmed(db)
+            lists = NetSet(n for n, _ in protected_entries(db, settings)), NetSet(x.net for x in named), NetSet(x.net for x in named if x.ask)
+        net = net_obj(target(r))
+        if net is None or lists[0].touches(net):
+            if not (r.note or "").startswith("protected"):
+                protected.append(r.id)
+            continue
+        if lists[1].touches(net):  # one server sees NovaShield there, or the DNS names it for a system: the admin decides (own_address)
+            if r.note != OWN_NOTE and lists[2].touches(net):
+                unsure.append(r)
+            continue
+        if mode != "protect":  # reported once a day
+            if time.time() - _reported.get(r.id, 0) < 86400:
+                continue
+            if told >= MAX_BLOCKS:
+                break
+            if len(_reported) > 20000:
+                _reported.clear()
+            _reported[r.id] = time.time()
+            told += 1
+        elif limit:
+            by = _supplier(r, threshold, _epoch(now))
+            if by is not None and not _single_host_budget(by, limit, time.time(), _near(r.ip), score >= STRONG * threshold):
+                held[by].append(r)
+                continue
+        t = db.get(ThreatIP, r.id)
+        if t is None or t.status != "observed":
+            continue
         kinds = ", ".join(f"{KIND_LABEL.get(k, k)} x{v}" for k, v in sorted((t.kinds or {}).items(), key=lambda kv: -kv[1])[:4])
         hosts = len(t.host_ids or [])
-        why = protected_reason(target(t), entries)
-        if why:
-            if not (t.note or "").startswith("protected"):
-                t.note = "protected"
-            continue
-        if mode == "protect" and limit and hosts == 1 and not _single_host_budget(t.host_ids[0], limit, time.time()):
-            if t.note != "held":
-                t.note = "held"
-                host = db.get(Host, t.host_ids[0])
-                hname = host.name if host else f"#{t.host_ids[0]}"
-                notify("attack_detected", "high", f"{hname} reports unusually many attackers - blocks held",
-                       f"The logs of {hname} alone justified {limit} blocks within an hour. Further blocks based only on "
-                       "this server's logs wait until the hour is over, so one server cannot block large parts of the "
-                       "internet for all others. If this is a real attack, raise 'blocks per server and hour' in the "
-                       "Active Shield settings; if not, its logs may be forged - check who has root there.",
-                       host=hname, dedup_key=f"held:{t.host_ids[0]}", link_path="/#/shield")
-            continue
         if mode == "protect":
             hours = bans[min(t.block_count or 0, len(bans) - 1)]
             t.status = "blocked"
             t.blocked_until = now + timedelta(hours=float(hours))
             t.block_count = (t.block_count or 0) + 1
+            t.held_by = None
+            if (t.note or "").startswith(("held", "protected")):
+                t.note = ""
             newly.append(t)
             from . import intel
 
@@ -811,6 +1478,8 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
                    f"Blocked {target(t)} for {hours}h", f"Score {t.score:.0f} - {kinds}. Seen on {hosts} system(s). "
                    f"Ban #{t.block_count}.", dedup_key=f"block:{t.ip}", link_path=f"/#/shield/ip/{t.ip}",
                    actions=[{"action": "unblock_ip", "params": {"ip": t.ip}, "label": "Unblock (false alarm)"}])
+            if len(newly) >= MAX_BLOCKS:
+                break
         else:
             notify("attack_detected", "medium", f"Attacker {target(t)} crossed the block threshold (monitor mode)",
                    f"Score {t.score:.0f} - {kinds}. Seen on {hosts} system(s). Enable 'protect' mode to block automatically.",
@@ -818,27 +1487,110 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
                    actions=[{"action": "block_ip", "params": {"ip": t.ip, "hours": 24}, "label": "Block 24h"},
                             {"action": "block_ip", "params": {"ip": t.ip, "hours": 168}, "label": "Block 7 days"}])
     db.flush()
+    _mark(db, protected, "protected")
+    if unsure:
+        _mark(db, [r.id for r in unsure], OWN_NOTE)
+        for r in unsure:
+            _notify_unsure(db.get(ThreatIP, r.id), named)
+    for hid, rows in held.items():
+        fresh = [r.id for r in rows if r.note != "held" or r.held_by != hid]
+        if fresh:
+            _mark(db, fresh, "held", hid)
+            _notify_held(db, hid, rows, limit)
+    db.flush()
     return newly
+
+
+def _ask_about_blocked(db: Session) -> None:
+    """An address may have been blocked before a server saw NovaShield come from there, or before the DNS named it for a system.
+    Neither lifts a block: the admin is asked."""
+    named = [x for x in selfaddr.unconfirmed(db) if x.ask]
+    keys = {threat_key(str(x.net.network_address), {"shield_ipv6_prefix": p})[0] for x in named for p in (48, 56, 64, 128)}
+    for t in db.query(ThreatIP).filter(ThreatIP.ip.in_(keys), ThreatIP.status == "blocked", ThreatIP.source != "manual").all() if keys else []:
+        if t.note != OWN_BLOCKED and NetSet(x.net for x in named).touches(net_obj(target(t))):
+            t.note = OWN_BLOCKED
+            _notify_unsure(t, named)
+
+
+def _notify_unsure(t: ThreatIP, named: list[selfaddr.Named]) -> None:
+    """Said once per address - the Active Shield page asks for the answer."""
+    net, blocked = net_obj(target(t)), t.status == "blocked"
+    _, h, _, system = next(x for x in named if x.net.version == net.version and x.net.overlaps(net))
+    kinds = ", ".join(f"{KIND_LABEL.get(k, k)} x{v}" for k, v in sorted((t.kinds or {}).items(), key=lambda kv: -kv[1])[:4])
+    if system:
+        whose = f"is it an address of {h.name}"
+        why = (f"but the DNS says that it belongs to {h.address}, the name {h.name} was added with. If that is right, find out what runs on that "
+               "system; if not, it is an attacker - check who can change this name")
+    else:
+        whose = "is it your own address"
+        why = (f"but {h.name} sees NovaShield itself connect from there, and no second server can confirm it. If it is your own internet connection, "
+               f"look for a device with an old password; if not, it is an attacker and {h.name} names a wrong address - check who has root there")
+    notify("gate", "high", f"{target(t)} is {'' if blocked else 'not '}blocked: {whose}?",
+           f"It {'was blocked' if blocked else 'crossed the block threshold'} ({kinds}), {why}. Please answer on the Active Shield page.",
+           host=h.name, dedup_key=f"own:{target(t)}", link_path="/#/shield")
+
+
+def _notify_held(db: Session, host_id: int, rows: list[Any], limit: int) -> None:
+    host = db.get(Host, host_id)
+    hname = host.name if host else f"#{host_id}"
+    done = _single_host_blocks[host_id]
+    waiting = db.query(func.count(ThreatIP.id)).filter(ThreatIP.held_by == host_id, ThreatIP.status == "observed").scalar()
+    near, n = (done.near + Counter(_near(r.ip) for r in rows)).most_common(1)[0]
+    crowd = ""
+    if n >= 10:
+        crowd = f"{n} of these sources lie in the same network {near}. " + (
+            "If they belong together, set 'IPv6 attackers count per' to /48 in the Active Shield settings: it is then blocked as one. "
+            if ":" in near else "If they belong together, block their provider's network on the Active Shield map page. ")
+    notify("attack_detected", "high", f"{hname} reports unusually many attackers - blocks held",
+           f"What {hname} alone reports (logs, honeypot sensor) justified {len(done)} blocks within an hour; at most {limit} are allowed, and "
+           f"a single network gets only a part of them. {waiting} further sources wait until the hour is over, the strongest first, so one "
+           f"server cannot block large parts of the internet for all others. {crowd}If this is a real attack, raise 'blocks per server and "
+           "hour' in the Active Shield settings; if not, its logs may be forged - check who has root there.",
+           host=hname, dedup_key=f"held:{host_id}", link_path="/#/shield")
+
+
+MAX_OBSERVED = 200000
+
+
+def tidy(db: Session) -> int:
+    """Keep the table of observed sources at a size every page and decision can handle: beyond MAX_OBSERVED those go that
+    were not seen for the longest time and never led to a block. Runs in a worker thread, in short transactions."""
+    many = db.query(func.count(ThreatIP.id)).filter(ThreatIP.status == "observed").scalar() - MAX_OBSERVED
+    if many <= 0:
+        return 0
+    old = (ThreatIP.status == "observed", func.coalesce(ThreatIP.block_count, 0) == 0)
+    until, gone = db.query(ThreatIP.last_seen).filter(*old).order_by(ThreatIP.last_seen).offset(many - 1).limit(1).scalar(), 0
+    while until is not None and gone < many:
+        since = time.monotonic()
+        ids = [i for i, in db.query(ThreatIP.id).filter(*old, ThreatIP.last_seen <= until).limit(min(1000, many - gone))]
+        if not ids:
+            break
+        gone += db.query(ThreatIP).filter(ThreatIP.id.in_(ids), *old).delete(synchronize_session=False)
+        _give_way(db, since)
+    log.info("%s sources that were not seen for the longest time removed (at most %s are kept)", f"{gone:,}", f"{MAX_OBSERVED:,}")
+    return gone
 
 
 _release_state: dict[str, Any] = {"t": 0.0, "sig": ""}
 
 
 def release_own(db: Session, force: bool = False) -> list[str]:
-    """Lift blocks that hit NovaShield's own addresses (e.g. its external scan over IPv6 before 0.4.5).
-    Every 5 minutes, or at once when NovaShield's addresses change."""
-    from . import selfaddr
-
-    own = selfaddr.own_networks()
+    """Lift blocks that hit NovaShield's own addresses or those of its systems, from before the address was known.
+    Every 5 minutes, or at once when these addresses change. A block the admin set on a system stays in the list."""
+    own = own_entries(db)
     sig = ",".join(sorted(str(n) for n, _ in own))
     if not own or (not force and sig == _release_state["sig"] and time.time() - _release_state["t"] < 300):
         return []
     _release_state.update(t=time.time(), sig=sig)
-    lifted = []
-    for t in db.query(ThreatIP).filter(ThreatIP.status == "blocked").all():
-        why = protected_reason(target(t), own)
-        if not why:
+    lifted, ranges = [], NetSet(n for n, _ in own)
+    for r in db.query(ThreatIP.id, ThreatIP.ip, ThreatIP.prefix_len, ThreatIP.source).filter(ThreatIP.status == "blocked").all():
+        net = net_obj(target(r))
+        if net is None or not ranges.touches(net):
             continue
+        why = protected_reason(target(r), own)
+        if r.source == "manual" and why.startswith("address of your system"):
+            continue
+        t = db.get(ThreatIP, r.id)
         t.status, t.blocked_until, t.note = "observed", None, f"protected: {why} - block lifted"
         lifted.append(target(t))
         if t.reported_at:
@@ -850,10 +1602,10 @@ def release_own(db: Session, force: bool = False) -> list[str]:
         from .models import AuditLog
 
         db.add(AuditLog(actor="system", action="shield.unblock_own", target=", ".join(lifted)[:250],
-                        detail="NovaShield's own address - its own scan traffic had been scored as an attack"))
-        notify("attack_blocked", "medium", "Lifted blocks of NovaShield's own address",
-               f"{', '.join(lifted[:5])} belong to NovaShield itself (its external scan had been counted as an "
-               "attack). The blocks are lifted; NovaShield's own addresses are protected from now on.",
+                        detail="address of NovaShield itself or of one of its systems"))
+        notify("attack_blocked", "medium", "Lifted blocks of NovaShield's own addresses",
+               f"{', '.join(lifted[:5])} belong to NovaShield itself or to one of your systems (known only now). The blocks are "
+               "lifted; these addresses are protected from now on.",
                dedup_key="unblock-own", link_path="/#/shield")
         from . import realtime
 
@@ -863,22 +1615,23 @@ def release_own(db: Session, force: bool = False) -> list[str]:
 
 def host_threat_stats(db: Session, host_id: int, now: datetime | None = None) -> dict[str, Any]:
     now = now or utcnow()
-    rows = db.query(ThreatEvent).filter(ThreatEvent.host_id == host_id, ThreatEvent.ts >= now - timedelta(hours=24)).all()
+    rows = (db.query(ThreatEvent.ip, ThreatEvent.kind, func.sum(ThreatEvent.count).label("n"))
+            .filter(ThreatEvent.host_id == host_id, ThreatEvent.ts >= now - timedelta(hours=24)).group_by(ThreatEvent.ip, ThreatEvent.kind).all())
     ssh = [r for r in rows if r.kind.startswith("ssh_")]
     web = [r for r in rows if r.kind.startswith("web_") and r.kind != "web_ai_crawler"]
     def top(items):
         agg: dict[str, int] = defaultdict(int)
         for r in items:
-            agg[r.ip] += r.count
+            agg[r.ip] += r.n
         return [f"{ip} ({n})" for ip, n in sorted(agg.items(), key=lambda kv: -kv[1])[:10]]
     return {
-        "ssh_failures_24h": sum(r.count for r in ssh if r.kind in ("ssh_failed", "ssh_invalid_user")),
+        "ssh_failures_24h": sum(r.n for r in ssh if r.kind in ("ssh_failed", "ssh_invalid_user")),
         "ssh_attacker_ips_24h": len({r.ip for r in ssh}),
         "top_ssh_ips": top(ssh),
-        "web_attacks_24h": sum(r.count for r in web if r.kind != "web_404"),
+        "web_attacks_24h": sum(r.n for r in web if r.kind != "web_404"),
         "web_attacker_ips_24h": len({r.ip for r in web}),
         "top_web_ips": top(web),
-        "ai_crawler_requests_24h": sum(r.count for r in rows if r.kind == "web_ai_crawler"),
+        "ai_crawler_requests_24h": sum(r.n for r in rows if r.kind == "web_ai_crawler"),
     }
 
 
@@ -893,22 +1646,48 @@ def _collapse(nets: Iterable[IPNet]) -> tuple[list[str], list[str]]:
 
 def desired_sets(db: Session, settings: dict[str, Any], now: datetime | None = None) -> dict[str, list[str]]:
     now = now or utcnow()
-    protected = protected_networks(db, settings)
     block: list[IPNet] = []
-    for t in db.query(ThreatIP).filter(ThreatIP.status == "blocked").all():
+    for t in db.query(ThreatIP.ip, ThreatIP.prefix_len, ThreatIP.blocked_until).filter(ThreatIP.status == "blocked"):
         if t.blocked_until and t.blocked_until < now:
             continue
         block += _nets([target(t)])
     for f in db.query(BlockFeed).filter(BlockFeed.enabled.is_(True)).all():
         block += _nets(f.entries or [])
-    # never enforce a block that overlaps a protected network
-    block = [b for b in block if not any(b.version == p.version and b.overlaps(p) for p in protected)]
+    never = NetSet(protected_networks(db, settings))
+    block = [b for b in block if not never.touches(b)]  # never enforce a block that overlaps a protected network
     # NovaShield's own address is allowed per server by the gate (from sshd's SSH_CLIENT on that server);
     # what one host reports about itself never goes into the fleet-wide allow sets
     allow = _nets(settings.get("shield_allowlist") or [])
     b4, b6 = _collapse(block)
     a4, a6 = _collapse(allow)
     return {"block4": b4, "block6": b6, "allow4": a4, "allow6": a6}
+
+
+_sets_lock = threading.Lock()
+_sets: dict[str, Any] = {"key": None, "sets": {}, "ranges": None}
+
+
+def fleet_sets(settings: dict[str, Any], view: str = "") -> dict[str, list[str]]:
+    """The blocklist, the same for every server (run it in a worker thread). It is computed again only when a block,
+    a feed or something that is never blocked has changed. view: the address this server sees NovaShield at - its own
+    blocklist never contains it."""
+    from .db import session_scope
+
+    with _sets_lock, session_scope() as db:
+        now = utcnow()
+        ids = [i for i, in db.query(ThreatIP.id).filter(ThreatIP.status == "blocked", or_(ThreatIP.blocked_until.is_(None),
+                                                                                         ThreatIP.blocked_until >= now)).order_by(ThreatIP.id)]
+        feeds = [tuple(r) for r in db.query(BlockFeed.id, BlockFeed.last_fetch).filter(BlockFeed.enabled.is_(True)).order_by(BlockFeed.id)]
+        key = (ids, feeds, sorted(map(str, _nets(settings.get("shield_allowlist") or []))), [str(n) for n in protected_networks(db, settings)])
+        if _sets["key"] != key:
+            sets = desired_sets(db, settings, now)
+            _sets.update(key=key, sets=sets, ranges=NetSet(_nets(sets["block4"] + sets["block6"])))
+        sets, ranges = _sets["sets"], _sets["ranges"]
+    own = selfaddr.view_network(view)
+    if own is None or not ranges.touches(own):
+        return sets
+    name = f"block{own.version}"
+    return {**sets, name: [n for n in sets[name] if not net_obj(n).overlaps(own)]}
 
 
 def sets_hash(sets: dict[str, list[str]], opts: dict[str, Any]) -> str:
@@ -924,6 +1703,7 @@ def sets_hash(sets: dict[str, list[str]], opts: dict[str, Any]) -> str:
 # gate's coverage limit on each server applies to everything together.
 FEED_MIN_PREFIX = {4: 12, 6: 24}
 FEED_MAX_COVER = {4: 2 ** 26, 6: 2 ** 104}  # a /6 of IPv4, a /24 of IPv6
+FEED_LINES, FEED_ENTRIES = 500_000, 50_000  # read and used of one feed
 
 
 def coverage(entries: Iterable[str]) -> dict[int, int]:
@@ -954,18 +1734,30 @@ def check_feed(new: list[str], old: list[str] | None) -> str:
     return ""
 
 
-def parse_feed(text: str, limit: int = 50000) -> list[str]:
+def read_feed(text: str, old: list[str] | None) -> tuple[list[str] | None, str]:
+    """A downloaded feed: (its entries - None when they must not be applied -, why not or what was left out). Worker thread:
+    a long one takes some seconds."""
+    entries, note = parse_feed(text, FEED_ENTRIES + 1), ""
+    if len(entries) > FEED_ENTRIES:
+        entries, note = entries[:FEED_ENTRIES], f"only the first {FEED_ENTRIES:,} entries of this feed are used"
+    elif text.count("\n") > FEED_LINES:
+        note = f"only the first {FEED_LINES:,} lines of this feed are read"
+    refused = check_feed(entries, old)
+    return (None, refused) if refused else (entries, note)
+
+
+def parse_feed(text: str, limit: int = FEED_ENTRIES) -> list[str]:
     out = []
-    for raw in text.splitlines():
+    for raw in text.split("\n", FEED_LINES)[:FEED_LINES]:
         line = raw.strip()
         if not line or line[0] in "#;":
             continue
         if line.startswith("{"):
             try:
-                line = json.loads(line).get("cidr", "")
+                line = str(json.loads(line).get("cidr", ""))
             except ValueError:
                 continue
-        tok = re.split(r"[\s;,#]", line)[0]
+        tok = re.split(r"[\s;,#]", line, maxsplit=1)[0]
         net = net_obj(tok)
         if net is None:
             continue

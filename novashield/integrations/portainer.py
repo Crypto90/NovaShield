@@ -9,7 +9,8 @@ from typing import Any
 
 import httpx
 
-from .base import ApiError, ApiTarget, section_kv, section_table
+from ..netutil import MIB, Client
+from .base import MAX_ITEMS, ApiError, ApiTarget, section_kv, section_table
 
 LABEL = "Portainer (all Docker environments)"
 DEFAULTS = {"port": 443, "scheme": "https", "verify_tls": True}
@@ -23,6 +24,7 @@ DRIFT_RE = re.compile(r"^/((usr/)?(local/)?(s?bin|lib(32|64)?)/|etc/(passwd|shad
 # new scripts in web roots and app folders (web shells) - only added files, apps legitimately rewrite their own
 WEBSHELL_RE = re.compile(r"^/(var/www|app|srv|opt|home|usr/share/nginx)/.*\.(php[0-9]?|phtml|phar|jspx?|aspx?|cgi|pl|sh|so)$")
 MAX_DRIFT_CHECKS = 40
+BUDGET = 64 * MIB  # of all answers of one scan: every running container is asked for its details (about 10 KB)
 
 
 def drift_of(changes: list[dict] | None) -> dict:
@@ -58,14 +60,14 @@ async def collect(api: ApiTarget) -> dict:
     containers: list[dict] = []
     envs_out: list[dict] = []
     drift_budget = MAX_DRIFT_CHECKS
-    async with api.client(timeout=30) as c:
+    async with api.client(timeout=30, budget=BUDGET) as c:
         status = await _get(c, api, "/api/status")
         try:
             me = await _get(c, api, "/api/users/me")
         except (ApiError, httpx.HTTPError):
             me = {}
-        envs = await _get(c, api, "/api/endpoints")
-        stacks = await _get(c, api, "/api/stacks")
+        envs = api.first(await _get(c, api, "/api/endpoints"))
+        stacks = api.first(await _get(c, api, "/api/stacks"))
         env_names = {e.get("Id"): e.get("Name", "") for e in envs}
         for e in envs:
             snap = (e.get("Snapshots") or [{}])[0] if e.get("Snapshots") else {}
@@ -82,6 +84,9 @@ async def collect(api: ApiTarget) -> dict:
             except (ApiError, httpx.HTTPError):
                 continue
             for ct in listing[:300]:
+                if len(containers) >= MAX_ITEMS:
+                    api.cut = True
+                    break
                 name = (ct.get("Names") or ["/?"])[0].lstrip("/")
                 detail: dict = {}
                 drift = None
@@ -99,7 +104,7 @@ async def collect(api: ApiTarget) -> dict:
                 hc = detail.get("HostConfig") or {}
                 state = detail.get("State") or {}
                 ports = [f"{p.get('IP', '0.0.0.0')}:{p['PublicPort']}->{p.get('PrivatePort')}/{p.get('Type', 'tcp')}"
-                         for p in ct.get("Ports") or [] if p.get("PublicPort")]
+                         for p in api.first(ct.get("Ports")) if p.get("PublicPort")]
                 img = images.get(ct.get("ImageID"), {})
                 health = ""
                 m = re.search(r"\((healthy|unhealthy|health: starting)\)", ct.get("Status", ""))
@@ -111,7 +116,7 @@ async def collect(api: ApiTarget) -> dict:
                     "restarts": int(detail.get("RestartCount") or 0), "privileged": bool(hc.get("Privileged")),
                     "network": hc.get("NetworkMode", (ct.get("HostConfig") or {}).get("NetworkMode", "")), "pid": hc.get("PidMode", ""),
                     "cap_add": hc.get("CapAdd") or [], "mounts": [{"src": mt.get("Source", ""), "dst": mt.get("Destination", ""), "rw": bool(mt.get("RW"))}
-                                                               for mt in ct.get("Mounts") or []],
+                                                               for mt in api.first(ct.get("Mounts"))],
                     "user": (detail.get("Config") or {}).get("User", ""), "readonly": bool(hc.get("ReadonlyRootfs")),
                     "memory": hc.get("Memory") or 0, "restart_policy": (hc.get("RestartPolicy") or {}).get("Name", ""),
                     "created": _ts(ct.get("Created")), "image_id": ct.get("ImageID", ""), "ports": ports,
@@ -126,8 +131,8 @@ async def collect(api: ApiTarget) -> dict:
     version = status.get("Version", "")
     latest = ""
     try:
-        async with httpx.AsyncClient(timeout=10, headers={"User-Agent": "NovaShield", "Accept": "application/vnd.github+json"},
-                                     transport=api.transport) as gh:
+        async with Client(total=20, timeout=10, headers={"User-Agent": "NovaShield", "Accept": "application/vnd.github+json"},
+                          transport=api.transport) as gh:
             r = await gh.get("https://api.github.com/repos/portainer/portainer/releases/latest")
             if r.status_code == 200:
                 latest = r.json().get("tag_name", "")
@@ -162,7 +167,7 @@ async def collect(api: ApiTarget) -> dict:
                       actions=[{"label": "Restart", "action": "restart_container", "params": {"env_id": 5, "container_id": 6},
                                 "confirm": "Restart this container?"}]),
     ]}
-    return facts
+    return api.keep(facts)
 
 
 def _age(ts: str) -> Any:

@@ -3,18 +3,42 @@
 """Parse collector output into structured facts."""
 from __future__ import annotations
 
+import json
 import re
+import struct
 from typing import Any
 
+from ..connectors.ssh import OutputTooLarge
 from . import synology
 
-SECTION_RE = re.compile(r"^@@NS(?:-([0-9a-f]{8,32}))?:(\w+)\s*$")
+SECTION_RE = re.compile(r"@@NS(?:-([0-9a-f]{8,32}))?:(\w{1,40})", re.A)  # HEADER finds exactly the same lines
 META_RE = re.compile(r"^@@NS(?:-[0-9a-f]{8,32})?:meta\s*$", re.M)
+DOMAIN_RE = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?")
 WILDCARD_ADDRS = {"0.0.0.0", "::", "*", "[::]", ""}
+# What stands in the logs is written by whoever talks to the server: it never decides whether a report is read. Of a log only the
+# newest megabytes and lines are kept, shared between its files (a collector sends 4000 lines of up to twelve web logs). Of any
+# other section that is too long the beginning and the end are kept: most have some kilobytes, the longest some hundred.
+LOGS = {"ssh_log": 8, "web_log": 64, "app_log": 8}  # name -> megabytes
+LOG_LINES, LOG_FILES = 60_000, 200
+MAX_SECTION, MAX_LINES, MAX_LINE = 1_000_000, 20_000, 4096  # of every other section: bytes, lines, characters of a line
+LONG_LINES = {  # one line with all published ports of a container, all banned addresses of a jail, all processes that hold a socket
+    "containers": MAX_SECTION, "fail2ban": 400_000, "listening": 400_000}
+MAX_BYTES, MAX_SECTIONS = 10_000_000, 100  # of a report without its logs: one with more is not evaluated
+# the header of a section, or the line in front of each file of a log
+HEADER = re.compile(rb"\n(?:@@NS(?:-([0-9a-f]{8,32}))?:(\w{1,40})\r?(?=\n)|#(?:file|docker|source)=)")
 
 
 def has_meta(output: str) -> bool:
     return bool(META_RE.search(output or ""))
+
+
+def split_lines(text: str) -> list[str]:
+    """Text from a server as lines. Only a newline ends a line there; str.splitlines() also cuts at form feeds, U+0085,
+    U+2028 and others, which are ordinary characters inside a log line."""
+    lines = text.split("\n")
+    if not lines[-1]:
+        lines.pop()
+    return [x[:-1] if x.endswith("\r") else x for x in lines]
 
 
 def split_sections(output: str) -> dict[str, list[str]]:
@@ -27,8 +51,8 @@ def split_sections(output: str) -> dict[str, list[str]]:
     sections: dict[str, list[str]] = {}
     current = "_preamble"
     tag: str | None = None
-    for line in output.splitlines():
-        m = SECTION_RE.match(line)
+    for line in split_lines(output):
+        m = SECTION_RE.fullmatch(line)
         if m:
             if tag is None:
                 tag = m.group(1) or ""
@@ -38,6 +62,135 @@ def split_sections(output: str) -> dict[str, list[str]]:
                 continue
         sections.setdefault(current, []).append(line)
     return sections
+
+
+def _share(sizes: list[int], limit: int) -> int:
+    """How much each may have so that all together have at most ``limit``: only the largest have to give something up."""
+    for i, size in enumerate(sorted(sizes)):
+        left = len(sizes) - i
+        if size * left > limit:
+            return limit // left
+        limit -= size
+    return max(sizes, default=0)
+
+
+class Report:
+    """Collector output as it arrives (in place of a bytearray, see Connection.run). Whatever a section is too long by is left
+    out at once: the oldest lines of the longest files of a log, the middle of any other section."""
+
+    def __init__(self) -> None:
+        self.parts: list[tuple[str, bytearray]] = [("_preamble", bytearray())]  # (section, text) as they came; every file of a log is a part
+        self._files = 0  # parts of the log that arrives
+        self.cut: list[str] = []  # sections that were longer
+        self.ended = False  # not read to its end
+        self._tag: bytes | None = None
+        self._seen: set[bytes] = set()
+        self._held = b"\n"  # the beginning of a line that may become a header, with the newline in front of it
+        self._skip = False  # the beginning of the line that arrives was left out: its rest is as well
+
+    def extend(self, data: bytes) -> None:
+        data = self._held + data
+        last = data.rfind(b"\n")
+        end = last if last >= 0 and len(data) - last <= 100 else len(data)
+        done = 0
+        for m in HEADER.finditer(data):
+            if m.start() >= end:
+                break
+            section = self.parts[-1][0]
+            if m.group(2) is None:
+                if section not in LOGS or self._files >= LOG_FILES:
+                    continue
+                self._files += 1
+            else:  # the same rules as in split_sections
+                tag, name = m.group(1) or b"", m.group(2)
+                self._tag = tag if self._tag is None else self._tag
+                if tag != self._tag or name in self._seen:
+                    continue
+                self._seen.add(name)
+                if len(self._seen) > MAX_SECTIONS:
+                    raise OutputTooLarge(f"{MAX_SECTIONS} sections")
+                section, self._files = name.decode(), 0
+            self._add(data[done:m.start()])
+            self.parts.append((section, bytearray()))
+            done = m.start()
+        self._add(data[done:end])
+        self._held = data[end:]
+
+    def _add(self, data: bytes) -> None:
+        if self._skip:
+            start = data.find(b"\n")
+            if start < 0:
+                return
+            data, self._skip = data[start:], False
+        name, part = self.parts[-1]
+        part += data
+        if sum(len(p) for n, p in self.parts if n == name) > self._most(name) * 5 // 4:  # not at every piece
+            self._shorten(name)
+        if name not in LOGS and sum(min(len(p), MAX_SECTION) for n, p in self.parts if n not in LOGS) > MAX_BYTES:
+            raise OutputTooLarge(f"{MAX_BYTES // 1_000_000} MB besides its logs")
+
+    @staticmethod
+    def _most(name: str) -> int:
+        return LOGS[name] * 1_000_000 if name in LOGS else MAX_SECTION
+
+    def _shorten(self, name: str) -> None:
+        parts = [p for n, p in self.parts if n == name]
+        size = _share([len(p) for p in parts], self._most(name))
+        lines = _share([p.count(b"\n") for p in parts], LOG_LINES if name in LOGS else MAX_LINES)
+        for part in parts:  # every line has its newline in front
+            many = part.count(b"\n") > lines
+            if len(part) <= size and not many:
+                continue
+            # what stays in front: the header of a log or the name of its file, the first half of anything else
+            keep = max(0, part.find(b"\n", 1, size // 2) if name in LOGS else part.rfind(b"\n", 0, size // 2))
+            start = part.find(b"\n", max(keep, len(part) - size + keep))
+            if start < 0:  # one endless line
+                start, self._skip = len(part), part is self.parts[-1][1]
+            if many:
+                front, after, end = 1 if name in LOGS else lines // 2, 0, len(part)
+                for _ in range(front):
+                    after = part.find(b"\n", after + 1)
+                for _ in range(lines - front):
+                    end = part.rfind(b"\n", 0, end)
+                keep, start = min(keep, after), max(start, end)
+            part[keep:start] = b""
+            if name not in self.cut:
+                self.cut.append(name)
+
+    def in_logs(self) -> bool:
+        """Is a log the last thing that arrived, and the report up to there one that can be read?"""
+        return self.parts[-1][0] in LOGS and len(self._seen) <= MAX_SECTIONS
+
+    def decode(self, *how: str) -> str:
+        """The report as text."""
+        self._add(self._held)
+        self._held = b""
+        for name in dict.fromkeys(name for name, _ in self.parts):
+            self._shorten(name)
+        return b"".join(part for _, part in self.parts)[1:].decode(*how)
+
+    def lists(self) -> list[str]:
+        """The sections besides the logs that were too long."""
+        return [name.replace("_", " ").strip() for name in self.cut if name not in LOGS]
+
+    def note(self) -> str:
+        """What was left out, for the status line of the system."""
+        logs = {"ssh_log": "SSH log", "web_log": "web logs", "app_log": "logs of mail and other services"}
+        logs = [text for name, text in logs.items() if name in self.cut]
+        notes = [f"Very long logs: only the newest part of the {' and the '.join(logs)} was read."] if logs else []
+        notes += [f"Very long lists: only the beginning and the end of {', '.join(self.lists())} was read."] if self.lists() else []
+        return " ".join(notes + ["The logs could not be read to their end."] * self.ended)
+
+
+def limit_sections(sections: dict[str, list[str]]) -> list[str]:
+    """Cut the sections to these limits. Returns the names of those that were longer."""
+    cut = []
+    for name, lines in sections.items():
+        longest = LONG_LINES.get(name, MAX_LINE)
+        if name not in LOGS and (len(lines) > MAX_LINES or any(len(l) > longest for l in lines)):
+            sections[name] = [l[:longest] for l in lines[:MAX_LINES]]
+            cut.append(name)
+    return cut
 
 
 def kv(lines: list[str]) -> dict[str, str]:
@@ -58,18 +211,28 @@ def kv_multi(lines: list[str]) -> dict[str, list[str]]:
     return out
 
 
-def _int(v: Any, default: int | None = None) -> int | None:
-    try:
-        return int(str(v).strip().split()[0])
-    except (ValueError, IndexError, AttributeError):
-        return default
+NUM_MAX = 2 ** 63 - 1  # the largest number the database can hold
 
 
-def _float(v: Any, default: float | None = None) -> float | None:
+def _int(v: Any, default: int | None = None, low: int = -NUM_MAX, high: int = NUM_MAX) -> int | None:
+    """The first word of a value as a number - the default if it is none or outside the range."""
     try:
-        return float(str(v).strip().split()[0])
+        n = int(str(v).strip().split()[0])
     except (ValueError, IndexError, AttributeError):
         return default
+    return n if low <= n <= high else default
+
+
+def _float(v: Any, default: float | None = None, low: float = -1e15, high: float = 1e15) -> float | None:
+    try:
+        n = float(str(v).strip().split()[0])
+    except (ValueError, IndexError, AttributeError):
+        return default
+    return n if low <= n <= high else default  # nan is in no range
+
+
+def _pct(part: float) -> float:
+    return round(max(0.0, min(100.0, part * 100)), 1)
 
 
 # --------------------------------------------------------------------------- sections
@@ -98,25 +261,25 @@ def parse_health(lines: list[str]) -> dict[str, Any]:
         h["reboot_required"] = d["reboot_required"] == "1"
     la = (d.get("loadavg") or "").split()
     if len(la) >= 3:
-        h["load1"], h["load5"], h["load15"] = (_float(x) for x in la[:3])
-    h["nproc"] = _int(d.get("nproc"), 1) or 1
-    cpu = (d.get("cpu") or "").split()
-    if len(cpu) == 4:
-        t1, i1, t2, i2 = (float(x) for x in cpu)
+        h["load1"], h["load5"], h["load15"] = (_float(x, None, 0, 1e6) for x in la[:3])
+    h["nproc"] = _int(d.get("nproc"), 1, 1, 65536)
+    cpu = [_float(x) for x in (d.get("cpu") or "").split()]
+    if len(cpu) == 4 and None not in cpu:
+        t1, i1, t2, i2 = cpu
         dt = t2 - t1
-        h["cpu_pct"] = round(max(0.0, min(100.0, (1 - (i2 - i1) / dt) * 100)), 1) if dt > 0 else 0.0
-    total = _int(d.get("mem_MemTotal"))
+        h["cpu_pct"] = _pct(1 - (i2 - i1) / dt) if dt > 0 else 0.0
+    total = _int(d.get("mem_MemTotal"), 0, 0)
     if total:
-        avail = _int(d.get("mem_MemAvailable"))
+        avail = _int(d.get("mem_MemAvailable"), None, 0)
         if avail is None:
-            avail = sum(_int(d.get(k), 0) or 0 for k in ("mem_MemFree", "mem_Buffers", "mem_Cached"))
+            avail = sum(_int(d.get(k), 0, 0) for k in ("mem_MemFree", "mem_Buffers", "mem_Cached"))
         h["mem_total_mb"] = round(total / 1024)
-        h["mem_pct"] = round((1 - avail / total) * 100, 1)
-    st = _int(d.get("mem_SwapTotal"), 0) or 0
+        h["mem_pct"] = _pct(1 - avail / total)
+    st = _int(d.get("mem_SwapTotal"), 0, 0)
     if st:
-        sf = _int(d.get("mem_SwapFree"), 0) or 0
+        sf = _int(d.get("mem_SwapFree"), 0, 0)
         h["swap_total_mb"] = round(st / 1024)
-        h["swap_pct"] = round((1 - sf / st) * 100, 1)
+        h["swap_pct"] = _pct(1 - sf / st)
     else:
         h["swap_total_mb"] = 0
         h["swap_pct"] = 0.0
@@ -129,7 +292,7 @@ def parse_health(lines: list[str]) -> dict[str, Any]:
             h[k] = d[k]
     for k in ("zombies", "dstate", "procs", "oom_24h", "kernel_err_24h"):
         if d.get(k, "") != "":
-            h[k] = _int(d.get(k))
+            h[k] = _int(d.get(k), None, 0)
     return h
 
 
@@ -147,11 +310,11 @@ def parse_df(lines: list[str]) -> list[dict[str, Any]]:
             continue
         if mount.startswith("/var/lib/docker") or mount.startswith("/var/lib/containers"):
             continue
-        pct = _int(parts[4].rstrip("%"))
+        pct = _int(parts[4].rstrip("%"), None, 0)
         if pct is None:
             continue
         out.append({"fs": fs, "size": _int(parts[1], 0), "used": _int(parts[2], 0), "avail": _int(parts[3], 0),
-                    "pct": pct, "mount": mount})
+                    "pct": min(pct, 100), "mount": mount})
     # de-duplicate bind mounts of the same device, keep shortest mount path
     seen: dict[str, dict] = {}
     for d in out:
@@ -167,8 +330,9 @@ def parse_processes(lines: list[str]) -> dict[str, list[dict[str, Any]]]:
             cur = "mem"
             continue
         parts = line.split(None, 6)
-        if len(parts) == 7 and parts[0].isdigit():
-            row = {"pid": int(parts[0]), "user": parts[1], "cpu": _float(parts[2], 0.0), "mem": _float(parts[3], 0.0),
+        pid = _int(parts[0], None, 0) if len(parts) == 7 else None
+        if pid is not None:
+            row = {"pid": pid, "user": parts[1], "cpu": _float(parts[2], 0.0), "mem": _float(parts[3], 0.0),
                    "etimes": _int(parts[4], 0), "stat": parts[5], "comm": parts[6]}
             (top_cpu if cur == "cpu" else top_mem).append(row)
     return {"top_cpu": top_cpu, "top_mem": top_mem}
@@ -204,7 +368,7 @@ def parse_fail2ban(lines: list[str]) -> dict[str, Any]:
 def parse_sshd(lines: list[str]) -> dict[str, Any]:
     mode = "file"
     cfg: dict[str, Any] = {}
-    multi = {"hostkey", "listenaddress", "port", "acceptenv", "subsystem"}
+    multi: dict[str, dict[str, None]] = {k: {} for k in ("hostkey", "listenaddress", "port", "acceptenv", "subsystem")}  # each value once, in order
     for line in lines:
         s = line.strip()
         if s.startswith("#mode="):
@@ -221,23 +385,20 @@ def parse_sshd(lines: list[str]) -> dict[str, Any]:
             key, _, val = key.partition("=")
         key = key.lower()
         val = val.strip().strip('"')
+        if key == "port" and not (val.isascii() and _int(val, None, 1, 65535)):
+            continue
         if key in multi:
-            cfg.setdefault(key, [])
-            if val not in cfg[key]:
-                cfg[key].append(val)
+            multi[key][val] = None
         elif key not in cfg:  # first value wins (sshd semantics)
             cfg[key] = val
-    return {"mode": mode, "config": cfg}
+    return {"mode": mode, "config": {**cfg, **{k: list(v) for k, v in multi.items() if v}}}
 
 
 def _split_addr(addr: str) -> tuple[str, int | None]:
     addr = addr.strip()
     host, _, port = addr.rpartition(":")
     host = host.split("%")[0].strip("[]")
-    try:
-        return host, int(port)
-    except ValueError:
-        return host, None
+    return host, _int(port, None, 0, 65535)
 
 
 def is_loopback(host: str) -> bool:
@@ -247,7 +408,6 @@ def is_loopback(host: str) -> bool:
 def _proc_addr(hexaddr: str) -> tuple[str, int]:
     import ipaddress
     import socket
-    import struct
 
     host_hex, port_hex = hexaddr.split(":")
     raw = bytes.fromhex(host_hex)
@@ -259,7 +419,7 @@ def _proc_addr(hexaddr: str) -> tuple[str, int]:
         mapped = ipaddress.IPv6Address(host).ipv4_mapped
         if mapped:
             host = str(mapped)
-    return host, int(port_hex, 16)
+    return host, int(port_hex, 16) & 0xFFFF
 
 
 def parse_listening(lines: list[str]) -> list[dict[str, Any]]:
@@ -275,7 +435,7 @@ def parse_listening(lines: list[str]) -> list[dict[str, Any]]:
                 continue
             try:
                 host, port = _proc_addr(addr)
-            except (ValueError, OSError):
+            except (ValueError, OSError, struct.error):
                 continue
             host = "*" if host in ("0.0.0.0", "::") else host
             key = (proto[:3], host, port)
@@ -348,8 +508,8 @@ def parse_firewall(lines: list[str]) -> dict[str, Any]:
     m = re.search(r"#nft rules=(\d+)", text)
     if m:
         fw["backends"].append("nftables")
-        fw["details"]["nft_rules"] = int(m.group(1))
-        if re.search(r"hook input .*policy drop", text):
+        fw["details"]["nft_rules"] = _int(m.group(1), 0)
+        if any("policy drop" in l.partition("hook input ")[2] for l in lines):
             fw["active"] = True
             fw["default_deny"] = True
     if "#iptables" in text:
@@ -403,7 +563,7 @@ def parse_updates(lines: list[str]) -> dict[str, Any]:
         elif pm in ("dnf", "yum"):
             if in_security:
                 parts = line.split()
-                if len(parts) >= 3 and re.match(r"^[A-Z]+[A-Z0-9-]*-\d{4}[:\-]", parts[0]):
+                if len(parts) >= 3 and re.match(r"^[A-Z][A-Z0-9-]*-\d{4}[:\-]", parts[0]):
                     sev = next((p.split("/")[0] for p in parts[1:] if p.split("/")[0] in ("Critical", "Important", "Moderate", "Low")), "")
                     pkg = next((p for p in reversed(parts) if re.search(r"\.(x86_64|noarch|aarch64|i686|ppc64le|s390x|armv7hl)$", p)), parts[-1])
                     name = re.sub(r"-(\d+:)?[^-]+-[^-]+$", "", pkg)
@@ -411,9 +571,10 @@ def parse_updates(lines: list[str]) -> dict[str, Any]:
             else:
                 tokens.extend(line.split())
         elif pm == "apk":
-            m = re.match(r"^(\S+?)-(\d\S*)\s+<\s+(\S+)", line)
+            parts = line.split()  # musl-1.2.4-r1 < 1.2.4-r2
+            m = re.match(r"(\S+?)-(\d\S*)$", parts[0]) if len(parts) >= 3 and parts[1] == "<" else None
             if m:
-                pending.append({"name": m.group(1), "current": m.group(2), "new": m.group(3), "security": False})
+                pending.append({"name": m.group(1), "current": m.group(2), "new": parts[2], "security": False})
         elif pm == "zypper":
             cols = [c.strip() for c in line.split("|")]
             if in_security:
@@ -492,6 +653,44 @@ def parse_files(lines: list[str]) -> dict[str, Any]:
             "tmp_executables": m.get("tmpexec", [])}
 
 
+def _json_object(raw: str) -> dict[str, Any]:
+    """A JSON file of the server, only with values that can be stored and shown (no nan, no half character pairs)."""
+    try:
+        text = json.dumps(json.loads(raw, parse_int=_int, parse_float=_float, parse_constant=lambda _: None), ensure_ascii=False)
+        out = json.loads(text.encode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        out = None
+    return out if isinstance(out, dict) else {"_unparsable": True}
+
+
+PUBLISHED = re.compile(r"(.*):(\d{1,5})->(\d{1,5})/(\w+)")
+
+
+def published_ports(text: str) -> list[str]:
+    """The published ports of a container (0.0.0.0:8080->80/tcp). Many of them are written like docker ps does, ports in a row
+    as one range: 0.0.0.0:20000-20999->20000-20999/udp."""
+    ports = [p for p in text.split(",") if p]
+    if len(ports) <= 20:
+        return ports
+    out: list[str] = []
+    groups: dict[tuple[str, str, int], set[int]] = {}  # address, protocol and distance between the two ports -> ports outside
+    for p in ports:
+        m = PUBLISHED.fullmatch(p)
+        if m:
+            groups.setdefault((m[1], m[4], int(m[3]) - int(m[2])), set()).add(int(m[2]))
+        else:
+            out.append(p)
+    for (addr, proto, apart), outside in groups.items():
+        rows: list[list[int]] = []
+        for n in sorted(outside):
+            if rows and n == rows[-1][1] + 1:
+                rows[-1][1] = n
+            else:
+                rows.append([n, n])
+        out += [f"{addr}:{a}->{a + apart}/{proto}" if a == b else f"{addr}:{a}-{b}->{a + apart}-{b + apart}/{proto}" for a, b in rows]
+    return out
+
+
 def parse_containers(lines: list[str]) -> dict[str, Any]:
     m = kv_multi(lines)
     runtimes = {}
@@ -522,7 +721,7 @@ def parse_containers(lines: list[str]) -> dict[str, Any]:
             "restarts": _int(p[5], 0), "privileged": p[6] == "true", "network": p[7], "pid": p[8],
             "cap_add": [x for x in p[9].split(",") if x], "mounts": mounts, "user": p[11],
             "readonly": p[12] == "true", "memory": _int(p[13], 0), "restart_policy": p[14], "created": p[15],
-            "image_id": p[16], "ports": [x for x in p[17].split(",") if x], "exit_code": _int(p[18], 0),
+            "image_id": p[16], "ports": published_ports(p[17]), "exit_code": _int(p[18], 0),
             "started": p[19], "image_created": img.get("created", ""), "image_tags": img.get("tags", []),
         })
     drift: dict[str, dict[str, Any]] = {}
@@ -546,11 +745,7 @@ def parse_containers(lines: list[str]) -> dict[str, Any]:
         trivy[image] = vulns
     daemon = {}
     for raw in m.get("daemon_json", []):
-        try:
-            import json as _json
-            daemon = _json.loads(raw)
-        except ValueError:
-            daemon = {"_unparsable": True}
+        daemon = _json_object(raw)
     return {"runtimes": runtimes, "containers": containers, "sock": (m.get("sock") or [""])[0],
             "daemon": daemon, "trivy": trivy, "kubernetes": m.get("k8s", [])}
 
@@ -587,9 +782,40 @@ def parse_persistence(lines: list[str]) -> dict[str, Any]:
             "suid": sorted(m.get("suid", []))}
 
 
+def parse_incomplete(lines: list[str]) -> dict[str, list[str]]:
+    """Lists that are not complete: accounts whose keys could not be read, parts of "persistence", protocols of the open ports."""
+    known = {"persistence": {"enabled_units", "suid"}, "listening": {"tcp", "udp"}}
+    return {k: v for k, words in kv_multi(lines).items() if k == "ssh_keys" or k in known
+            if (v := sorted({w for w in words if k == "ssh_keys" or w in known[k]}))}
+
+
+MAX_PORTS = 12000  # entries of the port list; the collector sends 11000 at most
+
+
+def complete_from(facts: dict[str, Any], previous: dict[str, Any] | None) -> None:
+    """What an incomplete list lacks comes from the previous scan: the next comparison must not take it for new. A list no scan
+    has seen completely yet stays marked, and the comparison leaves it out."""
+    marks = facts.get("incomplete")
+    if not marks:
+        return
+    prev = previous if previous and "sshd" in previous else {}
+    unknown = prev.get("incomplete") or {} if prev else marks
+    facts["incomplete"] = {k: left for k, v in marks.items() if (left := [x for x in v if x in unknown.get(k, [])])}
+    if users := marks.get("ssh_keys"):
+        have = {(k["user"], k["fingerprint"]) for k in facts["ssh_keys"]}
+        facts["ssh_keys"] += [k for k in prev.get("ssh_keys", []) if k["user"] in users and (k["user"], k["fingerprint"]) not in have]
+    for name in marks.get("persistence", []):
+        facts["persistence"][name] = sorted({*facts["persistence"][name], *(prev.get("persistence") or {}).get(name, [])})
+    if protos := marks.get("listening"):
+        have = {(l["proto"], l["addr"], l["port"]) for l in facts["listening"]}
+        old = [l for l in prev.get("listening", []) if l["proto"] in protos and (l["proto"], l["addr"], l["port"]) not in have]
+        old.sort(key=lambda l: not l.get("exposed"))  # when it gets too long: the ports only the server itself can reach go first
+        facts["listening"] = sorted(facts["listening"] + old[:max(0, MAX_PORTS - len(have))], key=lambda l: (l["proto"], l["port"]))
+
+
 def parse_websites(lines: list[str]) -> dict[str, Any]:
     m = kv_multi(lines)
-    domains = sorted({d.lower() for d in m.get("domain", []) if not d.startswith("*") and d not in ("localhost", "_")})
+    domains = sorted({d.lower() for d in m.get("domain", []) if d != "localhost" and DOMAIN_RE.fullmatch(d.lower())})
     return {"servers": m.get("server", []), "domains": domains, "ns_protect": bool(m.get("ns_protect")),
             "waf": m.get("waf", []), "waf_mode": (m.get("waf_mode") or [""])[0], "waf_policy": (m.get("waf_policy") or [""])[0],
             "waf_edited": (m.get("waf_edited") or [""])[0] == "1", "waf_first": (m.get("waf_first") or [""])[0] == "1",
@@ -663,8 +889,12 @@ def parse_proxmox(lines: list[str]) -> dict[str, Any]:
 def parse_all(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return (facts, raw) where raw holds bulky data not stored with the scan (logs, packages)."""
     s = split_sections(output)
+    cut = limit_sections(s)
+    meta = {k: v for k, v in kv(s.get("meta", [])).items() if not k.startswith("_")}  # those are NovaShield's own notes
+    if "uptime" in meta:
+        meta["uptime"] = str(_float(meta["uptime"], 0.0, 0, 1e10))
     facts: dict[str, Any] = {
-        "meta": kv(s.get("meta", [])),
+        "meta": meta,
         "os": parse_os(s.get("os_release", [])),
         "health": parse_health(s.get("health", [])),
         "disks": parse_df(s.get("disks", [])),
@@ -704,10 +934,13 @@ def parse_all(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
             facts["integrity"] = parse_integrity(s["integrity"])
         if "certs" in s:
             facts["certs"] = parse_certs(s["certs"])
+        facts["incomplete"] = parse_incomplete(s.get("incomplete", []))
+    # what the collector had to leave out: the system's status line until the next probe, and a finding of the scan
+    if notes := [l.strip()[:200] for l in s.get("notes", []) if l.strip()]:
+        facts["meta"]["_warning"] = "; ".join(notes[:5])
+        facts["notes"] = notes[:20]
     raw = {
-        "ssh_log": s.get("ssh_log", []),
-        "web_log": s.get("web_log", []),
-        "app_log": s.get("app_log", []),
+        **{name: s.get(name, []) for name in LOGS},  # read line by line elsewhere, with limits of their own (shield.newest_lines)
         "packages": parse_packages(s.get("packages", [])) if "packages" in s else {"fmt": "", "packages": {}},
     }
     if "synology" in s:
@@ -722,4 +955,6 @@ def parse_all(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
             syno["packages"] = [{"id": k, "name": names.get(k, k), "version": v} for k, v in sorted(vers.items())][:400]
     if "packages" in s:
         facts["package_count"] = len(raw["packages"]["packages"])
+    if cut:
+        facts["meta"]["_cut"] = cut
     return facts, raw

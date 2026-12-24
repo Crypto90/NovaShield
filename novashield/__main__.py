@@ -13,8 +13,6 @@ import os
 import socket
 from pathlib import Path
 
-import uvicorn
-
 
 def ensure_certificate(data_dir: Path) -> tuple[Path, Path]:
     cert, key = data_dir / "tls.crt", data_dir / "tls.key"
@@ -69,8 +67,9 @@ def main() -> None:
         from . import config
 
         config.reset_settings()
-    uvicorn.run("novashield.main:create_app", factory=True, host=host, port=port, proxy_headers=False,
-                server_header=False, log_level="warning", **kwargs)
+    from .webserver import serve
+
+    serve("novashield.main:create_app", host, port, factory=True, **kwargs)
 
 
 if __name__ == "__main__":

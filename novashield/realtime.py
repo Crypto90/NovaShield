@@ -10,17 +10,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
 import time
-from collections import defaultdict, deque
-from datetime import timezone
+from collections import Counter, defaultdict, deque
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Callable
+
+from sqlalchemy import or_
 
 from .db import session_scope
 from .models import Host, utcnow
 from .notify import notify
 from .settings_store import all_settings
+from .values import number
 from . import alarms, botnet, gate, selfaddr, shield, traps
 
 log = logging.getLogger("novashield.realtime")
@@ -47,6 +52,116 @@ KERNEL_RULES = [
 ]
 
 
+# Lines of one server waiting to be read. More than this arrives only when a web server is flooded (or the server floods
+# NovaShield): then web lines are skipped - and counted - until NovaShield has caught up.
+MAX_WAITING = 20000  # web lines, and separately all others
+MAX_WAITING_CHARS = 16_000_000  # the same for their length
+BATCH = 2000  # lines read at a time
+# Characters kept of a line that has not ended yet. A web server that logs in JSON writes all headers of a request into one line:
+# Caddy takes 1 MB of them and may need six characters for a byte. (shield.clip_line then shortens its fields)
+MAX_PARTIAL = 8_000_000
+MAX_CHARS_S, MAX_LINES_S = 8_000_000, 50_000  # per second; watch.sh itself manages about 20,000 lines
+MAX_ALERTS = 10  # different alerts of one account rule per batch; the others are reported as one
+# Caddy's request, as it begins: what the server writes itself, before any text of the client
+JSON_SOURCE = re.compile(r'"request": ?\{"remote_ip": ?"([^"]{1,60})"(?:, ?"remote_port": ?"\d*")?(?:, ?"client_ip": ?"([^"]{1,60})")?')
+
+
+def request_source(line: str) -> str:
+    """The address of a request in a web log, the same one shield.parse_web_line finds. "" for a WAF entry: the access log
+    has a line about the same request."""
+    if not line.startswith("{"):
+        m = shield.WEB_DATE.search(line, 0, shield.LINE_MAX["web"])
+        return (m and shield._clf_client(line[: m.start()])[0]) or ""
+    m = None if line.startswith('{"transaction"') else JSON_SOURCE.search(line, 0, 1000)
+    return (m and shield.valid_ip(m.group(2) or m.group(1))) or ""
+
+
+class Backlog:
+    """What a server has sent and nobody has read yet: web requests apart from everything else, both limited. Logins, account
+    changes and opened traps do not wait behind a flood of requests. Skipped requests still count for floods."""
+
+    def __init__(self) -> None:
+        self.web: deque[str] = deque()
+        self.other: deque[str] = deque()
+        self.metrics: deque[str] = deque(maxlen=6)
+        self.chars = {"web": 0, "other": 0}
+        self.floods: Counter = Counter()  # source -> requests skipped
+        self.skipped = 0
+
+    def __len__(self) -> int:
+        return len(self.web) + len(self.other)
+
+    def add(self, line: str) -> None:
+        if line.startswith("M "):
+            self.metrics.append(shield.clip_line("metrics", line))
+        elif line.startswith("W "):
+            if not self._put("web", self.web, line):
+                self.skipped += 1
+                ip = request_source(line[2:])
+                if ip and (ip in self.floods or len(self.floods) < MAX_WAITING):
+                    self.floods[ip] += 1
+        elif line and line not in ("H", "READY"):
+            self.skipped += not self._put("other", self.other, line)
+
+    def _put(self, name: str, queue: deque, line: str) -> bool:
+        if len(queue) >= MAX_WAITING or self.chars[name] >= MAX_WAITING_CHARS:
+            return False
+        if name == "other" and line[2:3] != "{":  # web log and JSON lines get shorter fields, which takes longer: in the worker thread (_read)
+            line = line[:2 + shield.LINE_MAX["app"]]
+        self.chars[name] += len(line)
+        queue.append(line)
+        return True
+
+    def _get(self, name: str, queue: deque) -> list[str]:
+        lines = [queue.popleft() for _ in range(min(BATCH, len(queue)))]
+        self.chars[name] -= sum(map(len, lines))
+        return lines
+
+    def take(self) -> tuple[list[str], Counter, int]:
+        """(the next lines, requests skipped per source, number of lines skipped) since the last call."""
+        lines = self._get("other", self.other) + self._get("web", self.web)
+        floods, skipped = self.floods, self.skipped
+        self.floods, self.skipped = Counter(), 0
+        return lines, floods, skipped
+
+
+class Window:
+    """Events per source within five minutes, counted in steps of ten seconds (little memory whatever is sent). The time is that of
+    the log line: lines may arrive late, many at once, and those of several logs not quite in order."""
+
+    STEP, STEPS, MAX_KEYS = 10, 30, 50000
+
+    def __init__(self) -> None:
+        self.seen: dict[str, dict[int, float]] = {}
+
+    def add(self, key: str, at: float, n: float = 1) -> float:
+        """How many there were in the five minutes up to this one."""
+        step = int(at // self.STEP)
+        steps = self.seen.get(key)
+        if steps is None and len(self.seen) >= self.MAX_KEYS:
+            self.seen = {k: v for k, v in self.seen.items() if max(v) > step - self.STEPS}
+            if len(self.seen) >= self.MAX_KEYS:
+                self.seen.clear()
+        if steps is None:
+            steps = self.seen[key] = {}
+        elif step not in steps and len(steps) >= 2 * self.STEPS:
+            del steps[next(iter(steps))]  # the one that came first
+        steps[step] = steps.get(step, 0) + n
+        return sum(c for s, c in steps.items() if step - self.STEPS < s <= step)
+
+    def clear(self, key: str) -> None:
+        self.seen.pop(key, None)
+
+
+def _guarded(fn: Callable[..., Any], *args: Any, default: Any = None) -> Any:
+    """One line that cannot be read is skipped - it never ends the stream or the request it came with."""
+    try:
+        return fn(*args)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("log line skipped (%s): %s", getattr(fn, "__name__", ""), exc)
+        return default
+
+
 class Watcher:
     def __init__(self, host_id: int):
         self.host_id = host_id
@@ -55,18 +170,28 @@ class Watcher:
         self.connected_since: float | None = None
         self.last_error = ""
         self.lines = 0
-        self.req: dict[str, deque] = defaultdict(deque)
-        self.r404: dict[str, deque] = defaultdict(deque)
+        self.skipped = 0  # lines skipped since skipped_since, the last ones at skipped_at
+        self.skipped_since = self.skipped_at = 0.0
+        self.crowd = ("", 0.0)  # more new sources or events than NovaShield records one by one, or a first report that was too long: the note, and when
+        self.requests = Window()
+        self.rates = {kind: Window() for kind in shield.RATES}
         self.flood_flagged: dict[str, float] = {}
         self.access: dict = {"mode": "legacy"}
         self.metrics: deque = deque(maxlen=LIVE_SAMPLES)
         self.disks: list[dict] = []
+        self.docker_parts = shield.DockerParts()
         self.push = False  # fed by a push agent instead of an SSH session
         self.last_push = 0.0
         self.lost_at = 0.0  # when an established live stream dropped
+        self.probed = float("-inf")  # when a stream last began with a report
+        self.reading = 0.0  # since when the lines of the current stream are judged (0: not yet)
         self.ipv6_prefix = 64
         self.lost_reported = False
         self.scan_requested = False
+        self.scan_ordered = 0.0  # when the agent was told to start the scan somebody asked for
+        self.sent: dict[str, deque] = defaultdict(lambda: deque(maxlen=20))  # when the agent sent what counts for agent_routes.LIMITS
+        self.scanned = float("-inf")  # its last scan at the usual interval (agent_routes.report)
+        self.refused = ("", 0.0)  # the agent sends more reports than NovaShield evaluates: the note about it, and when
 
     @property
     def connected(self) -> bool:
@@ -82,8 +207,9 @@ class Watcher:
     async def _run(self) -> None:
         from . import engine
 
-        backoff = 5
+        backoff, followed = 5, 0.0  # followed: for how many seconds the last stream was read
         while True:
+            self.reading = 0.0
             try:
                 self.conn = await engine.open_host(self.host_id, "realtime")
                 self.connected_since = time.time()
@@ -94,13 +220,14 @@ class Watcher:
                     notify("host_up", "low", f"Live monitoring of host #{self.host_id} is back", "The realtime stream reconnected.",
                            dedup_key=f"stream-back:{self.host_id}:{int(time.time() // 600)}", link_path=f"/#/hosts/{self.host_id}")
                 self.lost_at = 0.0
-                await self._stream()
+                await self._stream(followed > 30 or time.monotonic() - self.probed > 60)  # no report every time while it breaks right away
             except asyncio.CancelledError:
                 break
             except Exception as exc:  # noqa: BLE001
                 self.last_error = str(exc)[:300]
                 log.debug("watcher %s: %s", self.host_id, exc)
             finally:
+                followed = time.monotonic() - self.reading if self.reading else followed
                 was = self.connected_since
                 conn, self.conn, self.connected_since = self.conn, None, None
                 if was:
@@ -127,12 +254,11 @@ class Watcher:
                "probe. NovaShield keeps reconnecting.", host=name, dedup_key=f"stream-lost:{self.host_id}",
                link_path=f"/#/hosts/{self.host_id}")
 
-    async def _stream(self) -> None:
+    async def _stream(self, probe: bool = False) -> None:
+        """Follow the logs. ``probe``: what arrives waits until a report about what was logged before is read (engine.probe_first)."""
         from . import engine
 
-        with session_scope() as db:
-            host = db.get(Host, self.host_id)
-            self.access = engine.access_of(host) if host else {"mode": "legacy"}
+        self.access, positions = self._stored()
         if self.access.get("mode") == "gate":
             cmd, payload = gate.cmd("watch"), ""
         else:
@@ -141,53 +267,123 @@ class Watcher:
         if payload:
             proc.stdin.write(payload)
         proc.stdin.write_eof()
-        queue: asyncio.Queue = asyncio.Queue()
+        backlog = Backlog()
+        heard = time.monotonic()
+        # asyncssh keeps what a paused channel receives without a limit: only a pause of the connection makes a server wait
+        transport = getattr(self.conn.conn, "_transport", None)
 
         async def reader() -> None:
-            async for line in proc.stdout:
-                await queue.put(line.rstrip("\n"))
-            await queue.put(None)
+            """Always reads on, so what a flooded server sends is up to date - up to a rate no web log of its own reaches."""
+            nonlocal heard
+            rest, debt = "", 0.0
+            while chunk := await proc.stdout.read(1 << 20):
+                now = time.monotonic()
+                debt, heard = max(0.0, debt - (now - heard)), now
+                first, *lines = chunk.split("\n")
+                rest += first[:max(0, MAX_PARTIAL - len(rest))]  # a very long line arrives in many pieces
+                for line in lines:
+                    backlog.add(rest.strip("\r"))
+                    rest = line[:MAX_PARTIAL]
+                debt += max(len(chunk) / MAX_CHARS_S, len(lines) / MAX_LINES_S)
+                if debt > 0.1 and transport is not None:
+                    transport.pause_reading()
+                    try:
+                        await asyncio.sleep(debt)
+                    finally:
+                        transport.resume_reading()
+
+        async def evaluate(lines: list[str], floods: Counter, skipped: int, counted: dict | None = None) -> None:
+            try:
+                await asyncio.to_thread(self._process, lines, floods, skipped, counted)  # parsing and scoring never block the event loop
+            except Exception as exc:  # noqa: BLE001 - e.g. the database was busy: these lines are lost, the stream goes on
+                self.last_error = f"log lines not evaluated: {exc}"[:300]
+                log.warning("log lines of host %s not evaluated: %s", self.host_id, exc)
 
         rtask = asyncio.get_running_loop().create_task(reader())
         try:
-            batch: list[str] = []
-            last = last_seen = time.monotonic()
+            waited: list[tuple] = []
+            if probe:
+                note = await engine.probe_first(self.host_id)
+                self.probed = time.monotonic()
+                if note:
+                    self.crowd = (note, time.time())
+                while len(backlog) or backlog.skipped:
+                    waited.append(backlog.take())
+            self.reading = time.monotonic()
+            counted = {k: (positions.get(k, 0.0), now) for k, now in self._stored()[1].items()} if waited else {}  # the report had these lines
+            for part in waited:
+                await evaluate(*part, counted)
+            last = 0.0
             while True:
-                try:
-                    line = await asyncio.wait_for(queue.get(), timeout=2)
-                except asyncio.TimeoutError:
-                    line = ""
-                if line is None:
+                ended = rtask.done()
+                for _ in range(len(backlog.metrics)):
+                    await asyncio.to_thread(self._metrics, backlog.metrics.popleft())
+                if len(backlog) and (ended or time.monotonic() - last >= 2 or len(backlog) >= BATCH):
+                    await evaluate(*backlog.take())
+                    last = time.monotonic()
+                elif ended:
+                    rtask.result()
                     raise ConnectionError("log stream ended")
-                if line:
-                    last_seen = time.monotonic()
-                    if line.startswith("M "):
-                        self._metrics(line)
-                    elif line not in ("H", "READY"):
-                        batch.append(line)
-                elif time.monotonic() - last_seen > 90:
+                elif time.monotonic() - heard > 90:
                     raise ConnectionError("no heartbeat for 90s")
-                if batch and (time.monotonic() - last >= 2 or len(batch) >= 2000):
-                    self.lines += len(batch)
-                    await asyncio.to_thread(self._process, batch)  # parsing and scoring never block the event loop
-                    batch, last = [], time.monotonic()
+                else:
+                    await asyncio.sleep(0.5)
         finally:
             rtask.cancel()
             proc.close()
 
-    def _process(self, lines: list[str]) -> None:
-        now = utcnow()
+    def _stored(self) -> tuple[dict, dict[str, float]]:
+        """(how NovaShield may act on the server, how far each of its logs has been read)"""
+        from . import engine
+
+        with session_scope() as db:
+            host = db.get(Host, self.host_id)
+            if host is None:
+                return {"mode": "legacy"}, {}
+            return engine.access_of(host), {k: float((host.log_cursors or {}).get(k, 0) or 0) for k in ("ssh", "web", "waf", "app")}
+
+    def _process(self, lines: list[str], floods: Counter | None = None, skipped: int = 0, counted: dict | None = None, each: float = 1) -> None:
+        """Read, score and decide (in a worker thread). An error is raised only while nothing of these lines has been stored.
+        ``counted``: the part of each log that a report has already counted; its lines are skipped. ``each``: the web requests are
+        a selection, one stands for so many."""
+        self.lines += len(lines) + skipped
+        if skipped:
+            self._skipped(skipped)
+        with shield.host_turn(self.host_id):
+            self._read(lines, floods or Counter(), counted or {}, each)
+
+    def _skipped(self, n: int) -> None:
+        now = time.time()
+        if now - self.skipped_at > 3600:
+            self.skipped, self.skipped_since = 0, now
+            with session_scope() as db:
+                host = db.get(Host, self.host_id)
+                name = host.name if host else f"#{self.host_id}"
+            notify("attack_detected", "medium", f"{name} reports more than NovaShield can read",
+                   "Part of its log lines is skipped in the live stream - web requests first, and they still count as floods. The "
+                   "server's page shows how much was skipped.", host=name,
+                   dedup_key=f"skipped:{self.host_id}", link_path=f"/#/hosts/{self.host_id}")
+        self.skipped += n
+        self.skipped_at = now
+
+    def _read(self, lines: list[str], floods: Counter, counted: dict[str, tuple[float, float]], each: float) -> None:
+        now = last = utcnow()
+
+        def known(source: str, stamp: float) -> bool:
+            before, last = counted.get(source, (0.0, 0.0))
+            return before < stamp <= last
         ssh_lines, web_lines, app_lines, other, trap_lines = [], [], [], [], []
         for l in lines:
+            body = shield.clip_line(l[:1], l[2:])
             if l.startswith("S "):
-                body = l[2:]
                 (ssh_lines if re.search(r"\bsshd(-session|-auth)?\[", body) else other).append(body)
             elif l.startswith("W "):
-                web_lines.append(l[2:])
+                web_lines.append(body)
             elif l.startswith("A "):  # logins of self-hosted services (mail, Proxmox, Nextcloud ...)
-                app_lines.append(l[2:])
+                if not self.docker_parts.continues(body):
+                    app_lines.append(body)
             elif l.startswith("T "):  # a fake secret file was opened on the server
-                trap_lines.append(l[2:])
+                trap_lines.append(body)
         with session_scope() as db:
             host = db.get(Host, self.host_id)
             if host is None:
@@ -198,18 +394,21 @@ class Watcher:
             trap = traps.Lookup(db, host)
             events = []
             for l in ssh_lines:
-                ev = shield.parse_ssh_line(l, tz, now)
-                events += [e for e in (ev, trap.line(ev, l, "SSH login")) if e]
-            for l in trap_lines[:100]:
-                traps.read_line(db, host, l, now)
+                ev = _guarded(shield.parse_ssh_line, l, tz, now)
+                if ev and ev.dated and known("ssh", shield._epoch(ev.ts)):
+                    continue
+                events += [e for e in (ev, _guarded(trap.line, ev, l, "SSH login")) if e]
             flood = int(settings.get("shield_web_flood_requests", 1500) or 1500)
+            own_request = selfaddr.own_requests(db, host)
             max_web = max_waf = 0.0
             for l in web_lines:
-                ev, info = shield.parse_web_line(l, now, tz)
+                ev, info = _guarded(shield.parse_web_line, l, now, tz, default=(None, None))
                 if not info:
                     continue
-                stamp = info["ts"].replace(tzinfo=timezone.utc).timestamp()
-                if info.get("ua") and selfaddr.own_probe(info["ip"], info["ts"], info["ua"]):  # NovaShield's own scan
+                stamp = info["ts"].replace(tzinfo=timezone.utc).timestamp() if info["dated"] else 0.0  # a line without a time moves no cursor
+                if known("waf" if info.get("waf") else "web", stamp):
+                    continue
+                if info.get("ua") and own_request(info["ip"], info["ts"], info["ua"], info["url"], info["method"]):  # NovaShield's own scan and tests
                     if info.get("waf"):
                         max_waf = max(max_waf, stamp)
                     else:
@@ -222,40 +421,48 @@ class Watcher:
                 if ev:
                     events.append(ev)
                 if not info.get("waf"):  # the access log line of the same request already counts for rate limits
-                    hit = trap.web(info)
+                    hit = _guarded(trap.web, info)
                     if hit:
                         events.append(hit)
-                    events += self._rate(info, flood)
+                    last = info["ts"]
+                    events += self._rate(info, flood, each)
                     botnet.observe(self.host_id, info)  # cross-address statistics (distributed scrapers)
+            for ip, n in floods.items():
+                events += self._flood(ip, n, last, flood)
             max_app = 0.0
             for l in app_lines:
-                ev = shield.parse_app_line(l, tz, now)
-                if ev:
-                    events += [e for e in (ev, trap.line(ev, l, "login to a service")) if e]
-                    max_app = max(max_app, ev.ts.replace(tzinfo=timezone.utc).timestamp())
-            res = shield.ingest(db, host, events, settings, now)
-            cur = dict(host.log_cursors or {})
-            if max_app:
-                cur["app"] = max(float(cur.get("app", 0) or 0), max_app)
-            ssh_ts = [e.ts for e in events if e.kind.startswith("ssh")]
-            if ssh_ts:
-                cur["ssh"] = max(float(cur.get("ssh", 0) or 0), max(ssh_ts).replace(tzinfo=timezone.utc).timestamp())
-            if max_web:
-                cur["web"] = max(float(cur.get("web", 0) or 0), max_web)
-            if max_waf:
-                cur["waf"] = max(float(cur.get("waf", 0) or 0), max_waf)
-            host.log_cursors = cur
-            if web_lines:
-                try:
-                    botnet.check(db, host, settings, now)  # at most every 30 s per server
-                except Exception:  # noqa: BLE001 - the statistics must never break the stream
-                    log.exception("distributed-scraper check of %s failed", host.name)
-            newly = shield.evaluate(db, settings, res.touched)
+                ev = _guarded(shield.parse_app_line, l, tz, now)
+                if ev and not (ev.dated and known("app", shield._epoch(ev.ts))):
+                    events += [e for e in (ev, _guarded(trap.line, ev, l, "login to a service")) if e]
+                    max_app = max(max_app, ev.ts.replace(tzinfo=timezone.utc).timestamp() if ev.dated else 0.0)
+            max_ssh = max((e.ts.replace(tzinfo=timezone.utc).timestamp() for e in events if e.kind.startswith("ssh") and e.dated), default=0.0)
+            cur = host.log_cursors or {}
+            read = {k: max(float(cur.get(k, 0) or 0), v) for k, v in (("app", max_app), ("ssh", max_ssh), ("web", max_web), ("waf", max_waf)) if v}
+            for l in trap_lines[:100]:
+                traps.read_line(db, host, l, now)
+            res = shield.ingest(db, host, events, settings, now, read)
+            db.commit()  # the lines are counted now: nothing below may make an agent send them again
             name = host.name
+            newly: list = []
+            try:
+                if web_lines:
+                    botnet.check(db, host, settings, now)  # at most every 30 s per server
+                db.commit()
+                newly = shield.evaluate(db, settings, res.touched)
+                db.commit()
+            except Exception:  # noqa: BLE001 - what is missing here is decided at the scheduler's next run
+                db.rollback()
+                log.exception("evaluation of %s failed", name)
+        if res.skipped:
+            _guarded(self._skipped, res.skipped)
+        if res.crowd():
+            self.crowd = (res.crowd(), time.time())
         if newly:
-            broadcast_block([t.ip for t in newly])
+            _guarded(broadcast_block, [t.ip for t in newly])
+        said: dict[str, set[str]] = defaultdict(set)
         for body in other:
-            self._alert(name, body)
+            _guarded(self._alert, name, body, said)
+        _guarded(self._more_alerts, name, said)
 
     def _metrics(self, line: str) -> None:
         """A 10-second health sample from the server: keep it and evaluate the alarms right away."""
@@ -277,59 +484,65 @@ class Watcher:
 
     def live(self) -> dict:
         pts = [{"t": s.ts.strftime("%Y-%m-%dT%H:%M:%SZ"), "cpu": s.cpu_pct, "mem": s.mem_pct, "swap": s.swap_pct,
-                "load": s.load1, "disk": s.disk_pct} for s in self.metrics]
+                "load": s.load1, "disk": s.disk_pct} for s in list(self.metrics)]
         return {"connected": self.connected, "points": pts, "disks": self.disks, "agent": self.push,
                 "cpus": self.metrics[-1].cpu_count if self.metrics else None}
 
-    def _rate(self, info: dict, flood: int) -> list[shield.LogEvent]:
-        ip, ts = info["ip"], time.time()
-        ip = shield.threat_key(ip, {"shield_ipv6_prefix": self.ipv6_prefix})[0]  # IPv6 floods count per /64
-        if len(self.req) > 50000 or len(self.r404) > 50000:  # bounded memory, whatever a server sends
-            for d in (self.req, self.r404):
-                for k in [k for k, q in d.items() if not q or ts - q[-1] > 300]:
-                    del d[k]
-                if len(d) > 50000:
-                    d.clear()
+    def _key(self, ip: str) -> str:
+        return shield.threat_key(ip, {"shield_ipv6_prefix": self.ipv6_prefix})[0]  # IPv6 requests count per /64
+
+    def _flood(self, ip: str, n: float, at: datetime, limit: int) -> list[shield.LogEvent]:
+        key, ts = self._key(ip), shield._epoch(at)
+        total = self.requests.add(key, ts, n)
+        if total < limit or abs(ts - self.flood_flagged.get(key, 0)) <= 300:
+            return []
+        if len(self.flood_flagged) > 10000:
             self.flood_flagged = {k: v for k, v in self.flood_flagged.items() if ts - v < 300}
-        out = []
-        dq = self.req[ip]
-        dq.append(ts)
-        while dq and ts - dq[0] > 300:
-            dq.popleft()
-        if len(dq) >= flood and ts - self.flood_flagged.get(ip, 0) > 300:
-            self.flood_flagged[ip] = ts
-            out.append(shield.LogEvent(info["ts"], ip, "web_flood", f"{len(dq)} requests in 300s"))
-        if info["status"] == 404:
-            d4 = self.r404[ip]
-            d4.append(ts)
-            while d4 and ts - d4[0] > 300:
-                d4.popleft()
-            if len(d4) >= 20:
-                out.append(shield.LogEvent(info["ts"], ip, "web_404", f"{len(d4)} x 404", extra={"count": len(d4)}))
-                d4.clear()
-        if len(self.req) > 50000:  # bound memory
-            for k in list(self.req)[:10000]:
-                self.req.pop(k, None)
+        self.flood_flagged[key] = ts
+        return [shield.LogEvent(at, key, "web_flood", f"{total:.0f} requests in 300s")]
+
+    def _rate(self, info: dict, flood: int, each: float) -> list[shield.LogEvent]:
+        """Floods, bursts of refused requests and rejected logins of one source - the same limits as shield.aggregate_web. The time is
+        that of the log line (of arrival, if it has none): after an outage the lines of hours arrive at once."""
+        out = self._flood(info["ip"], each, info["ts"], flood)
+        kind = shield.rate_kind(info)
+        if kind:
+            key, (limit, what) = self._key(info["ip"]), shield.RATES[kind]
+            n = self.rates[kind].add(key, shield._epoch(info["ts"]))
+            if n >= limit:
+                self.rates[kind].clear(key)
+                out.append(shield.LogEvent(info["ts"], key, kind, f"{n} {what}", extra={"count": n}))
         return out
 
-    def _alert(self, host_name: str, body: str) -> None:
-        link = f"/#/hosts/{self.host_id}"
+    def _alert(self, host_name: str, body: str, said: dict[str, set[str]]) -> None:
+        """Report what a line of the system log says about accounts or the kernel. said: the alerts of these lines so far, per rule -
+        a repeated line adds nothing, and no rule takes the place of another one."""
         # rules only apply to lines of the program they describe (the tag before ": "), never to text anywhere
         tag = body.split(": ", 1)[0] if ": " in body else ""
-        account_line = bool(ACCOUNT_TAG.search(tag))
-        kernel_line = tag.endswith(" kernel") or tag == "kernel"
-        for rx, sev, tmpl in ACCOUNT_RULES if account_line else ():
+        if ACCOUNT_TAG.search(tag):
+            rules = [(rx, "account", sev, tmpl) for rx, sev, tmpl in ACCOUNT_RULES]
+        elif tag.endswith(" kernel") or tag == "kernel":
+            rules = KERNEL_RULES
+        else:
+            return
+        for rx, event, sev, tmpl in rules:
             m = rx.search(body)
             if m:
-                notify("account", sev, f"{tmpl.format(*m.groups())} on {host_name}", body[:300], host=host_name,
-                       dedup_key=f"acct:{self.host_id}:{m.group(0)}", link_path=link)
+                key = f"acct:{self.host_id}:{m.group(0)}" if event == "account" else f"kern:{self.host_id}:{tmpl}"
+                if key not in said[tmpl]:
+                    said[tmpl].add(key)
+                    if len(said[tmpl]) <= MAX_ALERTS:
+                        notify(event, sev, f"{tmpl.format(*m.groups())} on {host_name}", body[:300], host=host_name, dedup_key=key,
+                               link_path=f"/#/hosts/{self.host_id}")
                 return
-        for rx, event, sev, tmpl in KERNEL_RULES if kernel_line else ():
-            m = rx.search(body)
-            if m:
-                notify(event, sev, f"{tmpl.format(*m.groups())} on {host_name}", body[:300], host=host_name,
-                       dedup_key=f"kern:{self.host_id}:{tmpl}", link_path=link)
-                return
+
+    def _more_alerts(self, host_name: str, said: dict[str, set[str]]) -> None:
+        for _, sev, tmpl in ACCOUNT_RULES:
+            n = len(said[tmpl])
+            if n > MAX_ALERTS:
+                notify("account", sev, f"{n - MAX_ALERTS} more on {host_name}: {tmpl.format('...', '...')}",
+                       f"The log of {host_name} names {n} of them at once; the first {MAX_ALERTS} were reported one by one.", host=host_name,
+                       dedup_key=f"acct-more:{self.host_id}:{tmpl}", link_path=f"/#/hosts/{self.host_id}")
 
 
 _watchers: dict[int, Watcher] = {}
@@ -356,8 +569,9 @@ def reconcile() -> None:
 
 def forget(host_id: int) -> None:
     botnet.forget(host_id)
-    from . import sensors
+    from . import engine, sensors
 
+    engine.agent_shields.pop(host_id, None)
     sensors.restart(host_id)  # a deleted or changed server stops being a sensor
     w = _watchers.pop(host_id, None)
     if w:
@@ -375,6 +589,17 @@ def status() -> dict[int, dict]:
                   "error": w.last_error, "live_metrics": live_fresh(hid), "agent": w.push} for hid, w in _watchers.items()}
 
 
+def skipped_note(host_id: int) -> str:
+    """What the live stream had to leave out within the last hour, for the server's page."""
+    w, out = _watchers.get(host_id), []
+    if w is not None and time.time() - w.skipped_at <= 3600:
+        since = datetime.fromtimestamp(w.skipped_since, timezone.utc)
+        out.append(f"The server logs more than NovaShield can read live: {w.skipped:,} log entries skipped since {since:%H:%M} UTC "
+                   "(skipped requests still count as floods).")
+    out += [note for note, at in (w.crowd, w.refused) if note and time.time() - at <= 3600] if w is not None else []
+    return " ".join(out)
+
+
 def parse_metrics(line: str):
     """`M <epoch> <load1> <cpus> <cpu%> <mem%> <swap%>|<fs> <use%> <mount>|...` -> sample (None if malformed)."""
     from .scanner.parse import parse_df
@@ -383,20 +608,19 @@ def parse_metrics(line: str):
     parts = head.split()
     if len(parts) != 6:
         return None
-    try:
-        load, cpus = float(parts[1]), int(parts[2])
-        cpu, mem, swap = (float(x) for x in parts[3:6])
-    except ValueError:
+    load, cpus = number(parts[1], 0, 1e6, None), number(parts[2], 0, 65536, None)
+    if load is None or cpus is None:
         return None
     df = []
     for item in (rest.split("|", 200)[:200] if rest else []):
         bits = item.split(" ", 2)
         if len(bits) == 3:
             df.append(f"{bits[0]} 0 0 0 {bits[1]} {bits[2]}")
-    disks = [{"mount": d["mount"], "pct": d["pct"], "fs": d["fs"]} for d in parse_df(df)]
-    clamp = lambda v: None if v < 0 else round(min(100.0, v), 1)  # noqa: E731
-    return SimpleNamespace(ts=utcnow(), load1=load, cpu_count=max(1, cpus), cpu_pct=clamp(cpu), mem_pct=clamp(mem),
-                           swap_pct=clamp(swap), disk_pct=max([d["pct"] for d in disks] or [0]), disks=disks)
+    disks = [{"mount": d["mount"], "pct": d["pct"], "fs": d["fs"]} for d in parse_df(df) if number(d["pct"], 0, 100, None) is not None]
+    cpu, mem, swap = (None if v is None else round(min(100.0, v), 1)  # below 0: not measured
+                      for v in (number(x, 0, 1e6, None) for x in parts[3:]))
+    return SimpleNamespace(ts=utcnow(), load1=load, cpu_count=max(1, int(cpus)), cpu_pct=cpu, mem_pct=mem,
+                           swap_pct=swap, disk_pct=max([d["pct"] for d in disks] or [0]), disks=disks)
 
 
 def live(host_id: int) -> dict:
@@ -429,21 +653,44 @@ def agent_watcher(host_id: int) -> Watcher:
 
 
 def agent_push(host_id: int, text: str) -> dict:
-    """Lines a push agent sent (log lines, 10-second metrics). Returns what the agent should do next."""
-    from . import engine
+    """Lines a push agent sent (log lines, 10-second metrics). Returns what the agent should do next.
 
+    The agent sends the same lines again when the request fails - so it only fails while none of them has been counted."""
     w = agent_watcher(host_id)
     first = time.time() - w.last_push > 120
     w.last_push = time.time()
-    batch = []
-    for line in text.splitlines()[:20000]:
-        if line.startswith("M "):
-            w._metrics(line)
-        elif line and line not in ("H", "READY"):
-            batch.append(line)
-    if batch:
-        w.lines += len(batch)
-        w._process(batch)
+    backlog, lines = Backlog(), shield.split_lines(text)
+    each = max(1.0, sum(l.startswith("W ") for l in lines) / MAX_WAITING)
+    for line in lines:  # too many requests for one turn: a selection from the whole time they cover
+        if each > 1 and line.startswith("W ") and random.random() * each >= 1:
+            backlog.skipped += 1
+        else:
+            backlog.add(line)
+    for line in backlog.metrics:
+        w._metrics(line)
+    counted = False
+    while len(backlog) or backlog.skipped:
+        try:
+            w._process(*backlog.take(), each=each)
+            counted = True
+        except Exception as exc:  # noqa: BLE001
+            if not counted:
+                raise
+            log.warning("log lines of host %s not evaluated: %s", host_id, exc)
+    out = {"scan": 1 if w.scan_requested else 0, "hello": 1 if first else 0}
+    if w.scan_requested:
+        w.scan_requested, w.scan_ordered = False, time.time()
+    try:
+        out.update(_agent_orders(host_id))
+    except Exception:  # noqa: BLE001 - the agent keeps what it has and asks again in a few seconds
+        log.exception("answer to the agent of host %s is incomplete", host_id)
+    return out
+
+
+def _agent_orders(host_id: int) -> dict:
+    """What a push agent needs to know: which blocklist to load, a newer gate, how often to report."""
+    from . import engine
+
     with session_scope() as db:
         host = db.get(Host, host_id)
         settings = all_settings(db)
@@ -463,15 +710,31 @@ def agent_push(host_id: int, text: str) -> dict:
     acc = engine.access_of_id(host_id)
     # a newer signed gate release for this agent: its own gate checks the signature before installing anything
     update = 1 if acc.get("version") and acc.get("version") != gate.version() and engine.signed_update_possible(acc) else 0
-    out = {"shield": shield_hash, "update": update, "probe_s": int(settings.get("probe_interval_minutes", 5)) * 60,
-           "scan_s": max(15, int(settings.get("scan_interval_minutes", 360))) * 60,
-           "scan": 1 if w.scan_requested else 0, "hello": 1 if first else 0}
-    w.scan_requested = False
-    return out
+    return {"shield": shield_hash, "update": update, "probe_s": int(settings.get("probe_interval_minutes", 5)) * 60,
+            "scan_s": scan_minutes(settings) * 60}
+
+
+def scan_minutes(settings: dict) -> int:
+    """How often an agent makes a scan by itself."""
+    return max(15, int(settings.get("scan_interval_minutes", 360)))
 
 
 def request_scan(host_id: int) -> None:
+    from . import engine
+
+    engine.external_asked.add(host_id)
     agent_watcher(host_id).scan_requested = True
+
+
+def scan_asked(host_id: int) -> bool:
+    """Is the scan somebody asked for still to come? (The agent has an hour for it.)"""
+    w = _watchers.get(host_id)
+    return w is not None and time.time() - w.scan_ordered < 3600
+
+
+def report_refused(host_id: int, what: str, limit: str) -> None:
+    agent_watcher(host_id).refused = (f"The agent of this server sends more {what} than NovaShield evaluates ({limit}): the last ones "
+                                      "were refused.", time.time())
 
 
 def agent_alive(host_id: int, seconds: float = 120) -> bool:
@@ -486,8 +749,10 @@ def broadcast_block(ips: list[str], seconds: int = 3600) -> None:
     _shield_gen += 1
     if not ips:
         return
+    # a server whose last sync failed or was refused still has the rules it confirmed before (shield_hash) - without any its gate refuses
+    loaded = or_(Host.shield_status == "active", Host.shield_hash != "")
     with session_scope() as db:
-        shielded = {h.id for h in db.query(Host).filter(Host.shield_enabled.is_(True), Host.shield_status == "active").all()}
+        shielded = {i for i, in db.query(Host.id).filter(Host.shield_enabled.is_(True), loaded).all()}
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:  # a worker thread (push agent lines): hand the pushes to the event loop
@@ -515,9 +780,11 @@ async def _push(w: Watcher, ips: list[str], seconds: int) -> None:
         for i in range(0, len(ips), 200):
             chunk = ips[i:i + 200]
             if w.access.get("mode") == "gate":
-                await w.conn.run(gate.cmd("block", int(seconds), *chunk), timeout=20)
+                r = await w.conn.run(gate.cmd("block", int(seconds), *chunk), timeout=20)
             else:  # legacy: the same validated gate command from a temporary copy - data, never a shell line
-                await w.conn.run_script(gate.local_script(["block", str(int(seconds)), *chunk]), privileged=True, timeout=20)
+                r = await w.conn.run_script(gate.local_script(["block", str(int(seconds)), *chunk]), privileged=True, timeout=20)
+            if r.exit_status != 0:  # the next sync of the blocklist brings them
+                log.debug("realtime push to %s refused (%s): %s", w.host_id, r.exit_status, (r.stdout + r.stderr).strip()[-200:])
     except Exception as exc:  # noqa: BLE001
         log.debug("realtime push to %s failed: %s", w.host_id, exc)
 

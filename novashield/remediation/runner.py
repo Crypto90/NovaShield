@@ -20,6 +20,7 @@ log = logging.getLogger("novashield.runner")
 
 _tasks: set[asyncio.Task] = set()
 _host_locks: dict[int, asyncio.Lock] = {}
+MAX_OUTPUT, KEEP_OUTPUT = 200_000, 1_000_000  # characters stored with a job, and kept while it runs
 NO_RESCAN = {"reboot", "isolate_host", "kill_process", "custom_command", "traps_web", "traps_files", "honeypot_sensor"}  # reboot: watch_reboot rescans once it is back
 
 
@@ -114,12 +115,14 @@ async def run_job(job_id: int) -> None:
     async with lock:
         token = secrets.token_hex(8)
         output: list[str] = []
+        size = 0
         last_flush = [time.monotonic()]
 
         def flush(status: str | None = None, exit_code: int | None = None) -> None:
             with session_scope() as db:
                 j = db.get(Job, job_id)
-                j.output = "".join(output)[-200000:]
+                text = "".join(output)
+                j.output = text if len(text) <= MAX_OUTPUT else "[novashield] long output - only its end is shown\n" + text[-MAX_OUTPUT:]
                 if status:
                     j.status = status
                 if exit_code is not None:
@@ -128,7 +131,12 @@ async def run_job(job_id: int) -> None:
                     j.finished_at = utcnow()
 
         async def on_output(chunk: str) -> None:
+            nonlocal size
             output.append(chunk)
+            size += len(chunk)
+            if size > 2 * KEEP_OUTPUT:
+                output[:] = ["".join(output)[-KEEP_OUTPUT:]]
+                size = KEEP_OUTPUT
             if time.monotonic() - last_flush[0] > 1.5:
                 last_flush[0] = time.monotonic()
                 flush()

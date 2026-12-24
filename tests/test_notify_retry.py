@@ -59,7 +59,7 @@ def phone(monkeypatch, caplog):
         if p.on_wait:
             p.on_wait()
 
-    real = httpx.AsyncClient
+    real = notify.Client
 
     class Aio:  # only notify's own waits are skipped
         def __getattr__(self, name):
@@ -71,7 +71,7 @@ def phone(monkeypatch, caplog):
 
     monkeypatch.setattr(notify, "asyncio", Aio())
     monkeypatch.setattr(notify, "time", Clock())
-    monkeypatch.setattr(notify.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(notify, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
     yield p
     with session_scope() as db:
         db.delete(db.get(NotificationChannel, cid))

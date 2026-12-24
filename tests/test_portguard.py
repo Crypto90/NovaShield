@@ -16,8 +16,8 @@ def test_clean_rules_validation():
 
 
 def test_render_and_suggest():
-    sets, rules = portguard.render(portguard.clean_rules([{"proto": "tcp", "ports": "25565", "profile": "game_tcp", "max_conns": 5}]))
-    assert any("ct count over 5" in r for r in rules) and any("pg0r4" in s for s in sets)
+    sets, rules = portguard.render(portguard.clean_rules([{"proto": "tcp", "ports": "25565", "profile": "game_tcp", "max_conns": 15}]))
+    assert any("ct count over 15" in r for r in rules) and any("pg0r4" in s for s in sets)
     facts = {"listening": [{"proto": "tcp", "port": 443, "exposed": True}, {"proto": "udp", "port": 27015, "exposed": True},
                            {"proto": "tcp", "port": 25565, "exposed": True}], "process_names": ["srcds_linux"]}
     sugg = portguard.suggest(facts)

@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..audit import audit
@@ -18,7 +19,7 @@ from ..auth import Principal, current_principal, require
 from ..config import get_settings
 from ..connectors import ssh as ssh_mod
 from ..crypto import get_vault
-from ..db import get_db
+from ..db import DbRoute, get_db
 from ..models import (Credential, Finding, HealthSample, Host, Job, RiskAcceptance, Scan, ThreatEvent, Vulnerability,
                       utcnow)
 from ..remediation import playbooks as pbs
@@ -27,7 +28,7 @@ from ..scanner.checks import CATEGORIES
 from .. import engine, gate, realtime
 from .common import ADDRESS_RE, clean_tags, iso, model_dict
 
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", route_class=DbRoute)
 _bg: set[asyncio.Task] = set()
 
 
@@ -65,12 +66,7 @@ DEDICATED_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
 def remove_root_key_snippet(public_key: str) -> str:
     blob = public_key.split()[1]
-    return f"""if [ -f /root/.ssh/authorized_keys ] && grep -qF '{blob}' /root/.ssh/authorized_keys; then
-  grep -vF '{blob}' /root/.ssh/authorized_keys > /root/.ssh/.novashield.tmp || true
-  cat /root/.ssh/.novashield.tmp > /root/.ssh/authorized_keys && rm -f /root/.ssh/.novashield.tmp
-  echo "removed the NovaShield key from root"
-fi
-"""
+    return gate.KEY_FILES + f"if drop_key /root/.ssh/authorized_keys '{blob}'; then echo 'removed the NovaShield key from root'; fi\n"
 
 
 def setup_body(public_key: str, user: str = "novashield", remove_root_key: bool = True) -> str:
@@ -380,11 +376,14 @@ def host_out(db: Session, h: Host, full: bool = False, settings: dict[str, Any] 
     if h.kind in ("linux", "windows"):
         from ..settings_store import all_settings
 
-        d["resources"] = r = _resources(db, h, settings if settings is not None else all_settings(db), d["summary"] or {})
-        if r and r.get("uptime_s") and s and s.finished_at and h.status == "online":  # uptime as of now, not of the scan
-            r["uptime_s"] = float(r["uptime_s"]) + max(0.0, (utcnow() - s.finished_at).total_seconds())
-    d["attacks_24h"] = sum(e.count for e in db.query(ThreatEvent).filter(
-        ThreatEvent.host_id == h.id, ThreatEvent.ts >= utcnow() - timedelta(hours=24)).all())
+        try:
+            d["resources"] = r = _resources(db, h, settings if settings is not None else all_settings(db), d["summary"] or {})
+            if r and r.get("uptime_s") and s and s.finished_at and h.status == "online":  # uptime as of now, not of the scan
+                r["uptime_s"] = float(r["uptime_s"]) + max(0.0, (utcnow() - s.finished_at).total_seconds())
+        except (ArithmeticError, TypeError, ValueError):  # odd numbers from this server: the list of all servers goes on
+            d["resources"] = None
+    d["attacks_24h"] = db.query(func.sum(ThreatEvent.count)).filter(
+        ThreatEvent.host_id == h.id, ThreatEvent.ts >= utcnow() - timedelta(hours=24)).scalar() or 0
     if full:
         last_any = _latest_scan(db, h.id, done_only=False)
         d["last_scan"] = {"id": last_any.id, "status": last_any.status, "error": last_any.error,
@@ -498,7 +497,8 @@ def _apply(db: Session, h: Host, data: dict[str, Any], actor: str, role: str = "
         from ..portguard import clean_rules
 
         try:
-            h.port_guard = clean_rules(data["port_guard"])
+            acc = engine.access_of(h)
+            h.port_guard = clean_rules(data["port_guard"], gate.pg_minimum(acc), gate.port_ranges(acc), stored=h.port_guard)
         except (ValueError, TypeError) as exc:
             raise HTTPException(400, f"Port Guard: {exc}") from exc
         realtime.broadcast_block([])  # resync the host's ruleset
@@ -591,7 +591,7 @@ async def create_host(body: HostIn, request: Request, p: Principal = Depends(req
     if agent:
         out["agent_setup"] = setup
         return out
-    spawn(engine.scan_host(h.id, trigger="added"))
+    engine.start_scan(h.id, "added")
     return out
 
 
@@ -679,6 +679,8 @@ def fleet_row(h: Host, rel: dict | None, rt: dict, now, realtime_on: bool = True
             issues.append(("low", "key accepted from any address (no from=)"))
     if h.status in ("offline", "error", "hostkey_mismatch"):
         issues.append(("high" if h.status != "offline" else "medium", f"{h.status}: {str(h.status_detail or '')[:100]}"))
+    elif h.scan_fails and not engine.is_scanning(h.id):
+        issues.append(("medium", "the last scan failed - its page shows why"))
     order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     issues.sort(key=lambda x: order.get(x[0], 9))
     return {
@@ -733,6 +735,7 @@ def update_host(hid: int, body: HostPatch, p: Principal = Depends(require("opera
         raise HTTPException(404, "not found")
     data = body.model_dump(exclude_unset=True)
     _apply(db, h, data, p.username, p.role)
+    h.last_scan_try = None  # changed settings are tried at once
     audit(db, p.username, "host.updated", h.name, ", ".join(k for k in data if "password" not in k), ip=p.ip)
     return host_out(db, h)
 
@@ -804,8 +807,8 @@ async def bulk(body: BulkIn, p: Principal = Depends(require("operator")), db: Se
         if h is None:
             continue
         if body.action == "scan":
-            if h.status != "hostkey_mismatch" and not engine.is_scanning(hid):
-                spawn(engine.scan_host(hid, trigger=f"manual:{p.username}"))
+            if h.status != "hostkey_mismatch":
+                engine.start_scan(hid, f"manual:{p.username}")
         elif body.action in ("shield_on", "shield_off"):
             if h.kind != "linux":
                 continue
@@ -814,7 +817,7 @@ async def bulk(body: BulkIn, p: Principal = Depends(require("operator")), db: Se
                 continue
             h.shield_enabled = body.action == "shield_on"
         elif body.action in ("pause", "resume"):
-            h.enabled = body.action == "resume"
+            h.enabled, h.last_scan_try = body.action == "resume", None
         elif body.action in ("auto_patch_on", "auto_patch_off"):
             if h.kind == "linux":
                 h.auto_security_updates = body.action == "auto_patch_on"
@@ -823,17 +826,22 @@ async def bulk(body: BulkIn, p: Principal = Depends(require("operator")), db: Se
             results[hid] = (await _delete_host(db, hid, p.username, p.ip, body.cleanup, body.uninstall))["cleanup"]
             db.commit()
         done += 1
+    audit(db, p.username, f"host.bulk_{body.action}", f"{done} systems", str(body.ids)[:500], ip=p.ip)
+    db.commit()  # what follows reads the change, and the write lock is free before the event loop goes on
     if body.action.startswith("shield"):
         realtime.broadcast_block([])
     if body.action in ("pause", "resume"):
         realtime.reconcile()
-    audit(db, p.username, f"host.bulk_{body.action}", f"{done} systems", str(body.ids)[:500], ip=p.ip)
     return {"ok": True, "count": done, "results": results}
 
 
 @router.post("/hosts/{hid}/test")
-async def test_host(hid: int, p: Principal = Depends(require("operator"))):
-    return await engine.test_connection(hid)
+async def test_host(hid: int, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    res = await engine.test_connection(hid)
+    h = db.get(Host, hid)
+    if h and res.get("ok"):
+        h.last_scan_try = None  # it answers: a scan that is due does not wait any longer
+    return res
 
 
 @router.post("/hosts/{hid}/scan")
@@ -843,21 +851,15 @@ async def scan_host(hid: int, p: Principal = Depends(require("operator")), db: S
         raise HTTPException(404, "not found")
     if h.status == "hostkey_mismatch":
         raise HTTPException(409, "SSH host key changed - verify and reset the pinned key first")
-    if engine.is_scanning(hid):
-        return {"status": "already running"}
-    if engine.access_of(h).get("mode") == "agent":
-        realtime.request_scan(hid)
-        return {"status": "requested - the agent starts it within seconds"}
-    spawn(engine.scan_host(hid, trigger=f"manual:{p.username}"))
-    return {"status": "started"}
+    started = engine.start_scan(hid, f"manual:{p.username}")
+    return {"status": {"running": "already running", "requested": "requested - the agent starts it within seconds"}.get(started, started)}
 
 
 @router.post("/scan-all")
 async def scan_all(p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
     ids = [h.id for h in db.query(Host).filter(Host.enabled.is_(True), Host.status != "hostkey_mismatch").all()]
     for hid in ids:
-        if not engine.is_scanning(hid):
-            spawn(engine.scan_host(hid, trigger=f"manual:{p.username}"))
+        engine.start_scan(hid, f"manual:{p.username}")
     return {"started": len(ids)}
 
 
@@ -962,7 +964,7 @@ def reset_hostkey(hid: int, p: Principal = Depends(require("admin")), db: Sessio
     if not h:
         raise HTTPException(404, "not found")
     old = h.host_key_fp
-    h.host_key, h.host_key_fp, h.status, h.status_detail = None, None, "unknown", ""
+    h.host_key, h.host_key_fp, h.status, h.status_detail, h.last_scan_try = None, None, "unknown", "", None
     audit(db, p.username, "hostkey.reset", h.name, f"old {old}", ip=p.ip)
     return {"ok": True}
 
@@ -1034,6 +1036,7 @@ async def integration_action(hid: int, body: IntegrationActionIn, p: Principal =
         msg = await integrations.action(h.kind, api, body.action, body.params)
     except Exception as exc:  # noqa: BLE001
         audit(db, p.username, f"integration.{body.action}", h.name, f"failed: {exc}", ip=p.ip)
+        db.commit()  # the error below rolls back what is not saved yet
         raise HTTPException(400, f"{type(exc).__name__}: {exc}") from exc
     audit(db, p.username, f"integration.{body.action}", h.name, f"{body.params} -> {msg}", ip=p.ip)
     return {"ok": True, "message": msg}

@@ -146,7 +146,7 @@ def test_passkey_register_and_login(client):
     throttle.clear()
     assert attempt().status_code == 200
     kid = keys[0]["id"]
-    assert client.delete(f"/api/auth/passkeys/{kid}", headers=H).json()["ok"]
+    assert client.request("DELETE", f"/api/auth/passkeys/{kid}", headers=H, json=pw).json()["ok"]
     assert "unknown passkey" in attempt().json()["detail"]
 
 
@@ -160,7 +160,7 @@ class MockIdP:
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.claims: dict = {}
         self.nonce = ""
-        self.tamper = False
+        self.tamper = self.away = False
         self.token_requests: list[dict] = []
 
     def jwk(self):
@@ -185,6 +185,8 @@ class MockIdP:
         if req.url.path.endswith("/certs"):
             return httpx.Response(200, json={"keys": [self.jwk()]})
         if req.url.path.endswith("/token"):
+            if self.away:
+                raise httpx.ConnectError("no answer")
             self.token_requests.append(parse_qs(req.content.decode()))
             return httpx.Response(200, json={"access_token": "x", "token_type": "Bearer", "id_token": self.id_token()})
         return httpx.Response(404)
@@ -204,8 +206,9 @@ def test_oidc_login_roles_and_safety(client, monkeypatch):
     monkeypatch.setattr(oidc, "TRANSPORT", httpx.MockTransport(idp.handler))
     oidc._discovery.clear()
     oidc._jwks.clear()
-    assert client.put("/api/sso", headers=H, json={"enabled": True, "issuer": "http://plain.example"}).status_code == 400
-    r = client.put("/api/sso", headers=H, json={"enabled": True, "issuer": ISSUER, "client_id": "novashield", "client_secret": "s3cret",
+    pw = {"confirm_password": "Adm1n-Password!"}  # these settings decide who gets in
+    assert client.put("/api/sso", headers=H, json={"enabled": True, "issuer": "http://plain.example", **pw}).status_code == 400
+    r = client.put("/api/sso", headers=H, json={"enabled": True, "issuer": ISSUER, "client_id": "novashield", "client_secret": "s3cret", **pw,
                                                 "admin_values": "ns-admins", "operator_values": "ns-ops", "default_role": "none",
                                                 "label": "Sign in with Keycloak"})
     assert r.status_code == 200 and r.json()["config"]["client_secret_set"] and "s3cret" not in r.text
@@ -253,8 +256,19 @@ def test_oidc_login_roles_and_safety(client, monkeypatch):
     # provider error text never reaches the login page
     r = anon3.get("/api/auth/oidc/callback?error=Your+account+was+suspended,+call+%2B1-555")
     assert "sso_error=provider" in r.text and "555" not in r.text
+    # somebody without a role, or a provider that is away for a moment, does not keep others at the same address out
+    idp.claims = {"sub": "u-999", "preferred_username": "guest", "groups": ["staff"]}
+    for _ in range(8):
+        assert "sso_error=no_role" in _sso_login(anon3, idp)[0].text
+    idp.claims = {"sub": "u-123", "groups": ["ns-ops"]}
+    idp.away = True
+    for _ in range(8):
+        assert "sso_error=start" in _sso_login(anon3, idp)[0].text
+    idp.away = False
+    assert anon3.get("/api/auth/me").status_code == 401
+    assert 'url=/"' in _sso_login(anon3, idp)[0].text and anon3.get("/api/auth/me").json()["role"] == "operator"
     # public providers: either allowed domains or nobody without a role
-    r = client.put("/api/sso", headers=H, json={"issuer": "https://accounts.google.com", "default_role": "viewer"})
+    r = client.put("/api/sso", headers=H, json={"issuer": "https://accounts.google.com", "default_role": "viewer", **pw})
     assert r.status_code == 400
 
 

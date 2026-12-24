@@ -32,6 +32,8 @@ from urllib.parse import quote
 
 import httpx
 
+from ..netutil import Client
+
 log = logging.getLogger("novashield.synology")
 
 OS_ID = "synology-dsm"
@@ -78,7 +80,7 @@ def vtuple(text: str) -> tuple[int, ...] | None:
     ``7.2.2-72806-10`` and ``7.2.2-72806 Update 10`` -> (7, 2, 2, 72806, 10); ``7.2-64570`` -> (7, 2, 0, 64570, 0);
     packages: ``1.6.2-0720`` -> (1, 6, 2, 0, 720) (a release number counts like a DSM build).
     """
-    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?(?:-(\d+))?(?:(?:-|\s+Update\s+)(\d+))?", text or "")
+    m = re.search(r"(\d{1,12})\.(\d{1,12})(?:\.(\d{1,12}))?(?:-(\d{1,12}))?(?:(?:-|\s{1,9}Update\s{1,9})(\d{1,12}))?", text or "")
     if not m:
         return None
     major, minor, micro, build, upd = m.groups()
@@ -577,8 +579,8 @@ async def lookup(os_: dict[str, Any], model: str, packages: dict[str, str], name
                  client: httpx.AsyncClient | None = None, today: date | None = None) -> dict[str, Any]:
     """Advisory matches plus release and model-support information for one DSM system."""
     own = client is None
-    client = client or httpx.AsyncClient(timeout=30, transport=TRANSPORT, follow_redirects=False,
-                                         headers={"User-Agent": "NovaShield", "Accept-Language": "en"})
+    client = client or Client(timeout=30, transport=TRANSPORT, follow_redirects=False,
+                              headers={"User-Agent": "NovaShield", "Accept-Language": "en", "Accept-Encoding": "gzip"})
     try:
         advs, failed = await advisories(client, today)
         res = match(os_, model, packages, names, advs)

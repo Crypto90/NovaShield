@@ -7,10 +7,12 @@ from datetime import datetime, timedelta
 
 import httpx
 import pytest
+from sqlalchemy import event, text
 
 from novashield import monitors, report
-from novashield.db import session_scope
-from novashield.models import Monitor, MonitorDaily, MonitorResult, Setting, utcnow
+from novashield.api.system_routes import build_dashboard
+from novashield.db import get_engine, session_scope
+from novashield.models import Monitor, MonitorDaily, MonitorResult, Setting, ThreatEvent, utcnow
 
 
 @pytest.fixture()
@@ -139,3 +141,27 @@ def test_retention():
     with session_scope() as db:
         assert db.query(MonitorResult).filter(MonitorResult.monitor_id == mid).count() == 0
         assert db.query(MonitorDaily).filter(MonitorDaily.monitor_id == mid).count() == 0
+
+
+def test_attack_numbers_are_read_by_time():
+    """However long the history is: only the events of the period are looked at."""
+    now, seen = utcnow(), []
+    with session_scope() as db:
+        db.query(ThreatEvent).delete()
+        db.add_all([ThreatEvent(ip=f"203.0.113.{n % 5}", kind="ssh_failed", count=2, ts=now - timedelta(hours=1)) for n in range(20)])
+        db.add_all([ThreatEvent(ip=f"203.0.113.{100 + n}", kind="web_scan", count=1, ts=now - timedelta(days=days)) for days in (3, 20) for n in range(10 * days)])
+
+    def statement(conn, cursor, sql, parameters, *rest):
+        if "threat_events.ts >= ?" in sql:
+            seen.append((sql, parameters))
+    with session_scope() as db:
+        event.listen(get_engine(), "before_cursor_execute", statement)
+        try:
+            day, week = build_dashboard(db)["attacks"], report.build(db, 7)["attacks"]
+        finally:
+            event.remove(get_engine(), "before_cursor_execute", statement)
+        assert (day["total_24h"], day["unique_ips_24h"], sum(day["timeline"])) == (40, 5, 40) and (week["events"], week["ips"]) == (70, 35)
+        plans = [str(db.connection().exec_driver_sql(f"EXPLAIN QUERY PLAN {sql}", parameters).all()) for sql, parameters in seen]
+        assert len(plans) >= 5 and not [p for p in plans if "SCAN threat_events" in p]
+        assert db.execute(text("SELECT count(*) FROM threat_events")).scalar() == 250
+        db.query(ThreatEvent).delete()

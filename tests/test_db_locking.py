@@ -14,6 +14,7 @@ import time
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 from novashield import db as dbm
 from novashield import engine
@@ -115,6 +116,116 @@ def test_api_token_request_does_not_hold_the_write_lock(monkeypatch):
     with session_scope() as db:
         assert db.query(ApiToken).filter(ApiToken.token_hash == token_hash(tok)).one().last_used is not None
         assert (db.get(Host, hid).options or {}).get("access", {}).get("mode") == "legacy"
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_a_change_is_saved_before_the_event_loop_goes_on(monkeypatch, refused):
+    """The event loop writes something itself while an endpoint in a worker thread has not finished: it waits for the endpoint
+    only, not for something the endpoint needs the loop for."""
+    from novashield.api import host_routes
+    from web_helpers import add_user, browser, drop_user
+
+    app, tried, name = create_app(), [], f"loop-{time.time_ns()}"
+    with session_scope() as db:
+        h = Host(name=name, address="192.0.2.91", kind="linux", notes="before")
+        db.add(h)
+        db.flush()
+        hid = h.id
+    monkeypatch.setattr(dbm, "LOOP_BUSY_MS", 3000)
+
+    def loop_write():
+        t = time.monotonic()
+        try:
+            with session_scope() as db:
+                db.add(AuditLog(actor="loop", action="tick", target=name, detail=""))
+            tried.append(time.monotonic() - t)
+        except Exception as exc:  # noqa: BLE001
+            tried.append(exc)
+
+    def host_out(db, h, **kw):
+        db.flush()  # from here on the request holds the write lock
+        loop.call_soon_threadsafe(loop_write)
+        time.sleep(0.5)  # the loop is waiting for it now
+        if refused:
+            raise HTTPException(409, "no")
+        return {"id": h.id}
+    monkeypatch.setattr(host_routes, "host_out", host_out)
+    cookies = dict(browser(app, add_user("loop-user")).cookies)
+
+    async def scenario():
+        nonlocal loop
+        loop = asyncio.get_running_loop()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver", timeout=60, cookies=cookies,
+                                     headers={"X-NovaShield": "1"}) as c:
+            return await c.patch(f"/api/hosts/{hid}", json={"notes": "after"})
+    loop = None
+    try:
+        r = asyncio.run(scenario())
+        assert r.status_code == (409 if refused else 200), r.text
+        assert len(tried) == 1 and isinstance(tried[0], float) and tried[0] < 2, tried
+        with session_scope() as db:
+            assert db.get(Host, hid).notes == ("before" if refused else "after")
+    finally:
+        drop_user("loop-user")
+        with session_scope() as db:
+            db.delete(db.get(Host, hid))
+
+
+@pytest.mark.parametrize("action", ["shield_on", "shield_off", "pause", "resume", "auto_patch_on", "auto_patch_off"])
+def test_a_change_of_several_systems_is_saved_before_the_event_loop_goes_on(monkeypatch, action):
+    """The same for a change of several systems, which runs on the event loop itself - and what starts or stops with it already
+    sees the change."""
+    from sqlalchemy import event
+
+    from novashield import realtime
+    from web_helpers import add_user, browser, drop_user
+
+    app, tried, hids = create_app(), [], []
+    with session_scope() as db:
+        for i in range(3):
+            h = Host(name=f"several-{i}-{time.time_ns()}", address=f"192.0.2.{92 + i}", kind="linux", host_key=f"k{i}", enabled=action != "resume",
+                     shield_enabled=action == "shield_off", auto_security_updates=action == "auto_patch_off",
+                     options={"access": {"mode": "gate", "tier": "manage"}})
+            db.add(h)
+            db.flush()
+            hids.append(h.id)
+    monkeypatch.setattr(dbm, "LOOP_BUSY_MS", 1500)
+    monkeypatch.setattr(realtime.Watcher, "start", lambda self: None)
+    monkeypatch.setattr(realtime, "_watchers", {h: realtime.Watcher(h) for h in hids} if action == "pause" else {})
+
+    def loop_write():
+        try:
+            with session_scope() as db:
+                db.add(AuditLog(actor="loop", action="tick", target=action, detail=""))
+            tried.append("saved")
+        except Exception as exc:  # noqa: BLE001
+            tried.append(exc)
+
+    def after_execute(conn, cursor, statement, *_):
+        if statement.startswith("UPDATE hosts") and not tried:
+            tried.append("started")
+            loop.call_soon_threadsafe(loop_write)
+    cookies = dict(browser(app, add_user("loop-user")).cookies)
+
+    async def scenario():
+        nonlocal loop
+        loop = asyncio.get_running_loop()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver", timeout=60, cookies=cookies,
+                                     headers={"X-NovaShield": "1"}) as c:
+            return await c.post("/api/hosts/bulk", json={"ids": hids, "action": action})
+    loop = None
+    event.listen(dbm.get_engine(), "after_cursor_execute", after_execute)
+    try:
+        r = asyncio.run(scenario())
+        assert r.status_code == 200 and r.json()["count"] == 3, r.text
+        assert tried == ["started", "saved"]
+        if action in ("pause", "resume"):
+            assert set(hids) & set(realtime._watchers) == (set(hids) if action == "resume" else set())
+    finally:
+        event.remove(dbm.get_engine(), "after_cursor_execute", after_execute)
+        drop_user("loop-user")
+        with session_scope() as db:
+            db.query(Host).filter(Host.id.in_(hids)).delete()
 
 
 def test_lock_waits_on_the_event_loop_are_short(monkeypatch, tmp_path):

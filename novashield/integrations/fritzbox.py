@@ -10,7 +10,7 @@ from xml.sax.saxutils import escape
 
 import httpx
 
-from .base import ApiError, ApiTarget, section_kv, section_table
+from .base import MAX_ITEMS, ApiError, ApiTarget, parse_xml, section_kv, section_table
 
 LABEL = "AVM FRITZ!Box (router)"
 DEFAULTS = {"port": 49443, "scheme": "https", "verify_tls": False, "address": "fritz.box"}
@@ -38,7 +38,7 @@ class TR064:
         r = await client.get("/tr64desc.xml")
         if r.status_code != 200:
             raise ApiError(f"TR-064 not reachable (HTTP {r.status_code}) - is 'access for applications' enabled?")
-        root = ET.fromstring(r.content)
+        root = parse_xml(r.content)
         for svc in root.iter():
             if _local(svc.tag) != "service":
                 continue
@@ -70,7 +70,7 @@ class TR064:
         if r.status_code >= 400:
             raise ApiError(f"{short}#{action} failed (HTTP {r.status_code})")
         out: dict[str, str] = {}
-        for el in ET.fromstring(r.content).iter():
+        for el in parse_xml(r.content).iter():
             if _local(el.tag) == f"{action}Response":
                 for child in el:
                     out[_local(child.tag)] = (child.text or "").strip()
@@ -123,7 +123,10 @@ async def collect(api: ApiTarget) -> dict:
             if path:
                 try:
                     r = await c.get(path, auth=tr.auth)
-                    for item in ET.fromstring(r.content).iter():
+                    for item in parse_xml(r.content).iter():
+                        if len(hosts) >= MAX_ITEMS:
+                            api.cut = True
+                            break
                         if _local(item.tag) == "Item":
                             d = {_local(x.tag): (x.text or "").strip() for x in item}
                             hosts.append({"ip": d.get("IPAddress", ""), "mac": d.get("MACAddress", "").lower(), "name": d.get("HostName", ""),
@@ -161,4 +164,4 @@ async def collect(api: ApiTarget) -> dict:
         section_table("Devices", ["Name", "IP", "MAC", "Active", "Connection"],
                       [[h["name"], h["ip"], h["mac"], "yes" if h["active"] else "no", h["interface"]] for h in sorted(hosts, key=lambda h: (not h["active"], h["name"].lower()))]),
     ]}
-    return facts
+    return api.keep(facts)

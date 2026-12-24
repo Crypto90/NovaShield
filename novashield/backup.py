@@ -172,20 +172,33 @@ def stage_restore(blob: bytes, passphrase: str) -> dict:
 
 def _stage_db(db_bytes: bytes, key: str | None) -> int | None:
     """Write a database to the pending slot after checking that every secret opens with this instance's vault key
-    (re-encrypting it from `key` first if the backup carries another one). Returns the number re-encrypted."""
+    (re-encrypting it from `key` first if the backup carries another one). Returns the number re-encrypted.
+    A backup of an earlier version gets the tables and columns of this one first; its data is migrated at the next start."""
     from sqlalchemy import create_engine
+    from sqlalchemy.exc import SQLAlchemyError
     from sqlalchemy.orm import Session
+
+    from .db import update_schema
 
     if not db_bytes.startswith(b"SQLite format 3\x00"):
         raise BackupError("the backup does not contain a NovaShield database")
     count = None
     settings = get_settings()
     pending = settings.data_dir / PENDING
+
+    def discard() -> None:
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{pending}{suffix}").unlink(missing_ok=True)
+    discard()  # SQLite would read an old write-ahead log into the new file
     pending.write_bytes(db_bytes)
     os.chmod(pending, 0o600)
     eng = create_engine(f"sqlite:///{pending}")
     current = Vault(settings.secret_key)
     try:
+        try:
+            update_schema(eng)
+        except SQLAlchemyError as exc:
+            raise BackupError(f"the database in this backup cannot be read ({type(exc).__name__}) - nothing was changed") from exc
         with Session(eng) as s:
             if key and key != settings.secret_key:
                 try:
@@ -200,10 +213,10 @@ def _stage_db(db_bytes: bytes, key: str | None) -> int | None:
                                    "the backup with 'include vault key'" if not key else "some secrets of this backup cannot "
                                    "be decrypted") + f" ({', '.join(bad[:5])}{' ...' if len(bad) > 5 else ''}) - nothing was changed")
     except BaseException:
-        pending.unlink(missing_ok=True)  # never leave a half-checked database to be activated at the next start
-        raise
-    finally:
         eng.dispose()
+        discard()  # never leave a half-checked database to be activated at the next start
+        raise
+    eng.dispose()
     return count
 
 
@@ -308,9 +321,18 @@ def auto_backup(keep: int = 7) -> Path:
         snapshot_db(db_copy)
         encrypt_snapshot(db_copy, dest)
     snaps = sorted(backups.glob(f"novashield-*{SNAP_EXT}"))
-    for old in snaps[:-keep]:
+    for old in snaps[:-(keep if keep > 0 else 7)]:
         old.unlink(missing_ok=True)
     return dest
+
+
+def snapshot_overdue(hours: float = 48) -> bool:
+    """No snapshot for two days: NovaShield never ran in the maintenance window. Then the next one does not wait for it."""
+    try:
+        age = [time.time() - p.stat().st_mtime for p in (get_settings().data_dir / "backups").glob(f"novashield-*{SNAP_EXT}")]
+    except OSError:
+        return False
+    return not any(-3600 < a < hours * 3600 for a in age)
 
 
 def list_backups() -> list[dict]:

@@ -15,6 +15,7 @@ import httpx
 
 from .db import session_scope
 from .models import NotificationChannel
+from .netutil import MIB, Client
 
 log = logging.getLogger("novashield.telegram")
 API = "https://api.telegram.org/bot{token}/{method}"
@@ -89,7 +90,7 @@ async def poll_once(client: httpx.AsyncClient, timeout: int = 20) -> int:
 
 async def loop() -> None:
     await asyncio.sleep(10)
-    async with httpx.AsyncClient(transport=TRANSPORT, headers={"User-Agent": "NovaShield"}) as client:
+    async with Client(limit=8 * MIB, total=60, transport=TRANSPORT, headers={"User-Agent": "NovaShield"}) as client:
         while True:
             try:
                 if _bots():

@@ -16,17 +16,19 @@ import logging
 import time
 from array import array
 from bisect import bisect_right
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterable
 
-import httpx
-
 from .config import get_settings
+from .netutil import MIB, Client
 
 log = logging.getLogger("novashield.geo")
 
 URL = "https://iptoasn.com/data/ip2asn-combined.tsv.gz"
 MAX_AGE = 7 * 86400
+MAX_FILE, MAX_LINES, MAX_LINE = 64 * MIB, 5_000_000, 4096  # far above the real dataset (about 7 MB)
+DOWNLOAD_S = 900
 _lock = asyncio.Lock()
 
 
@@ -141,7 +143,7 @@ def status() -> dict[str, Any]:
 
 def _load_file(p: Path) -> GeoDB:
     with gzip.open(p, "rt", encoding="utf-8", errors="replace") as fh:
-        db = GeoDB.parse(fh)
+        db = GeoDB.parse(islice(iter(lambda: fh.readline(MAX_LINE), ""), MAX_LINES))
     db.source_mtime = p.stat().st_mtime
     return db
 
@@ -171,16 +173,19 @@ async def refresh(force: bool = False) -> dict[str, Any]:
             return status()
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".part")
-        async with httpx.AsyncClient(timeout=120, follow_redirects=True, headers={"User-Agent": "NovaShield"}) as c:
-            async with c.stream("GET", URL) as r:
-                r.raise_for_status()
-                with tmp.open("wb") as fh:
-                    async for chunk in r.aiter_bytes(1 << 16):
-                        fh.write(chunk)
-        new = await asyncio.to_thread(_load_file, tmp)
-        if len(new) < 1000:
+        try:
+            async with Client(limit=MAX_FILE, total=DOWNLOAD_S, timeout=120, follow_redirects=True, headers={"User-Agent": "NovaShield"}) as c:
+                async with c.stream("GET", URL) as r:
+                    r.raise_for_status()
+                    with tmp.open("wb") as fh:
+                        async for chunk in r.aiter_bytes(1 << 16):
+                            fh.write(chunk)
+            new = await asyncio.to_thread(_load_file, tmp)
+            if len(new) < 1000:
+                raise RuntimeError("downloaded GeoIP/ASN dataset looks truncated")
+        except BaseException:
             tmp.unlink(missing_ok=True)
-            raise RuntimeError("downloaded GeoIP/ASN dataset looks truncated")
+            raise
         tmp.replace(p)
         new.source_mtime = p.stat().st_mtime
         _db = new

@@ -230,7 +230,8 @@ def test_collector_reads_a_dsm_system(tmp_path):
                  ("/etc/os-release", f"{root}/none"), ("/usr/lib/os-release", f"{root}/none"),
                  # the reboot check must not see the test machine: Debian/Ubuntu write this file when a newer kernel
                  # is installed, Red Hat answers through needs-restarting
-                 ("/var/run/reboot-required", f"{root}/none-reboot-required"), ("has needs-restarting", "false")]:
+                 ("/var/run/reboot-required", f"{root}/none-reboot-required"), ("has needs-restarting", "false"),
+                 ("find /usr /bin /sbin /opt ", f"find {root} ")]:  # searching the test machine's disk takes a minute on a large one
         assert a in src, a
         src = src.replace(a, b)
     # the package section prefers dpkg/rpm/apk when the test machine has them: hide them

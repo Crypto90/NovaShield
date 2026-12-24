@@ -13,12 +13,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, geo, honeypot, honeyworld, sensors, monitors, notify, realtime, scheduler, ssh_honeypot, telegram_bot
 from .api import act_routes, agent_routes, ai_routes, auth_routes, host_routes, monitor_routes, sso_routes, system_routes, trap_routes, waf_routes
+from .api.common import SafeJSONResponse
 from .config import get_settings
+from .crypto import KdfBusy
 from .db import init_engine, session_scope
 from .settings_store import all_settings
 
@@ -43,6 +47,9 @@ async def lifespan(app: FastAPI):
     stale = job_runner.abort_stale_jobs()  # jobs of the previous process can never finish
     if stale:
         log.warning("%d job(s) of the previous run marked aborted", stale)
+    from . import engine
+
+    engine.abort_stale_scans()
     with session_scope() as db:
         host_routes.ensure_managed_key(db)
         token = auth_routes.ensure_setup_token(db)
@@ -57,7 +64,6 @@ async def lifespan(app: FastAPI):
     if settings.demo_mode:
         log.warning("DEMO MODE: sample data only - scans, probes, jobs and SSH connections are disabled")
     else:
-        task = asyncio.get_running_loop().create_task(scheduler.loop())
         mon_task = asyncio.get_running_loop().create_task(monitors.loop())
         tg_task = asyncio.get_running_loop().create_task(telegram_bot.loop())
         honeypot.set_tarpit(app_settings.get("honeypot_tarpit", False))
@@ -68,6 +74,7 @@ async def lifespan(app: FastAPI):
                                        app_settings.get("honeypot_ssh_ai", True), honeyworld.options(app_settings))
         sensors.reconcile()
         await asyncio.to_thread(geo.load_local)
+        task = asyncio.get_running_loop().create_task(scheduler.loop())  # its first tick refreshes the network blocks from that data
     log.info("NovaShield %s started (data: %s)", __version__, settings.data_dir)
     try:
         from . import autoupdate
@@ -136,11 +143,15 @@ admin_nets.allow_act = True
 
 
 class BodyLimit:
-    """Request bodies are read only up to a limit per path - before anybody is authenticated."""
+    """Request bodies are read only up to a limit per path. JSON takes many times its size in memory and is read before
+    an endpoint looks at who sends it: without a sign-in only small ones are."""
 
-    MIB = 1024 * 1024
-    LIMITS = (("/api/backup/restore", 512 * MIB + 1), ("/api/agent/v1/report", 33 * MIB), ("/api/agent/v1/stream", 9 * MIB))
-    DEFAULT = 2 * MIB
+    KIB, MIB = 1024, 1024 * 1024
+    SMALL = 16 * KIB
+    # the restore and the agents' endpoints check first who is asking and read then
+    LIMITS = (("/api/backup/restore", 512 * MIB + 1), ("/api/agent/v1/report", 33 * MIB), ("/api/agent/v1/stream", 9 * MIB),
+              ("/api/agent/v1/", MIB), ("/api/auth/", SMALL), ("/api/setup", SMALL), ("/api/act/", SMALL))
+    SIGNED_IN = MIB  # everywhere else
 
     def __init__(self, app):
         self.app = app
@@ -151,12 +162,22 @@ class BodyLimit:
         from starlette.exceptions import HTTPException as StarletteHTTPException
 
         path = scope.get("path", "")
-        limit = next((n for prefix, n in self.LIMITS if path.startswith(prefix)), self.DEFAULT)
-        length = dict(scope.get("headers") or []).get(b"content-length", b"")
-        if length.isdigit() and int(length) > limit:
-            from starlette.responses import PlainTextResponse
+        limit = next((n for prefix, n in self.LIMITS if path.startswith(prefix)), None)
+        first, limit = (limit, limit) if limit else (self.SMALL, self.SIGNED_IN)  # beyond `first` only when signed in
 
-            return await PlainTextResponse("request body too large", status_code=413)(scope, receive, send)
+        async def check(size: int) -> None:
+            nonlocal first
+            if size > limit:
+                raise StarletteHTTPException(413, "request body too large")
+            if size > first:
+                await run_in_threadpool(_signed_in, Request(scope))
+                first = limit
+
+        length = dict(scope.get("headers") or []).get(b"content-length", b"")
+        try:
+            await check(int(length) if length.isdigit() else 0)
+        except StarletteHTTPException as exc:
+            return await JSONResponse({"detail": exc.detail}, status_code=exc.status_code)(scope, receive, send)
         seen = 0
 
         async def limited():
@@ -164,11 +185,60 @@ class BodyLimit:
             msg = await receive()
             if msg.get("type") == "http.request":
                 seen += len(msg.get("body", b""))
-                if seen > limit:
-                    raise StarletteHTTPException(413, "request body too large")
+                await check(seen)
             return msg
 
         return await self.app(scope, limited, send)
+
+
+def _signed_in(request: Request) -> None:
+    from .auth import current_principal
+
+    with session_scope() as db:
+        current_principal(request, db)
+
+
+class InPieces:
+    """A large answer goes out piece by piece, the next one when the client has taken most of the last. Written in one
+    go it would count as sent, and the connection would be closed while a slow client is still reading."""
+
+    PIECE = 64 * 1024
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        async def pieces(msg):
+            body = msg.get("body", b"")
+            if (n := len(body)) > self.PIECE:
+                for end in range(self.PIECE, n, self.PIECE):  # all but the last one
+                    await send({**msg, "body": body[end - self.PIECE:end], "more_body": True})
+                msg = {**msg, "body": body[(n - 1) // self.PIECE * self.PIECE:]}
+            await send(msg)
+
+        await self.app(scope, receive, pieces)
+
+
+class ClientLimit:
+    """Behind a trusted proxy all clients come through its connections, so the requests of each client are counted."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        from . import webserver
+        from .auth import _trusted, client_ip, peer_ip
+
+        if scope["type"] != "http" or not _trusted(peer_ip(request := Request(scope))):
+            return await self.app(scope, receive, send)
+        place = webserver.requests.take(client_ip(request), scope.get("state", {}).get("connection"))
+        if place is None:
+            return await JSONResponse({"detail": "too many requests at the same time from this address"}, status_code=429,
+                                      headers={"Retry-After": "5"})(scope, receive, send)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            webserver.requests.give_back(place)
 
 
 def create_app() -> FastAPI:
@@ -177,7 +247,7 @@ def create_app() -> FastAPI:
     logging.getLogger("asyncssh").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     app = FastAPI(title="NovaShield", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None,
-                  openapi_url=None)
+                  openapi_url=None, default_response_class=SafeJSONResponse)
 
     from .auth import current_principal
 
@@ -201,9 +271,9 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def admin_networks(request: Request, call_next):
         """Only trusted networks reach the UI and API (Settings -> NovaShield security)."""
-        nets = admin_nets()
         path = request.url.path
-        if nets and not path.startswith(ALWAYS_PUBLIC) and not (admin_nets.allow_act and path.startswith(ACTION_PATHS)):
+        nets = [] if path.startswith(ALWAYS_PUBLIC) else admin_nets()
+        if nets and not (admin_nets.allow_act and path.startswith(ACTION_PATHS)):
             from .auth import client_ip, is_local
 
             ip = client_ip(request)  # proxy headers count only from trusted proxies (NOVASHIELD_TRUSTED_PROXIES)
@@ -229,12 +299,27 @@ def create_app() -> FastAPI:
             h["Strict-Transport-Security"] = "max-age=31536000"
         if request.url.path.startswith("/api/"):
             h["Cache-Control"] = "no-store"
+        else:  # browsers ask whether their copy is current: page and scripts always fit this version
+            h.setdefault("Cache-Control", "no-cache")
         return response
+
+    app.add_middleware(ClientLimit)
+    app.add_middleware(InPieces)
 
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception):
         log.exception("unhandled error on %s", request.url.path)
         return JSONResponse({"detail": "internal error - see NovaShield logs"}, status_code=500)
+
+    @app.exception_handler(KdfBusy)
+    async def busy(request: Request, exc: KdfBusy):
+        return JSONResponse({"detail": "too many sign-ins at the same time - try again in a few seconds"}, status_code=503,
+                            headers={"Retry-After": "5"})
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request: Request, exc: RequestValidationError):
+        # what is wrong and where, without repeating what was sent
+        return SafeJSONResponse({"detail": [{k: e.get(k) for k in ("type", "loc", "msg")} for e in exc.errors()]}, status_code=422)
 
     app.include_router(auth_routes.router)
     app.include_router(host_routes.router)
@@ -248,7 +333,7 @@ def create_app() -> FastAPI:
     app.include_router(trap_routes.router)
 
     @app.get("/healthz", include_in_schema=False)
-    def healthz():
+    async def healthz():  # needs no worker thread and no database: it answers as long as the event loop runs
         return {"ok": True}
 
     app.mount("/assets", StaticFiles(directory=WEB / "assets"), name="assets")

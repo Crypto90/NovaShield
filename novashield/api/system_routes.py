@@ -7,26 +7,28 @@ import asyncio
 import ipaddress
 import json
 from collections import Counter, defaultdict
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import PlainTextResponse, FileResponse, Response
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from ..audit import audit
-from ..auth import Principal, current_principal, require
-from ..db import get_db
+from ..audit import REFUSED, audit
+from ..auth import Principal, current_principal, require, step_up
+from ..db import DbRoute, get_db
 from ..models import (AuditLog, BlockFeed, DiscoveredDevice, Finding, HoneypotSession, Host, Job, NotificationChannel, Scan,
                       ThreatEvent, ThreatIP, utcnow)
 from ..notify import CHANNEL_KINDS, EVENTS, SECRET_FIELDS, deliver_test, encrypt_config, _decrypt_config
 from ..settings_store import DEFAULTS, all_settings, set_settings
-from .. import discovery, geo, honeypot, honeyworld, intel, realtime, shield, ssh_honeypot
+from .. import discovery, geo, honeypot, honeyworld, intel, realtime, selfaddr, shield, ssh_honeypot
 from .common import iso, model_dict
 from .host_routes import spawn
 
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", route_class=DbRoute)
 
 
 # =========================================================================== dashboard
@@ -35,6 +37,11 @@ router = APIRouter(prefix="/api")
 @router.get("/dashboard")
 def dashboard(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     return build_dashboard(db)
+
+
+def _audit_detail(a: AuditLog) -> str:
+    """An AI chat belongs to its user: what was asked in it (earlier versions kept it here as well) is not shown."""
+    return "" if a.action == "ai.chat" else a.detail
 
 
 def build_dashboard(db: Session) -> dict[str, Any]:
@@ -57,12 +64,13 @@ def build_dashboard(db: Session) -> dict[str, Any]:
             failing[f.check_id] += 1
             titles[f.check_id] = (f.title, f.severity)
             sev_counts[f.severity] += 1
-    events = db.query(ThreatEvent).filter(ThreatEvent.ts >= now - timedelta(hours=24)).all()
-    by_kind: Counter = Counter()
+    last_day = ThreatEvent.ts >= now - timedelta(hours=24)
+    by_kind = Counter(dict(db.query(ThreatEvent.kind, func.sum(ThreatEvent.count)).filter(last_day).group_by(ThreatEvent.kind).all()))
     timeline: dict[int, int] = defaultdict(int)
-    for e in events:
-        by_kind[e.kind] += e.count
-        timeline[int((now - e.ts).total_seconds() // 3600)] += e.count
+    sources = set()  # counted here: for a count of different addresses SQLite goes through the index of all events ever stored
+    for ts, n, ip in db.query(ThreatEvent.ts, ThreatEvent.count, ThreatEvent.ip).filter(last_day):
+        timeline[int((now - ts).total_seconds() // 3600)] += n
+        sources.add(ip)
     certs = []
     for hid, s in latest.items():
         for t in (s.facts or {}).get("external", {}).get("tls", []) or []:
@@ -95,7 +103,7 @@ def build_dashboard(db: Session) -> dict[str, Any]:
                       for cid, n in failing.most_common(10)],
         "attacks": {"total_24h": sum(by_kind.values()), "by_kind": dict(by_kind),
                     "timeline": [timeline.get(23 - i, 0) for i in range(24)],
-                    "unique_ips_24h": len({e.ip for e in events}),
+                    "unique_ips_24h": len(sources),
                     "blocked_now": db.query(ThreatIP).filter(ThreatIP.status == "blocked").count()},
         "updates": {"security": sum((s.summary or {}).get("security_updates", 0) for s in latest.values()),
                     "total": sum((s.summary or {}).get("pending_updates", 0) for s in latest.values()),
@@ -111,8 +119,10 @@ def build_dashboard(db: Session) -> dict[str, Any]:
                          key=lambda a: (a["level"] != "crit", a["host"])),
         "shield_mode": all_settings(db).get("shield_mode"),
         "jobs_running": db.query(Job).filter(Job.status.in_(["queued", "running"])).count(),
-        "recent": [{"ts": iso(a.ts), "actor": a.actor, "action": a.action, "target": a.target, "detail": a.detail[:200]}
-                   for a in db.query(AuditLog).order_by(AuditLog.id.desc()).limit(12).all()],
+        "recent": [{"ts": iso(a.ts), "actor": a.actor, "action": a.action, "target": a.target,
+                    "detail": _audit_detail(a)[:200]}
+                   # refused sign-ins are in the audit log only: anybody can cause them
+                   for a in db.query(AuditLog).filter(AuditLog.action.notin_(REFUSED)).order_by(AuditLog.id.desc()).limit(12).all()],
         "recent_attacks": [{"ts": iso(e.ts), "ip": e.ip, "kind": e.kind, "count": e.count,
                             "host": name.get(e.host_id, "NovaShield"), "sample": e.sample[:160]}
                            for e in db.query(ThreatEvent).order_by(ThreatEvent.id.desc()).limit(12).all()],
@@ -133,11 +143,16 @@ def shield_overview(p: Principal = Depends(current_principal), db: Session = Dep
     now = utcnow()
     hosts = db.query(Host).filter(Host.kind == "linux").all()
     rt = realtime.status()
-    events = db.query(ThreatEvent).filter(ThreatEvent.ts >= now - timedelta(hours=24)).all()
-    kinds: Counter = Counter()
-    for e in events:
-        kinds[e.kind] += e.count
+    kinds = Counter(dict(db.query(ThreatEvent.kind, func.sum(ThreatEvent.count)).filter(
+        ThreatEvent.ts >= now - timedelta(hours=24)).group_by(ThreatEvent.kind).all()))
     prot = shield.protected_entries(db, settings)
+    never = shield.NetSet(n for n, _ in prot)
+    asked = [x for x in selfaddr.unconfirmed(db) if x.ask and not never.touches(x.net)]
+    sets = shield.fleet_sets(settings) if asked else {}
+    on_list = shield.NetSet(shield._nets(sets.get("block4", []) + sets.get("block6", [])))
+    if any(x.system for x in asked):  # what the DNS names for a system: only asked when it would be blocked
+        held = shield.NetSet(shield._nets(shield.target(t) for t in db.query(ThreatIP.ip, ThreatIP.prefix_len).filter(ThreatIP.note == shield.OWN_NOTE)))
+        asked = [x for x in asked if not x.system or on_list.touches(x.net) or held.touches(x.net)]
     top = db.query(ThreatIP).order_by(ThreatIP.last_seen.desc()).limit(500).all()
     half = float(settings.get("shield_score_decay_hours", 24))
     return {
@@ -149,6 +164,8 @@ def shield_overview(p: Principal = Depends(current_principal), db: Session = Dep
                    "shield_last_sync": iso(h.shield_last_sync), "nft": (h.facts or {}).get("nft"),
                    "realtime": rt.get(h.id)} for h in hosts],
         "honeypot_ports": honeypot.status(),
+        "own_address": [{"network": str(n), "address": str(n.network_address) if n.prefixlen == n.max_prefixlen else str(n), "host": h.name,
+                         "name": h.address if system else "", "blocked": on_list.touches(n)} for n, h, _, system in asked],
         "feeds": [{"id": f.id, "name": f.name, "url": f.url, "enabled": f.enabled, "entries": len(f.entries or []),
                    "last_fetch": iso(f.last_fetch), "last_error": f.last_error} for f in db.query(BlockFeed).all()],
         "top": [{**model_dict(t, THREAT_FIELDS), "current_score": round(shield.decayed(t.score, t.last_seen, now, half), 1),
@@ -211,6 +228,9 @@ async def manual_block(body: BlockIn, p: Principal = Depends(require("operator")
     why = shield.protected_reason(ip, shield.protected_entries(db, settings))
     if why:
         raise HTTPException(400, f"this address is protected: {why}")
+    why = selfaddr.open_question(db, ip, p.has("admin"))
+    if why:
+        raise HTTPException(400, why)
     t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
     if t is None:
         t = ThreatIP(ip=ip, score=0, kinds={}, host_ids=[])
@@ -235,6 +255,27 @@ def unblock(body: IpIn, p: Principal = Depends(require("operator")), db: Session
         raise HTTPException(404, "not found")
     t.status, t.score, t.blocked_until, t.note = "observed", 0.0, None, f"unblocked by {p.username}"
     audit(db, p.username, "shield.unblock", t.ip, ip=p.ip)
+    realtime.broadcast_block([])
+    return {"ok": True}
+
+
+class OwnAddressIn(BaseModel):
+    network: str = Field(max_length=64)
+    own: bool
+
+
+@router.post("/shield/own-address")
+def own_address(body: OwnAddressIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    """The answer about an address that only one server names as NovaShield's, or only the DNS as a system's. It counts as long as they do."""
+    named = next((x for x in selfaddr.unconfirmed(db) if str(x.net) == body.network), None)
+    if named is None:
+        raise HTTPException(404, "no server names this address any more, or it is answered already")
+    selfaddr.answer(db, named.net, body.own)
+    audit(db, p.username, "shield.own_address", str(named.net),
+          ("" if body.own else "not ") + (f"an address of {named.host.name}" if named.system else "NovaShield's own"), ip=p.ip)
+    db.flush()
+    shield.release_own(db, force=True)
+    db.commit()
     realtime.broadcast_block([])
     return {"ok": True}
 
@@ -583,15 +624,26 @@ class ChannelPatch(BaseModel):
     enabled: bool | None = None
 
 
+MASK = "********"
+# where the messages go: a stored secret stays with the address it was entered for
+DESTINATION = ("server", "url", "webhook_url", "smtp_host", "smtp_port", "security")
+
+
 def _clean_config(kind: str, cfg: dict[str, Any], old: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The configuration to store. When a channel is edited, a field that is missing or comes back masked keeps its
+    value, an empty one is removed. A new destination needs the secrets again."""
     if kind not in CHANNEL_KINDS:
         raise HTTPException(400, "unknown channel kind")
     spec = CHANNEL_KINDS[kind]
     out = dict(spec.get("defaults", {}))
+    old = {**out, **(old or {})}
+    kept = []
     for f in spec["fields"]:
         v = cfg.get(f)
-        if (v is None or v == "" or v == "********") and old and f in old:
-            v = old[f]  # keep existing secret when the UI sends the mask back
+        if v is None or v == MASK:
+            v = old.get(f)
+            if v and f in SECRET_FIELDS and f not in DESTINATION:
+                kept.append(f)
         if v not in (None, ""):
             out[f] = str(v).strip()[:2000]
     for f in spec["fields"]:
@@ -603,11 +655,14 @@ def _clean_config(kind: str, cfg: dict[str, Any], old: dict[str, Any] | None = N
     missing = [f for f in required if not out.get(f)]
     if missing:
         raise HTTPException(400, "missing: " + ", ".join(missing))
+    if kept and any(str(out.get(f, "")) != str(old.get(f, "")) for f in DESTINATION):
+        raise HTTPException(400, f"the messages would go to another address - enter {', '.join(kept)} again (or empty the "
+                                 "field): a stored secret is never sent to a new address")
     return out
 
 
 def _mask(cfg: dict[str, Any]) -> dict[str, Any]:
-    return {k: ("********" if k in SECRET_FIELDS and v else v) for k, v in cfg.items()}
+    return {k: (MASK if k in SECRET_FIELDS and v else v) for k, v in cfg.items()}
 
 
 def _channel_out(c: NotificationChannel) -> dict[str, Any]:
@@ -642,15 +697,19 @@ def update_channel(cid: int, body: ChannelPatch, p: Principal = Depends(require(
     c = db.get(NotificationChannel, cid)
     if not c:
         raise HTTPException(404, "not found")
+    changed = [f for f in ("name", "min_severity", "events", "enabled") if getattr(body, f) not in (None, getattr(c, f))]
     if body.config is not None:
-        c.config_enc = encrypt_config(c.kind, _clean_config(c.kind, body.config, _decrypt_config(c)))
+        old = _decrypt_config(c)
+        new = _clean_config(c.kind, body.config, old)
+        changed += [f for f in CHANNEL_KINDS[c.kind]["fields"] if new.get(f) != old.get(f)]
+        c.config_enc = encrypt_config(c.kind, new)
     for f in ("name", "min_severity", "enabled"):
         v = getattr(body, f)
         if v is not None:
             setattr(c, f, v)
     if body.events is not None:
         c.events = [e for e in body.events if e == "*" or e in EVENTS] or ["*"]
-    audit(db, p.username, "notify.channel_updated", c.name, ip=p.ip)
+    audit(db, p.username, "notify.channel_updated", c.name, "changed: " + (", ".join(changed) or "nothing"), ip=p.ip)
     return _channel_out(c)
 
 
@@ -692,6 +751,16 @@ def system_posture(request: Request, p: Principal = Depends(require("admin")), d
     from ..auth import proxied_untrusted, request_scheme
 
     items = posture.evaluate(db, request_scheme(request), p.ip or "", proxied_untrusted(request))
+    from .. import webserver
+
+    for places in (webserver.connections, webserver.requests):  # the limits of the web server cut somebody off
+        if (r := places.refused)["count"]:
+            items.append({"id": f"NS-WEB-{places.what}", "title": f"A client had too many {places.what} at once", "status": "info", "link": "",
+                          "detail": f"{r['count']} {places.what} refused or ended since NovaShield started, the last from {r['client']} at "
+                                    f"{datetime.fromtimestamp(r['last'], timezone.utc):%Y-%m-%d %H:%M} UTC (one address may have "
+                                    f"{places.per_client} at the same time).",
+                          "fix": "If this is your reverse proxy, name it in NOVASHIELD_TRUSTED_PROXIES. Otherwise look for a program there "
+                                 "that opens too many connections."})
     worst = "fail" if any(i["status"] == "fail" for i in items) else "warn" if any(i["status"] == "warn" for i in items) else "pass"
     return {"items": items, "status": worst, "your_ip": p.ip}
 
@@ -746,6 +815,23 @@ async def put_settings(values: dict[str, Any], request: Request, p: Principal = 
             values["honeypot_ports"] = sorted({int(x) for x in values["honeypot_ports"] if 0 < int(x) < 65536})
         except (TypeError, ValueError) as exc:
             raise HTTPException(400, "honeypot ports must be numbers") from exc
+    # the page sends all its fields: what an older version stored stays valid until it is changed
+    if "maintenance_window" in values and values["maintenance_window"] != all_settings(db)["maintenance_window"]:
+        from ..scheduler import in_window
+
+        if not any(in_window(values["maintenance_window"], datetime(2000, 1, 1, m // 60, m % 60)) for m in range(24 * 60)):
+            raise HTTPException(400, "the maintenance window must be two different times like 02:00-05:00")
+    password = values.pop("confirm_password", None)
+    if "backup_keep" in values or "backup_auto" in values:
+        now = all_settings(db)
+        try:
+            keep = int(values.get("backup_keep", now["backup_keep"]) or 0)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "the number of snapshots to keep must be a number") from exc
+        if "backup_keep" in values and not 1 <= keep <= 365:
+            raise HTTPException(400, "keep between 1 and 365 snapshots")
+        if keep < int(now["backup_keep"] or 0) or (now["backup_auto"] and not values.get("backup_auto", True)):
+            await run_in_threadpool(step_up, db, request, p, password)  # older snapshots get deleted / no new ones
     if any(k.startswith("traps_") for k in values):
         from .trap_routes import clean_settings
 
@@ -790,7 +876,7 @@ async def put_settings(values: dict[str, Any], request: Request, p: Principal = 
 @router.get("/audit")
 def audit_log(limit: int = 300, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
     rows = db.query(AuditLog).order_by(AuditLog.id.desc()).limit(max(1, min(limit, 5000))).all()
-    return [model_dict(a, ["id", "ts", "actor", "action", "target", "detail", "ip"]) for a in rows]
+    return [{**model_dict(a, ["id", "ts", "actor", "action", "target", "ip"]), "detail": _audit_detail(a)} for a in rows]
 
 
 # =========================================================================== backups & updates
@@ -814,8 +900,6 @@ def backup_info(p: Principal = Depends(require("admin")), db: Session = Depends(
 def backup_create(body: BackupIn, request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
     from .. import backup as bk
     import time as _t
-
-    from ..auth import step_up
 
     if body.include_key:  # the vault key decrypts every stored secret: never with just a session or an API token
         step_up(db, request, p, body.password)
@@ -853,9 +937,8 @@ async def backup_snapshot_restore(name: str, body: SnapshotRestoreIn, request: R
                                   db: Session = Depends(get_db)):
     """Go back to a local snapshot (it replaces everything: the admin's password is needed)."""
     from .. import backup as bk
-    from ..auth import step_up
 
-    step_up(db, request, p, body.password)
+    await run_in_threadpool(step_up, db, request, p, body.password)
     try:
         info = bk.stage_snapshot(name)
     except bk.BackupError as exc:
@@ -879,27 +962,31 @@ def offsite_get(p: Principal = Depends(require("admin")), db: Session = Depends(
 @router.put("/backup/offsite")
 def offsite_put(values: dict[str, Any], request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
     from .. import offsite
-    from ..auth import step_up
+    from ..notify import notify
 
     password = values.pop("confirm_password", None)
-    cfg = offsite.get_config(db)
-    changed = offsite.target_changed(cfg, values)
-    if changed:  # where a copy of everything goes: never with just a session or an API token
-        step_up(db, request, p, password)
+    before = offsite.get_config(db)
+    changed = offsite.target_changed(before, values)
     try:
+        schedule = offsite.schedule_change(before, values)
+        if changed or schedule:  # where a copy of everything goes and how many stay: never with just a session or an API token
+            step_up(db, request, p, password)
         cfg = offsite.save_config(db, values)
     except (offsite.OffsiteError, ValueError, TypeError) as exc:
         raise HTTPException(400, str(exc)) from exc
     audit(db, p.username, "backup.offsite_config", cfg.get("endpoint", ""),
-          f"bucket={cfg.get('bucket')} include_key={cfg.get('include_key')} enabled={cfg.get('enabled')}", ip=p.ip)
+          f"bucket={cfg.get('bucket')} include_key={cfg.get('include_key')} enabled={cfg.get('enabled')} "
+          f"keep={cfg.get('keep')} every={cfg.get('interval_hours')}h" + (f"; {schedule}" if schedule else ""), ip=p.ip)
+    db.commit()
     if changed:
-        from ..notify import notify
-
         notify("backup", "high", "Off-site backup target changed",
                f"{p.username} set the off-site backup to {cfg.get('endpoint')} / {cfg.get('bucket')}"
-               f"{' (including the vault key)' if cfg.get('include_key') else ''}. If this was not you, change it back and "
+               f"{' (including the vault key)' if cfg.get('include_key') else ''}{'; ' + schedule if schedule else ''}. If this was not you, change it back and "
                "check who has admin access.", dedup_key=f"offsite-target:{cfg.get('endpoint')}:{cfg.get('bucket')}",
                link_path="/#/settings/backup")
+    elif schedule:
+        notify("backup", "medium", "Off-site backup schedule changed", f"{p.username}: {schedule}. If this was not you, change it "
+               "back and check who has admin access.", dedup_key=f"offsite-schedule:{schedule}", link_path="/#/settings/backup")
     return offsite.public_config(cfg)
 
 
@@ -914,15 +1001,25 @@ async def offsite_test(p: Principal = Depends(require("admin")), db: Session = D
     return await offsite.test(cfg)
 
 
+class OffsiteRunIn(BaseModel):
+    clean_up: bool = False
+    confirm_password: str | None = Field(default=None, max_length=256)
+
+
 @router.post("/backup/offsite/run")
-async def offsite_run(p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+async def offsite_run(request: Request, body: OffsiteRunIn | None = None, p: Principal = Depends(require("admin")),
+                      db: Session = Depends(get_db)):
+    """Upload a backup now. `clean_up` also deletes the outdated copies, as the automatic upload does (needs the password)."""
     from .. import offsite
 
-    audit(db, p.username, "backup.offsite_run", "", ip=p.ip)
+    clean_up = body is not None and body.clean_up
+    if clean_up:
+        await run_in_threadpool(step_up, db, request, p, body.confirm_password)
+    audit(db, p.username, "backup.offsite_run", "", "with deleting outdated copies" if clean_up else "", ip=p.ip)
     db.commit()
     db.close()
     try:
-        return await offsite.upload()
+        return await offsite.upload(by_hand=True, clean_up=clean_up)
     except offsite.OffsiteError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -931,9 +1028,7 @@ async def offsite_run(p: Principal = Depends(require("admin")), db: Session = De
 async def backup_restore(request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
     from .. import backup as bk
 
-    from ..auth import step_up
-
-    step_up(db, request, p, request.headers.get("x-novashield-password") or None)  # replaces everything
+    await run_in_threadpool(step_up, db, request, p, request.headers.get("x-novashield-password") or None)  # replaces everything
     passphrase = request.headers.get("x-backup-passphrase", "")
     blob = await request.body()
     if len(blob) > 512 * 1024 * 1024:

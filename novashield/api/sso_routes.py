@@ -8,23 +8,25 @@ import logging
 import secrets
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from .. import oidc, webauthn
-from ..audit import audit
+from ..audit import audit, audit_refused
 from ..config import get_settings
-from ..auth import Principal, client_ip, create_session, current_principal, require, step_up, throttle
+from ..auth import Principal, client_ip, create_session, require, session_principal, step_up, throttle
 from ..crypto import hash_password
-from ..db import get_db
+from ..db import DbRoute, get_db
 from ..models import Passkey, User, utcnow
 from ..settings_store import get_setting
-from .auth_routes import _set_cookie, _user_out
+from .auth_routes import _set_cookie, _user_out, account_notice
 from .common import iso
 
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", route_class=DbRoute)
 log = logging.getLogger("novashield.sso")
 OIDC_COOKIE = "ns_oidc"
 
@@ -36,7 +38,7 @@ def _origin(request: Request) -> str:
 def _login(db: Session, user: User, request: Request, response: Response, method: str) -> None:
     ip = client_ip(request)
     user.last_login, user.last_login_ip = utcnow(), ip
-    _set_cookie(response, create_session(db, user, ip, request.headers.get("user-agent", "")))
+    _set_cookie(response, create_session(db, user, ip, request.headers.get("user-agent", "")), user)
     audit(db, user.username, "login.success", user.username, method, ip=ip)
 
 
@@ -49,7 +51,7 @@ class PasskeyFinishIn(BaseModel):
 
 
 @router.get("/auth/passkeys")
-def list_passkeys(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+def list_passkeys(p: Principal = Depends(session_principal), db: Session = Depends(get_db)):
     return [{"id": k.id, "name": k.name, "rp_id": k.rp_id, "backed_up": k.backed_up, "created_at": iso(k.created_at),
              "last_used": iso(k.last_used)} for k in db.query(Passkey).filter(Passkey.user_id == p.user_id).order_by(Passkey.id)]
 
@@ -59,7 +61,7 @@ class ConfirmIn(BaseModel):
 
 
 @router.post("/auth/passkeys/register/begin")
-def passkey_register_begin(request: Request, body: ConfirmIn | None = None, p: Principal = Depends(current_principal),
+def passkey_register_begin(request: Request, body: ConfirmIn | None = None, p: Principal = Depends(session_principal),
                            db: Session = Depends(get_db)):
     step_up(db, request, p, body.password if body else None)  # a borrowed session cannot add a passkey for later
     try:
@@ -81,7 +83,7 @@ def passkey_register_begin(request: Request, body: ConfirmIn | None = None, p: P
 
 
 @router.post("/auth/passkeys/register/finish")
-def passkey_register_finish(body: PasskeyFinishIn, request: Request, p: Principal = Depends(current_principal),
+def passkey_register_finish(body: PasskeyFinishIn, request: Request, p: Principal = Depends(session_principal),
                             db: Session = Depends(get_db)):
     try:
         ch = webauthn.challenges.take(body.challenge_id)
@@ -99,7 +101,9 @@ def passkey_register_finish(body: PasskeyFinishIn, request: Request, p: Principa
 
 
 @router.delete("/auth/passkeys/{kid}")
-def delete_passkey(kid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+def delete_passkey(kid: int, request: Request, body: ConfirmIn | None = None, p: Principal = Depends(session_principal),
+                   db: Session = Depends(get_db)):
+    step_up(db, request, p, body.password if body else None)
     k = db.get(Passkey, kid)
     if not k or k.user_id != p.user_id:
         raise HTTPException(404, "not found")
@@ -127,15 +131,16 @@ class PasskeyLoginIn(BaseModel):
 @router.post("/auth/passkey/login/finish")
 def passkey_login_finish(body: PasskeyLoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
     ip = client_ip(request)
-    wait, attempt = throttle.begin("", ip)
+    cred_id = str(body.credential.get("rawId") or body.credential.get("id") or "")
+    k = db.query(Passkey).filter(Passkey.credential_id == cred_id).first()
+    # a passkey that exists has its own counter: only its owner's devices know the id
+    wait, attempt = throttle.begin("", ip, own=f"passkey {cred_id}" if k is not None else "")
     if wait > 0:
         raise HTTPException(429, f"too many failed logins - try again in {int(wait) + 1}s")
     try:
         ch = webauthn.challenges.take(body.challenge_id)
         if ch["kind"] != "login" or ch["origin"] != _origin(request):
             raise webauthn.WebAuthnError("challenge does not belong to this request")
-        cred_id = str(body.credential.get("rawId") or body.credential.get("id") or "")
-        k = db.query(Passkey).filter(Passkey.credential_id == cred_id).first()
         if k is None or k.rp_id != ch["rp_id"]:
             raise webauthn.WebAuthnError("unknown passkey")
         user = db.get(User, k.user_id)
@@ -145,8 +150,7 @@ def passkey_login_finish(body: PasskeyLoginIn, request: Request, response: Respo
         k.sign_count = webauthn.verify_assertion(body.credential, ch["challenge"], ch["origin"], ch["rp_id"], k.public_key, k.sign_count)
         k.last_used = utcnow()
     except webauthn.WebAuthnError as exc:
-        audit(db, "?", "login.passkey_failed", str(exc)[:100], ip=ip)
-        db.commit()
+        audit_refused("?", "login.passkey_failed", str(exc)[:100], ip=ip)
         raise HTTPException(401, f"passkey sign-in failed: {exc}") from exc
     throttle.success(attempt)
     _login(db, user, request, response, f"passkey {k.name}")
@@ -174,9 +178,10 @@ async def oidc_start(request: Request, db: Session = Depends(get_db)):
     cfg = oidc.get_config(db)
     if not cfg["enabled"]:
         raise HTTPException(404, "single sign-on is not enabled")
-    browser = secrets.token_urlsafe(24)
+    browser, redirect_uri = secrets.token_urlsafe(24), _redirect_uri(request, db)
+    db.commit()  # only read so far: no database connection is held while the provider is asked
     try:
-        url = await oidc.begin(cfg, _redirect_uri(request, db), browser)
+        url = await oidc.begin(cfg, redirect_uri, browser)
     except (oidc.OIDCError, Exception) as exc:  # noqa: BLE001
         log.warning("single sign-on could not start: %s", exc)
         return _bounce("/?sso_error=start")
@@ -189,47 +194,57 @@ async def oidc_start(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/auth/oidc/callback")
 async def oidc_callback(request: Request, code: str = "", state: str = "", error: str = "", db: Session = Depends(get_db)):
+    """The provider decides who gets in: nothing is guessed here, so refused answers have no part in the sign-in limits,
+    which passkeys and other people at the same address share. The provider is asked only when this browser started the
+    sign-in (oidc.finish)."""
     cfg = oidc.get_config(db)
+    db.commit()
     ip = client_ip(request)
     if not cfg["enabled"]:
         raise HTTPException(404, "single sign-on is not enabled")
+
+    async def refused(who: str, action: str, detail: str, code: str) -> HTMLResponse:
+        await run_in_threadpool(audit_refused, who, action, detail, ip=ip)
+        return _bounce(f"/?sso_error={code}")
+
     if error:  # only fixed codes reach the login page - never text from the provider or the URL
-        audit(db, "?", "login.sso_failed", f"provider: {error[:100]}", ip=ip)
-        db.commit()
-        return _bounce("/?sso_error=provider")
+        return await refused("?", "login.sso_failed", f"provider: {error[:100]}", "provider")
     try:
         claims = await oidc.finish(cfg, code, state, request.cookies.get(OIDC_COOKIE, ""))
     except oidc.OIDCError as exc:
-        audit(db, "?", "login.sso_failed", str(exc)[:200], ip=ip)
-        db.commit()
-        return _bounce("/?sso_error=verify")
+        return await refused("?", "login.sso_failed", str(exc)[:200], "verify")
+    except httpx.HTTPError as exc:
+        log.warning("single sign-on: the provider did not answer: %s", exc)
+        return _bounce("/?sso_error=start")
     role = oidc.map_role(cfg, claims)
+    new_admin = False
     sub = f"{cfg['issuer']}|{claims.get('sub')}"
     user = db.query(User).filter(User.oidc_sub == sub).first()
     if role is None:
-        audit(db, oidc.username_for(claims), "login.sso_denied", "no NovaShield role for this account", ip=ip)
-        db.commit()
-        return _bounce("/?sso_error=no_role")
+        return await refused(oidc.username_for(claims), "login.sso_denied", "no NovaShield role for this account", "no_role")
     if user is None:
         if not cfg["auto_create"]:
-            audit(db, oidc.username_for(claims), "login.sso_denied", "account not provisioned", ip=ip)
-            db.commit()
-            return _bounce("/?sso_error=not_linked")
+            return await refused(oidc.username_for(claims), "login.sso_denied", "account not provisioned", "not_linked")
         name = oidc.username_for(claims)
         # never merge into an existing local account with the same name (that would hand it to the provider)
         while db.query(User).filter(User.username == name).first():
             name = f"{name[:50]}-{secrets.token_hex(2)}"
-        user = User(username=name, password_hash=hash_password(secrets.token_urlsafe(32)), role=role, oidc_sub=sub)
+        user = User(username=name, role=role, oidc_sub=sub,
+                    password_hash=await run_in_threadpool(hash_password, secrets.token_urlsafe(32)))
         db.add(user)
         db.flush()
+        new_admin = role == "admin"
         audit(db, "sso", "user.created", name, f"{role} via {cfg['issuer']}", ip=ip)
     elif user.role != role:
         audit(db, "sso", "user.role_synced", user.username, f"{user.role} -> {role}", ip=ip)
         user.role = role
+        new_admin = role == "admin"
     page = _bounce("/")
     page.delete_cookie(OIDC_COOKIE, path="/api/auth/oidc")
     _login(db, user, request, page, f"SSO {cfg['issuer']}")
-    db.commit()  # the session must exist before the browser follows the redirect
+    db.commit()
+    if new_admin:
+        account_notice(f"'{user.username}' is an administrator now", f"the single sign-on provider ({cfg['issuer']})")
     return page
 
 
@@ -240,6 +255,7 @@ def sso_get(p: Principal = Depends(require("admin")), request: Request = None, d
 
 @router.put("/sso")
 async def sso_put(values: dict[str, Any], request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    await run_in_threadpool(step_up, db, request, p, values.pop("confirm_password", None))  # it decides who gets in
     try:
         out = oidc.set_config(db, values)
     except KeyError as exc:
@@ -255,4 +271,5 @@ async def sso_put(values: dict[str, Any], request: Request, p: Principal = Depen
         out = oidc.set_config(db, values)
     audit(db, p.username, "sso.updated", out["issuer"], ", ".join(k for k in values if k != "client_secret"), ip=p.ip)
     db.commit()
+    account_notice("single sign-on settings changed", p.username)
     return {"config": out, "redirect_uri": _redirect_uri(request, db)}

@@ -12,6 +12,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .models import (AIIncident, Finding, HoneypotSession, Host, Job, Monitor, Scan, Setting, ThreatEvent, ThreatIP,
@@ -71,19 +72,13 @@ def build(db: Session, days: int = 7) -> dict[str, Any]:
     fleet = round(sum(x["score"] for x in scored) / len(scored)) if scored else None
     fleet_before = round(sum(x["score_before"] for x in before) / len(before)) if before else None
 
-    events = db.query(ThreatEvent).filter(ThreatEvent.ts >= start).all()
-    kinds: Counter = Counter()
-    ips: set[str] = set()
-    for e in events:
-        kinds[e.kind] += e.count or 1
-        ips.add(e.ip)
-    threats = {t.ip: t for t in db.query(ThreatIP).filter(ThreatIP.last_seen >= start).all()}
-    countries: Counter = Counter()
-    for ip in ips:
-        t = threats.get(ip)
-        if t is not None and t.country:
-            countries[t.country] += 1
-    blocked = sum(1 for t in threats.values() if t.block_count)
+    recent = ThreatEvent.ts >= start  # added up by the database: there may be very many
+    kinds = Counter(dict(db.query(ThreatEvent.kind, func.sum(ThreatEvent.count)).filter(recent).group_by(ThreatEvent.kind).all()))
+    # (not as "count distinct": SQLite would go through the index of all events ever stored)
+    ips = len({ip for ip, in db.query(ThreatEvent.ip).filter(recent).yield_per(10000)})
+    countries = Counter(dict(db.query(ThreatIP.country, func.count(ThreatIP.id)).filter(
+        ThreatIP.last_seen >= start, ThreatIP.country != "", ThreatIP.ip.in_(select(ThreatEvent.ip).where(recent))).group_by(ThreatIP.country).all()))
+    blocked = db.query(ThreatIP).filter(ThreatIP.last_seen >= start, ThreatIP.block_count > 0).count()
 
     mons = []
     for m in db.query(Monitor).order_by(Monitor.name).all():
@@ -97,7 +92,7 @@ def build(db: Session, days: int = 7) -> dict[str, Any]:
                   "new_findings": new_total, "fixed_findings": fixed_total,
                   "security_updates": sec_updates, "critical_cves": crit_cves},
         "hosts": sorted(hosts_out, key=lambda x: (x["score"] if x["score"] is not None else 999)),
-        "attacks": {"events": sum(kinds.values()), "ips": len(ips), "blocked": blocked, "by_kind": kinds.most_common(8),
+        "attacks": {"events": sum(kinds.values()), "ips": ips, "blocked": blocked, "by_kind": kinds.most_common(8),
                     "countries": countries.most_common(8),
                     "honeypot_sessions": db.query(HoneypotSession).filter(HoneypotSession.started_at >= start).count()},
         "monitors": mons,

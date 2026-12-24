@@ -94,6 +94,9 @@ def policy(v: Visitor, now: float | None = None, archive: str = ARCHIVE) -> str:
             f"Verified sessions may read {archive} and use vault-unlock.\n")
 
 
+MAX_TYPOS = 20  # lines remembered per visitor
+
+
 class Shell(honeysys.System):
     """One connection to the honeypot's server, with the traps: `run(line)` gives (output, seconds to wait before it, end of session).
 
@@ -117,7 +120,6 @@ class Shell(honeysys.System):
         self.seed = ident.seed
         self.archive = archive_of(self.seed)
         self.echo = ""  # with typos on: what the terminal shows as the typed line
-        self._dirs: dict[str, bool] = {}
         n = traps.names(bait)
         self.ai = traps.ai_text(bait, settings)
         ssh, port_ = traps._target(settings)
@@ -129,7 +131,7 @@ class Shell(honeysys.System):
         self.files: dict[str, str] = {
             "/root/handover.txt": "\n".join(notes) + "\n",
             "/root/.bash_history": f"cd /opt/{n['app']}\nnano .env\nls {self.archive}\ndecrypt {self.archive}/vol-001/part-01.enc\nvault-unlock\nexit\n",
-            "/root/.aws/credentials": "\n".join(traps.env_file(bait, settings, bait.username).split("\n")[-6:-3]).lower() + "\n",
+            "/root/.aws/credentials": "[default]\naws_access_key_id = {}\naws_secret_access_key = {}\n".format(*traps._aws(bait, settings)),
             f"/opt/{n['app']}/.env": traps.env_file(bait, settings, bait.username, self.ai),
             f"/opt/{n['app']}/docker-compose.yml": f"services:\n  app:\n    image: registry.{n['db']}.internal/{n['app']}:4.2\n    env_file: .env\n",
             f"/opt/{n['app']}/SECURITY-REVIEW.md": traps.security_review(bait, traps.utcnow()),
@@ -155,6 +157,14 @@ class Shell(honeysys.System):
 
     # ---------------------------------------------------------------- files (the bait, the archive, the endless world)
 
+    _dirs: dict[str, bool] | None = None
+
+    def _known(self) -> dict[str, bool]:
+        """Generated directories that were looked at (only a memory: honeyworld.is_dir works it out)."""
+        if self._dirs is None:
+            self._dirs = {}
+        return self._dirs
+
     def _volume(self, p: str) -> list[str] | None:
         """The volume numbers of a directory in the endless archive."""
         if p == self.archive:
@@ -171,7 +181,7 @@ class Shell(honeysys.System):
         if vol is not None:
             self.v.deepest = max(self.v.deepest, len(vol))
             return set((["README.txt"] if not vol else ["INDEX", "part-01.enc", "part-02.enc"]) + self._children(p))
-        gen = self.opts.endless and honeyworld.is_dir(self.seed, p, self._dirs)
+        gen = self.opts.endless and honeyworld.is_dir(self.seed, p, self._known())
         if p not in self.dirs and not gen:
             return None
         pre = "" if p == "/" else p
@@ -198,7 +208,7 @@ class Shell(honeysys.System):
                         f"{hashlib.sha256(d.encode()).hexdigest()[:16]}\nfragment {len(vol) + 1}: see {d}/{nxt}/INDEX\n")
             if re.fullmatch(r"part-0[12]\.enc", name):
                 return hashlib.sha512(p.encode()).hexdigest() * 3 + "\n"
-        if self.opts.endless and honeyworld.is_dir(self.seed, d, self._dirs) and name in honeyworld.children(self.seed, d)[1]:
+        if self.opts.endless and honeyworld.is_dir(self.seed, d, self._known()) and name in honeyworld.children(self.seed, d)[1]:
             return honeyworld.content(self.seed, self.bait, p)
         return None
 
@@ -242,13 +252,14 @@ class Shell(honeysys.System):
         cmd = words[0]
         if not re.fullmatch(r"[A-Za-z][\w.-]{1,30}", cmd) or cmd in ("exit", "logout", "session-verify", "session-register", "cd", "pwd"):
             return None
-        n = self.v.typos.get(line, 0)
+        key = line[:200]
+        n = self.v.typos.get(key, 0)
         if n >= 2 or self.v.rng.random() > 0.35:
-            self.v.typos.pop(line, None)
+            self.v.typos.pop(key, None)
             return None
-        self.v.typos[line] = n + 1
-        if len(self.v.typos) > 500:
+        if len(self.v.typos) >= MAX_TYPOS:
             self.v.typos.clear()
+        self.v.typos[key] = n + 1
         self.v.said["typos"] = self.v.said.get("typos", 0) + 1
         paths = [i for i, w in enumerate(words[1:], 1) if w.startswith("/") and len(w) > 4]
         if paths and self.v.rng.random() < 0.5:
@@ -263,12 +274,13 @@ class Shell(honeysys.System):
             return f"-bash: {bad}: command not found", 0.1, False
         return f"Command '{bad}' not found, did you mean:\n  command '{cmd}' from deb {cmd}\nTry: apt install <deb name>", 0.3, False
 
-    def command(self, argv: list[str], stdin: str | None) -> tuple[str, str, int]:
+    def dispatch(self, argv: list[str], stdin: str | None) -> tuple[str, str, int]:
         if self.opts.network and argv[:2] == ["sudo", "-l"]:
             return self._legacy(self._sudo_list(), 0.5)
-        rest = list(argv)
-        while rest and (rest[0] in ("sudo", "nohup", "time", "command") or re.fullmatch(r"[A-Z_]+=\S*", rest[0])):
-            rest = rest[1:]
+        k = 0
+        while k < len(argv) and (argv[k] in ("sudo", "nohup", "time", "command") or re.fullmatch(r"[A-Z_]+=\S*", argv[k])):
+            k += 1
+        rest = argv[k:]
         if rest and self.opts.downloads and self.path(rest[0]) in self.v.files and "/" in rest[0]:
             text, delay, _ = self._run_download(self.path(rest[0]))
             return self._legacy(text, delay)
@@ -281,17 +293,17 @@ class Shell(honeysys.System):
                 res = fn(rest[1:], [a for a in rest[1:] if not a.startswith("-")])
                 if res is not None:
                     return self._legacy(*res)
-        return super().command(argv, stdin)
+        return super().dispatch(argv, stdin)
 
-    def _legacy(self, text: str, delay: float) -> tuple[str, str, int]:
-        """The honeypot's own commands give (text, delay): error lines go to stderr, like a real program."""
+    def _legacy(self, text: str, delay: float, log: str = "") -> tuple[str, str, int]:
+        """The honeypot's own commands give (text, delay): error lines go to stderr, like a real program - and so does a log, which is no error."""
         self.delay += delay
         out, err = [], []
         for row in (text or "").split("\n"):
             (err if honeysys.ERR_RE.match(row) else out).append(row)
         o = "\n".join(out).strip("\n")
         e = "\n".join(err).strip("\n")
-        return (o + "\n" if o else ""), (e + "\n" if e else ""), 1 if e and not o else 0
+        return (o + "\n" if o else ""), (e + "\n" if e else "") + (log + "\n" if log else ""), 1 if e and not o else 0
 
     def _cmd_session_verify(self, args, plain):
         now = self.clock()
@@ -428,7 +440,7 @@ class Shell(honeysys.System):
     def restore(self, args: list[str]) -> tuple[str, float]:
         """The restore tool sudo allows: one more part is always damaged."""
         m = re.search(r"--part[= ]?(\d+)", " ".join(args))
-        part = int(m.group(1)) if m else 1
+        part = honeysys._int(m.group(1), 1) if m else 1
         self.v.said["restore"] = self.v.said.get("restore", 0) + 1
         return (f"restore: verifying archive ... part {part}/24\nrestore: checksum mismatch in part {part + 1} (expected "
                 f"{hashlib.md5(str(part).encode(), usedforsecurity=False).hexdigest()[:12]})\nrestore: run again with --part {part + 1} to continue"), 6 + 4 * self.v.rng.random()
@@ -441,32 +453,54 @@ class Shell(honeysys.System):
     def _cmd_curl(self, args, plain):
         return self._fetch("curl", args, plain)
 
-    def _fetch(self, cmd: str, args: list[str], plain: list[str]) -> tuple[str, float] | None:
-        """Nothing is ever fetched: internal addresses answer with an invented page, downloads "succeed" and never run."""
+    _SILENT = {"wget": re.compile(r"--quiet|-[cbN46]*q.*"), "curl": re.compile(r"--silent|-[fSLkgivNO#46]*s.*")}
+    _SAVE = {"wget": re.compile(r"(?:--output-document=|-[qcbN46]*O)(.*)", re.S), "curl": re.compile(r"(?:--output=|-[fsSLkgivN#46]*o)(.*)", re.S)}
+
+    def _fetch(self, cmd: str, args: list[str], plain: list[str]) -> tuple[str, float] | tuple[str, float, str] | None:
+        """Nothing is ever fetched: internal addresses answer with an invented page, downloads "succeed" and never run. What would go
+        to a pipe or the screen instead of a file is empty."""
         sub = honeyworld.net(self.seed)
-        url = next((a for a in plain if "://" in a or re.match(r"[\w.-]+\.[a-z]{2,}", a) or a.startswith(sub)), "")
-        host = re.sub(r"^\w+://", "", url).split("/")[0].split(":")[0]
+        out = None  # where it goes: a file, "-" (standard output) or None (not said)
+        for i, a in enumerate(args):
+            m = self._SAVE[cmd].fullmatch(a)
+            if m or a in ("--output-document", "--output"):
+                out = (m and m[1]) or (args[i + 1] if i + 1 < len(args) else None)
+        urls = [a for a in plain if a != out]
+        url = next((a for a in urls if "://" in a), "") or next((a for a in urls if re.match(r"[\w.-]+\.[a-z]{2,}", a) or a.startswith(sub)), "")
+        host, scheme = self._url_host(url)
         if self.opts.network and host.startswith(sub + "."):
             return honeyworld.admin_page(self.seed, host), 1 + self.v.rng.random()
         if not self.opts.downloads or not url:
             return None
         name = (url.rstrip("/").rsplit("/", 1)[-1] or "index.html")[:60]
-        out = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-O", "-o")), name)
+        if out is None:  # wget saves it under its name, curl only when it is told to
+            out = name if cmd == "wget" or any(a == "--remote-name" or re.fullmatch(r"-[fsSLkgivN#46]*O.*", a) for a in args) else "-"
         size = 40000 + int(hashlib.md5(url.encode(), usedforsecurity=False).hexdigest()[:5], 16)
         path = self.path(out)
-        body = "\x7fELF" + hashlib.sha512(url.encode()).hexdigest()
-        if len(self.v.files) < 50:
-            self.v.files[path] = body
-        self.write(path, body)
-        addr = ".".join(str(b) for b in (honeyworld.rng(host, "addr").choice((45, 91, 103, 141, 176, 185, 193, 194, 212)),) +
-                        tuple(honeyworld.rng(host, "addr", k).randint(1, 254) for k in range(3)))
+        if out != "-" and not path.startswith("/dev/"):
+            body = "\x7fELF" + hashlib.sha512(url.encode()).hexdigest()
+            if len(self.v.files) < 50 and len(path) < 300:
+                self.v.files[path] = body
+            self.write(path, body)
+        if any(self._SILENT[cmd].fullmatch(a) for a in args):
+            return "", 9
         if cmd == "curl":
-            return ("" if "-s" in "".join(args) else f"  % Total    % Received % Xferd  Average Speed   Time\n100 {size}  100 {size}    0     0  {size // 9}      0  0:00:09"), 9
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(self.now()))
-        return (f"--{stamp}--  {url}\nResolving {host} ({host})... {addr}\nConnecting to {host} ({host})|{addr}|:80... connected.\n"
-                f"HTTP request sent, awaiting response... 200 OK\nLength: {size} ({size // 1024}K) [application/octet-stream]\nSaving to: ‘{out}’\n\n"
-                f"{out:<20} 100%[===================>]  {size // 1024}K  {size // 9 // 1024}KB/s    in 9.0s\n\n"
-                f"{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(self.now() + 9))} ({size // 9 // 1024} KB/s) - ‘{out}’ saved [{size}/{size}]"), 9
+            return "", 9, f"  % Total    % Received % Xferd  Average Speed   Time\n100 {size}  100 {size}    0     0  {size // 9}      0  0:00:09"
+        first, last = (time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(self.now() + s)) for s in (0, 9))
+        port = honeysys._int(re.sub(r"^\w+://", "", url).partition(host)[2].removeprefix(":"), {"https": 443, "ftp": 21}.get(scheme, 80))
+        url = url if "://" in url else f"http://{url}"
+        speed, done = f"{size // 9 // 1024} KB/s", f"written to stdout [{size}/{size}]" if out == "-" else f"‘{out}’ saved [{size}/{size}]"
+        if "-nv" in args or "--no-verbose" in args:
+            return "", 9, f"{last} URL:{url} [{size}/{size}] -> \"{out}\" [1]"
+        to = f"Connecting to {host}:{port}"
+        if not re.fullmatch(r"[\d.]+|\[.*", host):
+            addr = ".".join(str(b) for b in (honeyworld.rng(host, "addr").choice((45, 91, 103, 141, 176, 185, 193, 194, 212)),) +
+                            tuple(honeyworld.rng(host, "addr", k).randint(1, 254) for k in range(3)))
+            to = f"Resolving {host} ({host})... {addr}\nConnecting to {host} ({host})|{addr}|:{port}"
+        return "", 9, (f"--{first}--  {url}\n{to}... connected.\n"
+                       f"HTTP request sent, awaiting response... 200 OK\nLength: {size} ({size // 1024}K) [application/octet-stream]\n"
+                       f"Saving to: ‘{'STDOUT' if out == '-' else out}’\n\n{out:<20} 100%[===================>]  {size // 1024}K  {speed.replace(' ', '')}    in 9.0s\n\n"
+                       f"{last} ({speed}) - {done}")
 
     def _run_download(self, path: str) -> tuple[str, float, bool]:
         n = self.v.runs[path] = self.v.runs.get(path, 0) + 1

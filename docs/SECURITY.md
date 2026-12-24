@@ -15,16 +15,16 @@ review of 0.3.0, whose findings are fixed in 0.4.0 (summary below).
 | Firewalls of the servers | a bad rule set locks everyone out or opens everything | data instead of rules, server-side validation, own table with `policy accept`, dead-man rollback, kill switch |
 | Containers | poisoned images deployed automatically, evidence destroyed | no auto-updates, drift detection, fail-closed redeploy guard, pinned images with a signed build attestation |
 | Routers, firewalls, cloud accounts | write access misused | the least rights each device allows (FRITZ!Box and OPNsense have no read-only variant), findings when an account can write or its rights cannot be checked, TLS certificate pinned on first contact |
-| Monitored servers | a compromised server lies to NovaShield (logs, facts, reports) | what a server reports only affects that server: no fleet-wide allow entries, a limit on blocks one server's logs can justify, root-only journal fields, framed collector output |
+| Monitored servers | a compromised server lies to NovaShield (logs, facts, reports) | what a server reports affects the others only within limits: a number of blocks per hour that its reports alone can justify, and its word about NovaShield's address protects nothing elsewhere - it only holds back automatic blocks of that one address until an admin answers; root-only journal fields, framed collector output |
 
 What an attacker who fully controls NovaShield can do depends on the access you grant per server:
 
 | Server mode | What a compromised NovaShield can do there |
 |---|---|
 | Push agent, tier `monitor` | nothing - it cannot connect; the agent only sends reports (the gate applies the tier to the agent as well, so no firewall data is loaded) |
-| Push agent, tier `protect` | serve blocklist data; the server validates it (no single network broader than /8 or /16, all blocked networks together at most a /3 of IPv4 and a /14 of IPv6, never NovaShield's own address) and keeps it only if NovaShield stays reachable |
+| Push agent, tier `protect` | serve blocklist data; the server validates it (no single network broader than /8 or /16, all blocked networks together at most a /3 of IPv4 and a /14 of IPv6, never NovaShield's own address) and Port Guard limits, and keeps it only if NovaShield stays reachable |
 | Gate, tier `monitor` | run the installed read-only collector and log stream |
-| Gate, tier `protect` | the above plus blocklist data (same validation, dead-man rollback) |
+| Gate, tier `protect` | the above plus blocklist data and Port Guard limits (same validation, dead-man rollback). A Port Guard limit applies to every address, so it has a lower end on the server: 2 new TCP connections/s, 10 open TCP connections, 100 UDP packets/s per address |
 | Gate, tier `manage` | run scripts as root - each one logged with its SHA-256 in the server's syslog. At this tier the gate is no boundary: a script can change the gate and the log. |
 | Legacy (pre-0.3 setup) | anything (sudo for everything) - reported as finding NSA-001 with a one-click migration |
 
@@ -90,11 +90,14 @@ Verified against a real sshd: shell commands, injected `;`, pty requests, port f
 
 *Assessment: a real risk; mitigated in depth.*
 * NovaShield never touches ufw, firewalld or Docker's rules. It uses its own table `inet novashield`
-  with `policy accept`: it can only **drop listed sources**, never open anything.
+  with `policy accept`: it drops **listed sources** and, where Port Guard or the login limit is used, what a
+  single address sends above that limit. It never opens anything.
 * NovaShield sends **data** (addresses, networks, port limits), not rules. The gate renders the
   ruleset itself and refuses the whole update on any invalid line, any network broader than /8
   (IPv4) or /16 (IPv6), blocked networks that together cover more than a /3 of IPv4 or a /14 of IPv6
-  (configurable only on the server: `novashield-gate set-cover`), or anything that is not data. Every
+  (configurable only on the server: `novashield-gate set-cover`), or anything that is not data. Port Guard
+  limits below the server's minimum are raised to it (only root there changes it: `novashield-gate
+  set-pg-min`), and the login limit only applies to ports the server's sshd uses. Every
   address NovaShield handles is rebuilt from its bytes first (no IPv6 scope IDs, no text survives).
 * Blocks apply after connection tracking: answers to connections the server opened itself (DNS,
   updates, certificates) always pass. Instant blocks between syncs go through the gate as data too.
@@ -102,10 +105,11 @@ Verified against a real sshd: shell commands, injected `;`, pty requests, port f
   always in the allow set, evaluated before any drop.
 * `nft -c` validates, the load is atomic, and a **dead-man timer** restores the last confirmed
   ruleset after 90 s unless NovaShield confirms over a **new** connection. Only confirmed rulesets
-  are persisted for the next boot.
+  are persisted for the next boot, in a file only root can read.
 * **Observe mode** per server: the rules count what they would drop, nothing is dropped.
 * **Kill switch** on the server: `novashield-gate shield-off` removes the table and blocks NovaShield
-  from loading it again until `shield-on`.
+  from loading it again until `shield-on`. It counts for sessions that are open already, like `set-tier`
+  and `uninstall`: the gate reads its settings again when a session has sent its data.
 
 ### 4. "A WAF on every web server creates massive administrative overhead"
 
@@ -185,9 +189,12 @@ AWS policy cannot be read back. The self-audit (NS-07) lists these instead of ca
 
 Giving up access is always allowed, at every tier. *Delete system → Remove NovaShield completely* (or
 `sudo novashield-gate uninstall` on the server) removes the Active Shield table and its boot service,
-an isolation, the gate and the push agent, NovaShield's key from every account, and NovaShield's sudo
-rule. A legacy full-sudo rule is removed only if the account was NovaShield's alone (NovaShield's key
-was there, no other key is left and the account has no password); personal admin accounts keep their
+an isolation, the honeypot sensor (its key, sshd settings and open ports), the gate and the push agent,
+NovaShield's key from every account, and NovaShield's sudo rule - other rules in the same file stay. Called
+over SSH the gate takes nothing from the request: the account is the one that called, the keys are the lines
+bound to the gate. A key file is replaced only by a complete new one; if that is not possible (full disk) it
+stays and the output names it. A legacy full-sudo rule is removed only if the account was NovaShield's alone
+(NovaShield's key was there, no other key is left and the account has no password); personal admin accounts keep their
 sudo rights. Accounts are never deleted. Gates installed before 0.3.2 cannot remove themselves remotely:
 NovaShield removes the firewall rules and shows the command to finish on the server.
 
@@ -203,7 +210,8 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   per run; alerts and SSH events come only from journal entries written by root programs or the kernel.
 * **What servers report stays on that server** - no fleet-wide allow entries from host data, only
   admin sign-in addresses are protected, one server's logs may justify only a limited number of blocks
-  per hour, block feeds are bounded in prefix, size and growth.
+  per hour, block feeds are bounded in prefix, size and growth. (What servers say about NovaShield's own
+  address counts for more since 0.6.2, see [below](#novashields-own-traffic).)
 * **Credentials** - operators cannot attach stored secrets or move a system that has secrets; typed
   passwords belong to their system; NovaShield's SSH key is never used as an API secret.
 * **Gate and agent** - tier enforced for the agent, link-safe uninstall/installer/rollback, coverage
@@ -252,9 +260,22 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
 ## Off-site backups, metrics, signing key
 
 * **Off-site backups** upload the same encrypted file as a manual backup (scrypt + AES-256-GCM with the off-site
-  passphrase); the vault key is included only if you choose so. Changing the target or its keys needs the admin's
-  password and is notified - an attacker with a stolen session cannot redirect your backups.
-* **`/api/metrics`** is behind the admin networks like the rest of the API; use a read-only token.
+  passphrase); the vault key is included only if you choose so. Changing the target, its keys, the interval or the
+  number of copies and switching the upload off need the admin's password and are notified - an attacker with a stolen
+  session cannot redirect or thin out your backups. The automatic upload deletes copies older than `keep` x interval,
+  but never the newest `keep` (copies made within one interval count as one). "Back up now" deletes nothing and stops
+  at twice as many copies as are kept (at least 10 more); then it offers to delete the outdated ones, with the
+  password. The storage key itself can still delete: versioning or object lock in the bucket protects against that.
+* **Local snapshots**: keeping fewer and switching them off need the password as well; after two days without a snapshot
+  the next one does not wait for the maintenance window.
+* **`/api/metrics`** is behind the admin networks like the rest of the API; use a read-only token. Read-only tokens
+  can only read (GET). Passkeys, API tokens and AI chats (to read them, to ask something, *AI analysis* of a system) need
+  a sign-in in the web interface; the audit log says that somebody used a chat, not what was asked. Changing users, passwords,
+  second factors or single sign-on also needs the account's own password there.
+* **Sign-in limits** count failures per account and address (an IPv6 /64 is one address), per address and per account.
+  A browser that signed in before has a counter of its own, whatever its address is today: it keeps an encrypted cookie
+  (`ns_device_...`, one year) that opens nothing. So have an open session and a registered passkey - other devices in
+  your network cannot use up your tries.
 * **Release key**: maintainers create it once (`openssl genpkey -algorithm ed25519 -out release.pem`), store it as
   the repository secret `NOVASHIELD_RELEASE_KEY` and publish its fingerprint (`python -m novashield.release show`
   in a signed image). Builds without the secret carry no signed release; servers then keep updating with the
@@ -277,6 +298,24 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
 * **API tokens** always expire: tokens from before 0.4 without an expiry date get 30 days (audited and notified),
   and every token's owner is reminded a week before it expires.
 
+## Access logs the Active Shield reads
+
+* Caddy's JSON log, and access logs of nginx and Apache in the *combined* format: `<address> - <user> [<time>]
+  "<request>" <status> <bytes> "<referer>" "<user agent>"`. A server name may stand in front (`vhost_combined`, or
+  `$host $remote_addr - $remote_user ...` in nginx), and the time, server and program of a syslog line in front of
+  that; more fields may follow at the end.
+* For the server name use `$host` or `$server_name` (nginx) and `%v` (Apache), not `$http_host` or `%{Host}i`: those
+  are the text the client sent, not a checked name, and the client's address cannot be told from it reliably.
+* The client's address is the word in front of the first `-`; everything behind it is the user name. A format that
+  writes `$host - $remote_addr - ...` is therefore not read (called by its address, the server itself would be taken
+  for the client): leave out the first dash.
+* A format that begins with the `X-Forwarded-For` header is not suitable: what stands first is then what the client
+  sent. Behind a proxy let the web server find the client's address (`real_ip` module in nginx, `mod_remoteip` in
+  Apache) and log that (`$remote_addr`, `%a`).
+* The limits for five minutes (floods, 404, 400/403/405, rejected logins) go by the time in the log line, also when the
+  lines of hours arrive at once after an outage. Requests whose time NovaShield cannot read count in the live stream
+  only, by the time they arrive, not at the probe.
+
 ## Logins of self-hosted services (0.4.8)
 
 * The Active Shield also counts failed logins of mail (Postfix SASL, Dovecot), Proxmox VE / Backup Server,
@@ -288,18 +327,79 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   service writes itself (Nextcloud's `remoteAddr`, the last `rip=` of Dovecot, the first `IP:` of Vaultwarden).
   An app that sees only its reverse proxy's address (no trusted-proxy setup) reports a private address, which is
   never blocked - configure the app's trusted proxies so it logs the real client.
+* Home Assistant writes the reverse name of the client's address in front of the address, the way the owner of that
+  address has set it. NovaShield takes the first address in brackets, so for this service the address is only as
+  reliable as reverse names are: count on it for detection, not as proof of who it was. Home Assistant's own ban
+  (`ip_ban_enabled` and `login_attempts_threshold` under `http:`) works with the address itself - switch it on if
+  Home Assistant can be reached from the internet. The protected addresses and the allowlist apply here as everywhere.
+* Docker writes a message of more than 16 KB as several entries, journald one of more than 48 KB. Only the first one
+  counts. Servers with gate 0.6.2 or later sort out the rest; of a beginning that is no failed login only the time is
+  sent. With an older gate a container message of that length does not count: update the gates.
+* An entry of a container that ends with a quotation mark is taken for the end of an access log line and does not count
+  (Nextcloud's JSON messages and its own log file are not affected).
 * As with web logs, whoever controls an app on a server can write its log; the per-server block budget limits
   what such a server can block for the fleet.
+* **The block budget:** what one server alone reports may block 200 addresses per hour for the fleet (adjustable). One network
+  gets only a part of them - an IPv4 /24 a quarter, an IPv6 /48 a tenth -, and the last fifth is kept for sources with five
+  times the threshold. The other sources wait, the strongest first. A block counts as seen by two servers, and is not limited,
+  when another server's own log lines or NovaShield's own decoys gave the source at least a quarter of the threshold within
+  24 hours; the 10 extra points for a source that appears on a second server are part of its score, but not of that share.
+* What one server delivers is limited: lines and sources per report, new sources and event entries per hour (web requests
+  and logins separately), scans that nobody asked for and that come before the interval has passed (6 in 24 hours), characters
+  per value. The newest lines and the strongest sources come first, sources that reach the block threshold have places of their
+  own, and what was left out is named on the server's page.
+* A push agent sends up to 8 MB of lines at once and keeps up to 4 MB while NovaShield does not answer, also when the agent is
+  started again. Of more lines the oldest web requests are left out first: logins, account changes and opened traps have half of
+  that room for themselves.
+* **SSH honeypot sessions:** at most the newest 5,000 with a login and 20,000 without one are kept, also when *Keep history
+  (days)* reaches further back. The honeypot page, the page of an address and the number in the weekly report go by what is
+  kept; scores, blocks and attack events do not depend on it.
+* **When the live log connection starts** - after a start of NovaShield, or when a connection was lost - its lines wait until
+  NovaShield has read a report about what was logged before (usually some seconds, at most a minute). Then they are read, except
+  for what that report has counted already.
 
 ## NovaShield's own traffic
 
+* **What the external scan contacts:** the address of the system, the websites an admin entered, and the domains a
+  Linux server reports - these only when they point to an address NovaShield knows for the server (or to the public
+  address of its own home connection; for a server in NovaShield's own network also to an address in its IPv6 /64
+  there), and only at that address. Other domains are listed in finding EXP-012 and get no request. Reports of a push
+  agent start an external scan at most once per hour.
+* Answers of servers, websites, devices and feeds are read up to a fixed size and for a limited time. Of very long logs in
+  a server's report the newest part is read (64 MB of web logs, 8 MB of every other log, shared between the files so that
+  no log pushes another one out). Of any other list longer than 1 MB or 20,000 lines - SSH keys, listening sockets,
+  firewall rules ... - the beginning and the end are read, and finding INT-005 names it. So nothing a single account or visitor can write
+  decides whether the rest of a report counts. A report with more than 10 MB besides its logs or more than 100 sections,
+  or a device answer beyond its limit, is not evaluated. The system's page says so; the server stays online and gets its
+  firewall rules all the same.
 * NovaShield's **external scan** probes the servers' websites for leaked files - on the server that looks like an
   attacker. NovaShield never blocks itself: the global addresses of its machine, the source address it uses for
   outbound traffic and the source addresses of its scans are protected, **IPv6 per /64** (privacy addresses rotate
   inside it). With the IPv6 grouping a block of that /64 would otherwise hit every device of a home network.
-  Requests with the scanner's user agent count for nothing only when they come from such an address or arrive
-  while one of NovaShield's scans runs; the user agent alone is never trusted. Blocks of NovaShield's own addresses
-  from older versions are lifted automatically, and its own AbuseIPDB reports of them are taken back.
+  Requests with the scanner's user agent count for nothing only when they come from such an address, or when they
+  carry the random tag of a scan that runs at that time (a few minutes at most), ask for exactly one of the pages this
+  scan looks for (a proxy may put a few ordinary folders in front) and are not more than its requests explain (up to six
+  lines each: a proxy, the web server behind it and a WAF all log the same request); the user agent alone is never
+  trusted. Blocks of NovaShield's own addresses from older versions are lifted automatically, and its own AbuseIPDB
+  reports of them are taken back.
+* **Behind NAT** NovaShield learns its public address from the servers it logs in to. One server's word counts for that
+  server only: its own logs about the address are not scored and its own blocklist never contains it. For the whole
+  fleet the address is protected when two independent servers name it, when it is the internet address of a managed
+  Fritz!Box, or when an admin confirms it on the Active Shield page; a push agent is not asked. An address that only
+  one server names (a single SSH server, or only one that is reached over IPv4) lifts no block and stays in block
+  feeds, but it is **not blocked automatically either**: when it reaches the threshold NovaShield asks an admin once
+  whether it is its own. Nobody blocks it by hand either before that question is answered (web interface, action links, AI).
+  The price: one address per server can stay unblocked until then - but not once NovaShield's address of the same IP version is
+  known from two others (what servers in the same LAN or VPN see says nothing about the public address). When the line gets another address - a new one, or one it had before - the other
+  servers have 15 minutes to confirm it, counted from the moment the first server names it. A connection to a live log begins
+  with a report, so each server says where it sees NovaShield now before NovaShield judges a line of its live log or loads its
+  next blocklist. Until the old connections have been given up (a minute or two) nobody knows the new address; if a push agent reports
+  attacks from it in that time, the block is lifted as soon as two servers name the address. Logins with NovaShield's
+  account are not reported as logins from a new address when they come from its own addresses (IPv6: the same /64).
+* **Managed systems** are never blocked at the address they were added with. A server added by DNS name is protected where
+  NovaShield logged in to it with the verified host key. What else its name stands for, and for a push agent everything the
+  DNS says, is only **not blocked automatically** (up to 4 addresses; by hand only an admin can do it): it lifts no block, takes
+  nothing out of a feed, and the Active Shield page asks an admin when it would matter - many servers update their name themselves.
 * Trade-off: other devices in NovaShield's own IPv6 /64 (in a home network: all of them) are never blocked either,
   as private IPv4 ranges are not.
 * **Binding NovaShield's key to an address** (`from=`) is suggested only for addresses that stay: an IPv6 address

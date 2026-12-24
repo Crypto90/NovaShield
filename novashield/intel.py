@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from .crypto import get_vault
 from .models import Setting, ThreatIP, utcnow
+from .netutil import MIB, Client
 
 log = logging.getLogger("novashield.intel")
 
@@ -162,7 +163,7 @@ async def lookup(ip: str, cfg: dict[str, Any]) -> dict[str, Any]:
     """Query all configured providers. Errors are reported per provider, never raised."""
     out: dict[str, Any] = {"checked": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), "errors": {}}
     jobs: dict[str, Any] = {}
-    async with httpx.AsyncClient(timeout=15, transport=TRANSPORT, headers={"User-Agent": "NovaShield"}) as c:
+    async with Client(limit=2 * MIB, total=30, timeout=15, transport=TRANSPORT, headers={"User-Agent": "NovaShield"}) as c:
         key = _secret(cfg, "abuseipdb_key")
         if cfg.get("abuseipdb_enabled") and key:
             jobs["abuseipdb"] = _abuseipdb(c, key, ip)
@@ -285,7 +286,7 @@ async def flush_reports() -> int:
     if not cfg.get("abuseipdb_report"):
         _report_queue.clear()
     sent = 0
-    async with httpx.AsyncClient(timeout=15, transport=TRANSPORT, headers={"User-Agent": "NovaShield"}) as c:
+    async with Client(limit=2 * MIB, total=30, timeout=15, transport=TRANSPORT, headers={"User-Agent": "NovaShield"}) as c:
         while _clear_queue:  # reports of addresses that turned out to be NovaShield's own
             ip = _clear_queue.popleft()
             try:

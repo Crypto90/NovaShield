@@ -11,18 +11,20 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from ..audit import audit
-from ..auth import (COOKIE_NAME, Principal, client_ip, create_session, current_principal, destroy_session, require,
-                    revoke_access, step_up, throttle)
+from ..audit import audit, audit_refused
+from ..auth import (COOKIE_NAME, Principal, address_groups, check_password, client_ip, create_session, current_principal,
+                    destroy_session, own_client, remember_device, require, revoke_access, same_client, session_principal, step_up,
+                    throttle)
 from ..config import get_settings
 from ..crypto import (DUMMY_PASSWORD_HASH, get_vault, hash_password, new_token, new_totp_secret, password_problems,
-                      token_hash, totp_uri, verify_password, verify_totp)
-from ..db import get_db
+                      token_hash, totp_uri, verify_totp)
+from ..db import DbRoute, get_db
 from ..models import ApiToken, User, UserSession, utcnow
+from ..notify import notify
 from .. import __version__
 from .common import iso
 
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", route_class=DbRoute)
 SETUP_STATE: dict[str, str | None] = {"token": None}
 
 
@@ -38,9 +40,10 @@ class SetupIn(BaseModel):
     password: str = Field(max_length=256)
 
 
-def _set_cookie(resp: Response, token: str) -> None:
+def _set_cookie(resp: Response, token: str, user: User) -> None:
     resp.set_cookie(COOKIE_NAME, token, httponly=True, samesite="strict", secure=get_settings().cookie_secure,
                     max_age=get_settings().session_hours * 3600, path="/")
+    remember_device(resp, user)
 
 
 def _user_out(u: User) -> dict:
@@ -77,11 +80,12 @@ def _sso_status(db: Session) -> dict:
 def setup(body: SetupIn, request: Request, response: Response, db: Session = Depends(get_db)):
     if db.query(User).count() > 0:
         raise HTTPException(409, "already set up")
-    if throttle.retry_after(f"setup:{client_ip(request)}") > 0:
+    counter = f"setup:{address_groups(client_ip(request))[0]}"
+    if throttle.retry_after(counter) > 0:
         raise HTTPException(429, "too many wrong setup tokens - wait a moment")
     expected = SETUP_STATE["token"] or ""
     if not expected or not hmac.compare_digest(body.token.strip(), expected):
-        throttle.fail(f"setup:{client_ip(request)}")
+        throttle.fail(counter)
         raise HTTPException(403, "invalid setup token - see the NovaShield container log or data/setup-token.txt")
     problems = password_problems(body.password)
     if problems:
@@ -90,7 +94,7 @@ def setup(body: SetupIn, request: Request, response: Response, db: Session = Dep
                 last_login=utcnow(), last_login_ip=client_ip(request))
     db.add(user)
     db.flush()
-    _set_cookie(response, create_session(db, user, client_ip(request), request.headers.get("user-agent", "")))
+    _set_cookie(response, create_session(db, user, client_ip(request), request.headers.get("user-agent", "")), user)
     audit(db, user.username, "setup.admin_created", user.username, ip=client_ip(request))
     SETUP_STATE["token"] = None
     try:
@@ -104,13 +108,16 @@ def setup(body: SetupIn, request: Request, response: Response, db: Session = Dep
 def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
     ip = client_ip(request)
     user = db.query(User).filter(User.username == body.username).first()
-    known = bool(user and user.last_login_ip and user.last_login_ip == ip)
-    wait, attempt = throttle.begin(body.username.lower()[:64], ip, known)  # counted before the password is checked
+    known = bool(user and same_client(user.last_login_ip, ip))
+    own = own_client(db, request, user) if user else ""
+    db.commit()  # only read so far: no database connection is held while the password is checked
+    wait, attempt = throttle.begin(body.username.lower()[:64], ip, known, own)  # counted before the password is checked
     if wait > 0:
         raise HTTPException(429, f"too many failed logins - try again in {int(wait) + 1}s")
-    ok = verify_password(body.password, user.password_hash if user else DUMMY_PASSWORD_HASH)
+    ok = check_password(body.password, user.password_hash if user else DUMMY_PASSWORD_HASH, attempt)
     if not user or not ok:
-        audit(db, body.username[:64], "login.failed", body.username[:64], ip=ip)
+        # only names of accounts: people type their password into the wrong field
+        audit_refused(user.username if user else "?", "login.failed", user.username if user else "unknown account", ip=ip)
         raise HTTPException(401, "invalid username or password")
     if user.totp_enabled:
         if not body.totp:
@@ -118,12 +125,12 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
         secret = get_vault().decrypt(user.totp_secret_enc, "totp")
         counter = verify_totp(secret, body.totp, user.totp_last_counter)
         if counter is None:
-            audit(db, user.username, "login.totp_failed", user.username, ip=ip)
+            audit_refused(user.username, "login.totp_failed", user.username, "right password, wrong 2FA code", ip=ip)
             raise HTTPException(401, "invalid 2FA code")
         user.totp_last_counter = counter
     throttle.success(attempt)
     user.last_login, user.last_login_ip = utcnow(), ip
-    _set_cookie(response, create_session(db, user, ip, request.headers.get("user-agent", "")))
+    _set_cookie(response, create_session(db, user, ip, request.headers.get("user-agent", "")), user)
     audit(db, user.username, "login.success", user.username, ip=ip)
     return _user_out(user)
 
@@ -148,21 +155,22 @@ class PasswordIn(BaseModel):
 
 
 @router.post("/auth/password")
-def change_password(body: PasswordIn, request: Request, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
-    user = db.get(User, p.user_id)
-    if not verify_password(body.current, user.password_hash):
-        raise HTTPException(400, "current password is wrong")
+def change_password(body: PasswordIn, request: Request, p: Principal = Depends(session_principal), db: Session = Depends(get_db)):
+    if not body.current:  # a recent single sign-on is not enough here: it must not turn into a password of its own
+        raise HTTPException(400, "your current password is needed")
+    step_up(db, request, p, body.current)
     problems = password_problems(body.new)
     if problems:
         raise HTTPException(400, "password needs " + ", ".join(problems))
+    user = db.get(User, p.user_id)
     user.password_hash = hash_password(body.new)
-    revoke_access(db, user.id, keep_session=request.cookies.get(COOKIE_NAME) if p.via == "session" else None)
+    revoke_access(db, user.id, keep_session=request.cookies.get(COOKIE_NAME))
     audit(db, p.username, "user.password_changed", p.username, "other sessions and all API tokens revoked", ip=p.ip)
     return {"ok": True}
 
 
 @router.post("/auth/totp/setup")
-def totp_setup(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+def totp_setup(p: Principal = Depends(session_principal), db: Session = Depends(get_db)):
     user = db.get(User, p.user_id)
     if user.totp_enabled:
         raise HTTPException(400, "2FA already enabled")
@@ -177,7 +185,7 @@ class CodeIn(BaseModel):
 
 
 @router.post("/auth/totp/enable")
-def totp_enable(body: CodeIn, request: Request, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+def totp_enable(body: CodeIn, request: Request, p: Principal = Depends(session_principal), db: Session = Depends(get_db)):
     step_up(db, request, p, body.password)
     user = db.get(User, p.user_id)
     if not user.totp_secret_enc:
@@ -191,14 +199,13 @@ def totp_enable(body: CodeIn, request: Request, p: Principal = Depends(current_p
 
 
 class PasswordConfirm(BaseModel):
-    password: str = Field(max_length=256)
+    password: str | None = Field(default=None, max_length=256)
 
 
 @router.post("/auth/totp/disable")
-def totp_disable(body: PasswordConfirm, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+def totp_disable(body: PasswordConfirm, request: Request, p: Principal = Depends(session_principal), db: Session = Depends(get_db)):
+    step_up(db, request, p, body.password)
     user = db.get(User, p.user_id)
-    if not verify_password(body.password, user.password_hash):
-        raise HTTPException(400, "wrong password")
     user.totp_enabled, user.totp_secret_enc = False, None
     audit(db, p.username, "user.totp_disabled", p.username, ip=p.ip)
     return {"ok": True}
@@ -211,12 +218,25 @@ class UserIn(BaseModel):
     username: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9_.\-@]+$")
     password: str = Field(max_length=256)
     role: str = Field(pattern="^(admin|operator|viewer)$")
+    confirm_password: str | None = Field(default=None, max_length=256)  # the admin's own password
 
 
 class UserPatch(BaseModel):
     role: str | None = Field(default=None, pattern="^(admin|operator|viewer)$")
     password: str | None = Field(default=None, max_length=256)
     reset_factors: bool = False  # lost or compromised account: 2FA, passkeys, sessions and API tokens are removed
+    confirm_password: str | None = Field(default=None, max_length=256)
+
+
+class UserDelete(BaseModel):
+    confirm_password: str | None = Field(default=None, max_length=256)
+
+
+def account_notice(title: str, by: str) -> None:
+    """The other admins learn that somebody got (or got back) access to NovaShield. Every time, also within the pause
+    between equal messages: each of these changes needs a password or a sign-in."""
+    notify("account", "medium", f"NovaShield account: {title}", f"Done by {by}. If this was not expected, check "
+           "Settings -> Users and the audit log.", dedup_key=f"ns-user:{secrets.token_hex(8)}", link_path="/#/settings/users")
 
 
 @router.get("/users")
@@ -225,7 +245,8 @@ def list_users(p: Principal = Depends(require("admin")), db: Session = Depends(g
 
 
 @router.post("/users")
-def create_user(body: UserIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+def create_user(body: UserIn, request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    step_up(db, request, p, body.confirm_password)
     if db.query(User).filter(User.username == body.username).first():
         raise HTTPException(409, "username exists")
     problems = password_problems(body.password)
@@ -235,33 +256,51 @@ def create_user(body: UserIn, p: Principal = Depends(require("admin")), db: Sess
     db.add(u)
     db.flush()
     audit(db, p.username, "user.created", u.username, f"role={u.role}", ip=p.ip)
+    db.commit()
+    if u.role == "admin":
+        account_notice(f"new administrator '{u.username}'", p.username)
     return _user_out(u)
 
 
 @router.patch("/users/{uid}")
-def update_user(uid: int, body: UserPatch, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+def update_user(uid: int, body: UserPatch, request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+    step_up(db, request, p, body.confirm_password)
     u = db.get(User, uid)
     if not u:
         raise HTTPException(404, "not found")
+    if u.id == p.user_id and (body.password or body.reset_factors):
+        raise HTTPException(400, "change your own password and second factors under Settings -> My account & 2FA")
+    done, notices = [], []
     if body.role and body.role != u.role:
         if u.role == "admin" and db.query(User).filter(User.role == "admin").count() <= 1:
             raise HTTPException(400, "cannot demote the last admin")
+        done.append(f"role {u.role} -> {body.role}")
         u.role = body.role
+        if u.role == "admin":
+            notices.append(f"'{u.username}' is an administrator now")
     if body.password:
         problems = password_problems(body.password)
         if problems:
             raise HTTPException(400, "password needs " + ", ".join(problems))
         u.password_hash = hash_password(body.password)
         revoke_access(db, u.id)
+        done.append("new password, sessions and API tokens removed")
+        notices.append(f"new password set for '{u.username}'")
     if body.reset_factors:
         revoke_access(db, u.id, factors=True)
         audit(db, p.username, "user.factors_reset", u.username, "2FA, passkeys, sessions and API tokens removed", ip=p.ip)
-    audit(db, p.username, "user.updated", u.username, f"role={u.role}", ip=p.ip)
+        notices.append(f"second factors of '{u.username}' removed")
+    audit(db, p.username, "user.updated", u.username, ", ".join(done) or f"role={u.role}", ip=p.ip)
+    db.commit()
+    for title in notices:
+        account_notice(title, p.username)
     return _user_out(u)
 
 
 @router.delete("/users/{uid}")
-def delete_user(uid: int, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
+def delete_user(uid: int, request: Request, body: UserDelete | None = None, p: Principal = Depends(require("admin")),
+                db: Session = Depends(get_db)):
+    step_up(db, request, p, body.confirm_password if body else None)
     u = db.get(User, uid)
     if not u:
         raise HTTPException(404, "not found")
@@ -283,14 +322,14 @@ class TokenIn(BaseModel):
 
 
 @router.get("/tokens")
-def list_tokens(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+def list_tokens(p: Principal = Depends(session_principal), db: Session = Depends(get_db)):
     return [{"id": t.id, "name": t.name, "prefix": t.prefix, "created_at": iso(t.created_at), "last_used": iso(t.last_used),
              "expires_at": iso(t.expires_at), "read_only": bool(t.read_only)}
             for t in db.query(ApiToken).filter(ApiToken.user_id == p.user_id).all()]
 
 
 @router.post("/tokens")
-def create_token(body: TokenIn, request: Request, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+def create_token(body: TokenIn, request: Request, p: Principal = Depends(session_principal), db: Session = Depends(get_db)):
     step_up(db, request, p, body.password)  # API tokens cannot create tokens; a borrowed session alone cannot either
     user = db.get(User, p.user_id)
     days = min(body.days, 30) if user.oidc_sub else body.days  # SSO accounts: the provider is asked again at least monthly
@@ -299,11 +338,13 @@ def create_token(body: TokenIn, request: Request, p: Principal = Depends(current
                     expires_at=utcnow() + timedelta(days=days), read_only=body.read_only))
     audit(db, p.username, "token.created", body.name, f"{days} days" + (", read-only" if body.read_only else ""), ip=p.ip)
     return {"token": raw, "note": f"Shown only once. Use as 'Authorization: Bearer <token>'. Valid for {days} days with "
-                                  + ("read-only (viewer) permissions." if body.read_only else "your role's permissions.")}
+                                  + ("read-only (viewer) permissions." if body.read_only else "your role's permissions. It cannot "
+                                     "change accounts or sign-in settings, use API tokens, passkeys or AI chats, or do anything that "
+                                     "asks for your password.")}
 
 
 @router.delete("/tokens/{tid}")
-def delete_token(tid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+def delete_token(tid: int, p: Principal = Depends(session_principal), db: Session = Depends(get_db)):
     t = db.get(ApiToken, tid)
     if not t or t.user_id != p.user_id:
         raise HTTPException(404, "not found")

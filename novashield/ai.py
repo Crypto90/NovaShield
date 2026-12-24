@@ -38,6 +38,7 @@ from .crypto import get_vault
 from .db import session_scope
 from .models import (AIConversation, AIIncident, AIPendingAction, Finding, HealthSample, Host, Job, Scan, Setting,
                      ThreatEvent, ThreatIP, utcnow)
+from .netutil import MIB, AnswerTooLarge, Client
 from .notify import SEVERITY_LEVEL, notify
 
 log = logging.getLogger("novashield.ai")
@@ -440,14 +441,14 @@ class ActionContext:
 
 
 def _guard_block(db, ip: str, settings: dict[str, Any]) -> str | None:
-    from . import shield
+    from . import selfaddr, shield
     from .netutil import clean_ip
 
     if clean_ip(ip) is None or clean_ip(ip) != ip:
         return "not a valid IP address (canonical form, no scope ID)"
     if shield.is_protected(ip, shield.protected_networks(db, settings)):
         return "address is protected (allowlist, private range, managed host, admin or NovaShield address)"
-    return None
+    return selfaddr.open_question(db, ip) or None
 
 
 def _seen_attacking(db, ip: str) -> str | None:
@@ -631,7 +632,20 @@ class AIError(Exception):
     pass
 
 
+ANSWER_MAX, ANSWER_S = 32 * MIB, 900  # one answer of a model
 ToolExec = Callable[[str, dict[str, Any]], Awaitable[tuple[str, bool]]]
+
+
+async def _read_answer(response: Any) -> None:
+    """Response hook with the limits of netutil.Client - the Anthropic library brings an HTTP client of its own."""
+    parts, size = [], 0
+    async with asyncio.timeout(ANSWER_S):
+        async for part in response.aiter_bytes():
+            parts.append(part)
+            size += len(part)
+            if size > ANSWER_MAX:
+                raise AnswerTooLarge(f"its answer is larger than {ANSWER_MAX // MIB} MB")
+    response._content = b"".join(parts)  # what aread() returns from now on
 
 
 async def _run_anthropic(cfg: dict[str, Any], system: str, messages: list[dict[str, Any]], tool_exec: ToolExec,
@@ -639,7 +653,8 @@ async def _run_anthropic(cfg: dict[str, Any], system: str, messages: list[dict[s
     import anthropic
 
     client = anthropic.AsyncAnthropic(api_key=_api_key(cfg), base_url=cfg.get("base_url") or None,
-                                      timeout=600.0, max_retries=2)
+                                      timeout=600.0, max_retries=2, default_headers={"Accept-Encoding": "identity"},
+                                      http_client=anthropic.DefaultAsyncHttpxClient(event_hooks={"response": [_read_answer]}))
     tools = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in TOOLS]
     optional: dict[str, Any] = {
         "betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default",
@@ -697,7 +712,7 @@ async def _run_anthropic(cfg: dict[str, Any], system: str, messages: list[dict[s
     except anthropic.APIStatusError as exc:
         raise AIError(f"AI provider error {exc.status_code}: {exc.message}") from exc
     except anthropic.APIConnectionError as exc:
-        raise AIError(f"cannot reach the AI provider: {exc}") from exc
+        raise AIError(f"cannot reach the AI provider: {exc.__cause__ if isinstance(exc.__cause__, AnswerTooLarge) else exc}") from exc
     finally:
         await client.close()
 
@@ -712,7 +727,7 @@ async def _run_openai(cfg: dict[str, Any], system: str, messages: list[dict[str,
     tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}}
              for t in TOOLS]
     use_tools = True
-    async with httpx.AsyncClient(timeout=600) as client:
+    async with Client(limit=ANSWER_MAX, total=ANSWER_S, timeout=600) as client:
         for _ in range(MAX_ROUNDS):
             body: dict[str, Any] = {"model": cfg["model"], "messages": [{"role": "system", "content": system}] + messages}
             if use_tools:
@@ -812,7 +827,7 @@ async def chat(user_id: int, username: str, message: str, conversation_id: int |
         transcript.append({"role": "assistant", "text": text, "ts": utcnow().isoformat() + "Z",
                            "tools": [t for t in trace if t["type"] == "tool"], "proposed": ctx.proposed})
         conv.transcript = transcript
-        audit(db, username, "ai.chat", f"conversation #{conv_id}", message[:300])
+        audit(db, username, "ai.chat", f"conversation #{conv_id}")  # not what was asked: a chat belongs to its user
     return {"conversation_id": conv_id, "text": text, "trace": trace, "proposed": ctx.proposed}
 
 

@@ -195,11 +195,29 @@ def novashield_access(ctx: Context) -> list[Result]:
                           evidence=f"loaded rules: gate {sg}, installed gate: {a.get('version', '?')}",
                           remediation="NovaShield rebuilds the rules at the next sync when the tier allows the Active Shield "
                                       "('protect' or 'manage'). Otherwise: Active Shield -> Sync all systems."))
+    notes = gate.port_guard_notes(ctx.settings.get("_port_guard"), a) if ctx.shield_enabled else []
+    if notes:
+        out.append(Result("NSA-008", "access", "Port Guard rules are not applied as written", "low", "warn",
+                          "Some Port Guard rules of this server were left out or raised to its lowest allowed limit.",
+                          evidence="; ".join(notes[:8]),
+                          remediation="Change the rules under Network -> Port Guard. A gate that does not know port ranges: update it "
+                                      "(Access -> Update gate). The lowest limits are set on the server as root: novashield-gate "
+                                      "set-pg-min <new TCP connections/s> <open TCP connections> <UDP packets/s>."))
     if tier == "manage" and a.get("mode") == "gate":
         out.append(Result("NSA-005", "access", "NovaShield may run scripts as root here (manage tier)", "info", "info",
                           "Needed for playbooks. Every script is logged with its SHA-256 in the server's syslog "
                           "(tag novashield-gate). Lower the tier when you do not use playbooks on this server."))
     return out
+
+
+@check()
+def scan_notes(ctx: Context) -> list[Result]:
+    """What this scan could not read completely - it stays on the server's page until the next scan."""
+    notes = ctx.facts.get("notes") or []
+    return [Result("NSA-009", "access", "Parts of this scan are missing", "low", "warn",
+                   "Something on the server did not answer in time or was longer than one report holds. The checks saw only the rest.",
+                   evidence="; ".join(notes),
+                   remediation="Look at the files, services and network mounts named here. The next scan reads them again.")] if notes else []
 
 
 # =========================================================================== SSH
@@ -1192,7 +1210,8 @@ def drift(ctx: Context) -> list[Result]:
     cur_keys = {(k["user"], k["fingerprint"]): k for k in ctx.facts.get("ssh_keys", [])
                 if not str(k.get("comment", "")).startswith("novashield-honeypot-sensor")}  # NovaShield's own sensor key
     old_keys = {(k["user"], k["fingerprint"]) for k in prev.get("ssh_keys", [])}
-    new_keys = [cur_keys[k] for k in cur_keys if k not in old_keys]
+    unknown = prev.get("incomplete") or {}  # lists the previous scan could not read completely: nothing to compare with
+    new_keys = [cur_keys[k] for k in cur_keys if k not in old_keys and k[0] not in unknown.get("ssh_keys", [])]
     out.append(Result("CHG-001", "integrity", "New SSH keys since last scan", "high", "warn" if new_keys else "pass",
                       "New authorized_keys entries appeared. Attackers add keys for persistent access - confirm each one." if new_keys else "",
                       evidence="; ".join(f"{k['user']}: {k['fingerprint']} {k.get('comment', '')}" for k in new_keys[:10])))
@@ -1200,18 +1219,18 @@ def drift(ctx: Context) -> list[Result]:
     out.append(Result("CHG-002", "integrity", "New login accounts since last scan", "medium", "warn" if new_users else "pass",
                       "New accounts with a login shell were created." if new_users else "", evidence=", ".join(new_users)))
     ports = lambda f: {f"{l['proto']}/{l['port']}" + (f" ({l['process']})" if l.get("process") else "") for l in f.get("listening", []) if l.get("exposed")}  # noqa: E731
-    new_ports = sorted(ports(ctx.facts) - ports(prev))
+    new_ports = sorted(p for p in ports(ctx.facts) - ports(prev) if p.partition("/")[0] not in unknown.get("listening", []))
     out.append(Result("CHG-003", "integrity", "New listening ports since last scan", "medium", "warn" if new_ports else "pass",
                       "New services are listening on the network (could be a new deployment or a backdoor)." if new_ports else "",
                       evidence=", ".join(new_ports)))
     cp, pp = ctx.facts.get("persistence", {}), prev.get("persistence", {})
     new_cron = sorted(set(cp.get("cron", [])) - set(pp.get("cron", [])))
-    new_units = sorted(set(cp.get("enabled_units", [])) - set(pp.get("enabled_units", [])))
+    new_units = [] if "enabled_units" in unknown.get("persistence", []) else sorted(set(cp.get("enabled_units", [])) - set(pp.get("enabled_units", [])))
     out.append(Result("CHG-004", "integrity", "New/changed cron jobs or autostart services", "medium",
                       "warn" if new_cron or new_units else "pass",
                       "Persistence mechanisms changed since the last scan." if new_cron or new_units else "",
                       evidence="; ".join([f"cron {c.split('|')[0]}" for c in new_cron[:10]] + [f"service {u}" for u in new_units[:10]])))
-    new_suid = sorted(set(cp.get("suid", [])) - set(pp.get("suid", [])))
+    new_suid = [] if "suid" in unknown.get("persistence", []) else sorted(set(cp.get("suid", [])) - set(pp.get("suid", [])))
     out.append(Result("CHG-005", "integrity", "New SUID binaries since last scan", "high", "warn" if new_suid else "pass",
                       "New setuid-root programs appeared - a common privilege-escalation backdoor." if new_suid else "",
                       evidence=", ".join(new_suid[:10])))
@@ -1288,6 +1307,13 @@ def integrity(ctx: Context) -> list[Result]:
                           "network connections." if pre else "No global preload libraries.", evidence=", ".join(pre),
                           remediation="Unless you installed this yourself (rare), treat the host as compromised: inspect the library, "
                                       "remove the entry from a rescue system and rebuild."))
+    long = ctx.facts.get("too_long")
+    if long:
+        out.append(Result("INT-005", "integrity", "Some lists of this server are too long to be read completely", "low", "warn",
+                          "NovaShield reads only a part of them (up to 1 MB and 20,000 lines). What was left out is in no other finding.",
+                          evidence=", ".join(long),
+                          remediation="See on the server what fills them - for example the authorized_keys files of the accounts (ssh keys), "
+                                      "'ss -tulpn' (listening), 'ufw status' (firewall), 'df' (disks, inodes) or 'fail2ban-client status'."))
     return out
 
 
@@ -1357,7 +1383,7 @@ def samba_smb1(ctx: Context) -> list[Result]:
     if not ver:
         return []
     mp = (w.get("samba_min_protocol") or "").split("=")[-1].strip().upper()
-    m = re.search(r"(\d+)\.(\d+)", ver)
+    m = re.search(r"(\d{1,9})\.(\d{1,9})", ver)
     old_default = bool(m) and (int(m.group(1)), int(m.group(2))) < (4, 11)
     smb1 = mp in ("NT1", "CORE", "COREPLUS", "LANMAN1", "LANMAN2") or (not mp and old_default)
     if smb1:
@@ -1567,6 +1593,16 @@ def exposure(ctx: Context) -> list[Result]:
     elif probed:
         out.append(_pass("EXP-008", "exposure", "Sensitive files publicly downloadable", "critical",
                          f"Checked {probed} well-known leak paths (.env, .git, backups ...) - none exposed."))
+    left = ext.get("not_checked") or []
+    if left or ext.get("incomplete"):
+        why = [f"The scan {ext['incomplete']}."] if ext.get("incomplete") else []
+        if left:
+            why.append("NovaShield checks the domains set up in the web server that point to an address it knows for this server, "
+                       "up to 10. These got no request - a name that points elsewhere may belong to somebody else.")
+        out.append(Result("EXP-012", "exposure", "Not checked from outside", "info", "info", " ".join(why),
+                          evidence=", ".join(f"{d['name']} ({d['why']})" for d in left[:15]) + (f" and {len(left) - 15} more" if len(left) > 15 else ""),
+                          remediation="Your own sites behind a CDN or at another address: enter them under Edit -> Websites to check "
+                                      "(only the websites entered there are checked then)." if left else ""))
     return out
 
 

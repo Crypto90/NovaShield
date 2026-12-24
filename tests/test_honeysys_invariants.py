@@ -11,12 +11,14 @@ The software of a machine comes from one patch level - a snapshot of a real Ubun
 """
 import calendar
 import hashlib
+import io
 import json
+import pickle
 import re
 import time
 from functools import lru_cache
 
-from novashield import honeypatches, honeysys
+from novashield import honeybox, honeypatches, honeysys
 
 SEEDS = [f"inv{n}" for n in range(1000)]
 NOW = time.time()
@@ -474,3 +476,39 @@ def test_without_a_patch_level_list_the_machine_still_answers(monkeypatch):
             if stack is None or stack in i.stack:
                 assert "not found" not in out and (out or "history.log" in cmd), cmd  # without a patch level there was no upgrade
     assert len(seen) > 10
+
+
+VERSIONS = ("php -v", "docker version", "docker info", "vim --version | head -3", "apache2 -v", "nginx -V", "head -2 /var/log/cloud-init.log", "dpkg -l | tail -5",
+            "apt list --installed | head", "apt-cache policy openssh-server", "tail -3 /var/log/dpkg.log", "ls -l /boot", "uname -a", "lsb_release -a")
+
+
+def test_the_shell_process_needs_no_file_of_the_program(monkeypatch):
+    """The fake shell runs in a process that has no data directory: the machine it gets with a line knows everything."""
+    machines = [honeysys.Identity(f"box-{n}") for n in range(40)]
+    want = [[honeysys.System(i, honeysys.Overlay(), peer="198.51.100.20").execute(line) for line in VERSIONS] for i in machines]
+
+    def refuse(*a, **k):
+        raise AssertionError("read a file")
+    for name in ("levels", "published", "running", "keep", "_read", "update_path", "kept_path"):
+        monkeypatch.setattr(honeypatches, name, refuse)
+    monkeypatch.setattr("novashield.config.get_settings", refuse)
+    monkeypatch.setattr(honeysys, "_reported", set())
+    for i, answers in zip(machines, want):
+        sent = pickle.dumps(honeysys.System(i, honeysys.Overlay(), peer="198.51.100.20"), protocol=5)
+        assert len(sent) < 200_000
+        sh = honeybox._Loader(io.BytesIO(sent)).load()
+        assert [sh.execute(line) for line in VERSIONS] == answers
+    assert not honeysys._reported
+
+
+def test_patterns_for_packages_stay_within_the_budget(monkeypatch):
+    monkeypatch.setattr(honeysys, "_reported", set())
+    sh = honeysys.System(honeysys.Identity("box-1"), honeysys.Overlay(), peer="198.51.100.20")
+    stars = "*a" * 40 + "Q"
+    for line in (f"dpkg -S '{stars}'", f"dpkg -l '{stars}'", f"dpkg-query -W '{stars}'", f"apt list '{stars}'", "dpkg -S " + f"'{stars}' " * 45,
+                 "docker version --format '" + "{{ " * 1300 + "'", "docker version --format '{{" + " " * 4000 + "'", "dpkg-query -W -f='" + "${" * 1900 + "'"):
+        t = time.thread_time()
+        sh.execute(line)
+        assert time.thread_time() - t < honeysys.LINE_S + 0.5, line[:60]
+        assert sh.run("echo still here") == "still here"
+    assert not honeysys._reported

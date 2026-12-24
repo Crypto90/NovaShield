@@ -238,7 +238,8 @@ def test_collector_calls_no_missing_tool(tmp_path):
     script = tmp_path / "collect.sh"
     src = COLLECT.read_text()
     line = next(l for l in src.splitlines() if l.startswith("export PATH="))
-    script.write_text(src.replace(line, f"export PATH={bin_}", 1))
+    assert "find /usr /bin /sbin /opt " in src  # searching the whole disk of the test machine takes a minute on a large one
+    script.write_text(src.replace(line, f"export PATH={bin_}", 1).replace("find /usr /bin /sbin /opt ", f"find {bin_} "))
     hook = f'command_not_found_handle() {{ echo "$1" >> {log}; return 127; }}; export -f command_not_found_handle; '
     subprocess.run([str(bin_ / "bash"), "-c", hook + f"bash {script} >/dev/null 2>&1"], env={"PATH": str(bin_), "NS_MODE": "scan"},
                    timeout=180)

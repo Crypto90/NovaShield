@@ -16,6 +16,8 @@ from typing import Any
 
 import httpx
 
+from ..netutil import MIB, Client
+
 URL = "https://internetdb.shodan.io/{ip}"
 TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests inject a mock
 _cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -55,7 +57,7 @@ async def lookup(ip: str, client: httpx.AsyncClient | None = None) -> dict[str, 
     if hit and time.time() - hit[0] < CACHE_SECONDS:
         return hit[1]
     own = client is None
-    client = client or httpx.AsyncClient(timeout=15, transport=TRANSPORT, headers={"User-Agent": "NovaShield"})
+    client = client or Client(limit=2 * MIB, total=30, timeout=15, transport=TRANSPORT, headers={"User-Agent": "NovaShield"})
     try:
         r = await client.get(URL.format(ip=ip))
     finally:
@@ -85,7 +87,7 @@ async def exposure(addresses: list[str], limit: int = 6) -> list[dict[str, Any]]
     if not ips:
         return []
     out = []
-    async with httpx.AsyncClient(timeout=15, transport=TRANSPORT, headers={"User-Agent": "NovaShield"}) as c:
+    async with Client(limit=2 * MIB, total=30, timeout=15, transport=TRANSPORT, headers={"User-Agent": "NovaShield"}) as c:
         for ip in ips[:limit]:
             try:
                 out.append(await lookup(ip, c))

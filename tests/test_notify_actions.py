@@ -120,12 +120,12 @@ def test_ai_proposal_approve_and_reject(client):
 
 def test_ntfy_and_telegram_buttons(monkeypatch):
     sent: list[httpx.Request] = []
-    real = httpx.AsyncClient
+    real = notify.Client
 
     def handler(req):
         sent.append(req)
         return httpx.Response(200, json={"ok": True})
-    monkeypatch.setattr(notify.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(notify, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
     with session_scope() as db:
         acts = actions.attach(db, [{"action": "block_ip", "params": {"ip": "45.155.205.95", "hours": 24}, "label": "Block 24h"},
                                    {"action": "isolate_host", "params": {"host_id": 1}, "label": "Isolate server"}],

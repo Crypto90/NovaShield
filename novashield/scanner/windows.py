@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..integrations.base import section_kv, section_table
+from ..values import clean, number
 
 SCRIPT = (Path(__file__).parent / "collect_windows.ps1").read_text(encoding="utf-8")
 
@@ -45,7 +46,37 @@ def eol(caption: str, display: str, edition: str) -> date | None:
     return date.fromisoformat(d) if d else None
 
 
+def items(value: Any, kind: type) -> list:
+    """A list of the collector with entries of one kind only: PowerShell also writes null, one bare entry or mixed ones."""
+    out = value if isinstance(value, list) else [] if value is None else [value]
+    return [str(v) if kind is str else v for v in out if isinstance(v, (str, int, float) if kind is str else kind)]
+
+
+LISTS = {"av": str, "admins": str, "pwNeverExpires": str, "stoppedAuto": str, "firewall": dict, "bitlocker": dict,
+         "pending": dict, "listening": dict, "failedLogons": dict}
+OBJECTS = ("os", "defender", "rdp", "smb", "uac", "builtinAdmin", "lastHotfix", "autoUpdate", "health")
+
+
+def tidy(w: dict[str, Any]) -> dict[str, Any]:
+    """The collector's JSON with the types the checks expect; what does not fit counts as not reported."""
+    w = clean(w)
+    w.update({k: items(w[k], kind) for k, kind in LISTS.items() if w.get(k) is not None})
+    w.update({k: None for k in OBJECTS if not isinstance(w.get(k), (dict, type(None)))})
+    if w.get("health"):
+        h = w["health"]
+        disks = [{**d, "size": int(number(d.get("size"), 0, 1e18)), "free": int(number(d.get("free"), 0, 1e18))}
+                 for d in items(h.get("disks"), dict)]
+        w["health"] = {**h, "disks": disks, **{k: number(h[k], 0, high, None) for k, high in
+                       (("cpu", 100), ("nproc", 100_000), ("memTotalMB", 1e12), ("memFreeMB", 1e12)) if h.get(k) is not None}}
+    if w.get("defender"):
+        w["defender"] = {**w["defender"], "sigAgeDays": number(w["defender"].get("sigAgeDays"), 0, 1e6, None)}
+    if w.get("listening"):
+        w["listening"] = [{**l, "port": int(number(l.get("port"), 1, 65535))} for l in w["listening"] if number(l.get("port"), 1, 65535)]
+    return w
+
+
 def to_facts(w: dict[str, Any]) -> dict[str, Any]:
+    w = tidy(w)
     o = w.get("os") or {}
     h = w.get("health") or {}
     total, free = h.get("memTotalMB") or 0, h.get("memFreeMB") or 0

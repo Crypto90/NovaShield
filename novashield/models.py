@@ -6,7 +6,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -113,6 +113,9 @@ class Host(Base):
     status_detail: Mapped[str] = mapped_column(Text, default="")
     last_seen: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     last_scan_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    last_scan_try: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # start of the latest attempt, its end once it failed (None: the next one waits for nothing)
+    scan_fails: Mapped[Optional[int]] = mapped_column(Integer, default=0, nullable=True)  # attempts since the last completed scan
+    scan_told: Mapped[Optional[bool]] = mapped_column(Boolean, default=False, nullable=True)  # ... and whether somebody was told
     last_probe_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     grade: Mapped[Optional[str]] = mapped_column(String(4), nullable=True)
@@ -142,8 +145,13 @@ class Host(Base):
     shield_last_sync: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     shield_hash: Mapped[str] = mapped_column(String(64), default="")
     log_cursors: Mapped[dict] = mapped_column(JSON, default=dict)
-    # Address NovaShield connects from, as seen by the host ($SSH_CLIENT) - auto-allowlisted.
+    # Address NovaShield connects from, as this server sees it ($SSH_CLIENT) - see selfaddr.py for what it counts for
     observed_source_ip: Mapped[str] = mapped_column(String(64), default="")
+    observed_since: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # when it began to name this address ...
+    observed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # ... and when it did last
+    observed_before: Mapped[Optional[str]] = mapped_column(String(64), default="", nullable=True)  # the one it named before
+    own_ips: Mapped[Optional[list]] = mapped_column(JSON, default=list, nullable=True)  # its address or name, then the addresses NovaShield knows it has (selfaddr.py)
+    dns_ips: Mapped[Optional[list]] = mapped_column(JSON, default=list, nullable=True)  # its name, then the other addresses the DNS names for it
 
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
@@ -258,6 +266,7 @@ class ThreatIP(Base):
     """Fleet-wide view of an attacking (or manually listed) address."""
 
     __tablename__ = "threat_ips"
+    __table_args__ = (Index("ix_threat_ips_status_score", "status", "score"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     ip: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     # 0: a single address. 64 (IPv6): the whole /64 network starting at `ip` - attackers that rotate through their
@@ -282,6 +291,9 @@ class ThreatIP(Base):
     rep_verdict: Mapped[str] = mapped_column(String(16), default="")  # malicious | suspicious | clean | unknown
     rep_checked: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     reported_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # whose word the score is: server id -> [points, when they arrived], "0" for NovaShield's own decoys (shield.credit)
+    shares: Mapped[Optional[dict]] = mapped_column(JSON, default=dict, nullable=True)
+    held_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)  # not blocked yet: this server's blocks of the hour are used up
 
 
 class ThreatEvent(Base):
@@ -428,6 +440,8 @@ class HoneypotSession(Base):
     urls: Mapped[list] = mapped_column(JSON, default=list)
     verdict: Mapped[str] = mapped_column(String(16), default="")  # "" | ai | maybe_ai (did it answer the question for AI agents?)
     answers: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)  # what it told about itself (may be invented)
+    sensor: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # the server whose port it came in on (empty: NovaShield's own)
+    score_due: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # scored at this time (it may look around until then)
 
 
 class TrapBait(Base):

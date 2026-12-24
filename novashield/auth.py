@@ -9,11 +9,12 @@ from dataclasses import dataclass
 from datetime import timedelta
 from threading import Lock
 
-from fastapi import Depends, HTTPException, Request
+from cryptography.exceptions import InvalidTag
+from fastapi import Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
 from .config import get_settings
-from .crypto import new_token, token_hash, verify_password
+from .crypto import KdfBusy, get_vault, new_token, token_hash, verify_password
 from .db import get_db, session_scope
 from .models import ApiToken, User, UserSession, utcnow
 
@@ -100,20 +101,62 @@ def proxied_untrusted(request: Request) -> bool:
     return any(h in request.headers for h in FORWARD_HEADERS) and not _trusted(peer_ip(request))
 
 
+def address_groups(ip: str) -> list[str]:
+    """What counts as one client for limits: an IPv4 address; for IPv6 the /64 a device gets its addresses from and,
+    second, the /48 a provider hands to one customer (at most)."""
+    import ipaddress
+
+    from .netutil import ip_obj
+
+    addr = ip_obj(ip)
+    if addr is None or addr.version == 4:
+        return [str(addr or ip)]
+    return [str(ipaddress.ip_network((int(addr), n), strict=False)) for n in (64, 48)]
+
+
+def same_client(a: str | None, b: str | None) -> bool:
+    return bool(a and b and address_groups(a)[0] == address_groups(b)[0])
+
+
+# The last address of every session, API token and agent that was accepted: (kind, which one) -> (address, when).
+# The web server prefers them when its connections run out (webserver.Places).
+_signed_in: dict[tuple[str, int], tuple[str, float]] = {}
+SIGNED_IN_S = 86400
+
+
+def note_signed_in(kind: str, which: int, ip: str) -> None:
+    now = time.monotonic()
+    if len(_signed_in) > 1000:
+        for k, (_, t) in list(_signed_in.items()):
+            if now - t > SIGNED_IN_S:
+                _signed_in.pop(k, None)
+    _signed_in[(kind, which)] = (ip, now)
+
+
+def signed_in_addresses() -> set[str]:
+    now = time.monotonic()
+    return {ip for ip, t in list(_signed_in.values()) if now - t < SIGNED_IN_S}
+
+
 # --------------------------------------------------------------------------- throttling
 
 
 class LoginThrottle:
     """Failed sign-ins, counted per (account, address) pair, per address and per account (in memory).
+    Address means one IPv4 address or one IPv6 /64 (address_groups).
 
     * account + address: exponential backoff after 5 failures - an attacker slows down only their own tries
-    * address: backoff after 30 failures across all accounts (password spraying from one place)
-    * account: after 50 failures from anywhere within an hour only the address the account last signed in
+    * address: backoff after 30 failures across all accounts (password spraying from one place), after 120 for an
+      IPv6 /48
+    * account: after 50 failures from anywhere within an hour only the network the account last signed in
       from may still try - a soft limit, so nobody can lock the owner out from where they usually work
+    * at home all devices share one /64, and what the others do must not keep the owner out: in the network of the last
+      sign-in only account + address counts, and a device or address the account signed in from before (own_client), an
+      open session and a registered passkey have a counter of their own, wherever they are
     Every attempt is counted before the password is checked, so parallel requests cannot exceed the limits.
     """
 
-    FREE = {"pair": 5, "ip": 30, "user": 50}
+    FREE = {"pair": 5, "ip": 30, "site": 120, "user": 50}
     MAX_KEYS = 50_000
 
     def __init__(self) -> None:
@@ -139,15 +182,19 @@ class LoginThrottle:
                 for k in sorted(self._fails, key=lambda k: self._fails[k][-1])[: len(self._fails) // 2]:
                     del self._fails[k]
 
-    def begin(self, user: str, ip: str, known_ip: bool = False) -> tuple[float, tuple]:
-        """Before checking credentials: (seconds to wait, attempt). The attempt is already counted as a failure."""
+    def begin(self, user: str, ip: str, known_ip: bool = False, own: str = "") -> tuple[float, tuple]:
+        """Before checking credentials: (seconds to wait, attempt). The attempt is already counted as a failure.
+        `known_ip`: the network the account last signed in from. `own`: what the attempt is counted for in place of the
+        network: something nobody else can use up."""
         now = time.time()
-        keys = [(f"pair:{user}|{ip}", self.FREE["pair"]), (f"ip:{ip}", self.FREE["ip"])]
+        net, *site = address_groups(ip)
+        keys = [(f"pair:{user}|{own or net}", self.FREE["pair"]), (f"ip:{net}", self.FREE["ip"])]
+        keys += [(f"site:{x}", self.FREE["site"]) for x in site]
         if user:
             keys.append((f"user:{user}", self.FREE["user"]))
         with self._lock:
             wait = max(self._key_delay(k, now, free) for k, free in keys
-                       if not (k.startswith("user:") and known_ip))
+                       if k.startswith("pair:") or not (known_ip or own))
             if wait > 0:
                 return wait, ()
             self._prune(now)
@@ -165,6 +212,16 @@ class LoginThrottle:
                 if k.startswith("pair:"):
                     self._fails.pop(k, None)
                 elif stamp in self._fails.get(k, []):
+                    self._fails[k].remove(stamp)
+
+    def cancel(self, attempt: tuple) -> None:
+        """Nothing was checked: the attempt does not count."""
+        if not attempt:
+            return
+        keys, stamp = attempt
+        with self._lock:
+            for k in keys:
+                if stamp in self._fails.get(k, []):
                     self._fails[k].remove(stamp)
 
     # simple counters (setup token, ...)
@@ -193,6 +250,37 @@ class LoginThrottle:
 throttle = LoginThrottle()
 
 
+DEVICE_DAYS = 365
+
+
+def remember_device(resp: Response, user: User) -> None:
+    """After a sign-in the browser gets an id, encrypted for this account. It opens nothing: it only says that this
+    device was here before, whatever address it has today."""
+    resp.set_cookie(f"ns_device_{user.id}", get_vault().encrypt(new_token(8), f"device:{user.username}"), httponly=True,
+                    samesite="strict", secure=get_settings().cookie_secure, max_age=DEVICE_DAYS * 86400, path="/api/auth/login")
+
+
+def own_client(db: Session, request: Request, user: User) -> str:
+    """The device this account signed in with before (remember_device), or the very address of its last sign-in or of a
+    session that is still there. "" when it is neither."""
+    try:
+        return "device " + get_vault().decrypt(request.cookies.get(f"ns_device_{user.id}", ""), f"device:{user.username}")
+    except (ValueError, InvalidTag):
+        pass
+    ip = client_ip(request)
+    known = user.last_login_ip == ip or db.query(UserSession.id).filter(UserSession.user_id == user.id, UserSession.ip == ip).first()
+    return ip if ip and known else ""
+
+
+def check_password(password: str, encoded: str, attempt: tuple) -> bool:
+    """verify_password for a counted attempt: when NovaShield is too busy to check it, the attempt is taken back."""
+    try:
+        return verify_password(password, encoded)
+    except KdfBusy:
+        throttle.cancel(attempt)
+        raise
+
+
 # --------------------------------------------------------------------------- sessions
 
 
@@ -218,7 +306,7 @@ def destroy_session(db: Session, token: str) -> None:
 # SQLite's write lock for the whole request - and endpoints that await SSH or HTTP calls while background
 # code writes through its own session would then wait for a lock held by their own request.
 _TOKEN_TOUCH_SECONDS = 60
-_token_touched: dict[int, float] = {}
+_token_touched: dict[str, float] = {}
 _touch_lock = Lock()
 
 
@@ -231,13 +319,13 @@ def _short_write(fn) -> None:
         pass
 
 
-def _touch_token(token_id: int) -> None:
+def _touch_token(token_id: int, token_hash: str) -> None:
     """Record when a token was last used - at most once a minute, in a separate short transaction."""
     now = time.monotonic()
     with _touch_lock:
-        if now - _token_touched.get(token_id, -1e9) < _TOKEN_TOUCH_SECONDS:
+        if now - _token_touched.get(token_hash, -1e9) < _TOKEN_TOUCH_SECONDS:  # not by id: SQLite gives ids out again
             return
-        _token_touched[token_id] = now
+        _token_touched[token_hash] = now
     _short_write(lambda db: db.query(ApiToken).filter(ApiToken.id == token_id).update({"last_used": utcnow()}))
 
 
@@ -259,11 +347,17 @@ def _from_api_token(db: Session, token: str) -> tuple[User, ApiToken] | None:
     user = db.get(User, row.user_id)
     if user is None:
         return None
-    _touch_token(row.id)
+    _touch_token(row.id, row.token_hash)
     return user, row
 
 
 def current_principal(request: Request, db: Session = Depends(get_db)) -> Principal:
+    p = _principal(request, db)
+    db.commit()  # nothing was written: the connection is free while the request waits for its turn
+    return p
+
+
+def _principal(request: Request, db: Session) -> Principal:
     ip = client_ip(request)
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
@@ -271,6 +365,9 @@ def current_principal(request: Request, db: Session = Depends(get_db)) -> Princi
         if not found:
             raise HTTPException(401, "invalid or expired API token")
         user, row = found
+        note_signed_in("token", row.id, ip)
+        if row.read_only and request.method not in SAFE_METHODS:
+            raise HTTPException(403, "this API token is read-only")
         return Principal(user.id, user.username, "viewer" if row.read_only else user.role, "token", ip)
 
     token = request.cookies.get(COOKIE_NAME)
@@ -283,18 +380,26 @@ def current_principal(request: Request, db: Session = Depends(get_db)) -> Princi
     # send this custom header cross-origin without a CORS preflight we never allow.
     if request.method not in SAFE_METHODS and request.headers.get(CSRF_HEADER) != "1":
         raise HTTPException(403, "missing CSRF header")
+    note_signed_in("session", hash(token), ip)
     return Principal(user.id, user.username, user.role, "session", ip)
+
+
+def session_principal(p: Principal = Depends(current_principal)) -> Principal:
+    """For what belongs to the person, not to a script: passkeys, API tokens, 2FA, AI chats."""
+    if p.via != "session":
+        raise HTTPException(403, "API tokens cannot do this - sign in to the web interface")
+    return p
 
 
 STEP_UP_MINUTES = 10
 
 
 def step_up(db: Session, request: Request, p: Principal, password: str | None) -> None:
-    """Sensitive actions (API tokens, passkeys, 2FA, backups with the vault key, restore) need proof that the
-    account owner is at the keyboard: the password - or, for single-sign-on accounts, a sign-in within the
-    last few minutes. API tokens can never do them."""
-    if p.via != "session":
-        raise HTTPException(403, "API tokens cannot do this - sign in to the web interface")
+    """Sensitive actions (users, roles, passwords, API tokens, passkeys, 2FA, single sign-on, backups with the vault
+    key, where backups go and how many are kept, restore) need proof that the account owner is at the keyboard: the password - or, for
+    single-sign-on accounts, a sign-in within the last few minutes. API tokens can never do them.
+    Checks a password hash: async endpoints call it in a worker thread."""
+    session_principal(p)
     user = db.get(User, p.user_id)
     if user is None:
         raise HTTPException(401, "not authenticated")
@@ -304,10 +409,17 @@ def step_up(db: Session, request: Request, p: Principal, password: str | None) -
             return
         raise HTTPException(403, "please confirm it is you: sign out and sign in again, then repeat this within "
                                  f"{STEP_UP_MINUTES} minutes")
-    wait, attempt = throttle.begin(f"confirm:{user.username}", p.ip)
+    # counted for the session: failed sign-ins of others do not matter here, and another address gives no new tries
+    wait, attempt = throttle.begin("", p.ip, own=f"session {token_hash(request.cookies.get(COOKIE_NAME) or '')}")
     if wait > 0:
         raise HTTPException(429, f"too many wrong passwords - try again in {int(wait) + 1}s")
-    if not password or not verify_password(password, user.password_hash):
+    if not password:
+        throttle.cancel(attempt)
+        raise HTTPException(400, "your password is needed to confirm this - if the page has no field for it, reload it with Ctrl+F5")
+    if not check_password(password, user.password_hash, attempt):
+        from .audit import audit_refused
+
+        audit_refused(user.username, "confirm.failed", f"{request.method} {request.url.path}", "wrong password", ip=p.ip)
         raise HTTPException(400, "your password is wrong - it is needed to confirm this")
     throttle.success(attempt)
 

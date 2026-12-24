@@ -145,10 +145,12 @@ def test_waf_entries_carry_the_user_agent():
 
 def test_observed_ipv6_address_protects_its_network(own):
     with session_scope() as db:
-        db.add(Host(name=f"v6-{time.time_ns()}", address="192.0.2.42", kind="linux", observed_source_ip="2001:db8:aa:bb::1"))
+        for i in (1, 2):  # two servers NovaShield logs in to see it in the same network
+            db.add(Host(name=f"v6-{i}-{time.time_ns()}", address=f"192.0.2.{41 + i}", kind="linux", host_key=f"key-{i}",
+                        enabled=False, observed_source_ip=f"2001:db8:aa:bb::{i}"))
         db.flush()
         why = shield.protected_reason("2001:db8:aa:bb:ffff::9", shield.protected_entries(db, SETTINGS))
-        assert why.startswith("NovaShield's address as v6-")
+        assert why.startswith("NovaShield's address as v6-1-")
 
 
 def test_lifting_takes_back_own_reports(own, monkeypatch):

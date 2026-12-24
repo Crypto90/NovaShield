@@ -47,6 +47,9 @@ export default {
     <div class="pagehead"><div><h1>Active Shield</h1><div class="sub">Fleet-wide intrusion prevention: an attacker seen on one system is blocked on all of them.</div></div>
       <button class="btn" data-action="sync">⟳ Sync all systems</button></div>
     ${subtabs("")}
+    ${(o.own_address || []).map((a) => html`<div class="notice" style="margin-bottom:16px">${a.name ? html`<b>Is ${a.address} an address of ${a.host}?</b> The DNS says so for the name it was added with (${a.name}), but NovaShield has not logged in to it there. ${a.blocked ? "It is on the blocklist (blocked before, or part of a feed)." : "It crossed the block threshold; until you answer it is never blocked automatically."} If you do not know the address, check who can change that name.`
+      : html`<b>Is ${a.address} your own internet address?</b> Only ${a.host} sees NovaShield connect from there, and no second server can confirm it. ${a.blocked ? "It is on the blocklist (blocked before, or part of a feed) - on every server but that one." : "Until you answer it is not blocked, neither automatically nor by hand."} If you do not know the address, check who has root on ${a.host}.`}
+      ${state.me.role === "admin" ? html`<div class="row" style="margin-top:8px"><button class="btn sm" data-action="ownAddress" data-net="${a.network}" data-own="1">Yes, never block it</button><button class="btn sm" data-action="ownAddress" data-net="${a.network}" data-own="">No, treat it like any other</button></div>` : html`<b>An admin can answer this here.</b>`}</div>`)}
     <div class="grid" style="grid-template-columns: 1.3fr 1fr; margin-bottom:16px">
       <div class="card glow"><h4>Protection mode</h4><div class="seg" style="margin:6px 0 10px">${MODES.map(([k, l]) => html`<button class="${o.mode === k ? "on" : ""}" data-action="mode" data-v="${k}">${l}</button>`)}</div>
         <p class="muted">${(MODES.find((m) => m[0] === o.mode) || MODES[1])[2]}</p>
@@ -96,6 +99,7 @@ export default {
       await put("/settings", { shield_mode: v }); toast(`Shield mode: ${v}`, "ok"); reload();
     },
     async sync() { const r = await post("/shield/sync"); toast(r.note, "ok"); },
+    async ownAddress(el) { await post("/shield/own-address", { network: el.dataset.net, own: !!el.dataset.own }); toast(el.dataset.own ? "Protected on all systems" : "Treated like any other address", "ok"); reload(); },
     async unblock(el) { await post("/shield/unblock", { ip: el.dataset.ip }); toast(`${el.dataset.ip} unblocked`, "ok"); reload(); },
     async quickBlock(el) { await post("/shield/block", { ip: el.dataset.ip, hours: 24, note: "manual" }); toast(`${el.dataset.ip} blocked for 24h`, "ok"); reload(); },
     async delFeed(el) { await del(`/shield/feeds/${el.dataset.id}`); toast("Removed - systems sync within seconds", "ok"); reload(); },
@@ -126,7 +130,7 @@ export default {
       const m = modal(html`<h2>Make ${name} a honeypot sensor</h2>
         <p class="muted small">Its sshd will listen on these ports for NovaShield (a small sshd setting for NovaShield's account and a key that can only listen on them - no command, no shell). Attackers who connect end up in NovaShield's honeypot. The server's real SSH stays as it is.</p>
         <div class="grid g2"><div class="field"><label>SSH honeypot port</label><input id="sn-ssh" type="number" min="0" max="65535" value="2222"><div class="help">0 = none</div></div>
-          <div class="field"><label>Decoy TCP ports</label><input id="sn-tcp" value="2323, 5900"><div class="help">comma separated, 1024-65535</div></div></div>
+          <div class="field"><label>Decoy TCP ports</label><input id="sn-tcp" value="1723, 2323, 5900"><div class="help">comma separated, 1024-65535. Who connects and says nothing (a plain port scan) is blocked on 1723, which no browser opens. On 2323 and 5900 that is only recorded: there it takes a login or an answer in the protocol of the port.</div></div></div>
         <div id="sn-out"></div>
         <div class="foot"><button class="btn" data-action="close">Cancel</button><button class="btn primary" id="sn-go">Set up</button></div>`);
       m.querySelector("#sn-go").onclick = async () => {
@@ -319,7 +323,7 @@ function honeypotView({ hp }) {
   const ssh = hp.ssh;
   const list = (rows, mono = true) => (rows.length ? html`<table><tbody>${rows.map(([k, v]) => html`<tr><td class="${mono ? "mono small" : "small"}" style="word-break:break-all">${k}</td><td class="nowrap" style="text-align:right">${num(v)}</td></tr>`)}</tbody></table>` : html`<div class="empty small">nothing yet</div>`);
   return html`
-  <div class="pagehead"><div><h1>Active Shield</h1><div class="sub">Decoys on the NovaShield machine. Nothing legitimate touches them, so every connection is a scanner, a bot or a compromised device - and gets blocked fleet-wide.</div></div>
+  <div class="pagehead"><div><h1>Active Shield</h1><div class="sub">Decoys on the NovaShield machine. Nothing legitimate touches them, so scanners, bots and compromised devices give themselves away - and get blocked fleet-wide.</div></div>
     <a class="btn" href="#/settings/shield">Configure</a></div>
   ${subtabs("honeypot")}
   <div class="kpis" style="margin-bottom:16px">
@@ -335,7 +339,7 @@ function honeypotView({ hp }) {
   </div>
   ${sensorsCard(hp)}
   ${hp.urls.length ? html`<div class="card" style="margin-bottom:16px"><h3>Malware download URLs <span class="small faint">never fetched by NovaShield</span></h3>${list(hp.urls)}</div>` : ""}
-  <div class="card"><h3>Recent sessions</h3>${hp.sessions.length ? html`<div class="table-wrap"><table><thead><tr><th>Time</th><th>Source</th><th>Client</th><th>Credentials</th><th>Commands</th></tr></thead><tbody>
+  <div class="card"><h3>Recent sessions <span class="small faint">the newest 5,000 with a login and 20,000 without one are kept</span></h3>${hp.sessions.length ? html`<div class="table-wrap"><table><thead><tr><th>Time</th><th>Source</th><th>Client</th><th>Credentials</th><th>Commands</th></tr></thead><tbody>
     ${hp.sessions.map((x) => html`<tr><td class="small nowrap">${ago(x.started_at)}</td><td><a class="mono" href="#/shield/ip/${x.ip}">${x.ip}</a> ${flag(x.country)}</td><td class="small muted">${x.client}</td>
       <td class="small mono" style="word-break:break-all">${(x.attempts || []).slice(0, 4).map(([u, p]) => `${u} / ${p}`).join(" · ")}${(x.attempts || []).length > 4 ? ` (+${x.attempts.length - 4})` : ""} ${x.logged_in ? html`<span class="pill warn">logged in</span>` : ""} ${aiPill(x.verdict)}${said(x.answers) ? html`<div class="small muted">${said(x.answers)}</div>` : ""}</td>
       <td class="small mono" style="word-break:break-all">${(x.commands || []).slice(0, 3).join(" ; ")}${(x.commands || []).length > 3 ? ` (+${x.commands.length - 3})` : ""}</td></tr>`)}</tbody></table></div>`

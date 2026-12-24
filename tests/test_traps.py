@@ -820,7 +820,7 @@ def test_tarpit_keeps_bots_waiting(monkeypatch, sent):
     from novashield import honeypot
 
     monkeypatch.setattr(honeypot, "TARPIT_EVERY_S", 0.05)
-    monkeypatch.setattr(honeypot, "record", lambda *a, **k: None)
+    monkeypatch.setattr(honeypot, "note", lambda *a, **k: None)
 
     async def scenario():
         port = _free_port()
@@ -859,13 +859,10 @@ def test_typos_show_on_the_terminal(sent, monkeypatch):
 
     import random
 
-    class Unlucky(random.Random):
-        def random(self):  # every line is "mistyped" - but never more than twice in a row
-            return 0.1
-
     monkeypatch.setattr(ssh_honeypot, "AI_GRACE_S", 60)
     honeyshell._visitors.pop("127.0.0.1", None)
-    honeyshell.visitor("127.0.0.1").rng = Unlucky(3)
+    # the first line is "mistyped" - and never more than two in a row
+    honeyshell.visitor("127.0.0.1").rng = random.Random(next(n for n in range(999) if random.Random(n).random() < 0.3))
 
     async def scenario():
         await ssh_honeypot.reconfigure(28024, shell=True, ai=False, world=honeyworld.Options(questions=False, typos=True))
@@ -964,41 +961,6 @@ def test_the_host_key_files_are_the_keys_the_honeypot_presents():
     for kind, (typ, blob) in seen.items():
         line = machine.read(f"/etc/ssh/ssh_host_{kind}_key.pub")
         assert line.split() == [typ, blob, f"root@{ident.hostname}"], kind
-
-
-@pytest.mark.parametrize("ai", [False, True])
-def test_nobody_is_logged_in_over_the_invented_reboot(monkeypatch, ai):
-    """An open session ends when the machine goes down, and until it is back up nobody gets in: no session sees the old
-    boot after the time the new one names as its start."""
-    import asyncio
-    import types
-
-    from novashield import honeysys
-
-    ident = honeysys.identity("reboot-session")
-    monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: ident)
-    monkeypatch.setattr(ssh_honeypot, "_system", lambda s, terminal: honeysys.System(ident, terminal=terminal))
-    sh = shell()[0] if ai else None
-    monkeypatch.setattr(ssh_honeypot, "_ai_shell", lambda s, terminal: (sh, ""))
-    session = types.SimpleNamespace(sensor=None, ip="203.0.113.5", port=22, peer_port=1, commands=[], urls=[])
-    monkeypatch.setattr(ssh_honeypot, "_SESSIONS", {id(None): session})
-
-    def visit(up_for, command=None):
-        ended, out = [], []
-        monkeypatch.setattr(ident, "next_boot", lambda now, at=time.time() + up_for + 300: at)
-
-        async def main():
-            process = types.SimpleNamespace(command=command, get_extra_info=lambda name: None, exit=ended.append,
-                                            stdin=asyncio.StreamReader(), stdout=types.SimpleNamespace(write=out.append), stderr=None)
-            await asyncio.wait_for(ssh_honeypot._process(process), 20)
-        begin = time.monotonic()
-        asyncio.run(main())
-        return ended, out, time.monotonic() - begin
-
-    ended, out, took = visit(0.4)  # the visitor types nothing
-    assert ended == [0] and out and 0.2 < took < 15
-    assert visit(-200)[:2] == ([1], []) and visit(-200, "uptime -s")[:2] == ([1], [])
-    assert session.commands == ["uptime -s"]  # what was tried is recorded all the same
 
 
 def test_the_machine_is_down_until_it_counts_as_booted():

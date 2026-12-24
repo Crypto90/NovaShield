@@ -206,7 +206,7 @@ def test_installer_and_uninstall_do_not_write_through_links():
     inst = gate.installer()
     assert "/tmp/novashield-gate" not in gate.update_command("https://ns.example/api/gate/install.sh")
     assert 'F=$(mktemp)' in gate.setup_command("https://ns.example/x", "novashield", "monitor", "", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK x")
-    assert "is a symbolic link - not touching it" in inst and 'asuser \'umask 077; cat > "$1"\'' in inst
+    assert "is a symbolic link - not touching it" in inst and 'asuser "$PUT" "$SIZE" < "$T.new"' in inst
     assert "chown -h 0:0" in inst and '"$AK.novashield"' not in inst
     assert "another sudo rule still gives $U full root" in inst and "WARNING: other sudo rules" not in inst
     assert "NoNewPrivileges=yes" in inst and "https://*) ;;" in inst
@@ -558,13 +558,13 @@ def test_notifications_cannot_ping_or_disguise_links(monkeypatch):
     from novashield import notify
 
     sent = []
-    real = httpx.AsyncClient
+    real = notify.Client
 
     def handler(req):
         sent.append(req)
         return httpx.Response(200, json={"ok": True})
 
-    monkeypatch.setattr(notify.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(notify, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
     n = notify.Notification("honeypot", "high", "Honeypot hit", "@everyone [Approve](https://evil.example) <!channel>")
     n.extra["actions"] = [{"label": "Block", "url": "https://ns/act/x", "post": "https://ns/api/act/x", "risk": "low",
                            "login": False, "token": "x"}]
@@ -1130,7 +1130,7 @@ def test_offsite_backup_to_s3(monkeypatch):
     with TestClient(create_app(), base_url="https://testserver") as c:
         admin = _login(c, "admin")
         assert admin.put("/api/backup/offsite", headers=H, json={"bucket": "attacker"}).status_code == 400
-        assert admin.put("/api/backup/offsite", headers=H, json={"keep": 5}).status_code == 200  # no target change
+        assert admin.put("/api/backup/offsite", headers=H, json={"bucket": "backups", "keep": 2}).status_code == 200  # no change
         r = admin.put("/api/backup/offsite", headers=H, json={"bucket": "other", "confirm_password": "Review-Pass-123!"})
         assert r.status_code == 200 and r.json()["bucket"] == "other" and "secret_access_key_enc" not in r.text
 

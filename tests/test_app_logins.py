@@ -122,7 +122,7 @@ def test_collector_reads_the_service_journal_and_app_containers(tmp_path):
     out = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True, timeout=120).stdout
     _, raw = parse.parse_all(out)
     app = raw["app_log"]
-    assert CASES[0][0] in app and CASES[4][0] in app and not any("connect from" in l or "started" in l for l in app)
+    assert CASES[0][0] in app and CASES[4][0][:-1] + ',"parts":1}' in app and not any("connect from" in l or "started" in l for l in app)
     evs = [shield.parse_app_line(l, "+0100", NOW) for l in app if not l.startswith("#")]
     assert {(e.ip, e.kind) for e in evs} == {("203.0.113.9", "mail_auth"), ("203.0.113.12", "vaultwarden_auth")}
     assert os.path.exists(log)
