@@ -2650,18 +2650,19 @@ class System:
         return "", "", 0 if rows is not None and (words or rows) else 1
 
     def c_type(self, a, i):
-        out, st = "", 0
+        out, st, own = "", 0, self.own_commands()
         for x in a[1:]:
             if x in BUILTINS:
                 out += f"{x} is a shell builtin\n"
-            elif x in INSTALLED or x in self.own_commands():
+            elif x in INSTALLED or x in own:
                 out += f"{x} is {bin_path(x)}\n"
             else:
                 return out, f"-bash: type: {x}: not found\n", 1
         return out, "", st
 
     def c_which(self, a, i):
-        hits = [bin_path(x) for x in a[1:] if (x in INSTALLED or x in self.own_commands()) and x not in ("cd", "history")]
+        own = self.own_commands()
+        hits = [bin_path(x) for x in a[1:] if (x in INSTALLED or x in own) and x not in ("cd", "history")]
         return "".join(h + "\n" for h in hits), "", 0 if hits and len(hits) == len([x for x in a[1:] if not x.startswith("-")]) else 1
 
     def c_command(self, a, i):
@@ -2673,8 +2674,9 @@ class System:
         return self.command(a[1:], i)
 
     def c_whereis(self, a, i):
+        own = self.own_commands()
         return "".join(f"{x}: {bin_path(x)} /usr/share/man/man{8 if x in SBIN else 1}/{x}.{8 if x in SBIN else 1}.gz\n"
-                       if x in INSTALLED or x in self.own_commands() else f"{x}:\n" for x in a[1:]), "", 0
+                       if x in INSTALLED or x in own else f"{x}:\n" for x in a[1:]), "", 0
 
     def c_test(self, a, i):
         args = a[1:-1] if a[0] == "[" and a[-1:] == ["]"] else a[1:]
@@ -3549,12 +3551,14 @@ class System:
     def _dpkg_files(self, names: list[str]) -> tuple[str, str, int]:
         """dpkg -L: the files of a package - its commands and its documentation."""
         pk, out, err = self.packages(), [], ""
-        cmds = {c for n in PACKAGE_COMMANDS.values() for c in n}
+        cmds: dict[str | None, list[str]] = {}
+        for c in sorted({c for n in PACKAGE_COMMANDS.values() for c in n} | set(INSTALLED)):
+            cmds.setdefault(PACKAGE_OF.get(c), []).append(c)
         for n in names:
             if n not in pk:
                 err += f"dpkg-query: package '{n}' is not installed\n"
                 continue
-            own = [self._shipped(c) for c in sorted(cmds | set(INSTALLED)) if PACKAGE_OF.get(c) == n]
+            own = [self._shipped(c) for c in cmds.get(n, ())]
             if n.startswith(("linux-image-", "linux-modules-")) and n.endswith("-generic"):
                 kr = n.split("-", 2)[2]
                 own = [f"/boot/{x}-{kr}" for x in (("vmlinuz",) if n.startswith("linux-image-") else ("System.map", "config"))]
@@ -3626,7 +3630,7 @@ class System:
         if not ("-W" in a or "--show" in a):
             return "", "dpkg-query: error: need an action option\n\nUse --help for help about querying packages.\n", 2
         pk, missing = self._shown(args)
-        fmt = fmt.replace("\\n", "\n").replace("\\t", "\t")
+        fmt = fmt[:500].replace("\\n", "\n").replace("\\t", "\t")
         fields = lambda n, v: {"Package": n, "binary:Package": n + (":amd64" if n.startswith("lib") else ""), "Version": v,  # noqa: E731
                                "Status": "install ok installed", "db:Status-Abbrev": "ii ", "Architecture": self._info(n)[1]}
         out = "".join(re.sub(r"\$\{([\w:-]+)\}", lambda m: fields(n, v).get(m.group(1), ""), fmt) for n, v in pk.items())
@@ -3850,6 +3854,7 @@ class System:
 
     def _docker_format(self, text: str, fields: dict[str, str]) -> tuple[str, str, int]:
         """--format: the fields the answer has; another one is the template's error."""
+        text = text[:500]
         if re.fullmatch(r"\s*\{\{\s*json\s+\.\s*\}\}\s*|\s*json\s*", text):
             doc: dict[str, Any] = {}
             for name, value in fields.items():
@@ -3859,7 +3864,7 @@ class System:
         bad = next((x for x in re.findall(r"\{\{\s*\.?([\w.]*)\s*\}\}", text) if x not in fields), None)
         if bad is not None:
             return "\n", f'template: :1:3: executing "" at <.{bad}>: can\'t evaluate field {bad.split(".")[-1]}\n', 1
-        return re.sub(r"\{\{\s*\.?([\w.]*)\s*\}\}", lambda m: fields[m.group(1)], text[:500]) + "\n", "", 0
+        return re.sub(r"\{\{\s*\.?([\w.]*)\s*\}\}", lambda m: fields[m.group(1)], text) + "\n", "", 0
 
     def c_docker(self, a, i):
         args, opts = self._docker_args(a[1:])
