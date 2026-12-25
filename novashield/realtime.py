@@ -15,6 +15,7 @@ import re
 import time
 from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -660,9 +661,13 @@ def agent_push(host_id: int, text: str) -> dict:
     first = time.time() - w.last_push > 120
     w.last_push = time.time()
     backlog, lines = Backlog(), shield.split_lines(text)
-    each = max(1.0, sum(l.startswith("W ") for l in lines) / MAX_WAITING)
-    for line in lines:  # too many requests for one turn: a selection from the whole time they cover
-        if each > 1 and line.startswith("W ") and random.random() * each >= 1:
+    web = sum(l.startswith("W ") for l in lines)
+    each = max(1.0, web / MAX_WAITING)
+    # Too many requests for one turn: a selection from the whole time they cover. Exactly as many as fit - the backlog turns away
+    # what is too much, and that is always the end.
+    chosen, nth = set(random.sample(range(web), min(web, MAX_WAITING))), count()
+    for line in lines:
+        if line.startswith("W ") and next(nth) not in chosen:
             backlog.skipped += 1
         else:
             backlog.add(line)
