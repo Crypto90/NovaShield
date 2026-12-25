@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Sessions of the SSH honeypot: places, times, what is stored of them, and what a restart keeps (ssh_honeypot.py)."""
 import asyncio
+import contextlib
 import json
 import re
 import socket
@@ -109,29 +110,39 @@ def test_who_is_logged_in_and_does_nothing_is_disconnected(pot, monkeypatch):
 
 @pytest.mark.parametrize("ai", [False, True])
 def test_nobody_is_logged_in_over_the_invented_reboot(pot, monkeypatch, ai):
-    """An open session ends when the machine goes down, and until it is back up nobody gets in: no session sees the old
-    boot after the time the new one names as its start."""
+    """The invented reboot cuts every connection, whatever runs on it, and until the machine is back up nobody gets a shell:
+    no connection sees two boots, or the old one after the time the new one names as its start."""
     def reboot(seconds):
         monkeypatch.setattr(honeysys.Identity, "next_boot", lambda self, now, at=time.time() + seconds + 300: at)
 
+    async def slow(sh, line):
+        return "too late", 5.0, False
+
     async def go():
         await ssh_honeypot.reconfigure(pot.port, shell=True, ai=ai)
+        reboot(2)
+        begin = time.monotonic()
+        idle, busy = await asyncssh.connect("127.0.0.1", pot.port, **KW), await asyncssh.connect("127.0.0.1", pot.port, **KW)
+        assert (await busy.run("id -u")).stdout == "0\n"
+        p = await busy.create_process(term_type="xterm")
+        monkeypatch.setattr(honeybox, "run", slow)
+        late = asyncio.ensure_future(busy.run("apt update"))
+        seen = await asyncio.wait_for(p.stdout.read(), 10)
+        assert "root@" in seen and p.exit_status is None  # cut off, not logged out
+        for c in (idle, busy):
+            await asyncio.wait_for(c.wait_closed(), 5)
+        assert 1 < time.monotonic() - begin < 4.5
+        with contextlib.suppress(asyncssh.Error, OSError):
+            assert "too late" not in ((await late).stdout or "")
+
+        reboot(-299)  # down, and back in a second
         async with asyncssh.connect("127.0.0.1", pot.port, **KW) as c:
-            assert (await c.run("id -u")).stdout == "0\n"
-            reboot(1.5)
-            begin = time.monotonic()
-            p = await c.create_process(term_type="xterm")  # the visitor types nothing
-            seen = await asyncio.wait_for(p.stdout.read(), 10)
-            assert "root@" in seen and 1 < time.monotonic() - begin < 6
-            reboot(-200)
             tried = await c.run("uptime -s")
             assert (tried.exit_status, tried.stdout) == (1, "")
-            p = await c.create_process(term_type="xterm")
-            assert await asyncio.wait_for(p.stdout.read(), 10) == ""
+            await asyncio.wait_for(c.wait_closed(), 5)
         await honeypot.settle()
     run(go)
-    s, = sessions()
-    assert "uptime -s" in s.commands  # what was tried is recorded all the same
+    assert ["uptime -s"] in [s.commands for s in sessions()]  # what was tried is recorded all the same
 
 
 def test_a_login_is_stored_at_once_and_scored_later_even_after_a_restart(pot, monkeypatch):

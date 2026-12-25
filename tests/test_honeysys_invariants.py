@@ -522,3 +522,11 @@ def test_nothing_is_below_a_program(monkeypatch):
             assert sh.run(f"{cmd} '{path}'"), (cmd, path)
         assert sh.stat(path) is None and sh.read(path) is None
     assert not honeysys._reported
+
+
+def test_a_loop_shows_its_own_mistakes_first():
+    """apt update writes its errors at the end - what bash says about the head of a loop still comes before its body."""
+    sh = honeysys.System(honeysys.Identity("box-1"), honeysys.Overlay(), peer="198.51.100.20")
+    for line in ("for i in $(nosuchcmd) a; do apt update; done", "f() { apt update; }; f $(nosuchcmd)"):
+        got = sh.run(line)
+        assert "nosuchcmd: command not found" in got.splitlines()[0] and "Err:" in got, line

@@ -2211,6 +2211,7 @@ class System:
                     o, e, self.status = self._simple(cmd[1], inp)
                 else:
                     o, e, end = self._compound(cmd, inp, capture or len(pipe) > 1)
+                    self._late = False  # what is left of its stderr came before its body
             except Exit as exc:
                 o, e, end = "", "", exc.args[0]
             except Arith as exc:
