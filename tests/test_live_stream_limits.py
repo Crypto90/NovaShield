@@ -277,7 +277,8 @@ BUSY = [(t, web("203.0.113.63", ago=t)) for t in range(12 * H, 0, -20)]
 BURSTS = ([(6 * H - i * 5, web("203.0.113.64", f"GET /{i} HTTP/1.1", 403, 6 * H - i * 5)) for i in range(35)]
           + [(6 * H - i * 5, web("203.0.113.65", f"GET /{i} HTTP/1.1", 404, 6 * H - i * 5)) for i in range(20)]
           + [(6 * H - i * 50, web("203.0.113.66", "POST /login HTTP/1.1", 401, 6 * H - i * 50)) for i in range(5)]
-          + [(6 * H - i // 20, web("203.0.113.67", ago=6 * H - i // 20)) for i in range(1600)])
+          # well above the limit of 1500: a selection shows only roughly how many there were
+          + [(6 * H - i // 20, web("203.0.113.67", ago=6 * H - i // 20)) for i in range(2000)])
 
 
 @pytest.mark.parametrize("way", ["the lines an agent kept", "more of them than one turn takes", "the first report"])
