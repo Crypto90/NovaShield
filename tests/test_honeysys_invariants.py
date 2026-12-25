@@ -512,3 +512,13 @@ def test_patterns_for_packages_stay_within_the_budget(monkeypatch):
         assert time.thread_time() - t < honeysys.LINE_S + 0.5, line[:60]
         assert sh.run("echo still here") == "still here"
     assert not honeysys._reported
+
+
+def test_nothing_is_below_a_program(monkeypatch):
+    monkeypatch.setattr(honeysys, "_reported", set())
+    sh = honeysys.System(honeysys.Identity("box-1"), honeysys.Overlay(), peer="198.51.100.20")
+    for path in ("/usr/bin/ls/x", "/bin/none/x/y", "/usr/sbin/sshd/ls", "/usr/bin/*/ls"):
+        for cmd in ("ls -l", "cat", "stat", "file"):
+            assert sh.run(f"{cmd} '{path}'"), (cmd, path)
+        assert sh.stat(path) is None and sh.read(path) is None
+    assert not honeysys._reported

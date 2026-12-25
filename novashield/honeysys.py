@@ -1173,7 +1173,7 @@ class System:
         i, now = self.ident, self.now()
         if p.startswith(("/bin/", "/sbin/")):
             p = "/usr" + p
-        if p.startswith(("/usr/bin/", "/usr/sbin/")) and p.rsplit("/", 1)[1] in self.base_dirs()[p.rsplit("/", 1)[0]]:
+        if p.startswith(("/usr/bin/", "/usr/sbin/")) and p.rsplit("/", 1)[1] in self.base_dirs().get(p.rsplit("/", 1)[0], ()):
             name = p.rsplit("/", 1)[1]
             return "\x7fELF" + "\0" * min(program_size(name), 200)
         if p.startswith(("/var/log/nginx/", "/var/log/mysql/")) and p.split("/")[3] not in i.stack:  # logs of a service it does not run
