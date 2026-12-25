@@ -907,7 +907,7 @@ def test_slow_website_traps_configuration(host, tmp_path):
 
 def test_the_ssh_banner_follows_the_invented_reboot(monkeypatch):
     """When the invented server has rebooted into a newer patch level, new connections meet its new OpenSSH; the listener
-    stays (no port gap), the connections already open keep what they had."""
+    stays (no port gap)."""
     import asyncio
     import types
 
@@ -924,7 +924,8 @@ def test_the_ssh_banner_follows_the_invented_reboot(monkeypatch):
             assert before == "SSH-2.0-" + ssh_honeypot.identity().ssh_version
             ssh_honeypot._sync_version()  # nothing rebooted: nothing changes
             assert await banner(28025) == before
-            monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: types.SimpleNamespace(ssh_version="OpenSSH_9.6p1 Ubuntu-3ubuntu13.99"))
+            new = types.SimpleNamespace(ssh_version="OpenSSH_9.6p1 Ubuntu-3ubuntu13.99", up_for=lambda now: 900, next_boot=lambda now: now + 1200)
+            monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: new)
             ssh_honeypot._sync_version()
             return before, await banner(28025)
         finally:
