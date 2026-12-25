@@ -17,6 +17,7 @@ installed"; arithmetic in `$((...))` is evaluated by a small integer parser, nev
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -1560,15 +1561,16 @@ class System:
         stamp = lambda x: time.strftime("%Y-%m-%d  %H:%M:%S", time.gmtime(x))  # noqa: E731
         files = 68000 + int(hashlib.md5(f"{self.ident.seed}:dpkg-db".encode(), usedforsecurity=False).hexdigest()[:4], 16) % 40000
         width = len(str(len(ups) - 1))
-        out = [f"\nLog started: {stamp(t)}", f"(Reading database ... {files} files and directories currently installed.)"]
+        out = [f"\nLog started: {stamp(t)}"]
         for k, (n, old, new) in enumerate(ups):
             num = f"{k:0{max(2, width)}d}-" if len(ups) > 1 else ""
-            out += [f"Preparing to unpack .../{num}{n}_{new.replace(':', '%3a')}_{self._arch(n)}.deb ...",
-                    f"Unpacking {n} ({new}) over ({old}) ..." if old else f"Selecting previously unselected package {n}.\nUnpacking {n} ({new}) ..."]
+            out += ([] if old else [f"Selecting previously unselected package {n}."]) + \
+                ([] if k else [f"(Reading database ... {files} files and directories currently installed.)"]) + \
+                [f"Preparing to unpack .../{num}{n}_{new.replace(':', '%3a')}_{self._arch(n)}.deb ...",
+                 f"Unpacking {n} ({new}) " + (f"over ({old}) ..." if old else "...")]
         out += [f"Setting up {n} ({new}) ..." for n, _, new in ups]
         out += ["Processing triggers for man-db (2.10.2-1) ..." if self.ident.version_id == "22.04" else
-                "Processing triggers for man-db (2.12.0-4build2) ..." if self.ident.version_id == "24.04" else "Processing triggers for man-db (2.9.1-1) ...",
-                "Processing triggers for libc-bin ..."]
+                "Processing triggers for man-db (2.12.0-4build2) ..." if self.ident.version_id == "24.04" else "Processing triggers for man-db (2.9.1-1) ..."]
         kernel = next((n.removeprefix("linux-image-") for n, _, _ in ups if n.startswith("linux-image-")), None)
         if kernel:
             out += [f"Processing triggers for linux-image-{kernel} ({self.packages().get(f'linux-image-{kernel}', '')}) ...",
@@ -1585,8 +1587,9 @@ class System:
         def ran(boot: float, v: str) -> str:
             at = lambda s: (time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(boot + s)), time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(boot + s)))  # noqa: E731
             (a, b), (c, d) = at(8), at(21)
-            return (f"{a},102 - util.py[DEBUG]: Cloud-init v. {v} running 'init-local' at {b}. Up 8.{len(i.hostname) % 10}4 seconds.\n"
-                    f"{c},771 - util.py[DEBUG]: Cloud-init v. {v} finished at {d}. Datasource DataSourceNoCloud [seed=/dev/sr0].  Up 21.{len(i.hostname) % 7}7 seconds\n")
+            r = _r(i.seed, "cloud-init", int(boot))
+            return (f"{a},{r.randrange(1000):03d} - util.py[DEBUG]: Cloud-init v. {v} running 'init-local' at {b}. Up 8.{r.randrange(100):02d} seconds.\n"
+                    f"{c},{r.randrange(1000):03d} - util.py[DEBUG]: Cloud-init v. {v} finished at {d}. Datasource DataSourceNoCloud [seed=/dev/sr0].  Up 21.{r.randrange(100):02d} seconds\n")
         pv = self._pv("cloud-init")
         return ran(i.installed, i.first_cloud_init) + (ran(i.boot(self.now()), pv[1]) if pv else "")
 
@@ -3730,7 +3733,7 @@ class System:
             return "", "sshd re-exec requires execution with an absolute path\n", 1
         bad = next((x for x in a[1:] if x.startswith("-") and x.strip("-46DdeiqTtV") == "" and ("V" in x)), None)
         if bad:
-            return "", ("sshd: unknown option -- V\n" + line + "usage: sshd [-46DdeiqTt] [-C connection_spec] [-c host_cert_file]\n"
+            return "", ("unknown option -- V\n" + line + "usage: sshd [-46DdeiqTt] [-C connection_spec] [-c host_cert_file]\n"
                         "            [-E log_file] [-f config_file] [-g login_grace_time]\n            [-h host_key_file] [-o option] [-p port] [-u len]\n"), 1
         if "-t" in a[1:] or "-T" in a[1:]:
             return "", "", 0  # the configuration is fine
@@ -3753,10 +3756,33 @@ class System:
         return "", ("nginx: [emerg] bind() to 0.0.0.0:80 failed (98: Address already in use)\n"
                     "nginx: [emerg] bind() to [::]:80 failed (98: Address already in use)\nnginx: [emerg] still could not bind()\n"), 1
 
+    def _php(self, a: list[str], stdin: str | None) -> tuple[str, str, int]:
+        """php -m, files, and `echo` of a text or a sum in php -r. Nothing is ever run: a script has no output but the text before it."""
+        if a[:1] in (["-m"], ["--modules"]):
+            mods = ("calendar Core ctype date exif FFI fileinfo filter ftp gettext hash iconv json libxml openssl pcntl pcre PDO Phar posix "
+                    + ("random " if self.ident.rel["php"] == "8.3" else "") + "readline Reflection session shmop sockets sodium SPL standard sysvmsg sysvsem sysvshm tokenizer").split()
+            return "[PHP Modules]\n" + "\n".join([*mods, "Zend OPcache", "zlib"]) + "\n\n[Zend Modules]\nZend OPcache\n\n", "", 0
+        if a[:1] in (["-r"], ["--run"]) and len(a) > 1:
+            code = a[1][:500]
+            m = re.fullmatch(r"\s*(?:echo|print)[ (]*(?:'([^'\\]*)'|\"([^\"\\$]*)\"|(PHP_VERSION|phpversion\(\))|(PHP_OS))[ )]*;?\s*", code)
+            if m:
+                v = self.packages().get(f"php{self.ident.rel['php']}-cli", f"{self.ident.rel['php']}.0")
+                return next((x for x in m.groups()[:2] if x is not None), v if m[3] else "Linux"), "", 0
+            m = re.fullmatch(r"\s*(?:echo|print)\b([-+*%() 0-9]+);?\s*", code)
+            if m and "**" not in m[1] and 0 < sum(map(str.isdecimal, m[1])) <= 18:  # what fits 64 bits: PHP goes on with fractions behind that
+                with contextlib.suppress(Arith):
+                    return self.arith(m[1]), "", 0
+            return "", "", 0
+        name = a[1] if a[:1] in (["-f"], ["--file"]) and len(a) > 1 else a[0] if a and not a[0].startswith("-") else ""
+        text = self.read(self.path(name)) if name else "" if a else stdin or ""
+        if text is None:
+            return f"Could not open input file: {name}\n", "", 1
+        return text.split("<?", 1)[0], "", 0
+
     def c_php(self, a, i):
         if not ("-v" in a or "--version" in a):
             if "fpm" not in a[0]:
-                return "", "", 0  # nothing is ever run
+                return self._php(a[1:], i)
             v, at = self.ident.rel["php"], time.strftime("[%d-%b-%Y %H:%M:%S]", time.gmtime(self.now()))
             if "-t" in a or "--test" in a:
                 return "", f"{at} NOTICE: configuration file /etc/php/{v}/fpm/php-fpm.conf test is successful\n\n", 0
@@ -3770,9 +3796,9 @@ class System:
         built = self._built(f"php{i_.rel['php']}-cli", v)
         nts = "( NTS )" if major == "7" else "(NTS)"  # PHP 7 wrote it with spaces
         if "fpm" in a[0]:
-            return (f"PHP {v} (fpm-fcgi) (built: {time.strftime('%b %d %Y %H:%M:%S', built)})\nCopyright (c) The PHP Group\n"
+            return (f"PHP {v} (fpm-fcgi) (built: {time.strftime('%b %e %Y %H:%M:%S', built)})\nCopyright (c) The PHP Group\n"
                     f"Zend Engine v{engine}, Copyright (c) Zend Technologies\n    with Zend OPcache v{v}, Copyright (c), by Zend Technologies\n"), "", 0
-        return (f"PHP {v} (cli) (built: {time.strftime('%b %d %Y %H:%M:%S', built)}) {nts}\nCopyright (c) The PHP Group\n"
+        return (f"PHP {v} (cli) (built: {time.strftime('%b %e %Y %H:%M:%S', built)}) {nts}\nCopyright (c) The PHP Group\n"
                 f"Zend Engine v{engine}, Copyright (c) Zend Technologies\n    with Zend OPcache v{v}, Copyright (c), by Zend Technologies\n"), "", 0
 
     c_php7_4 = c_php8_1 = c_php8_3 = c_php_fpm7_4 = c_php_fpm8_1 = c_php_fpm8_3 = c_php

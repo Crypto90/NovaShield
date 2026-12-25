@@ -83,8 +83,9 @@ def _host_keys(sensor: int | None = None) -> list[asyncssh.SSHKey]:
     if sensor:
         d = d / f"sensor-{int(sensor)}"
     d.mkdir(parents=True, exist_ok=True)
-    keys = []
-    # the first key is the seed of the invented server: new kinds only ever go to the end
+    keys, new = [], False
+    # the first key is the seed of the invented server: new kinds only ever go to the end, and only a server that is made now
+    # gets them - one from before keeps the host keys its visitors know
     for alg, name, extra in (("ssh-ed25519", "ssh_host_ed25519_key", {}), ("ssh-rsa", "ssh_host_rsa_key", {"key_size": 2048}),
                              ("ecdsa-sha2-nistp256", "ssh_host_ecdsa_key", {})):
         p: Path = d / name
@@ -92,7 +93,8 @@ def _host_keys(sensor: int | None = None) -> list[asyncssh.SSHKey]:
             keys.append(asyncssh.read_private_key(str(p)))
             continue
         except FileNotFoundError:
-            pass
+            if name == "ssh_host_ecdsa_key" and not new:
+                continue
         except ValueError as exc:  # empty or damaged (full disk, power cut): a new one, the old file stays
             log.warning("honeypot host key %s is not readable (%s) - a new one is made, the honeypot looks like another machine now", p, exc)
             p.replace(p.with_name(p.name + ".damaged"))
@@ -103,6 +105,7 @@ def _host_keys(sensor: int | None = None) -> list[asyncssh.SSHKey]:
             f.flush()
             os.fsync(f.fileno())
         tmp.replace(p)  # complete or not at all
+        new = new or not keys
         keys.append(k)
     _keys[sensor] = keys
     return keys

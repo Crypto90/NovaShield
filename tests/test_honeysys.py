@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from novashield import honeysys
+from novashield import honeypatches, honeysys
 
 
 def system(seed="unit", ip="198.51.100.20", now=None, terminal=True):
@@ -311,7 +311,8 @@ def test_a_package_keeps_its_build_date_from_boot_to_boot():
                                    ("apache2", "apache2", "apache2 -v", lambda o: o.splitlines()[1])):
         s = _machine_of("22.04", stack)
         seen: dict[str, set[str]] = {}
-        t, end = time.time() - 400 * honeysys.DAY, time.time()
+        end = honeypatches.levels()["22.04"][-1]["date"] + 60 * honeysys.DAY  # the boots of the list's own time, whenever the test runs
+        t = end - 460 * honeysys.DAY
         while t < end:
             m = honeysys.System(honeysys.Identity(s.ident.seed, t), now=lambda t=t: t)
             if m.ident.patch:  # before the first patch level of the list there is nothing to compare
@@ -367,7 +368,6 @@ def test_apt_cache_search_takes_words():
 def test_programs_show_when_their_package_was_built(monkeypatch):
     """php -v, docker version and the kernel file in /boot show the times the list carries for the level (the changelog's
     time, which Ubuntu's builds take for the build time); cloud-init's log the version out when the machine was installed."""
-    from novashield import honeypatches
 
     made, kernel_file = 1763549516, 1763560000  # 2025-11-19 10:51:56 UTC, some hours later
     levels = {rid: tuple(dict(lv, built={n: made for n in lv["packages"]}, vmlinuz=kernel_file) for lv in ls)
@@ -397,3 +397,16 @@ def test_the_next_reboot_is_known_to_the_second():
         now = 1_760_000_000 + r.uniform(0, 60_000_000)
         nb = i.next_boot(now)
         assert now < nb and i.boot(nb - 0.5) == i.boot(now) != i.boot(nb), (n, now)
+
+
+def test_php_tells_about_itself_and_runs_nothing():
+    for release in ("20.04", "22.04", "24.04"):
+        s = _machine_of(release, "php")
+        v = s.run(f"dpkg-query -W -f '${{Version}}' php{s.ident.rel['php']}-cli")
+        assert s.run("php -r 'echo 1;'") == "1" and s.run("php -r 'echo \"a b\";'") == "a b" and s.run("php -r 'echo PHP_VERSION;'") == v
+        assert "Zend OPcache" in s.run("php -m") and s.run("php nosuch.php") == "Could not open input file: nosuch.php"
+        assert s.run("php -r 'echo 6*7;'; php -r 'echo (1+2)*3 - 10;'") == "42-1" and s.run("php -r 'echo ;'; php -r 'echo 1+;'; php -r 'echo 9**99;'") == ""
+        assert s.run("php /etc/hostname; php -f /etc/hostname; echo hi | php") == f"{s.ident.hostname}\n{s.ident.hostname}\nhi"
+        assert s.run("php -f nosuch.php || echo $?") == "Could not open input file: nosuch.php\n1"
+        assert s.run("php -r 'system(\"id\");'; echo '<?php system(\"id\");' > /tmp/x.php; php /tmp/x.php; php < /tmp/x.php") == ""
+        assert re.search(r"built: [A-Z][a-z]{2} [ 1-3]\d 20", s.run("php -v"))

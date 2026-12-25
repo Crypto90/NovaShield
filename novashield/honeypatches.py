@@ -23,8 +23,8 @@ that `php -v` and `docker version` show) and `vmlinuz` (the kernel file's time i
 Both are plain data, never code, and every value is checked before use: the versions end up in the SSH banner and in
 the MySQL greeting, where a line break or a NUL byte would break the protocol.
 
-PLANNED - community service: NovaShield is to fetch updated patch levels (and later other honeypot fingerprints)
-from a central service, so installations stay current between releases. Nothing fetches yet. The intended path:
+POSSIBLE LATER - newer lists between two releases, from a central service for example. Nothing fetches anything; if it is
+wanted one day, this is the path the functions here are made for:
   1. download the document and its detached signature over HTTPS (size limit, timeout, like releases.refresh);
   2. verify the signature against a public key pinned in this code base - never trust TLS alone, the list decides
      what every honeypot looks like;
@@ -262,6 +262,8 @@ def levels() -> dict[str, tuple[dict[str, Any], ...]]:
     global _levels, _version, _published_in_use
     if _levels is None:
         found = [x for x in (_read(BUILTIN), _read(update_path())) if x]
+        if not found:
+            log.warning("no usable patch levels, not even %s: the honeypots' versions are made up", BUILTIN)
         _version, _levels, _published_in_use = max(found, key=lambda x: x[0]) if found else (0, {}, {})
     return _levels
 
