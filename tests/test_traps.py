@@ -903,3 +903,85 @@ def test_slow_website_traps_configuration(host, tmp_path):
     conf, _ = traps.apache_conf(info, str(tmp_path))
     assert "SetEnv rate-limit 1" in conf and "AddOutputFilter RATE_LIMIT .txt .html" in conf
     assert "limit_rate" not in traps.nginx_conf({**info, "slow": False})[1]
+
+
+def test_the_ssh_banner_follows_the_invented_reboot(monkeypatch):
+    """When the invented server has rebooted into a newer patch level, new connections meet its new OpenSSH; the listener
+    stays (no port gap)."""
+    import asyncio
+    import types
+
+    async def banner(port):
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        line = await asyncio.wait_for(r.readline(), 5)
+        w.close()
+        return line.decode().strip()
+
+    async def scenario():
+        await ssh_honeypot.reconfigure(28025, shell=False)
+        try:
+            before = await banner(28025)
+            assert before == "SSH-2.0-" + ssh_honeypot.identity().ssh_version
+            ssh_honeypot._sync_version()  # nothing rebooted: nothing changes
+            assert await banner(28025) == before
+            new = types.SimpleNamespace(ssh_version="OpenSSH_9.6p1 Ubuntu-3ubuntu13.99", up_for=lambda now: 900, next_boot=lambda now: now + 1200)
+            monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: new)
+            ssh_honeypot._sync_version()
+            return before, await banner(28025)
+        finally:
+            await ssh_honeypot.reconfigure(0)
+
+    before, after = asyncio.run(scenario())
+    assert after == "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.99" != before
+
+
+
+def test_the_host_key_files_are_the_keys_the_honeypot_presents():
+    """/etc/ssh/ssh_host_*_key.pub hold the public keys the SSH honeypot shows in the handshake: the same fingerprint."""
+    import asyncio
+
+    import asyncssh
+
+    from novashield import honeysys
+
+    seen = {}
+
+    async def handshake():
+        await ssh_honeypot.reconfigure(28026, shell=False)
+        try:
+            for alg, kind in (("ssh-ed25519", "ed25519"), ("ecdsa-sha2-nistp256", "ecdsa"), ("rsa-sha2-256", "rsa")):
+                key = await asyncssh.get_server_host_key("127.0.0.1", 28026, server_host_key_algs=[alg])
+                seen[kind] = key.export_public_key().decode().split()[:2]
+        finally:
+            await ssh_honeypot.reconfigure(0)
+
+    asyncio.run(handshake())
+    ident = ssh_honeypot.identity()
+    machine = honeysys.System(ident)
+    assert set(seen) == {"ed25519", "ecdsa", "rsa"}
+    for kind, (typ, blob) in seen.items():
+        line = machine.read(f"/etc/ssh/ssh_host_{kind}_key.pub")
+        assert line.split() == [typ, blob, f"root@{ident.hostname}"], kind
+
+
+def test_the_machine_is_down_until_it_counts_as_booted():
+    from novashield import honeysys
+
+    i = honeysys.Identity("down", now=time.time())
+    begin = i._boot_at(i._period_of(i.booted) + 1)
+    assert i.up_for(begin - 5) == 5 and i.up_for(begin) == 0 and i.up_for(begin + 299) == -299
+    assert i.boot(begin + 299) == i.booted and i.boot(begin + 300) == begin and i.up_for(begin + 300) > honeysys.DAY
+
+
+def test_the_banner_watch_wakes_at_the_invented_reboot(monkeypatch):
+    import types
+
+    now = time.time()
+    monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: types.SimpleNamespace(next_boot=lambda t: now + 5))
+    assert 4 < ssh_honeypot._until_reboot(60) <= 5.1
+    monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: types.SimpleNamespace(next_boot=lambda t: now + 3600))
+    assert ssh_honeypot._until_reboot(60) == 60
+    monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: types.SimpleNamespace(next_boot=lambda t: now - 10))
+    assert ssh_honeypot._until_reboot(60) == 0.05  # already due: look at once, but never spin
+    monkeypatch.setattr(ssh_honeypot, "identity", lambda sensor=None: types.SimpleNamespace())
+    assert ssh_honeypot._until_reboot(60) == 60

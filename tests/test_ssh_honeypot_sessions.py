@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Sessions of the SSH honeypot: places, times, what is stored of them, and what a restart keeps (ssh_honeypot.py)."""
 import asyncio
+import contextlib
 import json
 import re
 import socket
@@ -14,7 +15,7 @@ from types import SimpleNamespace
 import asyncssh
 import pytest
 
-from novashield import honeybox, honeypot, honeyshell, ssh_honeypot
+from novashield import honeybox, honeypot, honeyshell, honeysys, ssh_honeypot
 from novashield.db import session_scope
 from novashield.models import HoneypotSession, ThreatEvent, ThreatIP, utcnow
 
@@ -105,6 +106,45 @@ def test_who_is_logged_in_and_does_nothing_is_disconnected(pot, monkeypatch):
         monkeypatch.setattr(ssh_honeypot, "SESSION_SECONDS", 1)  # and nobody stays longer than a session may last
         await asyncio.wait_for(busy.wait_closed(), 5)
     run(go)
+
+
+@pytest.mark.parametrize("ai", [False, True])
+def test_nobody_is_logged_in_over_the_invented_reboot(pot, monkeypatch, ai):
+    """The invented reboot cuts every connection, whatever runs on it, and until the machine is back up nobody gets a shell:
+    no connection sees two boots, or the old one after the time the new one names as its start."""
+    def reboot(seconds):
+        monkeypatch.setattr(honeysys.Identity, "next_boot", lambda self, now, at=time.time() + seconds + 300: at)
+
+    async def slow(sh, line):
+        return "too late", 60.0, False
+
+    async def go():
+        await ssh_honeypot.reconfigure(pot.port, shell=True, ai=ai)
+        async with asyncssh.connect("127.0.0.1", pot.port, **KW) as c:  # the process of the shell takes a while to start
+            assert (await c.run("id -u")).stdout == "0\n"
+        reboot(6)
+        begin = time.monotonic()
+        idle, busy = await asyncssh.connect("127.0.0.1", pot.port, **KW), await asyncssh.connect("127.0.0.1", pot.port, **KW)
+        assert (await busy.run("id -u")).stdout == "0\n"
+        p = await busy.create_process(term_type="xterm")
+        monkeypatch.setattr(honeybox, "run", slow)
+        late = asyncio.ensure_future(busy.run("apt update"))
+        seen = await asyncio.wait_for(p.stdout.read(), 20)
+        assert "root@" in seen and p.exit_status is None  # cut off, not logged out
+        for c in (idle, busy):
+            await asyncio.wait_for(c.wait_closed(), 5)
+        assert 4 < time.monotonic() - begin < 20
+        with contextlib.suppress(asyncssh.Error, OSError):
+            assert "too late" not in ((await late).stdout or "")
+
+        reboot(-299)  # down, and back in a second
+        async with asyncssh.connect("127.0.0.1", pot.port, **KW) as c:
+            tried = await c.run("uptime -s")
+            assert (tried.exit_status, tried.stdout) == (1, "")
+            await asyncio.wait_for(c.wait_closed(), 5)
+        await honeypot.settle()
+    run(go)
+    assert ["uptime -s"] in [s.commands for s in sessions()]  # what was tried is recorded all the same
 
 
 def test_a_login_is_stored_at_once_and_scored_later_even_after_a_restart(pot, monkeypatch):
@@ -392,3 +432,28 @@ def test_commands_that_wait_for_each_other_are_limited(pot, monkeypatch):
                 chan.abort()
             assert 1 < s.open <= ssh_honeypot.MAX_OPEN
     run(go)
+
+
+def test_only_a_new_installation_gets_a_further_host_key(monkeypatch, tmp_path):
+    """A new one has three kinds like an Ubuntu server. One from before keeps the two its visitors know - nothing is written, so a full disk is no matter."""
+    monkeypatch.setattr(ssh_honeypot, "_keys", {})
+    monkeypatch.setattr(ssh_honeypot, "get_settings", lambda: SimpleNamespace(data_dir=tmp_path))
+
+    def keys():
+        ssh_honeypot._keys.clear()  # as after a restart
+        return [(k.get_algorithm(), k.export_public_key()) for k in ssh_honeypot._host_keys()]
+
+    first = keys()
+    assert [alg for alg, _ in first] == ["ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256"] and keys() == first
+    path, = tmp_path.rglob("ssh_host_ecdsa_key")
+    path.unlink()  # what an installation from before has
+    opened = ssh_honeypot.os.open
+
+    def no_space(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(ssh_honeypot.os, "open", no_space)
+    assert keys() == first[:2] and set(ssh_honeypot.identity().host_keys) == {"ed25519", "rsa"}
+    monkeypatch.setattr(ssh_honeypot.os, "open", opened)
+    assert keys() == first[:2] and not path.exists()
+    path.with_name("ssh_host_ed25519_key").write_text("")  # damaged: another machine from now on, with all its keys
+    assert [alg for alg, _ in keys()] == ["ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256"] and keys()[0] != first[0]

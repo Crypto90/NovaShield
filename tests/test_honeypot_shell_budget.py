@@ -35,12 +35,13 @@ LINES = {
     "a function that makes functions": "f() { " + "g() { a b c; }; " * 200 + "}; while :; do f; done", "subshells": "(" * 4000, "in each other": "(" * 28 + "id" + ")" * 28, "math brackets": "((" * 2000, "sums in subshells": "(((1);" * 10 + "id" + ");id)" * 10 + ";id",
     "long sums": "((" + "x++," * 1000 + "1))", "loops with sums": "".join(f"for (({v}=0;;{v}++)); do " for v in "abcd") + "((x+=" + "1+" * 150 + "1)); " + "done; " * 4, "sums alone": "for ((;;)); do " * 5 + ":; " + "done; " * 5,
     "cases": "case x in " + "a|" * 1900 + "x) id;; esac", "stars in cases": "for x in " + "a" * 900 + "; do case $x in " + "|".join(["*a" * 20 + "Q"] * 60) + ") id;; esac; done", "case in case": "case x in x) " * 300, "not": "! " * 2000 + "id",
+    "blanks in a format": "a='" + " " * 3600 + "'; docker version --format \"{{" + "$a" * 28 + '"',
     "names": "function " + "a" * 4000, "spaces after a name": "a" + " " * 4000 + "(", "arguments": "f() { shift; f \"$@\" $@ $@; }; f a b c d", "files": "f() { cat <(f) <(f) <(f); }; f", "lists": "x=(" * 1300,
 }
 
 
-def system(**kw):
-    return honeysys.System(honeysys.identity("budget"), honeysys.Overlay(), peer="198.51.100.20", **kw)
+def system(seed="budget", **kw):
+    return honeysys.System(honeysys.identity(seed), honeysys.Overlay(), peer="198.51.100.20", **kw)
 
 
 def _child(*args: str) -> list[str]:
@@ -64,7 +65,8 @@ def test_a_line_ends_within_its_budget():
 def all_lines() -> None:
     import resource
 
-    s = system()
+    s = system("budget-2")
+    assert "docker" in s.ident.stack  # or the line with docker would only say that there is no such command
     s.run("id")
     base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     for name, line in LINES.items():
@@ -94,6 +96,20 @@ def every_command() -> None:
                 if took > slowest:
                     slowest, line = took, text
     print(repr(line[:400]), slowest, number, sep="\n")
+
+
+def test_one_command_with_a_lot_of_text_takes_a_small_part_of_the_time():
+    """The clock is read between the commands of a line: what the last one takes comes on top."""
+    s = system("budget-2")
+    for text, line in (("${V}" * 500, 'dpkg-query -W -f "' + "$a" * 65 + '"'), ("curl " * 780, "dpkg -L " + "$a" * 12),
+                       *(("docker " * 500, f"{cmd} " + "$a" * 18) for cmd in ("which", "whereis", "type"))):
+        s.run(f"a='{text}'")
+        took = []
+        for _ in range(3):  # the best of three: in any of them Python may clean up the memory of all tests before
+            t = time.thread_time()
+            s.execute(line)
+            took.append(time.thread_time() - t)
+        assert min(took) < honeysys.LINE_S / 10, (line[:20], took)
 
 
 def test_made_up_lines_stay_within_the_budget():

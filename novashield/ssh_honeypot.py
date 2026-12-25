@@ -63,6 +63,7 @@ _server: asyncssh.SSHAcceptor | None = None
 _state: dict[str, Any] = {"port": 0, "shell": False, "error": "", "ai": False, "opts": None, "line_echo": True}
 TRICKLE_MAX_S = 25  # "slow": output that trickles in, at most this long per command
 _told: dict[str, float] = {}  # address -> when its AI verdict was reported
+_version_task: asyncio.Task | None = None  # keeps the listener's SSH version that of the invented machine
 _grace: "dict[str, tuple[asyncio.TimerHandle, _Session]]" = {}  # source -> its postponed score
 _places = honeypot.Places(MAX_CONNECTIONS, MAX_PER_SOURCE, MAX_PER_SENSOR)
 _recent: dict[str, list[float]] = defaultdict(list)
@@ -82,14 +83,18 @@ def _host_keys(sensor: int | None = None) -> list[asyncssh.SSHKey]:
     if sensor:
         d = d / f"sensor-{int(sensor)}"
     d.mkdir(parents=True, exist_ok=True)
-    keys = []
-    for alg, name, extra in (("ssh-ed25519", "ssh_host_ed25519_key", {}), ("ssh-rsa", "ssh_host_rsa_key", {"key_size": 2048})):
+    keys, new = [], False
+    # the first key is the seed of the invented server: new kinds only ever go to the end, and only a server that is made now
+    # gets them - one from before keeps the host keys its visitors know
+    for alg, name, extra in (("ssh-ed25519", "ssh_host_ed25519_key", {}), ("ssh-rsa", "ssh_host_rsa_key", {"key_size": 2048}),
+                             ("ecdsa-sha2-nistp256", "ssh_host_ecdsa_key", {})):
         p: Path = d / name
         try:
             keys.append(asyncssh.read_private_key(str(p)))
             continue
         except FileNotFoundError:
-            pass
+            if name == "ssh_host_ecdsa_key" and not new:
+                continue
         except ValueError as exc:  # empty or damaged (full disk, power cut): a new one, the old file stays
             log.warning("honeypot host key %s is not readable (%s) - a new one is made, the honeypot looks like another machine now", p, exc)
             p.replace(p.with_name(p.name + ".damaged"))
@@ -100,6 +105,7 @@ def _host_keys(sensor: int | None = None) -> list[asyncssh.SSHKey]:
             f.flush()
             os.fsync(f.fileno())
         tmp.replace(p)  # complete or not at all
+        new = new or not keys
         keys.append(k)
     _keys[sensor] = keys
     return keys
@@ -107,7 +113,14 @@ def _host_keys(sensor: int | None = None) -> list[asyncssh.SSHKey]:
 
 def identity(sensor: int | None = None) -> honeysys.Identity:
     """The invented server of this installation (or sensor): derived from its host key, the same after every restart."""
-    return honeysys.identity(honeysys.seed_of(_host_keys(sensor)[0].export_public_key(), sensor))
+    keys = _host_keys(sensor)
+    ident = honeysys.identity(honeysys.seed_of(keys[0].export_public_key(), sensor))
+    # /etc/ssh/*.pub shows the keys it presents, so they match the fingerprint a visitor saw
+    ident.host_keys = {_KINDS[k.get_algorithm()]: " ".join(k.export_public_key().decode().split()[:2]) for k in keys if k.get_algorithm() in _KINDS}
+    return ident
+
+
+_KINDS = {"ssh-ed25519": "ed25519", "ssh-rsa": "rsa", "ecdsa-sha2-nistp256": "ecdsa"}
 
 
 class _Session:
@@ -151,6 +164,7 @@ class HoneyServer(asyncssh.SSHServer):
         self.s: _Session | None = None
         self.conn: asyncssh.SSHServerConnection | None = None
         self.timer: asyncio.TimerHandle | None = None
+        self.reboot: asyncio.TimerHandle | None = None
         self.origin = (ip, port, sensor)  # a connection that arrived through a sensor server (sensors.py)
         self.waits: set[str] = set()  # why nothing is read from the connection now
 
@@ -175,6 +189,11 @@ class HoneyServer(asyncssh.SSHServer):
             conn._transport.max_size = READ_SIZE
         self._next()
         self.timer = asyncio.get_running_loop().call_later(OPEN_SECONDS, self._expire)
+        # The invented reboot cuts the connection like a real one, whatever runs on it: behind it are another kernel and
+        # maybe another OpenSSH than the one that greeted. Who came while the machine is down is gone when it is back.
+        ident, now = identity(self.origin[2]), time.time()
+        left = ident.up_for(now)
+        self.reboot = asyncio.get_running_loop().call_later(max(0.0, left if left > 0 else ident.next_boot(now) - now), conn.abort)
 
     def _receive(self, data: bytes, datatype: Any = None) -> None:
         _share_now(self.s, self.received, data, datatype)
@@ -215,6 +234,8 @@ class HoneyServer(asyncssh.SSHServer):
     def connection_lost(self, exc: Exception | None) -> None:
         if self.timer is not None:
             self.timer.cancel()
+        if self.reboot is not None:
+            self.reboot.cancel()
         if self.conn is not None:
             _SESSIONS.pop(id(self.conn), None)
         if self.s is not None:
@@ -681,6 +702,10 @@ class _Screen:
 async def _session(process: asyncssh.SSHServerProcess, s: _Session) -> int:
     """ssh host 'command', or a terminal: (exit status)."""
     terminal = process.command is None
+    if (await _share(s, identity, s.sensor)).up_for(time.time()) <= 0:  # the invented machine reboots right now: whoever gets in is out again
+        if not terminal:
+            _typed(s, process.command[:4096])
+        return 1
     async with s.lock:
         if s.lines >= AI_MAX_INPUT:
             return 1
@@ -841,11 +866,49 @@ async def reconfigure(port: int, shell: bool = False, ai: bool = False, world: A
         return status()
     try:
         _server = await asyncssh.create_server(lambda: HoneyServer(bool(shell)), host="", port=port, **_server_options())
+        _follow_reboots()
         log.info("SSH honeypot listening on port %s (%s)", port, "fake shell" if shell else "credential capture")
     except Exception as exc:  # noqa: BLE001 - port in use, no host key ...: a decoy never keeps NovaShield from starting
         _state["error"] = str(getattr(exc, "strerror", None) or exc)
         log.warning("SSH honeypot on port %s failed: %s", port, exc)
     return status()
+
+
+def _sync_version() -> None:
+    """After the invented machine's reboot new connections meet its new OpenSSH (those open were cut by it)."""
+    v = identity().ssh_version
+    if _server is not None and v != _state.get("version"):
+        if _state.get("version"):
+            _server.update(server_version=v)
+            log.info("SSH honeypot: the invented server rebooted, now %s", v)
+        _state["version"] = v
+
+
+def _until_reboot(every: float) -> float:
+    """Seconds to wait for the next look: up to the invented reboot, so new connections meet the new OpenSSH from its
+    first second on - and at most `every`."""
+    try:
+        now = time.time()
+        return max(0.05, min(every, identity().next_boot(now) - now + 0.05))
+    except Exception:  # noqa: BLE001 - a machine without a rhythm: the plain interval
+        return every
+
+
+def _follow_reboots(every: float = 60.0) -> None:
+    global _version_task
+    _state["version"] = identity().ssh_version
+    if _version_task is not None and not _version_task.done():
+        return
+
+    async def loop() -> None:
+        while _server is not None:
+            await asyncio.sleep(_until_reboot(every))
+            try:
+                _sync_version()
+            except Exception:  # noqa: BLE001 - never let this end the honeypot
+                log.exception("SSH honeypot: version update failed")
+
+    _version_task = asyncio.ensure_future(loop())
 
 
 def status() -> dict[str, Any]:

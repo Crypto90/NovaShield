@@ -17,7 +17,9 @@ installed"; arithmetic in `$((...))` is evaluated by a small integer parser, nev
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
+import json
 import logging
 import math
 import re
@@ -27,7 +29,7 @@ import traceback
 from collections import OrderedDict, deque
 from typing import Any, Callable, Iterable
 
-from . import honeymatch, honeyworld
+from . import honeymatch, honeypatches, honeyworld
 
 log = logging.getLogger("novashield.honeysys")
 
@@ -39,24 +41,29 @@ ARG_WORDS, ARG_TEXT = 10_000, 131_072  # words and characters after the name of 
 MAX_NEST = 30  # loops, $(...), bash -c in each other
 ENV_MAX = 32768  # characters in all variables, and in the history
 DAY = 86400
+# the kernel's compiler when no patch level tells it (its Debian version), and the release's binutils
+KERNEL_GCC = {"20.04": "9.4.0-1ubuntu1~20.04.2", "22.04": "11.4.0-1ubuntu1~22.04", "24.04": "13.3.0-6ubuntu2~24.04"}
+BINUTILS = {"20.04": "2.34", "22.04": "2.38", "24.04": "2.42"}
+RELEASED = honeypatches.RELEASED  # the day each release came out
+CLOUD_INIT_GA = {"20.04": "20.1-10-g71af48df-0ubuntu5", "22.04": "22.1-14-g2e17a0d6-0ubuntu1~22.04.5", "24.04": "24.1.3-0ubuntu3"}
 
 # --------------------------------------------------------------------------- the machine
 
 RELEASES = (
     {"id": "20.04", "pretty": ("Ubuntu 20.04.6 LTS",), "code": "focal", "name": "Focal Fossa", "kernel": "5.4.0", "abi": (182, 216),
      "base": 1713225600, "build": 20, "preempt": "", "ssh": ("OpenSSH_8.2p1 Ubuntu-4ubuntu0.11", "OpenSSH_8.2p1 Ubuntu-4ubuntu0.12"),
-     "gcc": "gcc (Ubuntu 9.4.0-1ubuntu1~20.04.2) 9.4.0, GNU ld (GNU Binutils for Ubuntu) 2.34", "php": "7.4", "pg": "12", "perl": "30",
+     "php": "7.4", "pg": "12", "perl": "30",
      "sshd": "/usr/sbin/sshd -D", "cron": "/usr/sbin/cron -f", "procps": "3.3.16", "bash": "5.0.17(1)-release"},
     {"id": "22.04", "pretty": ("Ubuntu 22.04.4 LTS", "Ubuntu 22.04.5 LTS"), "code": "jammy", "name": "Jammy Jellyfish", "kernel": "5.15.0",
      "abi": (101, 131), "base": 1707782400, "build": 10, "preempt": "",
      "ssh": ("OpenSSH_8.9p1 Ubuntu-3ubuntu0.10", "OpenSSH_8.9p1 Ubuntu-3ubuntu0.11", "OpenSSH_8.9p1 Ubuntu-3ubuntu0.13"),
-     "gcc": "x86_64-linux-gnu-gcc-12 (Ubuntu 12.3.0-1ubuntu1~22.04) 12.3.0, GNU ld (GNU Binutils for Ubuntu) 2.38", "php": "8.1", "pg": "14",
+     "php": "8.1", "pg": "14",
      "perl": "34", "sshd": "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups", "cron": "/usr/sbin/cron -f -P", "procps": "3.3.17",
      "bash": "5.1.16(1)-release"},
     {"id": "24.04", "pretty": ("Ubuntu 24.04.1 LTS", "Ubuntu 24.04.2 LTS", "Ubuntu 24.04.3 LTS"), "code": "noble", "name": "Noble Numbat",
      "kernel": "6.8.0", "abi": (40, 64), "base": 1721001600, "build": 0, "preempt": " PREEMPT_DYNAMIC",
      "ssh": ("OpenSSH_9.6p1 Ubuntu-3ubuntu13.5", "OpenSSH_9.6p1 Ubuntu-3ubuntu13.8", "OpenSSH_9.6p1 Ubuntu-3ubuntu13.11"),
-     "gcc": "x86_64-linux-gnu-gcc-13 (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42", "php": "8.3", "pg": "16",
+     "php": "8.3", "pg": "16",
      "perl": "38", "sshd": "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups", "cron": "/usr/sbin/cron -f -P", "procps": "4.0.4",
      "bash": "5.2.21(1)-release"},
 )
@@ -93,22 +100,31 @@ def _hostname(r, ip: str, cores: int, mem_gb: int, cloud: bool) -> str:
             f"vps{r.randint(100000, 999999)}", f"{w}{r.randint(1, 9)}", f"{w}-{city}-{n:02d}")[style]
 
 
+SETTLED = 26 * 3600  # a level's packages are all out this long after the start of its day; an upgrade starts up to 50 minutes before its boot
+
+
+BUILT = ("vim", "docker.io", "apache2")  # packages whose programs tell when they were built (and PHP, whose name has its version)
+
+
+def _some_days_before(day: int, name: str, version: str) -> int:
+    """A build time where no list has one: the same for a package version on every boot."""
+    h = int(hashlib.md5(f"{name}:{version}".encode(), usedforsecurity=False).hexdigest()[:8], 16)
+    return day - (3 + h % 20) * DAY - (h >> 8) % DAY
+
+
 class Identity:
     """One invented server. Everything is derived from the seed; time-dependent values from the seed and the clock."""
 
-    def __init__(self, seed: str) -> None:
+    def __init__(self, seed: str, now: float | None = None, keep: bool = False) -> None:
         self.seed = seed
         r = _r(seed, "identity")
         rel = self.rel = r.choice(RELEASES)
-        self.version_id, self.pretty, self.codename = rel["id"], r.choice(rel["pretty"]), rel["code"]
-        self.ssh_version = r.choice(rel["ssh"])
-        abi = r.randint(*rel["abi"])
-        self.kernel_release = f"{rel['kernel']}-{abi}-generic"
-        self.kernel_built = rel["base"] + (abi - rel["abi"][0]) * 11 * DAY + r.randint(0, 5 * DAY)
-        b = time.gmtime(self.kernel_built)
-        self.kernel_version = (f"#{abi + rel['build']}-Ubuntu SMP{rel['preempt']} {time.strftime('%a %b', b)} {b.tm_mday:>2} "
-                               f"{time.strftime('%H:%M:%S UTC %Y', b)}")
-        self.installed = self.kernel_built - r.randint(40, 420) * DAY
+        self.version_id, self.codename = rel["id"], rel["code"]
+        # Drawn as always, so that every value after them (host name, hardware, addresses) stays what an installation
+        # has shown so far. The software itself comes from the machine's patch level, chosen at the end (_software).
+        drawn = {"pretty": r.choice(rel["pretty"]), "ssh": r.choice(rel["ssh"]), "abi": r.randint(*rel["abi"])}
+        drawn["built"] = rel["base"] + (drawn["abi"] - rel["abi"][0]) * 11 * DAY + r.randint(0, 5 * DAY)
+        drawn["installed"] = drawn["built"] - r.randint(40, 420) * DAY
         cpu = self.cpu = r.choice(CPUS)
         self.cores = r.choice((2, 2, 4, 4, 4, 6, 8))
         mem_gb = self.mem_gb = {2: r.choice((2, 4)), 4: r.choice((8, 8, 16)), 6: 16, 8: r.choice((16, 32))}[self.cores]
@@ -136,16 +152,140 @@ class Identity:
         self.disk_growth = r.uniform(2, 60) * 1024 ** 2  # bytes a day
         self.mysql_rate = _r(seed, "mysql").uniform(0.2, 20) / 60  # the other clients' connections a second (own stream: the rest stays)
         self._mysql_boot, self._mysql_id = 0.0, 0
+        self.host_keys: dict[str, str] = {}  # kind (ed25519, ecdsa, rsa) -> "type base64" of the honeypot's real host keys
+        self._software(time.time() if now is None else now, drawn, keep)
+        # What the patch level lists say beyond the machine's own level. Worked out here: the process of the fake shell
+        # (honeybox.py) gets the machine with every line and never reads a file of NovaShield's.
+        levels = honeypatches.levels().get(self.version_id) or ()
+        self.built = {n: self._built(levels, n, self.patch["packages"][n]) for n in (*BUILT, f"php{rel['php']}-cli") if self.patch and n in self.patch["packages"]}
+        came = [v for day, v in honeypatches.published(self.version_id, "cloud-init") if day <= self.installed]
+        self.first_cloud_init = came[-1] if came else CLOUD_INIT_GA[self.version_id]  # the newest out by the installation, else the one the release came with
+
+    def _built(self, levels: Any, name: str, version: str) -> int:
+        """When a package version was built: as a level that has it says, else some days before the first level that has it."""
+        known = [lv for lv in (self.patch, *levels) if lv and lv["packages"].get(name) == version]
+        made = next((lv["built"][name] for lv in known if name in lv.get("built", {})), None)
+        if made is not None:
+            return made
+        return _some_days_before(next((lv["date"] for lv in levels if lv["packages"].get(name) == version), self.patch["date"] if self.patch else self.kernel_built), name, version)
+
+    def _software(self, now: float, drawn: dict[str, Any], keep: bool) -> None:
+        """Kernel, OpenSSH, point release and every package version: one patch level. The admin runs `apt upgrade`, then
+        reboots: a level arrives minutes before the first boot that runs it, never while a boot goes on.
+        keep: what the machine showed last is kept (honeypatches.running) and binds what it shows next, whatever list is in
+        use by then: the same boot shows the same, a later one never an older level nor an upgrade it had not seen yet."""
+        self.booted = boot = self.boot(now)  # the boot this software runs since: identity() builds the machine again after the next one
+        kept = honeypatches.running(self.seed, self.version_id) if keep else None
+        if kept and kept.boot > boot:  # the clock is behind what it was: worked out from the list alone, what is kept stays for later
+            kept, keep = None, False
+        if kept is None or kept.boot != boot:
+            levels = sorted(honeypatches.levels().get(self.version_id) or (), key=lambda x: x["date"])
+            ran = self._ran(levels, boot)
+            if kept and (ran is None or ran["date"] <= kept.level["date"]):  # nothing newer (or no usable list): it goes on as it was
+                kept = kept._replace(boot=boot)
+            elif ran is None:  # no level older than this boot: the values drawn on their own, as before the patch levels
+                return self._drawn(drawn)
+            else:
+                kept = self._upgraded(levels, boot, ran, kept)
+            if keep:
+                honeypatches.keep(self.seed, self.version_id, kept)
+        _, p, self.previous, self.upgraded, self.kernel_upgraded, self.old_kernel, self.old_kernel_upgraded = kept
+        self.patch = p
+        pk = p["packages"]
+        self.pretty = p["pretty"]
+        upstream, _, debian = pk["openssh-server"].split(":", 1)[1].partition("-")
+        self.ssh_version = f"OpenSSH_{upstream} Ubuntu-{debian}"
+        self.kernel_release = f"{p['kernel']}-generic"
+        self.kernel_built, self.kernel_host, self.kernel_gcc = p["kernel_built"], p["host"], p["gcc"]
+        # installed before any level a list may carry, on a day of its own: the one drawn so far where it fits. It depends on
+        # nothing that changes, so the files of the installation keep their times whatever the machine runs
+        lo, hi = RELEASED[self.version_id] + 14 * DAY, honeypatches.OLDEST[self.version_id] - 30 * DAY
+        self.installed = drawn["installed"] if lo <= drawn["installed"] < hi else _r(self.seed, "installed").randrange(lo, hi)
+        self.kernel_version = p["uts"]  # the kernel's own build stamp: #140-Ubuntu SMP Wed Dec 18 17:59:53 UTC 2024
+
+    def _upgraded(self, levels: list[dict[str, Any]], boot: float, p: dict[str, Any], kept: honeypatches.Running | None) -> honeypatches.Running:
+        """The machine at a boot that runs level p, newer than the one kept: which boots before it ran p, its kernel and the
+        kernel before that. Up to the boot kept it ran what is kept, whatever the list says now."""
+        since = self._period_of(kept.boot) + 1 if kept else None
+
+        def before(k: int) -> dict[str, Any] | None:  # the level the boot before the k-th ran
+            x = self._ran(levels, self._boot_at(k - 1)) if k != since else None
+            return kept.level if kept and (x is None or x["date"] < kept.level["date"]) else x
+
+        def first(k: int, what: str) -> int:  # the first boot in a row that ran the same (date: level, kernel) as the k-th
+            x = self._ran(levels, self._boot_at(k))
+            while k != since and (y := before(k)) and y[what] == x[what]:
+                k -= 1
+            return k
+
+        def upgrade(k: int) -> float:  # the `apt upgrade` right before the k-th boot, which runs its level for the first time
+            return self._boot_at(k) - _r(self.seed, "upgrade", k).randint(600, 3000)
+
+        k = first(self._period_of(boot), "date")
+        previous = before(k)
+        n = first(k, "kernel")
+        old = before(n)
+        if kept and p["kernel"] == kept.level["kernel"]:
+            return kept._replace(boot=boot, level=p, previous=previous, upgraded=upgrade(k))
+        old_since = 0.0 if old is None else kept.kernel_upgraded if kept and old["kernel"] == kept.level["kernel"] else upgrade(first(n - 1, "kernel"))
+        return honeypatches.Running(boot, p, previous, upgrade(k), upgrade(n), old, old_since)
+
+    def upgrade_end(self, start: float) -> float:
+        """When an `apt upgrade` was done: some minutes later, and before the reboot (ten minutes after its start, or more)."""
+        return start + _r(self.seed, "upgrade-end", int(start)).randint(110, 440)
+
+    def _drawn(self, drawn: dict[str, Any]) -> None:
+        """Without a usable patch level: the values drawn on their own, as before the patch levels."""
+        rel = self.rel
+        self.patch, self.previous, self.upgraded = None, None, 0.0
+        self.old_kernel, self.kernel_upgraded, self.old_kernel_upgraded = None, 0.0, 0.0
+        self.pretty, self.ssh_version, abi = drawn["pretty"], drawn["ssh"], drawn["abi"]
+        self.kernel_release = f"{rel['kernel']}-{abi}-generic"
+        self.kernel_built, self.installed = drawn["built"], drawn["installed"]
+        self.kernel_host, self.kernel_gcc = f"buildd@lcy02-amd64-{_r(self.seed, 'b').randint(10, 99):03d}", KERNEL_GCC[self.version_id]
+        build = abi + rel["build"]
+        b = time.gmtime(self.kernel_built)
+        self.kernel_version = (f"#{build}-Ubuntu SMP{self.rel['preempt']} {time.strftime('%a %b', b)} {b.tm_mday:>2} "
+                               f"{time.strftime('%H:%M:%S UTC %Y', b)}")
+
+    def package(self, name: str) -> str | None:
+        """Version of an installed package on this machine (from its patch level), None if it is not there."""
+        return self.patch["packages"].get(name) if self.patch else None
 
     # ------------------------------------------------------------- what changes with time
+
+    def _boot_at(self, k: int) -> float:
+        """The k-th boot of the machine's rhythm (one a period, at some hour of the period's first day)."""
+        return float(self.phase + k * self.period + _r(self.seed, "boot", k).randint(0, 5 * 3600))
+
+    def _period_of(self, boot: float) -> int:
+        """The k of _boot_at(k)."""
+        return int((boot - self.phase) // self.period)
 
     def boot(self, now: float) -> float:
         k = int((now - self.phase) // self.period)
         for kk in (k, k - 1, k - 2):
-            t = self.phase + kk * self.period + _r(self.seed, "boot", kk).randint(0, 5 * 3600)
+            t = self._boot_at(kk)
             if t <= now - 300:
-                return float(t)
+                return t
         return now - 3600.0
+
+    def _ran(self, levels: list[dict[str, Any]], boot: float) -> dict[str, Any] | None:
+        """The level of a list (oldest first) that a boot runs: the newest that was out when the admin ran `apt upgrade`, minutes
+        before it. Later boots never run an older one. None: every level came out after the boot, or just before it."""
+        due = [x for x in levels if x["date"] + SETTLED <= boot]
+        return due[-1] if due else None
+
+    def next_boot(self, now: float) -> float:
+        """When boot() next names another boot: 300 s after the next boot of the rhythm (it counts once it is that old)."""
+        b = self.boot(now)
+        k = self._period_of(b)
+        nxt = next(t for t in (self._boot_at(k + 1), self._boot_at(k + 2)) if t > b)
+        return nxt + 300
+
+    def up_for(self, now: float) -> float:
+        """Seconds until the machine goes down for its next reboot; 0 or less while it reboots: nobody is logged in then."""
+        return self.next_boot(now) - 300 - now
 
     def uptime(self, now: float) -> float:
         return now - self.boot(now)
@@ -228,11 +368,13 @@ class Identity:
         if port in (23, 2323):
             return f"{self.pretty}\r\n{self.hostname} login: ".encode()
         if port in (21, 2121):
-            return f"220 (vsFTPd 3.0.{3 if v == '20.04' else 5})\r\n".encode()
+            ftp = (self.package("vsftpd") or f"3.0.{3 if v == '20.04' else 5}-").split("-")[0]
+            return f"220 (vsFTPd {ftp})\r\n".encode()
         if port in (25, 587, 2525):
             return f"220 {self.hostname} ESMTP Postfix (Ubuntu)\r\n".encode()
         if port == 3306:
-            version = {"20.04": "8.0.36-0ubuntu0.20.04.1", "22.04": "8.0.40-0ubuntu0.22.04.1", "24.04": "8.0.40-0ubuntu0.24.04.1"}[v]
+            version = self.package("mysql-server-8.0") or {"20.04": "8.0.36-0ubuntu0.20.04.1", "22.04": "8.0.40-0ubuntu0.22.04.1",
+                                                            "24.04": "8.0.40-0ubuntu0.24.04.1"}[v]
             salt = _mysql_scramble()  # like mysqld: a new one for every connection
             payload = (b"\x0a" + version.encode() + b"\x00" + self._mysql_connection_id(time.time() if now is None else now).to_bytes(4, "little") + salt[:8] + b"\x00" + b"\xff\xff"
                        + b"\xff" + b"\x02\x00" + b"\xff\xdf" + b"\x15" + b"\x00" * 10 + salt[8:] + b"\x00" + b"caching_sha2_password\x00")
@@ -269,10 +411,45 @@ def _mysql_scramble() -> bytes:
     return bytes({0: 1, 36: 37}.get(b, b) for b in (x & 0x7F for x in secrets.token_bytes(20)))
 
 
-def identity(seed: str) -> Identity:
+def program_size(name: str) -> int:
+    """Size of a program file: the real one for the common ones, else one of its own between 30 and 230 kB."""
+    return SIZES.get(name, 30000 + int(hashlib.md5(name.encode(), usedforsecurity=False).hexdigest()[:4], 16) * 3)
+
+
+def bin_path(cmd: str) -> str:
+    return f"/usr/{'sbin' if cmd in SBIN else 'bin'}/{cmd}"
+
+
+def host_pub(i: Identity, kind: str) -> str:
+    """/etc/ssh/ssh_host_<kind>_key.pub: the public host key the honeypot really presents (Identity.host_keys, set by the SSH
+    honeypot), so it matches the fingerprint a visitor saw; without one a valid key of the seed's own."""
+    key = i.host_keys.get(kind)
+    if key is None:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+
+        d = hashlib.sha256(f"{i.seed}:hostkey:{kind}".encode()).digest()
+        if kind == "ed25519":
+            pub = ed25519.Ed25519PrivateKey.from_private_bytes(d).public_key()
+        elif kind == "ecdsa":
+            pub = ec.derive_private_key(int.from_bytes(d, "big") % (2 ** 255) + 1, ec.SECP256R1()).public_key()
+        else:  # an odd 3072-bit modulus: what ssh-keygen -l reads as an RSA key (a real one cannot be derived from a seed)
+            n = bytearray(b"".join(hashlib.sha512(d + bytes([k])).digest() for k in range(6)))
+            n[0] |= 0x80
+            n[-1] |= 1
+            blob = b"\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x03\x01\x00\x01" + (len(n) + 1).to_bytes(4, "big") + b"\x00" + bytes(n)
+            return f"ssh-rsa {base64.b64encode(blob).decode()} root@{i.hostname}\n"
+        key = pub.public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+    return f"{key} root@{i.hostname}\n"
+
+
+def identity(seed: str, now: float | None = None) -> Identity:
+    """The machine of a seed, as it runs now: built again once it has rebooted, so a new patch level comes with a reboot
+    only - never while the uptime goes on."""
+    now = time.time() if now is None else now
     ident = _ids.get(seed)
-    if ident is None:
-        ident = _ids[seed] = Identity(seed)
+    if ident is None or ident.boot(now) != ident.booted:
+        ident = _ids[seed] = Identity(seed, now, keep=True)
         while len(_ids) > 64:
             _ids.popitem(last=False)
     return ident
@@ -593,7 +770,8 @@ class Reader:
 ERR_RE = re.compile(r"^(-bash: |bash: |\S+: (cannot|can't|invalid|missing|unrecognized|unknown)|\S+: .*: (No such file or directory|Is a directory|"
                     r"Not a directory|Permission denied|File exists|Directory not empty|No such process|not found)|Command '.*' not found|"
                     r"usage:|Usage:|E: |W: |Err:)", re.I)
-NOT_INSTALLED = {"python3": "python3", "python": "python3", "python2": "python2", "pip": "python3-pip", "pip3": "python3-pip", "php": f"php-cli",
+NOT_INSTALLED = {"python3": "python3", "python": "python3", "python2": "python2", "pip": "python3-pip", "pip3": "python3-pip", "php": "php-cli",
+                 "nginx": "nginx-core", "mysql": "mysql-client-core-8.0",
                  "node": "nodejs", "nodejs": "nodejs", "npm": "npm", "ruby": "ruby", "gcc": "gcc", "cc": "gcc", "g++": "g++", "make": "make",
                  "java": "openjdk-17-jre-headless", "go": "golang-go", "lua": "lua5.4", "ifconfig": "net-tools", "netstat": "net-tools",
                  "route": "net-tools", "arp": "net-tools", "nmap": "nmap", "masscan": "masscan", "zmap": "zmap", "docker": "docker.io",
@@ -608,11 +786,201 @@ INSTALLED = ("bash", "sh", "dash", "ls", "cat", "echo", "printf", "cp", "mv", "r
              "sha256sum", "strings", "less", "more", "tar", "gzip", "gunzip", "zcat", "env", "printenv", "nohup", "timeout", "perl", "vi", "vim", "nano",
              "tmux", "screen", "history", "getconf", "arch", "lsb_release", "timedatectl", "systemd-detect-virt", "locale", "chattr", "lsattr",
              "iptables", "ufw", "nft", "shutdown", "reboot", "users", "true", "false", "test", "basename", "dirname", "realpath", "readlink", "rev",
-             "nl", "seq", "yes", "expr", "openssl", "lsof", "fuser", "watch", "clear", "reset", "tput", "stty", "mysql", "logger", "chage", "visudo")
+             "nl", "seq", "yes", "expr", "openssl", "lsof", "fuser", "watch", "clear", "reset", "tput", "stty", "logger", "chage", "visudo", "sshd",
+             "dpkg-query", "apt-cache")
+STACK_COMMANDS = {"nginx": ("nginx",), "docker": ("docker", "dockerd", "containerd", "ctr", "runc"), "php": ("php",), "mysql": ("mysql",)}  # there with the service only
+# packages of a service, shown when the machine runs it ({php}/{pg}: the release's)
+STACK_PACKAGES = {"nginx": ("nginx",), "mysql": ("mysql-server-8.0", "mysql-client-8.0"), "php": ("php{php}-fpm", "php{php}-cli"),
+                  "postgres": ("postgresql-{pg}",), "redis": ("redis-server",), "docker": ("docker.io",), "apache2": ("apache2",)}
+# `--version` of the common tools: the package they come from, its upstream version decides the text (System.version_text)
+GPL3 = ("License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\n"
+        "This is free software: you are free to change and redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.\n")
+COREUTILS = ("ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "chmod", "chown", "ln", "cut", "sort", "uniq", "head", "tail", "wc", "tr",
+             "tee", "du", "df", "date", "sleep", "nproc", "env", "printenv", "basename", "dirname", "md5sum", "sha1sum", "sha256sum", "base64", "id",
+             "whoami", "uname", "stat", "seq", "yes", "nl", "timeout", "nohup", "users", "groups", "realpath", "readlink", "arch")
+COREUTILS_AUTHORS = {"ls": "Richard M. Stallman and David MacKenzie", "cat": "Torbjorn Granlund and Richard M. Stallman",
+                     "cp": "Torbjorn Granlund, David MacKenzie, and Jim Meyering", "mv": "Mike Parker, David MacKenzie, and Jim Meyering",
+                     "rm": "Paul Rubin, David MacKenzie, Richard M. Stallman,\nand Jim Meyering", "head": "David MacKenzie and Jim Meyering",
+                     "tail": "Paul Rubin, David MacKenzie, Ian Lance Taylor,\nand Jim Meyering", "wc": "Paul Rubin and David MacKenzie",
+                     "id": "Arnold Robbins and David MacKenzie", "whoami": "Richard Mlynarik", "sort": "Mike Haertel and Paul Eggert",
+                     "chmod": "David MacKenzie and Jim Meyering", "sleep": "Jim Meyering and Paul Eggert", "base64": "Simon Josefsson",
+                     "md5sum": "Ulrich Drepper, Scott Miller, and David Madore", "sha256sum": "Ulrich Drepper, Scott Miller, and David Madore",
+                     "sha1sum": "Ulrich Drepper, Scott Miller, and David Madore", "stat": "Michael Meskes",
+                     "du": "Torbjorn Granlund, David MacKenzie, Paul Eggert,\nand Jim Meyering", "df": "Torbjorn Granlund, David MacKenzie, and Paul Eggert",
+                     "env": "Richard Mlynarik, David MacKenzie, and Assaf Gordon", "tee": "Mike Parker, Richard M. Stallman, and David MacKenzie"}
+COPYRIGHT = {"coreutils": {"8.30": 2018, "8.32": 2020, "9.4": 2023}, "grep": {"3.4": 2020, "3.7": 2021, "3.11": 2023},
+             "sed": {"4.7": 2018, "4.8": 2020, "4.9": 2022}, "tar": {"1.30": 2017, "1.34": 2021, "1.35": 2023}, "gzip": {"1.10": 2018, "1.12": 2022},
+             "less": {"551": 2019, "590": 2021}}
+PROCPS = ("ps", "free", "uptime", "w", "pgrep", "pkill", "watch", "top", "pidof")
+UTIL_LINUX = ("lsblk", "dmesg", "more", "lscpu", "su", "logger", "mount")
+SCREEN_DATES = {"4.8.0": "05-Feb-20", "4.9.0": "30-Jan-22", "4.9.1": "20-Aug-23"}
+VIM_DATES = {"8.1": "2018 May 18", "8.2": "2019 Dec 12", "9.1": "2024 Jan 02"}
+
+# commands a package brings, there when `dpkg -l` lists the package (postgresql-<n>: any version)
+PACKAGE_COMMANDS = {"git": ("git",), "snapd": ("snap",), "cloud-init": ("cloud-init",), "netplan.io": ("netplan",), "mysql-server-8.0": ("mysqld",),
+                    "postgresql": ("psql",), "redis-server": ("redis-cli", "redis-server"), "apache2": ("apache2", "apache2ctl"),
+                    "docker.io": ("docker", "dockerd"),
+                    **{f"php{r['php']}-{x}": (f"php{r['php']}" if x == "cli" else f"php-fpm{r['php']}",) for r in RELEASES for x in ("cli", "fpm")}}
+# the package a command comes from (dpkg -L)
+PACKAGE_OF = {**{c: p for p, cs in PACKAGE_COMMANDS.items() for c in cs}, **{c: "coreutils" for c in COREUTILS},
+              **{c: "procps" for c in PROCPS}, **{c: "util-linux" for c in UTIL_LINUX},
+              **{c: p for p, cs in {"grep": ("grep", "egrep", "fgrep"), "sed": ("sed",), "tar": ("tar",), "gzip": ("gzip", "gunzip", "zcat"),
+                                    "bash": ("bash",), "dash": ("dash", "sh"), "less": ("less",), "nano": ("nano",), "vim": ("vim",),
+                                    "tmux": ("tmux",), "screen": ("screen",), "sudo": ("sudo", "visudo"), "ufw": ("ufw",),
+                                    "iptables": ("iptables", "iptables-save"), "curl": ("curl",), "wget": ("wget",), "rsync": ("rsync",),
+                                    "openssh-client": ("ssh", "scp", "sftp"), "openssh-server": ("sshd",), "nginx": ("nginx",),
+                                    "mysql-client-8.0": ("mysql",), "openssl": ("openssl",), "apt": ("apt", "apt-get", "apt-cache"),
+                                    "dpkg": ("dpkg", "dpkg-query"), "systemd": ("systemctl", "journalctl", "hostnamectl", "timedatectl"),
+                                    "iproute2": ("ip", "ss"), "perl-base": ("perl",)}.items() for c in cs}}
+SERVICE_PACKAGE = re.compile(r"(mysql-(server|client)-[\d.]+|nginx|vsftpd|postfix|apache2|redis-server|docker\.io|php[\d.]+-\w+|postgresql-\d+)")
+# docker.io: (API version, oldest API it still serves) by docker release, and (Go, containerd, runc) as Ubuntu built it
+DOCKER_API = {(20, 10): ("1.41", "1.12"), (24, 0): ("1.43", "1.12"), (26, 1): ("1.45", "1.24"), (28, 2): ("1.50", "1.24"), (29, 1): ("1.52", "1.44")}
+DOCKER_PARTS = {("20.04", (20, 10)): ("go1.18.1", "1.6.12", "1.1.4-0ubuntu1~20.04.1"), ("20.04", (26, 1)): ("go1.21.13", "1.7.12", "1.1.12-0ubuntu1~20.04.1"),
+                ("22.04", (28, 2)): ("go1.23.1", "1.7.27", "1.2.5-0ubuntu1~22.04.1"), ("22.04", (29, 1)): ("go1.24.4", "1.7.28", "1.3.3-0ubuntu1~22.04.2"),
+                ("24.04", (28, 2)): ("go1.23.1", "1.7.27", "1.2.5-0ubuntu1~24.04.1"), ("24.04", (29, 1)): ("go1.24.4", "1.7.28", "1.3.3-0ubuntu1~24.04.2"),
+                None: ("go1.21.1", "1.7.12", "1.1.12-0ubuntu2~22.04.1")}
+OPENSSL = {"20.04": "OpenSSL 1.1.1f  31 Mar 2020", "22.04": "OpenSSL 3.0.2 15 Mar 2022", "24.04": "OpenSSL 3.0.13 30 Jan 2024"}
+# what the libraries behind `curl --version` and the build of systemd are on each release: (libraries, day, features added)
+CURL_BUILD = {
+    "20.04": ("OpenSSL/1.1.1f zlib/1.2.11 brotli/1.0.7 libidn2/2.2.0 libpsl/0.21.0 (+libidn2/2.2.0) libssh/0.9.3/openssl/zlib nghttp2/1.40.0 librtmp/2.3",
+              "2020-01-08", "dict file ftp ftps gopher http https imap imaps ldap ldaps pop3 pop3s rtmp rtsp scp sftp smb smbs smtp smtps telnet tftp",
+              "AsynchDNS brotli GSS-API HTTP2 HTTPS-proxy IDN IPv6 Kerberos Largefile libz NTLM NTLM_WB PSL SPNEGO SSL TLS-SRP UnixSockets"),
+    "22.04": ("OpenSSL/3.0.2 zlib/1.2.11 brotli/1.0.9 zstd/1.4.8 libidn2/2.3.2 libpsl/0.21.0 (+libidn2/2.3.2) libssh/0.9.6/openssl/zlib nghttp2/1.43.0 "
+              "librtmp/2.3 OpenLDAP/2.5.19", "2022-01-05",
+              "dict file ftp ftps gopher gophers http https imap imaps ldap ldaps mqtt pop3 pop3s rtmp rtsp scp sftp smb smbs smtp smtps telnet tftp",
+              "alt-svc AsynchDNS brotli GSS-API HSTS HTTP2 HTTPS-proxy IDN IPv6 Kerberos Largefile libz NTLM NTLM_WB PSL SPNEGO SSL TLS-SRP UnixSockets zstd"),
+    "24.04": ("OpenSSL/3.0.13 zlib/1.3 brotli/1.1.0 zstd/1.5.5 libidn2/2.3.7 libpsl/0.21.2 (+libidn2/2.3.7) libssh/0.10.6/openssl/zlib nghttp2/1.59.0 "
+              "librtmp/2.3 OpenLDAP/2.6.7", "2023-12-06, security patched: {v}",
+              "dict file ftp ftps gopher gophers http https imap imaps ldap ldaps mqtt pop3 pop3s rtmp rtsp scp sftp smb smbs smtp smtps telnet tftp",
+              "alt-svc AsynchDNS brotli GSS-API HSTS HTTP2 HTTPS-proxy IDN IPv6 Kerberos Largefile libz NTLM PSL SPNEGO SSL threadsafe TLS-SRP UnixSockets zstd")}
+SYSTEMD_BUILD = {
+    "20.04": "+PAM +AUDIT +SELINUX +IMA +APPARMOR +SMACK +SYSVINIT +UTMP +LIBCRYPTSETUP +GCRYPT +GNUTLS +ACL +XZ +LZ4 +SECCOMP +BLKID +ELFUTILS "
+             "+KMOD +IDN2 -IDN +PCRE2 default-hierarchy=hybrid",
+    "22.04": "+PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT +GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD "
+             "+LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY -P11KIT -QRENCODE +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified",
+    "24.04": "+PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD "
+             "+LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP +SYSVINIT "
+             "default-hierarchy=unified"}
+IPROUTE2 = {"20.04": "iproute2-ss200127", "22.04": "iproute2-5.15.0, libbpf 0.5.0", "24.04": "iproute2-6.1.0, libbpf 1.3.0"}
+# docker's options that take the next word as their value: the ones before the command, and those of the commands
+DOCKER_VALUES = frozenset("-H --host --context --config -l --log-level".split())
+DOCKER_RUN_VALUES = frozenset((
+    "-v -p -e -w -u -h -m -l -a -c --name --volume --publish --env --env-file --network --net --workdir --user --hostname --memory --cpus --restart "
+    "--entrypoint --mount --label --cap-add --cap-drop --device --pid --ipc --uts --userns --security-opt --platform --pull --runtime --shm-size "
+    "--ulimit --add-host --dns --log-driver --log-opt --gpus --cidfile --link --expose --tmpfs --volumes-from --cgroupns --stop-signal").split())
+DOCKER_LIST_VALUES = frozenset("-f --filter --format -n --last".split())
+PACKAGE_INFO = {  # name: (section, architecture, description) - what `dpkg -l` and `dpkg -s` say
+    "apache2": ("httpd", "amd64", "Apache HTTP Server"), "apt": ("admin", "amd64", "commandline package manager"),
+    "base-files": ("admin", "amd64", "Debian base system miscellaneous files"), "bash": ("shells", "amd64", "GNU Bourne Again SHell"),
+    "ca-certificates": ("misc", "all", "Common CA certificates"),
+    "cloud-init": ("admin", "all", "initialization and customization tool for cloud instances"),
+    "coreutils": ("utils", "amd64", "GNU core utilities"), "curl": ("web", "amd64", "command line tool for transferring data with URL syntax"),
+    "dash": ("shells", "amd64", "POSIX-compliant shell"), "docker.io": ("admin", "amd64", "Linux container runtime"),
+    "dpkg": ("admin", "amd64", "Debian package management system"), "git": ("vcs", "amd64", "fast, scalable, distributed revision control system"),
+    "grep": ("utils", "amd64", "GNU grep, egrep and fgrep"), "gzip": ("utils", "amd64", "GNU compression utilities"),
+    "iproute2": ("net", "amd64", "networking and traffic control tools"),
+    "iptables": ("net", "amd64", "administration tools for packet filtering and NAT"), "less": ("text", "amd64", "pager program similar to more"),
+    "linux-image-virtual": ("kernel", "amd64", "Virtual Linux kernel image"),
+    "lsb-release": ("misc", "all", "Linux Standard Base version reporting utility"),
+    "mysql-client-8.0": ("database", "amd64", "MySQL database client binaries"),
+    "mysql-server-8.0": ("database", "amd64", "MySQL database server binaries and system database setup"),
+    "nano": ("editors", "amd64", "small, friendly text editor inspired by Pico"),
+    "netplan.io": ("net", "amd64", "YAML network configuration abstraction for various backends"),
+    "nginx": ("httpd", "amd64", "small, powerful, scalable web/proxy server"),
+    "openssh-client": ("net", "amd64", "secure shell (SSH) client, for secure access to remote machines"),
+    "openssh-server": ("net", "amd64", "secure shell (SSH) server, for secure access from remote machines"),
+    "openssh-sftp-server": ("net", "amd64", "secure shell (SSH) sftp server module, for SFTP access from remote machines"),
+    "openssl": ("utils", "amd64", "Secure Sockets Layer toolkit - cryptographic utility"), "perl-base": ("perl", "amd64", "minimal Perl system"),
+    "postfix": ("mail", "amd64", "High-performance mail transport agent"), "procps": ("admin", "amd64", "/proc file system utilities"),
+    "redis-server": ("database", "amd64", "Persistent key-value database with network interface"),
+    "rsync": ("net", "amd64", "fast, versatile, remote (and local) file-copying tool"),
+    "screen": ("misc", "amd64", "terminal multiplexer with VT100/ANSI terminal emulation"),
+    "sed": ("utils", "amd64", "GNU stream editor for filtering/transforming text"),
+    "snapd": ("devel", "amd64", "Daemon and tooling that enable snap packages"),
+    "sudo": ("admin", "amd64", "Provide limited super user privileges to specific users"), "systemd": ("admin", "amd64", "system and service manager"),
+    "tar": ("utils", "amd64", "GNU version of the tar archiving utility"), "tmux": ("admin", "amd64", "terminal multiplexer"),
+    "tzdata": ("localization", "all", "time zone and daylight-saving time data"), "ufw": ("admin", "all", "program for managing a Netfilter firewall"),
+    "util-linux": ("utils", "amd64", "miscellaneous system utilities"), "vim": ("editors", "amd64", "Vi IMproved - enhanced vi editor"),
+    "vsftpd": ("net", "amd64", "lightweight, efficient FTP server written for security"), "wget": ("web", "amd64", "retrieves files from the web"),
+}
+_NGINX_PATHS = ("--prefix=/usr/share/nginx --conf-path=/etc/nginx/nginx.conf --http-log-path=/var/log/nginx/access.log "
+                "--error-log-path=/var/log/nginx/error.log --lock-path=/var/lock/nginx.lock --pid-path=/run/nginx.pid --modules-path=/usr/lib/nginx/modules "
+                "--http-client-body-temp-path=/var/lib/nginx/body --http-fastcgi-temp-path=/var/lib/nginx/fastcgi --http-proxy-temp-path=/var/lib/nginx/proxy "
+                "--http-scgi-temp-path=/var/lib/nginx/scgi --http-uwsgi-temp-path=/var/lib/nginx/uwsgi")
+_NGINX_HTTP = ("--with-pcre-jit --with-http_ssl_module --with-http_stub_status_module --with-http_realip_module --with-http_auth_request_module "
+               "--with-http_v2_module --with-http_dav_module --with-http_slice_module --with-threads")
+NGINX_CONFIGURE = {  # how Ubuntu built nginx: {d} the build directory, {v} the upstream version, {full} the package version
+    "20.04": ("--with-cc-opt='-g -O2 -fdebug-prefix-map={d}/nginx-{v}=. -fstack-protector-strong -Wformat -Werror=format-security -fPIC -Wdate-time "
+              "-D_FORTIFY_SOURCE=2' --with-ld-opt='-Wl,-Bsymbolic-functions -Wl,-z,relro -Wl,-z,now -fPIC' " + _NGINX_PATHS + " --with-debug --with-compat "
+              + _NGINX_HTTP + " --with-http_addition_module --with-http_gunzip_module --with-http_gzip_static_module --with-http_image_filter_module=dynamic "
+              "--with-http_sub_module --with-http_xslt_module=dynamic --with-stream=dynamic --with-stream_ssl_module --with-mail=dynamic --with-mail_ssl_module"),
+    "22.04": ("--with-cc-opt='-g -O2 -ffile-prefix-map={d}/nginx-{v}=. -flto=auto -ffat-lto-objects -flto=auto -ffat-lto-objects -fstack-protector-strong "
+              "-Wformat -Werror=format-security -fPIC -Wdate-time -D_FORTIFY_SOURCE=2' --with-ld-opt='-Wl,-Bsymbolic-functions -flto=auto -ffat-lto-objects "
+              "-flto=auto -Wl,-z,relro -Wl,-z,now -fPIC' " + _NGINX_PATHS + " --with-compat --with-debug " + _NGINX_HTTP
+              + " --add-dynamic-module={d}/nginx-{v}/debian/modules/http-geoip2 --with-http_addition_module --with-http_gunzip_module "
+              "--with-http_gzip_static_module --with-http_sub_module"),
+    "24.04": ("--with-cc-opt='-g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map={d}/nginx-{v}=. -flto=auto -ffat-lto-objects "
+              "-fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map={d}/nginx-{v}=/usr/src/"
+              "nginx-{full} -fPIC -Wdate-time -D_FORTIFY_SOURCE=3' --with-ld-opt='-Wl,-Bsymbolic-functions -flto=auto -ffat-lto-objects -Wl,-z,relro "
+              "-Wl,-z,now -fPIC' " + _NGINX_PATHS + " --with-compat --with-debug " + _NGINX_HTTP + " --with-http_addition_module --with-http_flv_module "
+              "--with-http_gunzip_module --with-http_gzip_static_module --with-http_mp4_module --with-http_random_index_module --with-http_secure_link_module "
+              "--with-http_sub_module --with-mail_ssl_module --with-stream_ssl_module --with-stream_ssl_preread_module --with-stream_realip_module "
+              "--with-http_geoip_module=dynamic --with-http_image_filter_module=dynamic --with-http_perl_module=dynamic --with-http_xslt_module=dynamic "
+              "--with-mail=dynamic --with-stream=dynamic --with-stream_geoip_module=dynamic"),
+}
+UNIVERSE = {"docker.io", "redis-server", "redis-tools", "nmap", "masscan", "zmap"}  # packages from universe, the rest is main
+SOURCE = {"openssh-server": "openssh", "openssh-client": "openssh", "nginx-core": "nginx", "redis-server": "redis", "redis-tools": "redis",
+          "mysql-server-8.0": "mysql-8.0", "mysql-client-8.0": "mysql-8.0", "mysql-client-core-8.0": "mysql-8.0", "perl-base": "perl",
+          "libssl3": "openssl", "libssl3t64": "openssl", "libssl1.1": "openssl", "snapd": "snapd", "procps": "procps"}  # source package, if other
+
+
+def sources_list(codename: str, version_id: str) -> dict[str, str]:
+    """/etc/apt/sources.list as cloud-init writes it on a cloud image; 24.04 keeps its sources in deb822 form."""
+    if version_id == "24.04":
+        part = lambda uri, suites: (f"Types: deb\nURIs: {uri}\nSuites: {suites}\nComponents: main universe restricted multiverse\n"  # noqa: E731
+                                    "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n")
+        return {"/etc/apt/sources.list": "# Ubuntu sources have moved to /etc/apt/sources.list.d/ubuntu.sources\n",
+                "/etc/apt/sources.list.d/ubuntu.sources": part("http://archive.ubuntu.com/ubuntu/", f"{codename} {codename}-updates {codename}-backports")
+                + "\n" + part("http://security.ubuntu.com/ubuntu/", f"{codename}-security")}
+    a, c = "http://archive.ubuntu.com/ubuntu", codename
+    return {"/etc/apt/sources.list": (
+        "## Note, this file is written by cloud-init on first boot of an instance\n## modifications made here will not survive a re-bundle.\n"
+        "## if you wish to make changes you can:\n## a.) add 'apt_preserve_sources_list: true' to /etc/cloud/cloud.cfg\n##     or do the same in user-data\n"
+        "## b.) add sources in /etc/apt/sources.list.d\n## c.) make changes to template file /etc/cloud/templates/sources.list.tmpl\n\n"
+        "# See http://help.ubuntu.com/community/UpgradeNotes for how to upgrade to\n# newer versions of the distribution.\n"
+        f"deb {a} {c} main restricted\n# deb-src {a} {c} main restricted\n\n"
+        "## Major bug fix updates produced after the final release of the\n## distribution.\n"
+        f"deb {a} {c}-updates main restricted\n# deb-src {a} {c}-updates main restricted\n\n"
+        f"deb {a} {c} universe\n# deb-src {a} {c} universe\ndeb {a} {c}-updates universe\n# deb-src {a} {c}-updates universe\n\n"
+        f"deb {a} {c} multiverse\n# deb-src {a} {c} multiverse\ndeb {a} {c}-updates multiverse\n# deb-src {a} {c}-updates multiverse\n\n"
+        f"deb {a} {c}-backports main restricted universe multiverse\n# deb-src {a} {c}-backports main restricted universe multiverse\n\n"
+        f"deb http://security.ubuntu.com/ubuntu {c}-security main restricted\n# deb-src http://security.ubuntu.com/ubuntu {c}-security main restricted\n"
+        f"deb http://security.ubuntu.com/ubuntu {c}-security universe\n# deb-src http://security.ubuntu.com/ubuntu {c}-security universe\n"
+        f"deb http://security.ubuntu.com/ubuntu {c}-security multiverse\n# deb-src http://security.ubuntu.com/ubuntu {c}-security multiverse\n")}
+
+
+REQUIRED = {"base-files", "bash", "coreutils", "dash", "dpkg", "grep", "gzip", "perl-base", "sed", "tar", "util-linux"}
+# commands Ubuntu keeps in /usr/sbin (the rest are in /usr/bin)
+SBIN = frozenset({"sshd", "nginx", "mysqld", "apache2", "apache2ctl", "netplan", "iptables", "ufw", "useradd", "usermod", "userdel", "adduser",
+                  "chpasswd", "visudo", "shutdown", "reboot", "service", "nft", "ip", "sysctl", "iptables-save", "cron", "rsyslogd"} | {f"php-fpm{r['php']}" for r in RELEASES})
+SHIPPED_IN_BIN = frozenset((  # as their packages had them before 24.04
+    "bash cat chgrp chmod chown cp date dash df dmesg echo egrep false fgrep grep gunzip gzip ip journalctl kill ln ls lsblk mkdir more mount mv nano "
+    "ps pwd readlink rm rmdir sed sh sleep ss stty sync systemctl tar touch true umount uname zcat").split())
 BUILTINS = ("cd", "pwd", "echo", "printf", "export", "unset", "alias", "unalias", "set", "source", ".", "type", "history", "exit", "logout",
             "true", "false", "test", "[", "ulimit", "umask", "wait", "jobs", "fg", "bg", "disown", "trap", "read", "command", "builtin", "hash",
             "shopt", "eval", "exec", "kill", "let", "declare", "local", "readonly", "times", "help", ":", "return", "break", "continue", "shift")
-SIZES = {"bash": 1396520, "ls": 138208, "cat": 35280, "ps": 137688, "sh": 125688, "wget": 503856, "curl": 260328, "ssh": 846888, "cp": 141824,
+# /boot of an Ubuntu cloud server. Sizes as on such machines, rounded (vmlinuz, config, System.map, initrd per release)
+KERNEL_SIZES = {"20.04": (11_760_000, 237_900, 4_730_000, 64_000_000), "22.04": (11_640_000, 261_800, 6_210_000, 68_000_000),
+                "24.04": (14_930_000, 287_600, 8_650_000, 72_000_000)}
+EFI_FILES = {"BOOT": ("BOOTX64.EFI", "fbx64.efi", "mmx64.efi"), "ubuntu": ("BOOTX64.CSV", "grub.cfg", "grubx64.efi", "mmx64.efi", "shimx64.efi")}
+BOOT_SIZES = {"BOOTX64.EFI": 966_664, "shimx64.efi": 966_664, "mmx64.efi": 856_280, "fbx64.efi": 88_856, "grubx64.efi": 2_392_968,
+              "BOOTX64.CSV": 108, "unicode.pf2": 2_393_617, "core.efi": 188_416, "grub.efi": 188_416}
+GRUB_MODULES = ("acpi.mod", "all_video.mod", "boot.mod", "cat.mod", "chain.mod", "command.lst", "configfile.mod", "core.efi", "echo.mod",
+                "efi_gop.mod", "efinet.mod", "ext2.mod", "fat.mod", "fs.lst", "grub.efi", "gzio.mod", "linux.mod", "load.cfg", "loadenv.mod",
+                "moddep.lst", "normal.mod", "part_gpt.mod", "part_msdos.mod", "search.mod", "search_label.mod", "test.mod", "video.mod")
+
+SIZES = {"sshd": 917192, "git": 3901224, "nginx": 1194616, "mysqld": 64886736, "docker": 34537448, "snap": 22176712, "psql": 723528,
+         "php": 5612448, "apache2": 696152, "redis-server": 1834512, "vim": 3670144, "bash": 1396520, "ls": 138208, "cat": 35280, "ps": 137688, "sh": 125688, "wget": 503856, "curl": 260328, "ssh": 846888, "cp": 141824,
          "rm": 59912, "chmod": 59816, "sudo": 232416, "top": 133520, "grep": 186408, "uname": 35208, "id": 39432, "ip": 723440, "nc": 39400}
 FILTERS = ("cat", "head", "tail", "grep", "egrep", "fgrep", "wc", "sort", "uniq", "cut", "awk", "mawk", "tr", "tee", "base64", "md5sum", "sha1sum",
            "sha256sum", "rev", "nl", "less", "more", "strings", "xargs", "sed")
@@ -636,12 +1004,15 @@ class System:
         self.args: list[str] = []  # $1 $2 ... of the function that runs
         self.fds: dict[str, Any] = {"0": None, "1": "1", "2": "2"}  # open file descriptors: where they go (the terminal, or nowhere)
         self.delay = 0.0
+        self._late = False  # the last command wrote its stderr after its stdout (docker pull, apt update)
         self.env = {"SHELL": "/bin/bash", "PWD": "/root", "LOGNAME": "root", "HOME": "/root", "LANG": "C.UTF-8", "USER": "root",
                     "SHLVL": "1", "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin",
                     "MAIL": "/var/mail/root", "SSH_CLIENT": f"{self.peer} {self.peer_port} {port}",
                     "SSH_CONNECTION": f"{self.peer} {self.peer_port} {ident.ip} {port}", "HOSTNAME": ident.hostname, "_": "/usr/bin/env"}
         if terminal:
             self.env.update(TERM="xterm-256color", SSH_TTY="/dev/pts/0")
+        kernels = self._kernels()  # their links in /boot, kept up by the kernel packages: .old is the kernel before (or the only one)
+        self.LINKS = {**System.LINKS, **{f"/boot/{n}{old}": f"{n}-{kernels[k][0]}" for n in ("vmlinuz", "initrd.img") for old, k in (("", 0), (".old", -1))}}
 
     def __getstate__(self) -> dict[str, Any]:
         """What goes to the process of the fake shell and back (honeybox.py): the session, not what can be worked out again."""
@@ -749,6 +1120,10 @@ class System:
                                                                                                              if any(s.startswith(x[:5]) for x in i.stack)],
              "/etc/ssh": ["moduli", "ssh_config", "ssh_config.d", "ssh_host_ecdsa_key.pub", "ssh_host_ed25519_key.pub", "ssh_host_rsa_key.pub",
                           "sshd_config", "sshd_config.d"],
+             "/etc/apt": ["apt.conf.d", "auth.conf.d"] + ([] if i.version_id == "20.04" else ["keyrings"])
+             + ["preferences.d", "sources.list", "sources.list.d", "trusted.gpg.d"],
+             "/etc/apt/sources.list.d": ["ubuntu.sources"] if i.version_id == "24.04" else [], "/etc/apt/apt.conf.d": [], "/etc/apt/auth.conf.d": [],
+             "/etc/apt/keyrings": [], "/etc/apt/preferences.d": [], "/etc/apt/trusted.gpg.d": [],
              "/etc/ssh/sshd_config.d": [], "/etc/ssh/ssh_config.d": [], "/etc/cron.d": ["e2scrub_all"], "/etc/sudoers.d": ["README"],
              "/home": ["ubuntu"], "/home/ubuntu": [".bash_logout", ".bashrc", ".profile", ".ssh"], "/home/ubuntu/.ssh": ["authorized_keys"],
              "/root": [".bashrc", ".profile", ".bash_history", ".ssh", ".cache"], "/root/.ssh": ["authorized_keys"], "/root/.cache": [],
@@ -759,15 +1134,24 @@ class System:
              "/var/www": ["html"], "/var/www/html": ["index.html" if "php" not in i.stack else "index.php"], "/var/backups": [], "/var/spool": ["cron"],
              "/usr": ["bin", "games", "include", "lib", "lib32", "lib64", "libexec", "libx32", "local", "sbin", "share", "src"],
              "/usr/local": ["bin", "etc", "games", "include", "lib", "man", "sbin", "share", "src"], "/usr/local/bin": [],
-             "/usr/bin": sorted(set(INSTALLED) - set(BUILTINS) - {"sh", "dash"} | {"[", "dash", "sh", "bash"}),
+             "/usr/bin": sorted((set(INSTALLED) - set(BUILTINS) - {"sh", "dash"} | {"[", "dash", "sh", "bash"} | self.own_commands()) - SBIN),
+             "/usr/sbin": sorted((set(INSTALLED) | self.own_commands()) & SBIN),
              "/proc": [str(p["pid"]) for p in self.processes()] + ["cpuinfo", "loadavg", "meminfo", "mounts", "uptime", "version", "stat", "self"],
              "/proc/self": ["cgroup", "status"], "/proc/1": ["cgroup", "status"], "/sys": ["block", "class", "devices", "firmware", "fs", "kernel", "module"],
              "/sys/class": ["dmi", "net"], "/sys/class/dmi": ["id"], "/sys/class/dmi/id": ["product_name", "sys_vendor", "board_vendor"],
-             "/boot": [f"config-{i.kernel_release}", "efi", "grub", f"initrd.img-{i.kernel_release}", f"vmlinuz-{i.kernel_release}"],
+             "/boot": ["efi", "grub", *(f"{n}{x}" for n in ("initrd.img", "vmlinuz") for x in ("", ".old")),
+                       *(f"{n}-{k[0]}" for n in ("System.map", "config", "initrd.img", "vmlinuz") for k in self._kernels())],
              "/dev": ["null", "zero", "random", "urandom", "tty", "pts", "shm", i.disk, f"{i.disk}1", f"{i.disk}15"], "/run": ["sshd", "systemd", "user"],
-             "/lost+found": []}
+             "/lost+found": [], "/boot/efi": ["EFI"], "/boot/efi/EFI": ["BOOT", "ubuntu"], "/boot/efi/EFI/BOOT": list(EFI_FILES["BOOT"]),
+             "/boot/efi/EFI/ubuntu": list(EFI_FILES["ubuntu"]), "/boot/grub": ["fonts", "grub.cfg", "grubenv", "unicode.pf2", "x86_64-efi"],
+             "/boot/grub/fonts": ["unicode.pf2"], "/boot/grub/x86_64-efi": list(GRUB_MODULES),
+             "/var/log/apt": ["eipp.log.xz", "history.log", "term.log"], "/var/log/journal": [i.machine_id], f"/var/log/journal/{i.machine_id}": [],
+             "/var/log/nginx": ["access.log", "error.log"], "/var/log/mysql": ["error.log"]}
         for link in ("bin", "sbin", "lib", "lib32", "lib64", "libx32"):
             d.pop("/" + link, None)
+        for svc in ("nginx", "mysql"):  # a service's log directory is there with the service only
+            if svc not in i.stack:
+                d.pop(f"/var/log/{svc}", None)
         for t in ("/tmp", "/var/tmp"):
             for x in self._private():
                 d[f"{t}/{x}"] = ["tmp"]
@@ -788,9 +1172,11 @@ class System:
         i, now = self.ident, self.now()
         if p.startswith(("/bin/", "/sbin/")):
             p = "/usr" + p
-        if p.startswith(("/usr/bin/", "/usr/sbin/")) and p.rsplit("/", 1)[1] in self.base_dirs()["/usr/bin"]:
+        if p.startswith(("/usr/bin/", "/usr/sbin/")) and p.rsplit("/", 1)[1] in self.base_dirs().get(p.rsplit("/", 1)[0], ()):
             name = p.rsplit("/", 1)[1]
-            return "\x7fELF" + "\0" * min(SIZES.get(name, 30000 + int(hashlib.md5(name.encode(), usedforsecurity=False).hexdigest()[:4], 16) * 3), 200)
+            return "\x7fELF" + "\0" * min(program_size(name), 200)
+        if p.startswith(("/var/log/nginx/", "/var/log/mysql/")) and p.split("/")[3] not in i.stack:  # logs of a service it does not run
+            return None
         if self._texts is None:
             self._texts = self._build_texts()
         f = self._texts.get(p)
@@ -799,7 +1185,7 @@ class System:
     def _build_texts(self) -> dict[str, Any]:
         """Every file with content: fixed texts once, what changes with time as a function."""
         i, now = self.ident, self.now()
-        return {
+        return sources_list(i.codename, i.version_id) | {
             "/etc/hostname": i.hostname + "\n", "/etc/timezone": "Etc/UTC\n", "/etc/machine-id": i.machine_id + "\n",
             "/etc/hosts": f"127.0.0.1 localhost\n127.0.1.1 {i.hostname}\n\n# The following lines are desirable for IPv6 capable hosts\n::1 ip6-localhost ip6-loopback\n"
                           "fe00::0 ip6-localnet\nff00::0 ip6-mcastprefix\nff02::1 ip6-allnodes\nff02::2 ip6-allrouters\n",
@@ -841,8 +1227,49 @@ class System:
             "/sys/class/dmi/id/board_vendor": i.virt[2] + "\n",
             "/var/www/html/index.html": "<!DOCTYPE html>\n<html>\n<head>\n<title>Welcome to nginx!</title>\n</head>\n<body>\n<h1>Welcome to nginx!</h1>\n</body>\n</html>\n",
             "/var/www/html/index.php": "<?php\nrequire __DIR__ . '/../app/bootstrap.php';\n",
-            "/etc/ssh/ssh_host_ed25519_key.pub": f"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{base64.b64encode(hashlib.sha256(i.seed.encode()).digest()).decode()[:43]} root@{i.hostname}\n",
+            "/etc/ssh/ssh_host_ed25519_key.pub": host_pub(i, "ed25519"),
             "/dev/null": "", "/var/log/auth.log": self.auth_log, "/var/log/syslog": self.syslog,
+            "/var/log/dpkg.log": self.dpkg_log, "/var/log/apt/history.log": self.apt_history, "/var/log/apt/term.log": self.apt_term,
+            "/var/log/apt/eipp.log.xz": "\xfd7zXZ\x00\x00\x04\xe6\xd6\xb4F", "/var/log/kern.log": "", "/var/log/nginx/access.log": "",
+            "/var/log/nginx/error.log": "", "/var/log/mysql/error.log": "",
+            "/var/log/dmesg": lambda: self.command(["dmesg"], None)[0], "/var/log/btmp": "", "/var/log/wtmp": "\x07\x00" + "\x00" * 380,
+            "/var/log/lastlog": "\x00" * 292, "/var/log/cloud-init.log": self.cloud_init_log,
+            "/var/log/alternatives.log": time.strftime("update-alternatives %Y-%m-%d %H:%M:%S: run with --install /usr/bin/editor editor /usr/bin/vim.basic 30\n",
+                                                       time.gmtime(i.installed + 400)),
+            **{f"/boot/{n}-{k[0]}": c for k in self._kernels() for n, c in (
+                ("vmlinuz", "MZ\xea\x07\x00\xc0\x07\x8c\xc8\x8e\xd8"), ("initrd.img", "070701" + "0" * 104),
+                ("System.map", "0000000000000000 D __per_cpu_start\n0000000000001000 D cpu_debug_store\n"),
+                ("config", f"#\n# Automatically generated file; DO NOT EDIT.\n# Linux/x86 {k[0].removesuffix('-generic')} Kernel Configuration\n#\n"
+                           "CONFIG_64BIT=y\nCONFIG_X86_64=y\nCONFIG_LOCALVERSION=\"\"\nCONFIG_HYPERVISOR_GUEST=y\nCONFIG_KVM_GUEST=y\nCONFIG_VIRTIO_BLK=y\n"
+                           "CONFIG_VIRTIO_NET=y\n"))},
+            "/boot/grub/unicode.pf2": "FILE\x00\x00\x00\x04PFF2NAME", "/boot/grub/fonts/unicode.pf2": "FILE\x00\x00\x00\x04PFF2NAME",
+            **{f"/boot/grub/x86_64-efi/{n}": "\x7fELF\x02\x01\x01" for n in GRUB_MODULES if n.endswith(".mod")},
+            "/boot/grub/x86_64-efi/core.efi": "MZ\x90\x00\x03", "/boot/grub/x86_64-efi/grub.efi": "MZ\x90\x00\x03",
+            "/boot/grub/x86_64-efi/command.lst": "".join(f"{n}: {n}\n" for n in ("acpi", "boot", "cat", "chainloader", "configfile", "echo",
+                                                                                   "insmod", "linux", "initrd", "load_env", "normal", "search", "test")),
+            "/boot/grub/x86_64-efi/fs.lst": "btrfs\next2\nfat\niso9660\nntfs\nxfs\nzfs\n",
+            "/boot/grub/x86_64-efi/moddep.lst": "boot:\ncat: extcmd\nconfigfile: normal\nlinux: relocator mmap boot fdt\nnormal: boot extcmd crypto terminal gettext\n",
+            "/boot/grub/x86_64-efi/load.cfg": "search.fs_label cloudimg-rootfs root\nset prefix=($root)'/boot/grub'\n",
+            **{f"/boot/efi/EFI/{d}/{n}": "MZ\x90\x00\x03" for d, names in EFI_FILES.items() for n in names if n.endswith(".efi") or n.endswith(".EFI")},
+            "/boot/efi/EFI/ubuntu/BOOTX64.CSV": "\xff\xfes\x00h\x00i\x00m\x00x\x006\x004\x00.\x00e\x00f\x00i\x00,\x00",
+            "/boot/efi/EFI/ubuntu/grub.cfg": "search.fs_label cloudimg-rootfs root\nset prefix=($root)'/boot/grub'\nconfigfile $prefix/grub.cfg\n",
+            "/boot/grub/grub.cfg": (f"#\n# DO NOT EDIT THIS FILE\n#\n# It is automatically generated by grub-mkconfig using templates\n#\n"
+                                    f"menuentry 'Ubuntu' --class ubuntu --class gnu-linux --class gnu --class os {{\n"
+                                    f"\tlinux\t/boot/vmlinuz-{i.kernel_release} root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0\n"
+                                    f"\tinitrd\t/boot/initrd.img-{i.kernel_release}\n}}\n"
+                                    "submenu 'Advanced options for Ubuntu' {\n" + "".join(
+                                        f"\tmenuentry 'Ubuntu, with Linux {k[0]}' --class ubuntu --class gnu-linux --class gnu --class os {{\n"
+                                        f"\t\tlinux\t/boot/vmlinuz-{k[0]} root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0\n"
+                                        f"\t\tinitrd\t/boot/initrd.img-{k[0]}\n\t}}\n" for k in self._kernels()) + "}\n"),
+            "/boot/grub/grubenv": (lambda head: head + "#" * (1024 - len(head)))(
+                "# GRUB Environment Block\n# WARNING: Do not edit this file by tools other than grub-editenv!!!\n"),
+            "/etc/ssh/ssh_config": ("# This is the ssh client system-wide configuration file.  See\n# ssh_config(5) for more information.\n\n"
+                                    "Include /etc/ssh/ssh_config.d/*.conf\n\nHost *\n#   ForwardAgent no\n#   PasswordAuthentication yes\n"
+                                    "#   Port 22\n    SendEnv LANG LC_*\n    HashKnownHosts yes\n    GSSAPIAuthentication yes\n"),
+            "/etc/ssh/moduli": "# $OpenBSD: moduli,v 1.33 2023/10/25 20:26:01 dtucker Exp $\n# Time Type Tests Tries Size Generator Modulus\n" + "".join(
+                f"20230529{h:06d} 2 6 100 3071 {g} {hashlib.sha512(f'{i.version_id}:{k}'.encode()).hexdigest().upper() * 3}\n"
+                for k, (h, g) in enumerate(((10101, 2), (10233, 5), (11532, 2), (12004, 5)))),
+            "/etc/ssh/ssh_host_ecdsa_key.pub": host_pub(i, "ecdsa"), "/etc/ssh/ssh_host_rsa_key.pub": host_pub(i, "rsa"),
         }
 
     def stat(self, p: str) -> tuple[str, int, float] | None:
@@ -857,22 +1284,79 @@ class System:
         if p in self.ov.dirs:
             return "drwxr-xr-x", 4096, self.ov.dirs[p]
         if p in self.LINKS:
-            return "lrwxrwxrwx", len(self.LINKS[p]), i.installed
+            return "lrwxrwxrwx", len(self.LINKS[p]), self._kernels()[0][3] - 11 if p.startswith("/boot/") else i.installed
+        boot = self._boot_stat(p)
+        if boot is not None:
+            return boot
         h = int(hashlib.md5(f"{i.seed}:{p}".encode(), usedforsecurity=False).hexdigest()[:6], 16)
         if self.listing(p) is not None:
-            t = now if p.startswith(("/proc", "/tmp", "/run", "/dev")) else self.login if p == "/root" else i.installed + h % (300 * DAY)
+            t = (now if p.startswith(("/proc", "/tmp", "/run", "/dev")) else self.login if p == "/root" else self._upgrade_end() + 1
+                 if p == "/var/log/apt" else i.installed + h % (300 * DAY))
             return ("drwx------" if p in ("/root", "/root/.ssh", "/root/.cache", "/home/ubuntu/.ssh") or "/systemd-private-" in p and p.count("/") == 2
                     else "drwxrwxrwt" if p in ("/tmp", "/var/tmp") or p.endswith(".service-" + p[-6:] + "/tmp")
                     else "drwxr-xr-x"), 4096, min(t, now)
         c = self.read(p)
         if c is None:
             return None
-        t = (now if p.startswith(("/proc", "/sys", "/dev")) else self.login - 7 * DAY + h % (6 * DAY) if p.startswith(("/root/.bash_history", "/var/log"))
+        t = (now if p.startswith(("/proc", "/sys", "/dev")) else self._upgrade_end() + 1 if p.startswith(("/var/log/apt/", "/var/log/dpkg.log"))
+             else i.installed + 600 if p == "/var/log/alternatives.log"
+             else i.boot(now) + 21 if p == "/var/log/cloud-init.log"
+             else self.login - 7 * DAY + h % (6 * DAY) if p.startswith(("/root/.bash_history", "/var/log"))
              else i.installed + h % (200 * DAY))
         mode = ("-rwxr-xr-x" if "/bin/" in p or p.startswith("/usr/sbin") else "-rw-------" if p.startswith("/root/") or p in ("/etc/shadow",)
                 else "-r--r-----" if p == "/etc/sudoers" else "-r--r--r--" if p.startswith(("/proc", "/sys")) else "-rw-r--r--")
-        size = 0 if p.startswith("/proc") else SIZES.get(p.rsplit("/", 1)[-1], len(c)) if "/bin/" in p else len(c)
+        size = 0 if p.startswith("/proc") else program_size(p.rsplit("/", 1)[-1]) if "/bin/" in p or "/sbin/" in p else len(c)
         return mode, size, min(t, now)
+
+    def _kernels(self) -> list[tuple[str, float, float | None, float]]:
+        """The installed kernels, the running one first: (release, built, the kernel file's time if known, when the `apt upgrade`
+        that brought it was done). `apt upgrade` puts a new kernel beside the old one, and autoremove keeps that one too."""
+        i = self.ident
+        if not i.patch:
+            return [(i.kernel_release, i.kernel_built, None, i.installed + 620)]
+        rows = [(i.patch, i.kernel_upgraded)] + ([(i.old_kernel, i.old_kernel_upgraded)] if i.old_kernel else [])
+        return [(f"{x['kernel']}-generic", x["kernel_built"], x["vmlinuz"], i.upgrade_end(t)) for x, t in rows]
+
+    def _boot_stat(self, p: str) -> tuple[str, int, float] | None:
+        """/boot: the kernel's files as its package brought them, the initrd and grub.cfg from the upgrade that installed it,
+        grubenv from the last boot, the rest from the image; the EFI partition is vfat with the masks of /etc/fstab."""
+        if not (p == "/boot" or p.startswith("/boot/")):
+            return None
+        i, now = self.ident, self.now()
+        end = self._kernels()[0][3]
+        hm = int(hashlib.md5(f"{i.seed}:{p}".encode(), usedforsecurity=False).hexdigest()[:8], 16)
+        vml, cfg, smap, initrd = KERNEL_SIZES[i.version_id]
+        name = p.rsplit("/", 1)[-1]
+        if p.startswith("/boot/efi"):  # vfat: no times for its root directory, owner only (umask 0077)
+            if p == "/boot/efi":
+                return "drwx------", 4096, 0.0
+            if self.listing(p) is not None:
+                return "drwx------", 4096, min(i.installed, now)
+            c = self.read(p)
+            return None if c is None else ("-rwx------", BOOT_SIZES.get(name, len(c)), min(i.installed, now))
+        known = {"/boot": ("drwxr-xr-x", 4096, end - 11), "/boot/grub": ("drwxr-xr-x", 4096, end - 4),
+                 "/boot/grub/grubenv": ("-rw-r--r--", 1024, i.boot(now) + 7)}
+        for kr, compiled, image, done in self._kernels():
+            hk = int(hashlib.md5(kr.encode(), usedforsecurity=False).hexdigest()[:8], 16)  # the same kernel is the same file everywhere
+            scale = 1 + (hk % 400 - 200) / 10000
+            # some time after the build; the kernel itself comes from a package of its own (linux-image, signed), whose time a
+            # patch level may carry: the changelog's, before the compiler ran
+            built = compiled + 1200 + hk % 5400
+            known |= {f"/boot/vmlinuz-{kr}": ("-rw-------", int(vml * scale), image or built), f"/boot/System.map-{kr}": ("-rw-------", int(smap * scale), built),
+                      f"/boot/config-{kr}": ("-rw-r--r--", int(cfg * scale), built),
+                      f"/boot/initrd.img-{kr}": ("-rw-r--r--", int(initrd * (0.88 + (hm % 2400) / 10000)), done - 12)}
+        if p in known:
+            mode, size, t = known[p]
+            return mode, size, min(t, now)
+        if p in ("/boot/grub/fonts", "/boot/grub/x86_64-efi"):
+            return "drwxr-xr-x", 4096, min(i.installed, now)
+        c = self.read(p)
+        if c is None:
+            return None
+        if p == "/boot/grub/grub.cfg":
+            return "-r--r--r--", len(c), min(end - 4, now)
+        size = BOOT_SIZES.get(name) or (1_500 + hm % 60_000 if name.endswith(".mod") else len(c))
+        return "-rw-r--r--", size, min(i.installed, now)
 
     def read(self, p: str) -> str | None:
         """The content of a file - what this visitor wrote, then the invented machine."""
@@ -883,6 +1367,8 @@ class System:
             return None
         if p in self.ov.files:
             return self.ov.files[p][0]
+        if p.startswith("/boot/") and p in self.LINKS:
+            return self.read("/boot/" + self.LINKS[p])
         x = self.extra_read(p)
         return x if x is not None else self.base_file(p)
 
@@ -1011,9 +1497,101 @@ class System:
         if "mysql" in s:
             rows += ["systemctl restart mysql", "mysql -u root -p"]
         if "docker" in s:
-            rows += ["docker ps", "docker compose up -d"]
+            rows += ["docker ps", "docker images", "docker system prune -f"]
         rows += ["reboot", "uptime", "exit"]
         return "\n".join(rows) + "\n"
+
+    def _upgrade(self) -> tuple[float, list[tuple[str, str, str]]]:
+        """When the patch level was installed, and (package, old version, new version) of that `apt upgrade -y`."""
+        i = self.ident
+        if not i.patch:
+            return i.installed + 600, []
+        if not i.previous:  # what it ran before is not known: the logs are empty
+            return i.upgraded, []
+        own, old = self.packages(), i.previous["packages"]
+        for n in honeypatches.kernel_packages(i.old_kernel) if i.old_kernel else ():  # there before, whatever brought this level
+            own.pop(n, None)
+        # old "": newly installed, which `apt upgrade` does for a new kernel only - another package the previous level does
+        # not name was there all the same: that list knew fewer packages
+        return i.upgraded, [(n, old.get(n, ""), v) for n, v in own.items()
+                            if old.get(n) != v and (n in old or n.startswith(("linux-image-", "linux-modules-")))]
+
+    def _upgrade_end(self) -> float:
+        i = self.ident
+        return i.upgrade_end(i.upgraded) if i.patch else i.installed + 620
+
+    def _arch(self, name: str) -> str:
+        return "all" if self._info(name)[1] == "all" else "amd64"
+
+    def dpkg_log(self) -> str:
+        t, ups = self._upgrade()
+        if self.ident.patch and not ups:
+            return ""
+        end, n = self._upgrade_end(), len(ups)
+        f = lambda x: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(x))  # noqa: E731
+        unpack = lambda k: t + 8 + int(k * (end - 40 - t) / 2 / max(n, 1))  # noqa: E731
+        conf = lambda k: unpack(n) + (end - 5 - unpack(n)) * (k + 1) / max(n, 1)  # noqa: E731
+        rows = [f"{f(t + 8)} startup archives unpack"]
+        for k, (name, old, new) in enumerate(ups):
+            a = f"{name}:{self._arch(name)}"
+            rows += ([f"{f(unpack(k))} install {a} <none> {new}", f"{f(unpack(k))} status half-installed {a} {new}"] if not old else
+                     [f"{f(unpack(k))} upgrade {a} {old} {new}", f"{f(unpack(k))} status half-configured {a} {old}"]) + [f"{f(unpack(k))} status unpacked {a} {new}"]
+        rows.append(f"{f(unpack(n))} startup packages configure")
+        for k, (name, old, new) in enumerate(ups):
+            a = f"{name}:{self._arch(name)}"
+            rows += [f"{f(conf(k))} configure {a} {new} <none>", f"{f(conf(k))} status installed {a} {new}"]
+        return "\n".join(rows) + "\n"
+
+    def apt_history(self) -> str:
+        t, ups = self._upgrade()
+        if not ups:
+            return ""
+        stamp = lambda x: time.strftime("%Y-%m-%d  %H:%M:%S", time.gmtime(x))  # noqa: E731
+        new = ", ".join(f"{n}:{self._arch(n)} ({v}, automatic)" for n, old, v in ups if not old)
+        items = ", ".join(f"{n}:{self._arch(n)} ({old}, {v})" for n, old, v in ups if old)
+        return (f"\nStart-Date: {stamp(t)}\nCommandline: apt upgrade -y\n" + (f"Install: {new}\n" if new else "")
+                + f"Upgrade: {items}\nEnd-Date: {stamp(self._upgrade_end())}\n")
+
+    def apt_term(self) -> str:
+        """What dpkg printed during that upgrade: unpacking (files named like apt names them: epoch as %3a, a number each),
+        then setting up, then the triggers - for a new kernel the initramfs and grub."""
+        t, ups = self._upgrade()
+        if not ups:
+            return ""
+        stamp = lambda x: time.strftime("%Y-%m-%d  %H:%M:%S", time.gmtime(x))  # noqa: E731
+        files = 68000 + int(hashlib.md5(f"{self.ident.seed}:dpkg-db".encode(), usedforsecurity=False).hexdigest()[:4], 16) % 40000
+        width = len(str(len(ups) - 1))
+        out = [f"\nLog started: {stamp(t)}"]
+        for k, (n, old, new) in enumerate(ups):
+            num = f"{k:0{max(2, width)}d}-" if len(ups) > 1 else ""
+            out += ([] if old else [f"Selecting previously unselected package {n}."]) + \
+                ([] if k else [f"(Reading database ... {files} files and directories currently installed.)"]) + \
+                [f"Preparing to unpack .../{num}{n}_{new.replace(':', '%3a')}_{self._arch(n)}.deb ...",
+                 f"Unpacking {n} ({new}) " + (f"over ({old}) ..." if old else "...")]
+        out += [f"Setting up {n} ({new}) ..." for n, _, new in ups]
+        out += ["Processing triggers for man-db (2.10.2-1) ..." if self.ident.version_id == "22.04" else
+                "Processing triggers for man-db (2.12.0-4build2) ..." if self.ident.version_id == "24.04" else "Processing triggers for man-db (2.9.1-1) ..."]
+        kernel = next((n.removeprefix("linux-image-") for n, _, _ in ups if n.startswith("linux-image-")), None)
+        if kernel:
+            out += [f"Processing triggers for linux-image-{kernel} ({self.packages().get(f'linux-image-{kernel}', '')}) ...",
+                    "/etc/kernel/postinst.d/initramfs-tools:", f"update-initramfs: Generating /boot/initrd.img-{kernel}",
+                    "/etc/kernel/postinst.d/zz-update-grub:", "Sourcing file `/etc/default/grub'", "Generating grub configuration file ...",
+                    *(f"Found {what}: /boot/{n}-{k[0]}" for k in self._kernels() for what, n in (("linux image", "vmlinuz"), ("initrd image", "initrd.img"))),
+                    "done"]
+        return "\n".join(out) + f"\nLog ended: {stamp(self._upgrade_end())}\n\n"
+
+    def cloud_init_log(self) -> str:
+        """The first boot, with the version of that day, and the running one, with the installed version."""
+        i = self.ident
+
+        def ran(boot: float, v: str) -> str:
+            at = lambda s: (time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(boot + s)), time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(boot + s)))  # noqa: E731
+            (a, b), (c, d) = at(8), at(21)
+            r = _r(i.seed, "cloud-init", int(boot))
+            return (f"{a},{r.randrange(1000):03d} - util.py[DEBUG]: Cloud-init v. {v} running 'init-local' at {b}. Up 8.{r.randrange(100):02d} seconds.\n"
+                    f"{c},{r.randrange(1000):03d} - util.py[DEBUG]: Cloud-init v. {v} finished at {d}. Datasource DataSourceNoCloud [seed=/dev/sr0].  Up 21.{r.randrange(100):02d} seconds\n")
+        pv = self._pv("cloud-init")
+        return ran(i.installed, i.first_cloud_init) + (ran(i.boot(self.now()), pv[1]) if pv else "")
 
     def cpuinfo(self) -> str:
         i = self.ident
@@ -1045,7 +1623,10 @@ class System:
 
     def proc_version(self) -> str:
         i = self.ident
-        return f"Linux version {i.kernel_release} (buildd@lcy02-amd64-{_r(i.seed, 'b').randint(10, 99):03d}) ({i.rel['gcc']}) {i.kernel_version}"
+        gcc = i.kernel_gcc.split("-")[0]
+        cc = f"x86_64-linux-gnu-gcc-{gcc.split('.')[0]}" if i.version_id == "24.04" else "gcc"  # 24.04 builds with a versioned compiler
+        return (f"Linux version {i.kernel_release} ({i.kernel_host}) ({cc} (Ubuntu {i.kernel_gcc}) {gcc}, GNU ld (GNU Binutils for Ubuntu) "
+                f"{BINUTILS[i.version_id]}) {i.kernel_version}")
 
     def mounts(self, proc: bool = False) -> str:
         i = self.ident
@@ -1548,6 +2129,7 @@ class System:
         line = line.strip()[:4096]
         self.delay, self.depth, self._nest, self._sub_err, self._feed = 0.0, 0, 0, "", None
         self.args, self._fds, self._in = [], {}, ""
+        self._late = False  # the last command wrote its stderr after its stdout (docker pull, apt update)
         if not line:
             return "", False
         if len(self.history) < 1000 and sum(map(len, self.history)) + len(line) <= ENV_MAX:
@@ -1607,7 +2189,7 @@ class System:
                 if capture:
                     err.append(e)
                 else:  # stderr and stdout interleave on a terminal
-                    o = e + o
+                    o = o + e if self._late else e + o
                 out.append(o)
                 if end:
                     return "".join(out), "".join(err), end
@@ -1630,6 +2212,7 @@ class System:
                     o, e, self.status = self._simple(cmd[1], inp)
                 else:
                     o, e, end = self._compound(cmd, inp, capture or len(pipe) > 1)
+                    self._late = False  # what is left of its stderr came before its body
             except Exit as exc:
                 o, e, end = "", "", exc.args[0]
             except Arith as exc:
@@ -1772,6 +2355,7 @@ class System:
             return self._outputs(redirs, "", f"{err}-bash: {words[0][:200]}: Argument list too long\n", 126)
         if words == ["exec"] and not bad and len(self.fds) < 20:  # exec 3<>x: they stay open
             self.fds.update({fd: self.fds.get(target) if op == ">&" else None for _, fd, op, target in redirs if fd not in "012"})
+        self._late = False
         o, e, st = self.command(words, stdin) if words and not bad else ("", "", 1 if err else 0)
         return self._outputs(redirs, o, err + e, st)
 
@@ -1871,7 +2455,7 @@ class System:
     def dispatch(self, argv: list[str], stdin: str | None) -> tuple[str, str, int]:
         k, n = 0, len(argv)
         while k < n - 1 and (argv[k] in self.WRAPPERS or (argv[k] == "env" and "=" not in argv[k + 1] and not argv[k + 1].startswith("-"))):
-            if argv[k] == "command" and argv[k + 1] in ("-v", "-V"):
+            if argv[k] == "command" and argv[k + 1] in ("-v", "-V") or argv[k] in ("sudo", "timeout", "nohup") and argv[k + 1:] in (["-V"], ["--version"]):
                 break
             k += 1
             if argv[k].startswith("-") or (re.fullmatch(r"\d+[smh]?", argv[k]) and k < n - 1):
@@ -1889,10 +2473,14 @@ class System:
         if "/" in argv[0]:
             return self.run_file(argv)
         fn = getattr(self, "c_" + re.sub(r"\W", "_", cmd), None) if re.fullmatch(r"[\w.\[-]+", cmd) else None
+        told = self.version_text(cmd, argv[1:]) if cmd in INSTALLED or cmd in self.own_commands() else None
+        if told is not None:
+            return told
         fn = {"[": self.c_test, ":": self.c_true}.get(cmd, fn)
-        if fn is not None and (cmd in INSTALLED or cmd in BUILTINS or cmd == "[" or cmd in getattr(self, "EXTRA_COMMANDS", ())):
+        if fn is not None and (cmd in INSTALLED or cmd in BUILTINS or cmd == "[" or cmd in getattr(self, "EXTRA_COMMANDS", ())
+                               or cmd in self.own_commands()):
             return fn(argv, stdin)
-        if cmd in NOT_INSTALLED:
+        if cmd in NOT_INSTALLED and cmd not in self.own_commands():
             return "", (f"Command '{cmd}' not found, but can be installed with:\n"
                         f"apt install {NOT_INSTALLED[cmd]}\n" if self.terminal else f"bash: line 1: {cmd}: command not found\n"), 127
         if cmd in INSTALLED:
@@ -1909,6 +2497,8 @@ class System:
         if "x" not in st[0]:
             return "", f"-bash: {argv[0]}: Permission denied\n", 126
         name = p.rsplit("/", 1)[-1]
+        if name == "sshd" and p.startswith(("/usr/sbin/", "/sbin/")):  # sshd cares how it was called: by its absolute path it would start
+            return self.c_sshd([p] + argv[1:], None)
         if p.startswith(("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/")) or name in INSTALLED:
             return self.command([name] + argv[1:], None)
         return "", "", 0  # a script of its own "ran"
@@ -2060,18 +2650,19 @@ class System:
         return "", "", 0 if rows is not None and (words or rows) else 1
 
     def c_type(self, a, i):
-        out, st = "", 0
+        out, st, own = "", 0, self.own_commands()
         for x in a[1:]:
             if x in BUILTINS:
                 out += f"{x} is a shell builtin\n"
-            elif x in INSTALLED:
-                out += f"{x} is /usr/bin/{x}\n"
+            elif x in INSTALLED or x in own:
+                out += f"{x} is {bin_path(x)}\n"
             else:
                 return out, f"-bash: type: {x}: not found\n", 1
         return out, "", st
 
     def c_which(self, a, i):
-        hits = [f"/usr/bin/{x}" for x in a[1:] if x in INSTALLED and x not in ("cd", "history")]
+        own = self.own_commands()
+        hits = [bin_path(x) for x in a[1:] if (x in INSTALLED or x in own) and x not in ("cd", "history")]
         return "".join(h + "\n" for h in hits), "", 0 if hits and len(hits) == len([x for x in a[1:] if not x.startswith("-")]) else 1
 
     def c_command(self, a, i):
@@ -2079,11 +2670,13 @@ class System:
             x = a[2]
             if x in BUILTINS:
                 return x + "\n", "", 0
-            return (f"/usr/bin/{x}\n", "", 0) if x in INSTALLED else ("", "", 1)
+            return (f"{bin_path(x)}\n", "", 0) if x in INSTALLED or x in self.own_commands() else ("", "", 1)
         return self.command(a[1:], i)
 
     def c_whereis(self, a, i):
-        return "".join(f"{x}: /usr/bin/{x} /usr/share/man/man1/{x}.1.gz\n" if x in INSTALLED else f"{x}:\n" for x in a[1:]), "", 0
+        own = self.own_commands()
+        return "".join(f"{x}: {bin_path(x)} /usr/share/man/man{8 if x in SBIN else 1}/{x}.{8 if x in SBIN else 1}.gz\n"
+                       if x in INSTALLED or x in own else f"{x}:\n" for x in a[1:]), "", 0
 
     def c_test(self, a, i):
         args = a[1:-1] if a[0] == "[" and a[-1:] == ["]"] else a[1:]
@@ -2244,7 +2837,12 @@ class System:
             rows.append(f"root     pts/0        {i_.admin:<16} {t(x)} - {time.strftime('%H:%M', time.gmtime(x + dur))}  ({dur // 3600:02d}:{dur % 3600 // 60:02d})")
             x -= r.randint(DAY // 2, 9 * DAY)
         rows.append(f"reboot   system boot  {i_.kernel_release[:16]:<16} {t(boot)}   still running")
-        g = time.gmtime(boot - r.randint(2, 20) * DAY)
+        begins = boot - min(r.randint(2, 20), 18) * DAY  # after the reboot before this one: periods are 19 days and more
+        if begins < i_.upgraded < boot:  # who ran the `apt upgrade` the logs show, then rebooted
+            x = i_.upgraded - r.randint(60, 600)
+            dur = int(boot - 40 - x)
+            rows.append(f"root     pts/0        {i_.admin:<16} {t(x)} - down   ({dur // 3600:02d}:{dur % 3600 // 60:02d})")
+        g = time.gmtime(begins)
         return "\n".join(rows) + f"\n\nwtmp begins {time.strftime('%a %b', g)} {g.tm_mday:>2} {time.strftime('%H:%M:%S %Y', g)}\n", "", 0
 
     c_lastlog = c_last
@@ -2535,10 +3133,12 @@ class System:
     def c_lsb_release(self, a, i):
         i_ = self.ident
         out = {"-i": "Distributor ID:\tUbuntu\n", "-d": f"Description:\t{i_.pretty}\n", "-r": f"Release:\t{i_.version_id}\n", "-c": f"Codename:\t{i_.codename}\n"}
-        flags = [x for x in a[1:] if x in out] or (list(out) if "-a" in a or len(a) == 1 else [])
-        if "-s" in a:
+        long = {"--id": "i", "--description": "d", "--release": "r", "--codename": "c", "--all": "a", "--short": "s", "--version": "v"}
+        given = "".join(long.get(x, "") if x.startswith("--") else x[1:] for x in a[1:] if x.startswith("-"))  # -cs is -c -s
+        flags = [f for f in out if "a" in given or f[1] in given]
+        if "s" in given:
             return "".join(out[f].split("\t", 1)[1] for f in flags), "", 0
-        return ("No LSB modules are available.\n" if "-a" in a or len(a) == 1 else "") + "".join(out[f] for f in flags), "", 0
+        return ("No LSB modules are available.\n" if set(given) <= {"a", "v"} or "a" in given else "") + "".join(out[f] for f in flags), "", 0
 
     def c_locale(self, a, i):
         return "LANG=C.UTF-8\nLANGUAGE=\nLC_CTYPE=\"C.UTF-8\"\nLC_NUMERIC=\"C.UTF-8\"\nLC_TIME=\"C.UTF-8\"\nLC_ALL=\n", "", 0
@@ -2674,6 +3274,8 @@ class System:
         return "", "" if silent else f"curl: (28) Failed to connect to {host} port {port} after 130{int(self.now()) % 900 + 100} ms: Connection timed out\n", 28
 
     def c_ssh(self, a, i):
+        if "-V" in a[1:]:
+            return "", f"{self.ident.ssh_version}, {OPENSSL[self.ident.version_id]}\n", 0
         target = next((x for x in a[1:] if not x.startswith("-") and ("@" in x or "." in x)), "")
         host = target.split("@")[-1]
         if not host:
@@ -2712,13 +3314,20 @@ class System:
 
     c_nslookup = c_host
 
+    def _apt_version(self) -> str:
+        apt = (self._pv("apt") or ({"20.04": "2.0.10", "22.04": "2.4.13", "24.04": "2.7.14"}[self.ident.version_id],))[0]
+        return re.match(r"[\d.]*\d", apt).group(0)  # type: ignore[union-attr]  # 2.4.15ubuntu0.1: apt names the upstream number only
+
     def c_apt(self, a, i):
         args = [x for x in a[1:] if not x.startswith("-")]
-        c = self.ident.codename
+        c, apt = self.ident.codename, self._apt_version()
+        if "--version" in a or "-v" in a:
+            return f"apt {apt} (amd64)\n", "", 0
         if not args:
-            return "apt 2.4.13 (amd64)\nUsage: apt [options] command\n", "", 1
+            return f"apt {apt} (amd64)\nUsage: apt [options] command\n", "", 1
         if args[0] == "update":
             self.delay += 6
+            self._late = True  # the warnings come at the end
             return (f"Err:1 http://archive.ubuntu.com/ubuntu {c} InRelease\n  Temporary failure resolving 'archive.ubuntu.com'\n"
                     f"Err:2 http://security.ubuntu.com/ubuntu {c}-security InRelease\n  Temporary failure resolving 'security.ubuntu.com'\n"
                     "Reading package lists... Done\n"), (f"W: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/{c}/InRelease  Temporary failure resolving "
@@ -2727,34 +3336,808 @@ class System:
             pkgs = args[1:]
             head = "Reading package lists... Done\nBuilding dependency tree... Done\nReading state information... Done\n"
             if args[0] == "install" and pkgs:
-                return head, "".join(f"E: Unable to locate package {p}\n" for p in pkgs[:5]), 100
+                pk = self.packages()
+                if all(p in pk for p in pkgs):  # all there: the newest version, since the lists know nothing newer
+                    return head + "".join(f"{p} is already the newest version ({pk[p]}).\n" for p in pkgs[:20]) + (
+                        "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n"), "", 0
+                self._late = True  # the error after the reading
+                return head, "".join(f"E: Unable to locate package {p}\n" for p in pkgs[:5] if p not in pk), 100
+            if args[0] in ("remove", "purge"):
+                return self._apt_remove(args[0], pkgs, head, a)
             return head + "Calculating upgrade... Done\n0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n", "", 0
+        if args[0] in ("autoremove", "autopurge", "clean", "autoclean"):
+            return ("" if args[0] == "clean" else "Reading package lists... Done\nBuilding dependency tree... Done\nReading state information... Done\n"
+                    + ("" if args[0] == "autoclean" else "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n")), "", 0
+        if args[0] == "policy":
+            return self.c_apt_cache(["apt-cache", *args], i)
+        if args[0] in ("show", "search"):
+            warn = "\nWARNING: apt does not have a stable CLI interface. Use with caution in scripts.\n\n"
+            out, err, st = self.c_apt_cache(["apt-cache", *args], i)
+            if args[0] == "show":  # the record without what only the archive needs
+                hide = ("Architecture:", "Filename:", "Size:", "MD5sum:", "SHA1:", "SHA256:", "SHA512:", "Description-md5:")
+                return "".join(x + "\n" for x in out.splitlines() if not x.startswith(hide)), (warn if out else "") + err, st
+            pk = self.packages()
+            return "Sorting...\nFull Text Search...\n" + "".join(
+                f"{n}/{c}-updates,{c}-security,now {pk[n]} {self._info(n)[1]} [installed]\n  {d}\n\n"
+                for n, _, d in (x.partition(" - ") for x in out.splitlines())), warn + err, st
         if args[0] == "list":
-            return "Listing... Done\n", "", 0
+            if not ({"--installed", "--upgradable", "--upgradeable"} & set(a)):
+                return "Listing... Done\n", "", 0
+            warn = "\nWARNING: apt does not have a stable CLI interface. Use with caution in scripts.\n\n"
+            if "--installed" not in a:
+                return "Listing... Done\n", warn, 0
+            want = [x for x in args[1:]]
+            rows = [f"{n}/{c}-updates,{c}-security,now {v} {self._info(n)[1]} [installed]" for n, v in self.packages().items()
+                    if not want or any(honeymatch.glob(w, n, spend=self.spend) for w in want)]
+            return "Listing... Done\n" + "".join(r + "\n" for r in rows), warn, 0
         return "", f"E: Invalid operation {args[0]}\n", 100
 
     c_apt_get = c_apt
 
+    def own_commands(self) -> set[str]:
+        """Commands this machine has beyond the common ones: those of its services and of the packages it lists."""
+        pk = {re.sub(r"^postgresql-\d+$", "postgresql", n) for n in self.packages()}
+        return {c for x in self.ident.stack for c in STACK_COMMANDS.get(x, ())} | {c for n in pk for c in PACKAGE_COMMANDS.get(n, ())}
+
+    def version_text(self, cmd: str, args: list[str]) -> tuple[str, str, int] | None:
+        """What `<tool> --version` (or the tool's own flag) prints, from the version of the package it comes from; None: not such a call."""
+        flag = args[0] if len(args) == 1 else None
+        if flag is None:
+            return None
+        rid = self.ident.version_id
+
+        def gnu(package: str, head: str, authors: str, extra: str = "") -> tuple[str, str, int] | None:
+            pv = self._pv(package)
+            if pv is None or flag != "--version":
+                return None
+            year = COPYRIGHT.get(package, {}).get(pv[0], 2022)
+            return f"{head.format(v=pv[0])}\nCopyright (C) {year} Free Software Foundation, Inc.\n{GPL3}\n{authors}\n{extra}", "", 0
+
+        if cmd in COREUTILS:
+            return gnu("coreutils", f"{cmd} (GNU coreutils) {{v}}", f"Written by {COREUTILS_AUTHORS.get(cmd, 'David MacKenzie')}.")
+        if cmd in ("grep", "egrep", "fgrep"):
+            return gnu("grep", "grep (GNU grep) {v}", "Written by Mike Haertel and others; see\n<https://git.sv.gnu.org/cgit/grep.git/tree/AUTHORS>.")
+        if cmd == "sed":
+            return gnu("sed", "sed (GNU sed) {v}", "Written by Jay Fenlason, Tom Lord, Ken Pizzini,\nPaolo Bonzini, Jim Meyering, and Assaf Gordon.",
+                       "\nThis sed program was built with SELinux support.\nSELinux is disabled on this system.\n\nGNU sed home page: "
+                       "<https://www.gnu.org/software/sed/>.\nGeneral help using GNU software: <https://www.gnu.org/gethelp/>.\n"
+                       "E-mail bug reports to: <bug-sed@gnu.org>.\n")
+        if cmd == "tar":
+            return gnu("tar", "tar (GNU tar) {v}", "Written by John Gilmore and Jay Fenlason.")
+        if cmd in ("bash", "sh") and flag == "--version" and cmd == "sh":
+            return "", "sh: 0: Illegal option --\n", 2
+        pv = None
+        if cmd == "bash" and flag == "--version":
+            year = {"20.04": 2019, "22.04": 2020, "24.04": 2022}[rid]
+            return (f"GNU bash, version {self.ident.rel['bash']} (x86_64-pc-linux-gnu)\nCopyright (C) {year} Free Software Foundation, Inc.\n"
+                    "License GPLv3+: GNU GPL version 3 or later <http://gnu.org/licenses/gpl.html>\n\nThis is free software; you are free to change "
+                    "and redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.\n"), "", 0
+        if cmd == "gzip" and flag in ("--version", "-V") and (pv := self._pv("gzip")):
+            year = COPYRIGHT["gzip"].get(pv[0], 2022)
+            return (f"gzip {pv[0]}\nCopyright (C) {year} Free Software Foundation, Inc.\nCopyright (C) 1993 Jean-loup Gailly.\nThis is free software.  "
+                    "You may redistribute copies of it under the terms of\nthe GNU General Public License <https://www.gnu.org/licenses/gpl.html>.\n"
+                    "There is NO WARRANTY, to the extent permitted by law.\n\nWritten by Jean-loup Gailly.\n"), "", 0
+        if cmd == "curl" and flag in ("--version", "-V") and (pv := self._pv("curl")):
+            libs, day, protocols, features = CURL_BUILD[rid]
+            return (f"curl {pv[0]} (x86_64-pc-linux-gnu) libcurl/{pv[0]} {libs}\nRelease-Date: {day.format(v=pv[1])}\n"
+                    f"Protocols: {protocols}\nFeatures: {features}\n"), "", 0
+        if cmd == "wget" and flag in ("--version", "-V") and (pv := self._pv("wget")):
+            return (f"GNU Wget {pv[0]} built on linux-gnu.\n\n-cares +digest -gpgme +https +ipv6 +iri +large-file -metalink +nls \n+ntlm +opie +psl +ssl/openssl \n\n"
+                    "Wgetrc: \n    /etc/wgetrc (system)\nLocale: \n    /usr/share/locale \n\nCopyright (C) 2015 Free Software Foundation, Inc.\n"
+                    "License GPLv3+: GNU GPL version 3 or later\n<http://www.gnu.org/licenses/gpl.html>.\nThis is free software: you are free to change and "
+                    "redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.\n\nOriginally written by Hrvoje Niksic <hniksic@xemacs.org>.\n"
+                    "Please send bug reports and questions to <bug-wget@gnu.org>.\n"), "", 0
+        if cmd == "rsync" and flag in ("--version", "-V") and (pv := self._pv("rsync")):
+            return (f"rsync  version {pv[0]}  protocol version 31\nCopyright (C) 1996-{'2018' if pv[0] < '3.2' else '2022'} by Andrew Tridgell, Wayne Davison, and others.\n"
+                    f"Web site: {'http' if pv[0] < '3.2' else 'https'}://rsync.samba.org/\n\nrsync comes with ABSOLUTELY NO WARRANTY.  This is free software, and you\n"
+                    "are welcome to redistribute it under certain conditions.  See the GNU\nGeneral Public Licence for details.\n"), "", 0
+        if cmd in ("ip", "ss") and flag in ("-V", "-Version", "--version") and self._pv("iproute2"):
+            return f"{cmd} utility, {IPROUTE2[rid]}\n", "", 0
+        if cmd in ("systemctl", "journalctl", "hostnamectl", "timedatectl") and flag == "--version" and (pv := self._pv("systemd")):
+            return f"systemd {pv[0].split('.')[0]} ({pv[1]})\n{SYSTEMD_BUILD[rid]}\n", "", 0
+        if cmd in PROCPS and flag in ("--version", "-V", "-v" if cmd in ("watch", "top") else "--version") and (pv := self._pv("procps")):
+            return (f"procps-ng {pv[0]}\n" if cmd == "top" else f"{cmd} from procps-ng {pv[0]}\n"), "", 0
+        if cmd in UTIL_LINUX and flag in ("--version", "-V") and (pv := self._pv("util-linux")):
+            more = f" (libmount {pv[0]}{'.0' if pv[0].count('.') == 1 else ''}: selinux, smack, btrfs, namespaces, assert, debug)" if cmd == "mount" else ""
+            return f"{cmd} from util-linux {pv[0]}{more}\n", "", 0
+        if cmd == "less" and flag in ("--version", "-V") and (pv := self._pv("less")):
+            year = COPYRIGHT["less"].get(pv[0], 2021)
+            return (f"less {pv[0]} (GNU regular expressions)\nCopyright (C) 1984-{year}  Mark Nudelman\n\nless comes with NO WARRANTY, to the "
+                    "extent permitted by law.\nFor information about the terms of redistribution,\nsee the file named README in the less distribution.\n"
+                    "Home page: https://greenwoodsoftware.com/less\n"), "", 0
+        if cmd == "nano" and flag in ("--version", "-V") and (pv := self._pv("nano")):
+            year = time.gmtime(self.ident.installed).tm_year if not self.ident.patch else {"4": 2020, "6": 2022, "7": 2024}.get(pv[0].split(".")[0], 2022)
+            return (f" GNU nano, version {pv[0]}\n (C) {year} the Free Software Foundation and various contributors\n"
+                    " Compiled options: --disable-libmagic --enable-utf8\n"), "", 0
+        if cmd == "tmux" and flag == "-V" and (pv := self._pv("tmux")):
+            return f"tmux {pv[0]}\n", "", 0
+        if cmd == "screen" and flag in ("-v", "--version") and (pv := self._pv("screen")):
+            n = (pv[0].split(".") + ["0", "0"])[:3]
+            return f"Screen version {n[0]}.{int(n[1]):02d}.{int(n[2]):02d} (GNU) {SCREEN_DATES.get(pv[0], '30-Jan-22')}\n", "", 0
+        if cmd == "vim" and flag == "--version" and (pv := self._pv("vim")):
+            major, _, patch = pv[0].rpartition(".")
+            built = self._built("vim", self.packages().get("vim", ""))
+            return (f"VIM - Vi IMproved {major} ({VIM_DATES.get(major, '2019 Dec 12')}, compiled {time.strftime('%b %d %Y %H:%M:%S', built)})\n"
+                    f"Included patches: 1-{int(patch)}\nModified by team+vim@tracker.debian.org\nCompiled by team+vim@tracker.debian.org\n"
+                    "Huge version without GUI.  Features included (+) or not (-):\n"), "", 0
+        if cmd == "ufw" and flag == "--version" and (pv := self._pv("ufw")):
+            return f"ufw {pv[0]}\nCopyright 2008-2023 Canonical Ltd.\n", "", 0
+        if cmd == "sudo" and flag in ("-V", "--version") and (pv := self._pv("sudo")):
+            return (f"Sudo version {pv[0]}\nSudoers policy plugin version {pv[0]}\nSudoers file grammar version {48 if rid != '20.04' else 46}\n"
+                    f"Sudoers I/O plugin version {pv[0]}\nSudoers audit plugin version {pv[0]}\n"), "", 0
+        if cmd == "iptables" and flag in ("-V", "--version") and (pv := self._pv("iptables")):
+            return f"iptables v{pv[0]} ({'legacy' if rid == '20.04' else 'nf_tables'})\n", "", 0
+        return None
+
+    def _pv(self, name: str) -> tuple[str, str] | None:
+        """(upstream version, full Debian version) of an installed package: 1:2.34.1-1ubuntu1.11 -> 2.34.1."""
+        v = self.packages().get(name)
+        if v is None:
+            return None
+        bare = v.split(":", 1)[-1]
+        return re.split(r"[+~]", bare.rsplit("-", 1)[0] if "-" in bare else bare)[0], v
+
+    def packages(self) -> dict[str, str]:
+        """{package: version} installed on the machine: the base system of its patch level and the packages of its services."""
+        i = self.ident
+        if i.patch is None:  # no patch level list: what the machine always showed
+            r = i.rel
+            pk = {"openssh-server": "1:" + i.ssh_version[8:].replace(" Ubuntu-", "-"), "bash": r["bash"].split("(")[0], "procps": r["procps"]}
+            return pk | {s: "1.18.0-6ubuntu14" if s == "nginx" else "8.0.36-0ubuntu0.22.04.1" for s in i.stack if s in ("nginx", "mysql")}
+        own = {n.format(**i.rel) for s in i.stack for n in STACK_PACKAGES.get(s, ())}
+        old = honeypatches.kernel_packages(i.old_kernel) if i.old_kernel else {}
+        return {n: v for n, v in sorted((old | i.patch["packages"]).items()) if not SERVICE_PACKAGE.fullmatch(n) or n in own}
+
+    @staticmethod
+    def _info(name: str) -> tuple[str, str, str]:
+        if name in PACKAGE_INFO:
+            return PACKAGE_INFO[name]
+        if name.startswith("linux-image-"):
+            return "kernel", "amd64", "Signed kernel image generic"
+        if name.startswith("linux-modules-"):
+            return "kernel", "amd64", f"Linux kernel extra modules for version {name.split('-')[2]} on 64 bit x86 SMP"
+        if name.startswith("libssl"):
+            return "libs", "amd64", "Secure Sockets Layer toolkit - shared libraries"
+        if name.startswith("php"):
+            return "php", "amd64", ("server-side, HTML-embedded scripting language (FPM-CGI binary)" if name.endswith("-fpm")
+                                    else "command-line interpreter for the PHP scripting language")
+        if name.startswith("postgresql-"):
+            return "database", "amd64", "The World's Most Advanced Open Source Relational Database"
+        return "misc", "amd64", name
+
+    def _shown(self, patterns: list[str]) -> tuple[dict[str, str], list[str]]:
+        """Packages matching dpkg patterns (all without one), and the patterns nothing matched."""
+        pk = self.packages()
+        if not patterns:
+            return pk, []
+        hit = {n: v for n, v in pk.items() if any(honeymatch.glob(p, n, spend=self.spend) for p in patterns)}
+        return hit, [p for p in patterns if not any(honeymatch.glob(p, n, spend=self.spend) for n in pk)]
+
+    def _dpkg_list(self, patterns: list[str]) -> tuple[str, str, int]:
+        pk, missing = self._shown(patterns)
+        err = "".join(f"dpkg-query: no packages found matching {p}\n" for p in missing)
+        if not pk:
+            return "", err, 1
+        rows = [(n + (":amd64" if n.startswith("lib") else ""), v, *self._info(n)[1:]) for n, v in pk.items()]
+        wn, wv, wa = (max(w, *(len(r[k]) for r in rows)) for k, w in ((0, 14), (1, 12), (2, 12)))
+        out = ("Desired=Unknown/Install/Remove/Purge/Hold\n| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend\n"
+               "|/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)\n"
+               f"||/ {'Name':<{wn}} {'Version':<{wv}} {'Architecture':<{wa}} Description\n"
+               f"+++-{'=' * wn}-{'=' * wv}-{'=' * wa}-{'=' * 40}\n"
+               + "".join(f"ii  {n:<{wn}} {v:<{wv}} {arch:<{wa}} {d}\n" for n, v, arch, d in rows))
+        return out, err, 1 if missing else 0
+
+    def _dpkg_status(self, names: list[str]) -> tuple[str, str, int]:
+        pk, out, err = self.packages(), [], ""
+        if not names:
+            return "", "dpkg-query: error: --status needs at least one package name argument\n\nUse --help for help about querying packages.\n", 2
+        for n in names:
+            if n not in pk:
+                err += f"dpkg-query: package '{n}' is not installed and no information is available\n"
+                continue
+            section, arch, desc = self._info(n)
+            size = 64 + int(hashlib.md5(f"{n}:{pk[n]}".encode(), usedforsecurity=False).hexdigest()[:4], 16) % 4000
+            out.append(f"Package: {n}\nStatus: install ok installed\nPriority: {'required' if n in REQUIRED else 'optional'}\n"
+                       f"Section: {section}\nInstalled-Size: {size}\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n"
+                       f"Architecture: {arch}\nVersion: {pk[n]}\nDescription: {desc}\n")
+        if err:
+            err += "Use dpkg --info (= dpkg-deb --info) to examine archive files.\n"
+        return "\n".join(out), err, 1 if err else 0
+
+    def _shipped(self, cmd: str) -> str:
+        """Where the package has a command: up to 22.04 the basic ones are /bin/ls for dpkg, though /bin is a link to /usr/bin."""
+        return f"/bin/{cmd}" if cmd in SHIPPED_IN_BIN and self.ident.version_id != "24.04" else bin_path(cmd)
+
+    def _dpkg_files(self, names: list[str]) -> tuple[str, str, int]:
+        """dpkg -L: the files of a package - its commands and its documentation."""
+        pk, out, err = self.packages(), [], ""
+        cmds: dict[str | None, list[str]] = {}
+        for c in sorted({c for n in PACKAGE_COMMANDS.values() for c in n} | set(INSTALLED)):
+            cmds.setdefault(PACKAGE_OF.get(c), []).append(c)
+        for n in names:
+            if n not in pk:
+                err += f"dpkg-query: package '{n}' is not installed\n"
+                continue
+            own = [self._shipped(c) for c in cmds.get(n, ())]
+            if n.startswith(("linux-image-", "linux-modules-")) and n.endswith("-generic"):
+                kr = n.split("-", 2)[2]
+                own = [f"/boot/{x}-{kr}" for x in (("vmlinuz",) if n.startswith("linux-image-") else ("System.map", "config"))]
+            dirs = sorted({x.rsplit("/", 1)[0] for x in own})
+            out += ["/.", "/usr"] + dirs + own + ["/usr/share", "/usr/share/doc", f"/usr/share/doc/{n}", f"/usr/share/doc/{n}/changelog.Debian.gz",
+                                                  f"/usr/share/doc/{n}/copyright"]
+        if err:
+            err += "Use dpkg --contents (= dpkg-deb --contents) to list archive files contents.\n"
+        return "".join(x + "\n" for x in out), err, 1 if err else 0
+
+    def _dpkg_search(self, names: list[str]) -> tuple[str, str, int]:
+        """dpkg -S: whose file it is - the files dpkg -L names; a name without a slash or wildcard is looked for anywhere."""
+        if not names:
+            return "", "dpkg-query: error: --search needs at least one file name pattern argument\n\nUse --help for help about querying packages.\n", 2
+        owner: dict[str, list[str]] = {}
+        for n in self.packages():
+            for f in self._dpkg_files([n])[0].splitlines():
+                owner.setdefault(f, []).append(n)
+        out, err = "", ""
+        for x in names[:20]:
+            x = x[:200]
+            want = x if x.startswith("/") or any(ch in x for ch in "*?[") else f"*{x}*"
+            hits = [f for f in owner if (f == want if "*" not in want and "?" not in want and "[" not in want else honeymatch.glob(want, f, spend=self.spend))]
+            out += "".join(f"{', '.join(owner[f])}: {f}\n" for f in hits)
+            err += "" if hits else f"dpkg-query: no path found matching pattern {want}\n"
+        return out, err, 1 if err else 0
+
     def c_dpkg(self, a, i):
+        args = [x for x in a[1:] if not x.startswith("-")]
         if "-l" in a or "--list" in a:
-            r = self.ident.rel
-            pk = [("openssh-server", r["ssh"][0].split()[1].replace("Ubuntu-", "1:" + r["ssh"][0][8:11] + "-")), ("bash", r["bash"].split("(")[0]),
-                  ("coreutils", "8.32-4.1ubuntu1"), ("procps", r["procps"]), ("curl", "7.81.0-1ubuntu1.16"), ("wget", "1.21.2-2ubuntu1"), ("sudo", "1.9.9-1ubuntu2.4")]
-            pk += [(s, "1.18.0-6ubuntu14" if s == "nginx" else "8.0.36-0ubuntu0.22.04.1") for s in self.ident.stack if s in ("nginx", "mysql")]
-            return ("Desired=Unknown/Install/Remove/Purge/Hold\n| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend\n"
-                    "||/ Name           Version                Architecture Description\n+++-==============-======================-============-================\n"
-                    + "".join(f"ii  {n:<14} {v:<22} amd64        {n}\n" for n, v in pk)), "", 0
+            return self._dpkg_list(args)
+        if "-s" in a or "--status" in a:
+            return self._dpkg_status(args)
+        if "--get-selections" in a:
+            pk, missing = self._shown(args)
+            names = [n + (":amd64" if n.startswith("lib") else "") for n in pk]
+            return "".join(n + "\t" * max(1, (55 - len(n)) // 8) + "install\n" for n in names), "".join(
+                f"dpkg: no packages found matching {p}\n" for p in missing), 0
+        if "-S" in a or "--search" in a:
+            return self._dpkg_search(args)
+        if "--print-architecture" in a:
+            return "amd64\n", "", 0
+        if "--print-foreign-architectures" in a:
+            return "i386\n" if self.ident.version_id == "20.04" else "", "", 0
+        if "-L" in a or "--listfiles" in a:
+            return self._dpkg_files(args)
+        if "--version" in a:
+            v = self.packages().get("dpkg", "1.21.1ubuntu2").split("ubuntu")[0]
+            return f"Debian 'dpkg' package management program version {v} (amd64).\nThis is free software; see the GNU General Public License version 2 or\nlater for copying conditions. There is NO warranty.\n", "", 0
         return "", "", 0
+
+    def c_dpkg_query(self, a, i):
+        fmt, args = "${binary:Package}\t${Version}\n", []
+        for k, x in enumerate(a[1:], 1):
+            if x.startswith(("-f=", "--showformat=")):
+                fmt = x.split("=", 1)[1]
+            elif x in ("-f", "--showformat") and k + 1 < len(a):
+                fmt = a[k + 1]
+            elif not x.startswith("-") and a[k - 1] not in ("-f", "--showformat"):
+                args.append(x)
+        if "-l" in a or "--list" in a:
+            return self._dpkg_list(args)
+        if "-s" in a or "--status" in a:
+            return self._dpkg_status(args)
+        if "-L" in a or "--listfiles" in a:
+            return self._dpkg_files(args)
+        if "-S" in a or "--search" in a:
+            return self._dpkg_search(args)
+        if not ("-W" in a or "--show" in a):
+            return "", "dpkg-query: error: need an action option\n\nUse --help for help about querying packages.\n", 2
+        pk, missing = self._shown(args)
+        fmt = fmt[:500].replace("\\n", "\n").replace("\\t", "\t")
+        fields = lambda n, v: {"Package": n, "binary:Package": n + (":amd64" if n.startswith("lib") else ""), "Version": v,  # noqa: E731
+                               "Status": "install ok installed", "db:Status-Abbrev": "ii ", "Architecture": self._info(n)[1]}
+        out = "".join(re.sub(r"\$\{([\w:-]+)\}", lambda m: fields(n, v).get(m.group(1), ""), fmt) for n, v in pk.items())
+        return out, "".join(f"dpkg-query: no packages found matching {p}\n" for p in missing), 1 if missing else 0
+
+    def _pool(self, n: str, v: str) -> tuple[str, str]:
+        """(component, pool file name) of an installed package as the archive has it."""
+        comp, src = "universe" if n in UNIVERSE else "main", SOURCE.get(n, n)
+        if n.startswith(("linux-image-", "linux-modules-")):
+            src = "linux-signed" if n.startswith("linux-image-") else "linux"
+        if n.startswith("php") and "-" in n:
+            src = n.split("-")[0]
+        return comp, f"pool/{comp}/{src[:4] if src.startswith('lib') else src[0]}/{src}/{n}_{v.split(':', 1)[-1]}_{self._info(n)[1]}.deb"
+
+    def _policy_files(self) -> str:
+        """apt-cache policy without a package: the package lists from the sources, newest pocket first."""
+        c, vid = self.ident.codename, self.ident.version_id
+        archs = ["amd64", "i386"] if vid == "20.04" else ["amd64"]  # 20.04 cloud images still have i386 as a foreign architecture
+        out = " 100 /var/lib/dpkg/status\n     release a=now\n"
+        for host, pocket, prio in (("security", f"{c}-security", 500), ("archive", f"{c}-backports", 100), ("archive", f"{c}-updates", 500), ("archive", c, 500)):
+            for comp in ("multiverse", "universe", "restricted", "main"):
+                for arch in archs:
+                    out += (f" {prio} http://{host}.ubuntu.com/ubuntu {pocket}/{comp} {arch} Packages\n"
+                            f"     release v={vid},o=Ubuntu,a={pocket},n={c},l=Ubuntu,c={comp},b={arch}\n     origin {host}.ubuntu.com\n")
+        return "Package files:\n" + out + "Pinned packages:\n"
+
+    def _apt_remove(self, op: str, names: list[str], head: str, a: list[str]) -> tuple[str, str, int]:
+        """apt remove: nobody answers the question; with -y the package's script fails, so the package stays."""
+        pk = self.packages()
+        there, missing = [n for n in names[:20] if n in pk], [n for n in names[:5] if n not in pk]
+        self._late = True  # the errors come after the reading
+        if missing:
+            return head, "".join(f"E: Unable to locate package {n}\n" for n in missing), 100
+        end = f"0 upgraded, 0 newly installed, {len(there)} to remove and 0 not upgraded.\n"
+        if not there:
+            return head + end, "", 0
+        head += "The following packages will be REMOVED:\n  " + " ".join(n + ("*" if op == "purge" else "") for n in there) + "\n" + end
+        if not any(x in ("--yes", "--assume-yes") or x[:1] == "-" != x[1:2] and "y" in x for x in a[1:]):
+            return head + "Do you want to continue? [Y/n] Abort.\n", "", 1
+        self.delay += 2
+        return head, "".join(f"dpkg: error processing package {n} (--remove):\n installed {n} package pre-removal script subprocess returned error exit status 1\n"
+                             for n in there) + "Errors were encountered while processing:\n" + "".join(f" {n}\n" for n in there) + (
+                                 "E: Sub-process /usr/bin/dpkg returned an error code (1)\n"), 100
+
+    def c_apt_cache(self, a, i):
+        args = [x for x in a[1:] if not x.startswith("-")]
+        if "--version" in a or "-v" in a:
+            return f"apt {self._apt_version()} (amd64)\n", "", 0
+        if not args:
+            return f"apt {self._apt_version()} (amd64)\nUsage: apt-cache [options] command\n", "", 1
+        op, names, pk, c = args[0], args[1:], self.packages(), self.ident.codename
+        missing = "".join(f"N: Unable to locate package {n}\n" for n in names if n not in pk)
+        if op == "policy":
+            if not names:
+                return self._policy_files(), "", 0
+            out = ""
+            for n in (x for x in names if x in pk):
+                v, comp = pk[n], self._pool(n, pk[n])[0]
+                out += (f"{n}:\n  Installed: {v}\n  Candidate: {v}\n  Version table:\n *** {v} 500\n"
+                        f"        500 http://archive.ubuntu.com/ubuntu {c}-updates/{comp} amd64 Packages\n"
+                        f"        500 http://security.ubuntu.com/ubuntu {c}-security/{comp} amd64 Packages\n        100 /var/lib/dpkg/status\n")
+            return out, missing, 0
+        if op in ("show", "showpkg"):
+            if not names:
+                return "", "E: No packages found\n", 100
+            out = []
+            for n in (x for x in names if x in pk):
+                v, (section, arch, desc) = pk[n], self._info(n)
+                comp, pool = self._pool(n, v)
+                h = {k: hashlib.new(k, f"{n}:{v}:{k}".encode()).hexdigest() for k in ("md5", "sha1", "sha256", "sha512")}  # each its own
+                size = 64 + int(hashlib.md5(f"{n}:{v}".encode(), usedforsecurity=False).hexdigest()[:4], 16) % 4000  # as dpkg -s says
+                src = pool.split("/")[3]
+                out.append(f"Package: {n}\nArchitecture: {arch}\nVersion: {v}\nPriority: {'required' if n in REQUIRED else 'optional'}\n"
+                           f"Section: {section if comp == 'main' else 'universe/' + section}\n" + (f"Source: {src}\n" if src != n else "")
+                           + "Origin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n"
+                           f"Bugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: {size}\nFilename: {pool}\n"
+                           f"Size: {size * 1024 // 3 + int(h['md5'][:3], 16)}\nMD5sum: {h['md5']}\nSHA1: {h['sha1']}\nSHA256: {h['sha256']}\n"
+                           f"SHA512: {h['sha512']}\nDescription: {desc}\n"
+                           f"Description-md5: {hashlib.md5((desc + chr(10)).encode(), usedforsecurity=False).hexdigest()}\n")
+            if missing and not out:
+                return "", missing + "E: No packages found\n", 100
+            return "\n".join(out) + ("\n" if out else ""), missing, 0
+        if op == "search":
+            if not names:
+                return "", "E: You must give at least one search pattern\n", 100
+            # words, as people search, at most with an anchor: ^openssh, server$
+            def found(w: str, text: str) -> bool:
+                bare = w.removeprefix("^").removesuffix("$")
+                return text == bare if w[:1] == "^" and w[-1:] == "$" else text.startswith(bare) if w[:1] == "^" else text.endswith(bare) if w[-1:] == "$" else w in text
+
+            words = [x.lower()[:200] for x in names[:20]]
+            rows = [f"{n} - {self._info(n)[2]}" for n in sorted(pk)  # the machine knows no other package (apt install says so too)
+                    if all(found(w, n) or found(w, self._info(n)[2].lower()) for w in words)]
+            return "".join(r + "\n" for r in rows), "", 0
+        return "", f"E: Invalid operation {op}\n", 100
+
+    def c_sshd(self, a, i):
+        i_ = self.ident
+        line = f"{i_.ssh_version}, {OPENSSL[i_.version_id]}\n"
+        new = tuple(map(int, re.findall(r"\d+", i_.ssh_version)[:2])) >= (9, 2)  # sshd -V came with OpenSSH 9.2
+        if "-V" in a[1:] and new:
+            return "", line, 0
+        if not a[0].startswith("/") and not a[1:]:
+            return "", "sshd re-exec requires execution with an absolute path\n", 1
+        bad = next((x for x in a[1:] if x.startswith("-") and x.strip("-46DdeiqTtV") == "" and ("V" in x)), None)
+        if bad:
+            return "", ("unknown option -- V\n" + line + "usage: sshd [-46DdeiqTt] [-C connection_spec] [-c host_cert_file]\n"
+                        "            [-E log_file] [-f config_file] [-g login_grace_time]\n            [-h host_key_file] [-o option] [-p port] [-u len]\n"), 1
+        if "-t" in a[1:] or "-T" in a[1:]:
+            return "", "", 0  # the configuration is fine
+        return "", "Bind to port 22 on 0.0.0.0 failed: Address already in use.\nBind to port 22 on :: failed: Address already in use.\nCannot bind any address.\n", 255
+
+    def c_nginx(self, a, i):
+        full = self.packages().get("nginx") or "1.18.0-6ubuntu14"
+        v, vid = full.split("-")[0], self.ident.version_id
+        if "-v" in a or "-V" in a:
+            build = "/build/nginx-" + "".join("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[b % 62]
+                                              for b in hashlib.sha256(f"nginx:{full}".encode()).digest()[:6])  # one directory per build
+            conf = NGINX_CONFIGURE[vid].format(d=build, v=v, full=full)
+            more = f"built with {OPENSSL[vid]}\nTLS SNI support enabled\nconfigure arguments: {conf}\n" if "-V" in a else ""
+            return "", f"nginx version: nginx/{v} (Ubuntu)\n" + more, 0
+        if "-t" in a or "-T" in a:
+            return "", ("nginx: the configuration file /etc/nginx/nginx.conf syntax is ok\n"
+                        "nginx: configuration file /etc/nginx/nginx.conf test is successful\n"), 0
+        if "-s" in a:
+            return "", "", 0
+        return "", ("nginx: [emerg] bind() to 0.0.0.0:80 failed (98: Address already in use)\n"
+                    "nginx: [emerg] bind() to [::]:80 failed (98: Address already in use)\nnginx: [emerg] still could not bind()\n"), 1
+
+    def _php(self, a: list[str], stdin: str | None) -> tuple[str, str, int]:
+        """php -m, files, and `echo` of a text or a sum in php -r. Nothing is ever run: a script has no output but the text before it."""
+        if a[:1] in (["-m"], ["--modules"]):
+            mods = ("calendar Core ctype date exif FFI fileinfo filter ftp gettext hash iconv json libxml openssl pcntl pcre PDO Phar posix "
+                    + ("random " if self.ident.rel["php"] == "8.3" else "") + "readline Reflection session shmop sockets sodium SPL standard sysvmsg sysvsem sysvshm tokenizer").split()
+            return "[PHP Modules]\n" + "\n".join([*mods, "Zend OPcache", "zlib"]) + "\n\n[Zend Modules]\nZend OPcache\n\n", "", 0
+        if a[:1] in (["-r"], ["--run"]) and len(a) > 1:
+            code = a[1][:500]
+            m = re.fullmatch(r"\s*(?:echo|print)[ (]*(?:'([^'\\]*)'|\"([^\"\\$]*)\"|(PHP_VERSION|phpversion\(\))|(PHP_OS))[ )]*;?\s*", code)
+            if m:
+                v = self.packages().get(f"php{self.ident.rel['php']}-cli", f"{self.ident.rel['php']}.0")
+                return next((x for x in m.groups()[:2] if x is not None), v if m[3] else "Linux"), "", 0
+            m = re.fullmatch(r"\s*(?:echo|print)\b([-+*%() 0-9]+);?\s*", code)
+            if m and "**" not in m[1] and 0 < sum(map(str.isdecimal, m[1])) <= 18:  # what fits 64 bits: PHP goes on with fractions behind that
+                with contextlib.suppress(Arith):
+                    return self.arith(m[1]), "", 0
+            return "", "", 0
+        name = a[1] if a[:1] in (["-f"], ["--file"]) and len(a) > 1 else a[0] if a and not a[0].startswith("-") else ""
+        text = self.read(self.path(name)) if name else "" if a else stdin or ""
+        if text is None:
+            return f"Could not open input file: {name}\n", "", 1
+        return text.split("<?", 1)[0], "", 0
+
+    def c_php(self, a, i):
+        if not ("-v" in a or "--version" in a):
+            if "fpm" not in a[0]:
+                return self._php(a[1:], i)
+            v, at = self.ident.rel["php"], time.strftime("[%d-%b-%Y %H:%M:%S]", time.gmtime(self.now()))
+            if "-t" in a or "--test" in a:
+                return "", f"{at} NOTICE: configuration file /etc/php/{v}/fpm/php-fpm.conf test is successful\n\n", 0
+            return "", (f"{at} ERROR: Another FPM instance seems to already listen on /run/php/php{v}-fpm.sock\n"
+                        f"{at} ERROR: FPM initialization failed\n"), 78
+        i_ = self.ident
+        v = self.packages().get(f"php{i_.rel['php']}-cli", f"{i_.rel['php']}.0")
+        up = v.split("-")[0]
+        major, minor, patch = (up.split(".") + ["0", "0"])[:3]
+        engine = "3.4.0" if major == "7" else f"4.{minor}.{patch}"
+        built = self._built(f"php{i_.rel['php']}-cli", v)
+        nts = "( NTS )" if major == "7" else "(NTS)"  # PHP 7 wrote it with spaces
+        if "fpm" in a[0]:
+            return (f"PHP {v} (fpm-fcgi) (built: {time.strftime('%b %e %Y %H:%M:%S', built)})\nCopyright (c) The PHP Group\n"
+                    f"Zend Engine v{engine}, Copyright (c) Zend Technologies\n    with Zend OPcache v{v}, Copyright (c), by Zend Technologies\n"), "", 0
+        return (f"PHP {v} (cli) (built: {time.strftime('%b %e %Y %H:%M:%S', built)}) {nts}\nCopyright (c) The PHP Group\n"
+                f"Zend Engine v{engine}, Copyright (c) Zend Technologies\n    with Zend OPcache v{v}, Copyright (c), by Zend Technologies\n"), "", 0
+
+    c_php7_4 = c_php8_1 = c_php8_3 = c_php_fpm7_4 = c_php_fpm8_1 = c_php_fpm8_3 = c_php
+
+    def _built(self, name: str, version: str) -> time.struct_time:
+        """When a package version was built, as its programs say (`php -v`, `docker version`): the time of its changelog entry,
+        which Ubuntu's builds take for the build time (SOURCE_DATE_EPOCH). From the patch level when it carries it; else
+        some days before the first known patch level that has the version, the same on every boot."""
+        i_ = self.ident
+        if name in i_.built:
+            return time.gmtime(i_.built[name])
+        return time.gmtime(_some_days_before(i_.patch["date"] if i_.patch else i_.kernel_built, name, version))
+
+    def _docker(self) -> tuple[str, str, tuple[int, int]]:
+        """(upstream, full Debian version, (major, minor)) of docker.io."""
+        v = self.packages().get("docker.io", "24.0.7-0ubuntu2~22.04.1")
+        up = v.split("-")[0].split("+")[0]
+        return up, v, tuple(int(x) for x in up.split(".")[:2])  # type: ignore[return-value]
+
+    @staticmethod
+    def _docker_args(a: list[str]) -> tuple[list[str], dict[str, str]]:
+        """(command and its arguments, {option: value}) of a docker line: an option's value is not an argument (-v /:/mnt),
+        and behind the image of `run` everything is the container's command."""
+        args, opts, k = [], {}, 0
+        while k < len(a):
+            x = a[k]
+            k += 1
+            if args[:1] == ["run"] and len(args) > 1:
+                args.append(x)
+                continue
+            if not x.startswith("-") or x == "-":
+                args.append(x)
+                continue
+            name, eq, value = x.partition("=")
+            takes = DOCKER_VALUES if not args else DOCKER_RUN_VALUES if args[0] in ("run", "create", "exec") else DOCKER_LIST_VALUES
+            if not name.startswith("--") and len(name) > 2:  # -it, -itv /:/mnt, -p80:80
+                first = next((n for n, ch in enumerate(name[1:], 1) if f"-{ch}" in takes), None)
+                opts.update({f"-{ch}": "" for ch in name[1:first]})
+                if first is not None:
+                    value = x[first + 1:]
+                    if not value and k < len(a):
+                        value, k = a[k], k + 1
+                    opts[f"-{name[first]}"] = value
+                continue
+            if not eq and name in takes and k < len(a):
+                value, k = a[k], k + 1
+            opts[name] = value
+        return args, opts
+
+    def _docker_format(self, text: str, fields: dict[str, str]) -> tuple[str, str, int]:
+        """--format: the fields the answer has; another one is the template's error."""
+        text = text[:500]
+        if re.fullmatch(r"\s*\{\{\s*json\s+\.\s*\}\}\s*|\s*json\s*", text):
+            doc: dict[str, Any] = {}
+            for name, value in fields.items():
+                side, _, key = name.rpartition(".")
+                (doc.setdefault(side, {}) if side else doc)[key] = int(value) if value.isdigit() and key not in ("CgroupVersion", "Name") else value
+            return json.dumps(doc, separators=(",", ":")) + "\n", "", 0
+        bad = next((x for x in re.findall(r"\{\{\s*\.?([\w.]*)\s*\}\}", text) if x not in fields), None)
+        if bad is not None:
+            return "\n", f'template: :1:3: executing "" at <.{bad}>: can\'t evaluate field {bad.split(".")[-1]}\n', 1
+        return re.sub(r"\{\{\s*\.?([\w.]*)\s*\}\}", lambda m: fields[m.group(1)], text) + "\n", "", 0
+
+    def c_docker(self, a, i):
+        args, opts = self._docker_args(a[1:])
+        up, v, major = self._docker()
+        if args[:1] in (["container"], ["image"]) and len(args) > 1:  # docker container ls is docker ps
+            args = [{"ls": "ps" if args[0] == "container" else "images", "list": "ps" if args[0] == "container" else "images"}.get(args[1], args[1])] + args[2:]
+        elif args[:2] == ["system", "info"]:
+            args = ["info"]
+        quiet, fmt = "-q" in opts or "--quiet" in opts, opts.get("--format") or (opts.get("-f", "") if args[:1] in (["version"], ["info"]) else "")
+        if not args and ("--version" in a or "-v" in a):
+            return f"Docker version {up}, build {v}\n", "", 0
+        if not args:
+            return ("\nUsage:  docker [OPTIONS] COMMAND\n\nA self-sufficient runtime for containers\n\n"
+                    "Run 'docker COMMAND --help' for more information on a command.\n"), "", 0
+        cmd, new = args[0], major >= (28, 0)  # docker 28 wrote its usage errors anew
+        if cmd == "version" and fmt:
+            api, low = DOCKER_API.get(major, ("1.43", "1.12"))
+            side = {"Version": up, "GitCommit": v, "Os": "linux", "Arch": "amd64", "GoVersion": self._docker_parts(major)[0]}
+            return self._docker_format(fmt, {**{f"{x}.{k}": y for x in ("Client", "Server") for k, y in side.items()}, "Client.APIVersion": api,
+                                             "Server.APIVersion": api, "Server.MinAPIVersion": low, "Server.KernelVersion": self.ident.kernel_release})
+        if cmd == "version":
+            return self._docker_version(up, v, major), "", 0
+        if cmd == "info" and fmt:
+            i_ = self.ident
+            return self._docker_format(fmt, {
+                "ServerVersion": up, "Name": i_.hostname, "KernelVersion": i_.kernel_release, "OperatingSystem": i_.pretty, "OSType": "linux",
+                "Architecture": "x86_64", "NCPU": str(i_.cores), "MemTotal": str(i_.mem_kb * 1024), "Driver": "overlay2", "LoggingDriver": "json-file",
+                "CgroupDriver": "cgroupfs" if i_.version_id == "20.04" else "systemd", "CgroupVersion": "1" if i_.version_id == "20.04" else "2",
+                "DockerRootDir": "/var/lib/docker", "DefaultRuntime": "runc", "Swarm.LocalNodeState": "inactive",
+                **{k: "0" for k in ("Containers", "ContainersRunning", "ContainersPaused", "ContainersStopped", "Images")}})
+        if cmd == "info":
+            return self._docker_info(up, major)
+        if cmd in ("ps", "images") and fmt.startswith("table ") and not quiet:  # the heads of the fields asked for
+            heads = {"ID": "CONTAINER ID" if cmd == "ps" else "IMAGE ID", "RunningFor": "CREATED", "CreatedSince": "CREATED", "CreatedAt": "CREATED AT"}
+            return "   ".join(heads.get(x, x.upper()) for x in re.findall(r"\{\{\s*\.(\w+)\s*\}\}", fmt[:500])) + "\n", "", 0
+        if cmd in ("ps", "images") and (quiet or fmt and not fmt.startswith("table")):
+            return "", "", 0  # nothing runs, nothing is there: no head either
+        if cmd == "ps":
+            return "CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES\n", "", 0
+        if cmd == "images":
+            return "REPOSITORY   TAG       IMAGE ID   CREATED   SIZE\n", "", 0
+        if cmd == "network" and args[1:2] in (["ls"], ["list"]):
+            ids = [(hashlib.sha256(f"{self.ident.seed}:docker-net:{n}".encode()).hexdigest()[:12], n, d) for n, d in (("bridge", "bridge"), ("host", "host"), ("none", "null"))]
+            return "".join(x + "\n" for x, _, _ in ids) if quiet else "NETWORK ID     NAME      DRIVER    SCOPE\n" + "".join(
+                f"{x}   {n:<9} {d:<9} local\n" for x, n, d in ids), "", 0
+        if cmd == "volume" and args[1:2] in (["ls"], ["list"]):
+            return "" if quiet else "DRIVER    VOLUME NAME\n", "", 0
+        if cmd == "login":
+            return "", "Error: Cannot perform an interactive login from a non TTY device\n", 1
+        if cmd == "search" and len(args) > 1:
+            self.delay += 4
+            return "", (f'Error response from daemon: Get "https://index.docker.io/v1/search?q={args[1][:100]}&n=25": dial tcp: lookup index.docker.io '
+                        "on 127.0.0.53:53: server misbehaving\n"), 1
+        if cmd == "system" and args[1:2] == ["prune"]:
+            return "Total reclaimed space: 0B\n", "", 0
+        dns = ('Error response from daemon: Get "https://registry-1.docker.io/v2/": dial tcp: lookup registry-1.docker.io '
+               "on 127.0.0.53:53: server misbehaving")
+        if cmd in ("pull", "run"):
+            image = args[1] if len(args) > 1 else ""
+            if not image:
+                need = "exactly" if cmd == "pull" else "at least"
+                return "", (f'"docker {cmd}" requires {need} 1 argument.\n'
+                            + (f"\nUsage:  docker {cmd} [OPTIONS] {'NAME[:TAG|@DIGEST]' if cmd == 'pull' else 'IMAGE [COMMAND] [ARG...]'}\n\n"
+                               f"Run 'docker {cmd} --help' for more information\n" if new else f"See 'docker {cmd} --help'.\n\n"
+                               f"Usage:  docker {cmd} [OPTIONS] {'NAME[:TAG|@DIGEST]' if cmd == 'pull' else 'IMAGE [COMMAND] [ARG...]'}\n\n"
+                               f"{'Download an image from a registry' if cmd == 'pull' else 'Create and run a new container from an image'}\n")), 1
+            tagged = ":" in image.rsplit("/", 1)[-1] or "@" in image
+            self.delay += 4
+            if cmd == "pull":  # the daemon's answer as it is, on stderr after the default tag on stdout
+                self._late = True
+                return "" if tagged else "Using default tag: latest\n", dns + "\n", 1
+            head = f"Unable to find image '{image}{'' if tagged else ':latest'}' locally\n"
+            tail = "\n\nRun 'docker run --help' for more information\n" if new else ".\nSee 'docker run --help'.\n"
+            return "", head + "docker: " + dns + tail, 125
+        if cmd == "rmi":
+            return "", f"Error response from daemon: No such image: {args[1]}{'' if ':' in args[1] else ':latest'}\n" if len(args) > 1 else (
+                '"docker rmi" requires at least 1 argument.\n'), 1
+        if cmd in ("exec", "logs", "stop", "start", "restart", "rm", "inspect", "kill", "top", "stats", "port", "cp", "commit"):
+            name = args[1] if len(args) > 1 else ""
+            return "", f"Error response from daemon: No such container: {name}\n" if name else f"\"docker {cmd}\" requires at least 1 argument.\n", 1
+        if new:
+            return "", f"docker: unknown command: docker {cmd}\n\nRun 'docker --help' for more information\n", 1
+        return "", f"docker: '{cmd}' is not a docker command.\nSee 'docker --help'\n", 1
+
+    def _docker_parts(self, major: tuple[int, int]) -> tuple[str, str, str]:
+        """(Go, containerd, runc) as Ubuntu built them for this docker."""
+        return DOCKER_PARTS.get((self.ident.version_id, major), DOCKER_PARTS[None])
+
+    def c_dockerd(self, a, i):
+        up, v, _ = self._docker()
+        if "--version" in a or "-v" in a:
+            return f"Docker version {up}, build {v}\n", "", 0
+        pid = next((p["pid"] for p in self.processes() if p["cmd"].startswith("/usr/bin/dockerd")), 1)
+        return "", f"failed to start daemon, ensure docker is not running or delete /var/run/docker.pid: process with PID {pid} is still running\n", 1
+
+    def c_containerd(self, a, i):
+        ver = self._docker_parts(self._docker()[2])[1]
+        if "--version" in a or "-v" in a:
+            return f"containerd github.com/containerd/containerd {ver} \n", "", 0
+        return "", "containerd: failed to get listener for main ttrpc endpoint: listen unix /run/containerd/containerd.sock.ttrpc: bind: address already in use\n", 1
+
+    def c_ctr(self, a, i):
+        ver = self._docker_parts(self._docker()[2])[1]
+        if "--version" in a or "-v" in a:
+            return f"ctr github.com/containerd/containerd {ver}\n", "", 0
+        if a[1:2] == ["version"]:
+            go = self._docker_parts(self._docker()[2])[0]
+            return f"Client:\n  Version:  {ver}\n  Revision: \n  Go version: {go}\n\nServer:\n  Version:  {ver}\n  Revision: \n", "", 0
+        return "", "", 0
+
+    def c_runc(self, a, i):
+        go, _, ver = self._docker_parts(self._docker()[2])
+        if "--version" in a or "-v" in a:
+            return f"runc version {ver}\nspec: {'1.0.2-dev' if ver.startswith('1.1') else '1.2.0' if ver.startswith('1.2') else '1.2.1'}\ngo: {go}\n", "", 0
+        return ("ID          PID         STATUS      BUNDLE      CREATED     OWNER\n" if "list" in a else ""), "", 0
+
+    def _docker_version(self, up: str, v: str, major: tuple[int, int]) -> str:
+        api, low = DOCKER_API.get(major, ("1.43", "1.12"))
+        go, containerd, runc = self._docker_parts(major)
+        built = time.strftime("%a %b %e %H:%M:%S %Y", self._built("docker.io", v))  # Go's time.ANSIC: the day padded with a space
+        row = lambda k, x: f" {k + ':':<19}{x}\n"  # noqa: E731
+        client = (row("Version", up) + row("API version", api) + row("Go version", go) + row("Git commit", v) + row("Built", built)
+                  + row("OS/Arch", "linux/amd64") + row("Context", "default") + (row("Experimental", "true") if major < (23, 0) else ""))
+        part = lambda name, ver: f" {name}:\n" + row(" Version", ver) + row(" GitCommit", "")  # noqa: E731
+        server = (" Engine:\n" + row(" Version", up) + row(" API version", f"{api} (minimum version {low})") + row(" Go version", go)
+                  + row(" Git commit", v) + row(" Built", built) + row(" OS/Arch", "linux/amd64") + row(" Experimental", "false")
+                  + part("containerd", containerd) + part("runc", runc) + part("docker-init", "0.19.0"))
+        return "Client:\n" + client + "\nServer:\n" + server
+
+    def _docker_info(self, up: str, major: tuple[int, int]) -> tuple[str, str, int]:
+        i_ = self.ident
+        old, v1 = major < (23, 0), i_.version_id == "20.04"  # 20.04 still runs cgroup v1
+        h = hashlib.sha256(f"{i_.seed}:docker".encode()).digest()
+        if old:  # the engine id before docker 23: twelve groups of base32
+            b32 = base64.b32encode(h).decode()
+            ident = ":".join(b32[k:k + 4] for k in range(0, 48, 4))
+        else:
+            x = bytearray(h[:16])
+            x[6], x[8] = x[6] & 0x0F | 0x40, x[8] & 0x3F | 0x80
+            ident = "-".join(x.hex()[a:b] for a, b in ((0, 8), (8, 12), (12, 16), (16, 20), (20, 32)))
+        units, n = ("B", "KiB", "MiB", "GiB", "TiB"), float(i_.mem_kb * 1024)
+        k = 0
+        while n >= 1024 and k < 4:
+            n, k = n / 1024, k + 1
+        logs = "awslogs fluentd gcplogs gelf journald json-file local" + (" logentries" if major < (28, 0) else "") + " splunk syslog"
+        out = ("Client:\n" + ("" if old else f" Version:    {up}\n") + " Context:    default\n Debug Mode: false\n\nServer:\n"
+               " Containers: 0\n  Running: 0\n  Paused: 0\n  Stopped: 0\n Images: 0\n"
+               f" Server Version: {up}\n Storage Driver: overlay2\n  Backing Filesystem: extfs\n  Supports d_type: true\n"
+               + ("" if old else "  Using metacopy: false\n") + "  Native Overlay Diff: true\n  userxattr: false\n"
+               f" Logging Driver: json-file\n Cgroup Driver: {'cgroupfs' if v1 else 'systemd'}\n Cgroup Version: {1 if v1 else 2}\n"
+               f" Plugins:\n  Volume: local\n  Network: bridge host ipvlan macvlan null overlay\n  Log: {logs}\n Swarm: inactive\n"
+               f" Runtimes: io.containerd.runc.v2{' io.containerd.runtime.v1.linux' if old else ''} runc\n Default Runtime: runc\n"
+               " Init Binary: docker-init\n containerd version: \n runc version: \n init version: \n Security Options:\n  apparmor\n  seccomp\n"
+               f"   Profile: {'default' if old else 'builtin'}\n" + ("" if v1 else "  cgroupns\n")
+               + f" Kernel Version: {i_.kernel_release}\n Operating System: {i_.pretty}\n OSType: linux\n Architecture: x86_64\n"
+               f" CPUs: {i_.cores}\n Total Memory: {n:.4g}{units[k]}\n Name: {i_.hostname}\n ID: {ident}\n Docker Root Dir: /var/lib/docker\n"
+               " Debug Mode: false\n" + (" Registry: https://index.docker.io/v1/\n" if old else "")
+               + " Experimental: false\n Insecure Registries:\n  127.0.0.0/8\n Live Restore Enabled: false\n\n")
+        return out, "WARNING: No swap limit support\n" if v1 else "", 0
 
     def c_journalctl(self, a, i):
         return self.auth_log(), "", 0
 
     def c_perl(self, a, i):
         if "-v" in a or "--version" in a:
-            v = self.ident.rel["perl"]
-            return (f"\nThis is perl 5, version {v}, subversion 0 (v5.{v}.0) built for x86_64-linux-gnu-thread-multi\n"
-                    "\nCopyright 1987-2022, Larry Wall\n"), "", 0
+            up = (self._pv("perl-base") or (f"5.{self.ident.rel['perl']}.0",))[0]
+            _, v, sub = (up.split(".") + ["0", "0"])[:3]
+            year = {"30": 2020, "34": 2021, "38": 2023}.get(v, 2022)
+            return (f"\nThis is perl 5, version {v}, subversion {sub} (v{up}) built for x86_64-linux-gnu-thread-multi\n"
+                    f"\nCopyright 1987-{year}, Larry Wall\n\nPerl may be copied only under the terms of either the Artistic License or the\n"
+                    "GNU General Public License, which may be found in the Perl 5 source kit.\n\nComplete documentation for Perl, including FAQ lists,\n"
+                    "should be found on this system using \"man perl\" or \"perldoc perl\".  If you have access to the\n"
+                    "Internet, point your browser at https://www.perl.org/, the Perl Home Page.\n\n"), "", 0
         return "", "", 0
+
+    def c_git(self, a, i):
+        v = (self._pv("git") or ("2.34.1",))[0]
+        if "--version" in a or a[1:2] == ["version"]:
+            return f"git version {v}\n", "", 0
+        if len(a) == 1 or a[1] in ("-h", "--help", "help"):
+            return ("usage: git [--version] [--help] [-C <path>] [-c <name>=<value>]\n           [--exec-path[=<path>]] [--html-path] [--man-path] "
+                    "[--info-path]\n           [-p | --paginate | -P | --no-pager] [--no-replace-objects] [--bare]\n           [--git-dir=<path>] "
+                    "[--work-tree=<path>] [--namespace=<name>]\n           <command> [<args>]\n"), "", 1 if len(a) == 1 else 0
+        if a[1] == "clone" and len(a) > 2:
+            repo = a[-1].rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+            self.delay += 2
+            return "", (f"Cloning into '{repo}'...\nfatal: unable to access '{a[-1]}': Could not resolve host: "
+                        f"{re.sub(r'^[a-z]+://([^/@]*@)?', '', a[-1]).split('/')[0].split(':')[0]}\n"), 128
+        if a[1] == "config":
+            return "", "", 1
+        return "", "fatal: not a git repository (or any of the parent directories): .git\n", 128
+
+    def c_snap(self, a, i):
+        pv = self._pv("snapd")
+        v = pv[1] if pv else "2.66.1"
+        if a[1:2] in (["version"], ["--version"]):
+            rows = (("snap", v), ("snapd", v), ("series", "16"), ("ubuntu", self.ident.version_id), ("kernel", self.ident.kernel_release))
+            return "".join(f"{k:<7} {x}\n" for k, x in rows), "", 0
+        if a[1:2] == ["list"]:
+            return "", "No snaps are installed yet. Try 'snap install hello-world'.\n", 0
+        if a[1:2] in (["install"], ["remove"], ["refresh"]):
+            self.delay += 3
+            return "", "error: cannot communicate with server: timeout exceeded while waiting for response\n", 1
+        return "", f"error: unknown command \"{a[1] if len(a) > 1 else ''}\", see 'snap help'.\n", 1
+
+    def c_cloud_init(self, a, i):
+        pv = self._pv("cloud-init")
+        if "--version" in a or "-v" in a:
+            return f"/usr/bin/cloud-init {pv[1] if pv else CLOUD_INIT_GA[self.ident.version_id]}\n", "", 0
+        if a[1:2] == ["status"]:
+            return "status: done\n", "", 0
+        return "", ("usage: /usr/bin/cloud-init [-h] [--version] [--debug] [--force] [--all-stages]\n"
+                    "                           {init,modules,single,query,features,analyze,devel,collect-logs,clean,status,schema} ...\n"
+                    "/usr/bin/cloud-init: error: the following arguments are required: subcommand\n"), 2
+
+    def c_netplan(self, a, i):
+        if a[1:2] in (["apply"], ["generate"]):
+            return "", "", 0
+        if a[1:2] == ["get"]:
+            return self.read("/etc/netplan/50-cloud-init.yaml") or "network:\n  version: 2\n", "", 0
+        usage = ("usage: /usr/sbin/netplan  [-h] [--debug]  ...\n\nNetwork configuration in YAML\n\noptions:\n  -h, --help  show this help message "
+                 "and exit\n  --debug     Enable debug messages\n\nAvailable commands:\n  \n    help      Show this help message\n    apply     Apply "
+                 "current netplan config to running system\n    generate  Generate backend specific configuration files from /etc/netplan/*.yaml\n"
+                 "    get       Get a setting by specifying a nested key like \"ethernets.eth0.addresses\", or \"all\"\n    info      Show available "
+                 "features\n    ip        Retrieve IP information from the system\n    set       Add new setting by specifying a dotted key=value pair "
+                 "like ethernets.eth0.dhcp4=true\n    try       Try to apply a new netplan config to running system, with automatic rollback\n")
+        if a[1:2] in (["-h"], ["--help"], ["help"]):
+            return usage, "", 0
+        return "", "You need to specify a command\n" + usage, 1
+
+    def c_mysqld(self, a, i):
+        v = (self._pv("mysql-server-8.0") or ("", "8.0.40-0ubuntu0.22.04.1"))[1]
+        if "--version" in a or "-V" in a:
+            return f"/usr/sbin/mysqld  Ver {v} for Linux on x86_64 ((Ubuntu))\n", "", 0
+        t = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(self.now()))
+        return "", (f"{t}.{int(self.now() * 1e6) % 1000000:06d}Z 0 [System] [MY-010116] [Server] /usr/sbin/mysqld (mysqld {v.split('-')[0]}) starting as "
+                    f"process {self.next_pid}\n{t}.{int(self.now() * 1e6 + 731) % 1000000:06d}Z 0 [ERROR] [MY-010123] [Server] Fatal error: Please read "
+                    "\"Security\" section of the manual to find out how to run mysqld as root!\n"
+                    f"{t}.{int(self.now() * 1e6 + 902) % 1000000:06d}Z 0 [ERROR] [MY-010119] [Server] Aborting\n"), 1
+
+    def c_psql(self, a, i):
+        name = next((n for n in self.packages() if re.fullmatch(r"postgresql-\d+", n)), None)
+        if name and ("--version" in a or "-V" in a):
+            up, v = self._pv(name)
+            return f"psql (PostgreSQL) {up} (Ubuntu {v})\n", "", 0
+        return "", ('psql: error: connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed: FATAL:  role "root" does not exist\n'), 2
+
+    def c_redis_cli(self, a, i):
+        up = (self._pv("redis-server") or ("6.0.16",))[0]
+        if "--version" in a or "-v" in a:
+            return f"redis-cli {up}\n", "", 0
+        words = [x for x in a[1:] if not x.startswith("-")]
+        if words[:1] and words[0].lower() == "ping":
+            return "PONG\n", "", 0
+        return "(error) NOAUTH Authentication required.\n", "", 0
+
+    def c_redis_server(self, a, i):
+        up = (self._pv("redis-server") or ("6.0.16",))[0]
+        if "--version" in a or "-v" in a:
+            build = hashlib.md5(f"redis:{up}".encode(), usedforsecurity=False).hexdigest()[:16]
+            return f"Redis server v={up} sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build={build}\n", "", 0
+        return "", "# Warning: Could not create server TCP listening socket *:6379: bind: Address already in use\n", 1
+
+    def c_apache2(self, a, i):
+        up = (self._pv("apache2") or ("2.4.52",))[0]
+        if "-v" in a or "-V" in a or "--version" in a:
+            t = time.strftime("%Y-%m-%dT%H:%M:%S", self._built("apache2", self.packages().get("apache2", "")))
+            return f"Server version: Apache/{up} (Ubuntu)\nServer built:   {t}\n", "", 0
+        if a[0].endswith("apache2ctl") and a[1:2] == ["configtest"]:
+            return "", "Syntax OK\n", 0
+        return "", "[core:warn] [pid 1] AH00111: Config variable ${APACHE_RUN_DIR} is not defined\napache2: Syntax error on line 80 of /etc/apache2/apache2.conf: DefaultRuntimeDir must be a valid directory, absolute or relative to ServerRoot\n", 1
+
+    c_apache2ctl = c_apache2
 
     # ---- files
 
@@ -2767,21 +4150,29 @@ class System:
         out, err, st = [], "", 0
         now = self.now()
 
-        def row(p: str, name: str) -> str:
+        def row(p: str, name: str) -> tuple[str, str, str, str]:
             s = self.stat(p) or ("-rw-r--r--", 0, now)
             size = human(s[1]) if hum else str(s[1])
             links = 2 + len([n for n in (self.listing(p) or []) if self.listing(p + "/" + n) is not None]) if s[0].startswith("d") else 1
             tail = f" -> {self.LINKS[p]}" if p in self.LINKS else ""
-            return f"{s[0]} {links:>2} root root {size:>5} {lsdate(s[2], now)} {name}{tail}"
+            return s[0], str(links), size, f"{lsdate(s[2], now)} {name}{tail}"
+
+        def table(rows: list[tuple[str, str, str, str]]) -> list[str]:
+            """Columns as wide as their widest entry, like GNU ls."""
+            wl, ws = max((len(r[1]) for r in rows), default=1), max((len(r[2]) for r in rows), default=1)
+            return [f"{m} {lk:>{wl}} root root {sz:>{ws}} {rest}" for m, lk, sz, rest in rows]
         files = [t for t in plain if self.listing(self.path(t)) is None or "d" in flags]
         dirs = [t for t in plain if t not in files]
+        shown = []
         for t in files:
             p = self.path(t)
             if self.stat(p) is None:
                 err += f"ls: cannot access '{t}': No such file or directory\n"
                 st = 2
                 continue
-            out.append(row(p, t) if long_ else t)
+            shown.append((p, t))
+        if shown:  # the files named come first, as one block
+            out.append("\n".join(table([row(p, t) for p, t in shown]) if long_ else [t for _, t in shown]))
         for t in dirs:
             p = self.path(t)
             names = self.listing(p) or []
@@ -2799,7 +4190,7 @@ class System:
             if long_:
                 total = sum(max(4, ((self.stat(self.path(p + '/' + n)) or ('', 0, 0))[1] + 4095) // 4096 * 4) for n in names if n not in (".", ".."))
                 block.append(f"total {total}")
-                block += [row(self.path(p + "/" + n) if n not in (".", "..") else self.path(p + "/" + n), n) for n in names]
+                block += table([row(self.path(p + "/" + n), n) for n in names])
             else:
                 block += names
             out.append("\n".join(block))
@@ -3443,8 +4834,8 @@ class System:
 
     def c_openssl(self, a, i):
         if len(a) > 1 and a[1] == "version":
-            return {"20.04": "OpenSSL 1.1.1f  31 Mar 2020\n", "22.04": "OpenSSL 3.0.2 15 Mar 2022 (Library: OpenSSL 3.0.2 15 Mar 2022)\n",
-                    "24.04": "OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)\n"}[self.ident.version_id], "", 0
+            o = OPENSSL[self.ident.version_id]
+            return (o if o.startswith("OpenSSL 1.") else f"{o} (Library: {o})") + "\n", "", 0
         return "", "", 0
 
     def c_basename(self, a, i):
@@ -3453,10 +4844,28 @@ class System:
     def c_dirname(self, a, i):
         return ((a[1].rstrip("/").rsplit("/", 1)[0] or "/") + "\n" if len(a) > 1 and "/" in a[1] else ".\n"), "", 0
 
-    def c_realpath(self, a, i):
-        return "".join(self.path(x) + "\n" for x in a[1:] if not x.startswith("-")), "", 0
+    def resolve(self, p: str) -> str:
+        """A path with its symbolic links followed (/bin/ls -> /usr/bin/ls, /boot/vmlinuz -> /boot/vmlinuz-<kernel>)."""
+        cur = ""
+        for part in p.strip("/").split("/"):
+            if not part:
+                continue
+            cur = f"{cur}/{part}"
+            if cur in self.LINKS:
+                t = self.LINKS[cur]
+                cur = t if t.startswith("/") else cur.rsplit("/", 1)[0] + "/" + t
+        return cur or "/"
 
-    c_readlink = c_realpath
+    def c_realpath(self, a, i):
+        return "".join(self.resolve(self.path(x)) + "\n" for x in a[1:] if not x.startswith("-")), "", 0
+
+    def c_readlink(self, a, i):
+        flags = "".join(x[1:] for x in a[1:] if x.startswith("-") and not x.startswith("--"))
+        names = [x for x in a[1:] if not x.startswith("-")]
+        if set(flags) & set("fem") or "--canonicalize" in a:
+            return self.c_realpath(["realpath"] + names, i)
+        out = [self.LINKS[self.path(x)] for x in names if self.path(x) in self.LINKS]
+        return "".join(x + "\n" for x in out), "", 0 if len(out) == len(names) and names else 1
 
     def c_seq(self, a, i):
         nums = [_int(x) for x in a[1:] if re.fullmatch(r"-?[0-9]{1,6}", x)]
@@ -3496,6 +4905,8 @@ class System:
         return self.command(a[1:], i) if len(a) > 1 else ("", "", 0)
 
     def c_mysql(self, a, i):
+        if ("--version" in a or "-V" in a) and self._pv("mysql-client-8.0"):
+            return f"mysql  Ver {self._pv('mysql-client-8.0')[1]} for Linux on x86_64 ((Ubuntu))\n", "", 0
         return "", "ERROR 1045 (28000): Access denied for user 'root'@'localhost' (using password: NO)\n" if "mysql" in self.ident.stack else \
             "ERROR 2002 (HY000): Can't connect to local MySQL server through socket '/var/run/mysqld/mysqld.sock' (2)\n", 1
 
