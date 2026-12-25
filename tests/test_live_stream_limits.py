@@ -254,10 +254,19 @@ def test_agent_sends_again_what_was_not_counted(host, monkeypatch):
 
 
 def test_agent_flood_keeps_a_selection_of_the_whole_time(host, monkeypatch):
+    real, read, turned_away = realtime.Watcher._read, [], []
+
+    def record(self, lines, floods, *a):
+        read.extend(lines)
+        turned_away.extend(floods)
+        return real(self, lines, floods, *a)
+    monkeypatch.setattr(realtime.Watcher, "_read", record)
     monkeypatch.setattr(realtime, "MAX_WAITING", 200, raising=False)
     lines = [web("203.0.113.5")] * 1600 + [web("203.0.113.50", "GET /?id=1+union+select+1 HTTP/1.1")] * 400 + [ssh("203.0.113.51")]
     realtime.agent_push(host.id, "\n".join(lines))
     assert kinds()[("203.0.113.51", "ssh_failed")] == 1 and 10 < kinds().get(("203.0.113.50", "web_injection"), 0) < 100
+    # as many as fit: with more, the last ones would be turned away, and those are not from the whole time
+    assert sum(l.startswith("W ") for l in read) == 200 and not turned_away
 
 
 H = 3600
