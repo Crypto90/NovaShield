@@ -87,8 +87,8 @@ def _host_keys(sensor: int | None = None) -> list[asyncssh.SSHKey]:
     d.mkdir(parents=True, exist_ok=True)
     keys, new = [], False
     # the first key is the seed of the invented server: new kinds only ever go to the end, and only a server that is made now
-    # gets them - one from before keeps the host keys its visitors know
-    for alg, name, extra in (("ssh-ed25519", "ssh_host_ed25519_key", {}), ("ssh-rsa", "ssh_host_rsa_key", {"key_size": 2048}),
+    # gets them - one from before keeps the host keys its visitors know (its RSA key has 2048 bits; ssh-keygen makes 3072)
+    for alg, name, extra in (("ssh-ed25519", "ssh_host_ed25519_key", {}), ("ssh-rsa", "ssh_host_rsa_key", {"key_size": 3072}),
                              ("ecdsa-sha2-nistp256", "ssh_host_ecdsa_key", {})):
         p: Path = d / name
         try:

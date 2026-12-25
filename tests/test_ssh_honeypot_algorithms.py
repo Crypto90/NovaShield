@@ -221,6 +221,13 @@ def test_only_the_algorithms_of_the_host_keys_there_are(pot, machine, monkeypatc
     assert kinds(ssh_honeypot._host_keys()) == ["ssh-ed25519", ("ssh-rsa", 2048)]
 
 
+def test_a_new_installation_gets_the_rsa_host_key_ssh_keygen_makes(monkeypatch, tmp_path):
+    """3072 bits: what ssh-keygen has made since OpenSSH 8.0, so the RSA host key of every Ubuntu the honeypot can be."""
+    monkeypatch.setattr(ssh_honeypot, "get_settings", lambda: SimpleNamespace(data_dir=tmp_path))
+    monkeypatch.setattr(ssh_honeypot, "_keys", {})
+    assert kinds(ssh_honeypot._host_keys()) == kinds(ssh_honeypot._host_keys(3)) == ["ssh-ed25519", ("ssh-rsa", 3072), "ecdsa-sha2-nistp256"]
+
+
 def test_every_algorithm_on_offer_works(pot, machine):
     """A client that knows one algorithm only, for each one the honeypot offers: it gets as far as the answer to its password."""
     async def refused(**only):
