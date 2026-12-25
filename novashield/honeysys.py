@@ -67,6 +67,35 @@ RELEASES = (
      "perl": "38", "sshd": "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups", "cron": "/usr/sbin/cron -f -P", "procps": "4.0.4",
      "bash": "5.2.21(1)-release"},
 )
+# What sshd offers when a connection starts (its KEXINIT), by OpenSSH version and in sshd's order: read from the sshd of Ubuntu's
+# own packages with its default configuration and the host keys an Ubuntu server has (RSA, ECDSA, Ed25519). Every patch level of
+# a release says the same. A scanner reads these lists before it tries a single password.
+_SSHD_KEX = ("curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521",
+             "diffie-hellman-group-exchange-sha256", "diffie-hellman-group16-sha512", "diffie-hellman-group18-sha512",
+             "diffie-hellman-group14-sha256")
+_SSHD_SNTRUP = ("sntrup761x25519-sha512@openssh.com",)
+_SSHD_KEYS = ("rsa-sha2-512", "rsa-sha2-256", "ecdsa-sha2-nistp256", "ssh-ed25519")  # in the order of sshd's HostKey files
+_SSHD_REST = {
+    "cipher": ("chacha20-poly1305@openssh.com", "aes128-ctr", "aes192-ctr", "aes256-ctr", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com"),
+    "mac": ("umac-64-etm@openssh.com", "umac-128-etm@openssh.com", "hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com",
+            "hmac-sha1-etm@openssh.com", "umac-64@openssh.com", "umac-128@openssh.com", "hmac-sha2-256", "hmac-sha2-512", "hmac-sha1"),
+    "compression": ("none", "zlib@openssh.com"),
+}
+SSHD_OFFERS: dict[tuple[int, int], dict[str, tuple[str, ...]]] = {
+    (8, 2): {"kex": _SSHD_KEX, "host_key": _SSHD_KEYS[:2] + ("ssh-rsa",) + _SSHD_KEYS[2:], **_SSHD_REST},  # the last with SHA-1 signatures
+    (8, 9): {"kex": _SSHD_KEX[:5] + _SSHD_SNTRUP + _SSHD_KEX[5:], "host_key": _SSHD_KEYS, **_SSHD_REST},
+    (9, 6): {"kex": _SSHD_SNTRUP + _SSHD_KEX, "host_key": _SSHD_KEYS, **_SSHD_REST},
+}
+
+
+def sshd_offers(ssh_version: str) -> dict[str, tuple[str, ...]]:
+    """The lists the sshd of a version ("OpenSSH_8.9p1 Ubuntu-3ubuntu0.13") offers: kex, host_key, cipher, mac and compression.
+    A version that is not recorded gets those of the last one before it."""
+    v = tuple(map(int, re.findall(r"\d+", ssh_version)[:2]))
+    known = sorted(SSHD_OFFERS)
+    return SSHD_OFFERS[max((k for k in known if k <= v), default=known[0])]
+
+
 CPUS = (  # model name, vendor, family, model, stepping, MHz, cache, address sizes
     ("Intel Xeon Processor (Skylake, IBRS)", "GenuineIntel", 6, 85, 4, 2099.998, "16384 KB", "40 bits physical, 48 bits virtual"),
     ("Intel Xeon Processor (Cascadelake)", "GenuineIntel", 6, 85, 6, 2194.842, "16384 KB", "46 bits physical, 48 bits virtual"),

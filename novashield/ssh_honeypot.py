@@ -3,7 +3,8 @@
 """SSH honeypot on the NovaShield machine.
 
 It looks like a stock Ubuntu OpenSSH server - a different one for every installation and every sensor
-server (honeysys.py). Every username/password (and public key) an attacker tries is recorded and the
+server (honeysys.py) - and starts a connection the way that server's sshd does: with the algorithms of its OpenSSH
+version, in sshd's order. Every username/password (and public key) an attacker tries is recorded and the
 source is scored like any other attack, so it gets blocked on all your shielded servers. In optional
 shell mode, common weak passwords "work" and the attacker lands in a fake shell: nothing is ever
 executed - commands are recorded, download URLs are extracted (the files are never fetched) and the
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -776,8 +778,58 @@ def _ai_shell(s: _Session, terminal: bool):
     return sh, first
 
 
+_LISTS = ("kex_algs", "encryption_algs", "mac_algs", "compression_algs")
+try:  # asyncssh 2.25 has a list of a server's host key algorithms as well; the ones before take what the keys say
+    _HOST_KEY_LIST = "server_host_key_algs" in inspect.signature(asyncssh.SSHServerConnectionOptions.prepare).parameters
+except Exception:  # noqa: BLE001
+    _HOST_KEY_LIST = False
+
+
+def _can() -> dict[str, set[str]]:
+    """What this asyncssh can do, list by list. That depends on the machine NovaShield runs on: sntrup761 needs liboqs, UMAC libnettle."""
+    lists = {"kex": asyncssh.kex.get_kex_algs, "cipher": asyncssh.encryption.get_encryption_algs, "mac": asyncssh.mac.get_mac_algs,
+             "compression": asyncssh.compression.get_compression_algs}
+    return {what: {a.decode() for a in algs()} for what, algs in lists.items()}
+
+
+def _offer(keys: list[asyncssh.SSHKey], version: str) -> dict[str, Any]:
+    """The lists the sshd of this OpenSSH offers when a connection starts (honeysys.SSHD_OFFERS), in its order: what asyncssh can
+    do of them, and of the host key algorithms those of the keys there are."""
+    offers, can = honeysys.sshd_offers(version), _can()
+    order = [a.encode() for a in offers["host_key"]]
+    pairs = []
+    for pair in asyncssh.load_keypairs(keys):
+        # sshd names a key's algorithms in its own order (an RSA key: SHA-512 first), asyncssh in the order of this list
+        pair.host_key_algorithms = [a for a in order if a in pair.host_key_algorithms]
+        if pair.host_key_algorithms:
+            pairs.append(pair)
+    pairs.sort(key=lambda p: order.index(p.host_key_algorithms[0]))  # and the keys in the order of its HostKey files
+    lists = {what: [a for a in offers[what] if a in can[what]] or () for what in can}  # (): asyncssh's own list rather than none
+    options = dict(server_host_keys=pairs, kex_algs=lists["kex"], encryption_algs=lists["cipher"], mac_algs=lists["mac"],
+                   compression_algs=lists["compression"])
+    if _HOST_KEY_LIST:  # without it asyncssh 2.25 leaves out an RSA key's SHA-1 signature, which the oldest sshd here offers
+        options["server_host_key_algs"] = [a.decode() for p in pairs for a in p.host_key_algorithms]
+    return options
+
+
+def _openssh(sensor: int | None = None) -> dict[str, Any]:
+    """What a listener says of its OpenSSH before anybody logs in: the version and the lists that belong to it."""
+    keys, version = _host_keys(sensor), identity(sensor).ssh_version
+    try:
+        options = dict(server_version=version, **_offer(keys, version))
+        asyncssh.SSHServerConnectionOptions(**options, gss_host=None)  # what asyncssh does not take it refuses here, not at the port
+        return options
+    except Exception:  # noqa: BLE001 - an asyncssh that wants to be asked differently: its own lists rather than no honeypot
+        if not _state.get("plain"):
+            log.exception("SSH honeypot: the algorithm lists of %s cannot be set, asyncssh offers its own", version)
+        _state["plain"] = True
+        # () is asyncssh's own list. Each one is named: a listener that had other lists keeps what an update does not tell it
+        own = dict.fromkeys(_LISTS + ("server_host_key_algs",) * _HOST_KEY_LIST, ())
+        return dict(server_version=version, server_host_keys=keys, **own)
+
+
 def _server_options(sensor: int | None = None) -> dict[str, Any]:
-    return dict(server_host_keys=_host_keys(sensor), server_version=identity(sensor).ssh_version, process_factory=_process, login_timeout=60,
+    return dict(**_openssh(sensor), process_factory=_process, login_timeout=60,
                 allow_scp=False, agent_forwarding=False, encoding="utf-8", errors="replace", keepalive_interval=0, window=WINDOW, line_editor=False)
 
 
@@ -879,7 +931,7 @@ def _sync_version() -> None:
     v = identity().ssh_version
     if _server is not None and v != _state.get("version"):
         if _state.get("version"):
-            _server.update(server_version=v)
+            _server.update(**_openssh())
             log.info("SSH honeypot: the invented server rebooted, now %s", v)
         _state["version"] = v
 
