@@ -28,7 +28,7 @@ SHOWN = 5  # failing machines named in a report
 
 @lru_cache(maxsize=None)
 def machine(seed: str) -> honeysys.System:
-    ident = honeysys.Identity(seed)
+    ident = honeysys.Identity(seed, NOW)  # not the time of the call: it may have rebooted since this file was loaded
     return honeysys.System(ident, honeysys.overlay(seed, "198.51.100.60"), peer="198.51.100.60", terminal=True, now=lambda: NOW)
 
 
