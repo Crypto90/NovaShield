@@ -270,12 +270,10 @@ class Identity:
         return now - 3600.0
 
     def _ran(self, levels: list[dict[str, Any]], boot: float) -> dict[str, Any] | None:
-        """The level of a list (oldest first) that a boot runs: the newest whose time has come. The admin takes a level
-        `delay` (their own) and a few days more after it came out; a list whose levels are all younger than that gives its
-        oldest. Later boots never run an older one. None: every level came out after the boot, or just before it."""
-        delay = _r(self.seed, "patch").randint(0, 13 * DAY)
-        due = [x for x in levels if x["date"] + SETTLED + delay + _r(self.seed, "install", x["date"]).randint(0, 7 * DAY) <= boot]
-        return due[-1] if due else levels[0] if levels and levels[0]["date"] + SETTLED <= boot else None
+        """The level of a list (oldest first) that a boot runs: the newest that was out when the admin ran `apt upgrade`, minutes
+        before it. Later boots never run an older one. None: every level came out after the boot, or just before it."""
+        due = [x for x in levels if x["date"] + SETTLED <= boot]
+        return due[-1] if due else None
 
     def next_boot(self, now: float) -> float:
         """When boot() next names another boot: 300 s after the next boot of the rhythm (it counts once it is that old)."""

@@ -74,7 +74,7 @@ PREEMPT = {"24.04": " PREEMPT_DYNAMIC"}  # how the release's generic kernel is b
 RELEASED = {"20.04": 1587600000, "22.04": 1650499200, "24.04": 1714003200}  # the day each release came out
 EARLY = 90 * 86400  # a release's first kernel is built up to this long before the release day
 OLDEST_AGE = 120 * 86400  # the oldest level of a release is at least this much older than the list: longer than a machine's
-# time between two reboots and its admin's delay (honeysys: up to 96 and 20 days), so every machine finds a level
+# time between two reboots (honeysys: up to 96 days), so every machine finds a level
 IMAGE_AGE = 7 * 86400  # the kernel file carries the changelog's time, up to this long before the build uname -v shows
 
 # no level of a list is older than this day: every invented machine was installed before it (honeysys). Never lower it, and

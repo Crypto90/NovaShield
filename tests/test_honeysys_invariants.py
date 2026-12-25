@@ -530,3 +530,12 @@ def test_a_loop_shows_its_own_mistakes_first():
     for line in ("for i in $(nosuchcmd) a; do apt update; done", "f() { apt update; }; f $(nosuchcmd)"):
         got = sh.run(line)
         assert "nosuchcmd: command not found" in got.splitlines()[0] and "Err:" in got, line
+
+
+def test_an_upgrade_brings_the_newest_level_that_is_out():
+    """apt upgrade fetches what the archive has that day: no level of the list that was out by then is newer."""
+    for seed in SEEDS[:300]:
+        for days in (0, 40, 120):
+            i = honeysys.Identity(seed, NOW - days * 86400)
+            if i.patch:
+                assert not [x for x in honeypatches.levels()[i.version_id] if i.patch["date"] < x["date"] <= i.booted - honeysys.SETTLED], seed
