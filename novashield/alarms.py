@@ -5,9 +5,15 @@
 Each metric has a warning and a critical level. CPU, load, memory and swap must stay above the
 threshold for a while so short spikes do not page you: the warning level for 10 minutes, the critical
 level for 2 (both configurable); disks alarm at once. Servers that stream metrics (every 10 seconds
-over the realtime connection) are evaluated as the samples arrive, the 5-minute probe covers the rest.
+over the realtime connection) are evaluated as the samples arrive, the 5-minute probe covers the rest
+(there the critical level takes as long as the warning, and CPU counts as busy only when the load of
+the last minute says so too), Windows servers with every scan.
 Every change of level is notified once (escalation, de-escalation is silent) and the return to
-normal is notified too. A trend forecast warns days before a disk runs full.
+normal is notified too - when the value is below and was so for most of the time a warning takes: a
+short dip does not end an alarm, a short peak does not keep it. Without enough measurements to tell,
+an alarm stays what it is. A trend forecast warns days before a disk runs full.
+
+Health problems without a level (PROBLEMS: they are there or not) are told the same way: when one begins and when it is over.
 
 Each disk can have its own rule (host.options["disk_alarms"][mount]): the global thresholds, its own, or no alarm at
 all - for drives that are full by design, such as cold storage. A drive without alarm is also left out of the
@@ -15,19 +21,25 @@ all - for drives that are full by design, such as cold storage. A drive without 
 """
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from .models import HealthSample, Host, utcnow
-from .notify import notify
+from .notify import forget, notify
+from .scanner.scoring import score
 
 LEVELS = {"ok": 0, "warn": 1, "crit": 2}
 SEVERITY = {"warn": "medium", "crit": "high"}
 ALL_PARTS = ("disk", "inode", "forecast", "cpu", "load", "mem", "swap")
+PEAKS = 0.2  # so much of the time may be above a level that is over
 LIVE_PARTS = ("disk", "cpu", "load", "mem", "swap")  # what the 10-second stream measures
 PROBE_PARTS_WITH_STREAM = ("disk", "inode", "forecast")
+# the checks that look at what the parts above measure, and at the services and containers of service_alarms.py: each is told on its own
+METRICS = ("HLT-001", "HLT-002", "HLT-003", "HLT-004", "HLT-005", "HLT-006", "HLT-007", "HLT-014")
+PROBLEMS = ("HLT-010", "HLT-012")  # out of memory, read-only root: probes and scans judge them in the same way
 
 
 def _level(value: float | None, warn: float, crit: float) -> str:
@@ -36,26 +48,53 @@ def _level(value: float | None, warn: float, crit: float) -> str:
     return "crit" if value >= crit else "warn" if value >= warn else "ok"
 
 
-def _held(samples: list, get, warn: float, crit: float, minutes: float, now: datetime) -> str | None:
-    """Lowest level over the window, or None when there is not enough history to call it sustained."""
-    window = [s for s in samples if s.ts >= now - timedelta(minutes=minutes) and get(s) is not None]
-    if len(window) < 2 or (now - window[0].ts).total_seconds() < minutes * 60 * 0.6:
-        return None
-    return min((_level(get(s), warn, crit) for s in window), key=lambda lv: LEVELS[lv])
+def _cpu(s: Any) -> float | None:
+    """How busy the CPU is according to a probe: it measures one second, so the load of the last minute has to fit."""
+    minute = None if s.load1 is None else 100 * s.load1 / max(1, s.cpu_count or 1)
+    return s.cpu_pct if s.cpu_pct is None or minute is None or minute >= 0.9 * s.cpu_pct else minute
 
 
-def _sustained_level(samples: list, get, warn: float, crit: float, minutes: float, now: datetime,
-                     crit_minutes: float | None = None) -> tuple[str, float | None]:
-    """Level that held for the whole window. The critical level may use a shorter window (crit_minutes)."""
-    if not samples:
-        return "ok", None
+def _held(samples: list, get, minutes: float, now: datetime, gap: timedelta) -> tuple[list[float], list[float]]:
+    """(the values that show how it was all the time for so many minutes, the values measured within these minutes). Empty when there
+    are not enough measurements to say so. ``gap``: of a longer time between two of them nothing is known."""
+    start, after = now - timedelta(minutes=minutes), now
+    inside: list[float] = []
+    older = None
+    for s in reversed(samples):
+        if after - s.ts > gap:
+            return [], inside  # measured again after a while: these say how it is now
+        v = get(s)
+        if v is None:
+            continue
+        if s.ts < start:
+            older = v
+            break
+        inside.append(v)
+        after = s.ts
+    if len(inside) > 1 and (now - after).total_seconds() >= minutes * 60 * 0.6:
+        return inside, inside
+    # probes are further apart than some windows are long: the newest value before the window counts as well
+    return ([*inside, older], inside) if inside and older is not None else ([], [])
+
+
+def _sustained_level(samples: list, get, warn: float, crit: float, minutes: float, now: datetime, crit_minutes: float,
+                     gap: timedelta, prev: str = "ok") -> tuple[str, float | None]:
+    """A higher level than before when the value was there for the whole window, a lower one when it is there now and was so for most of
+    the window. The critical level may use a shorter window (crit_minutes)."""
     current = get(samples[-1])
     if minutes <= 0:
         return _level(current, warn, crit), current
-    level = _held(samples, get, warn, crit, minutes, now) or "ok"
-    if crit_minutes is not None and 0 < crit_minutes < minutes and level != "crit":
-        if _held(samples, get, warn, crit, crit_minutes, now) == "crit":
-            level = "crit"
+
+    def levels(values: list[float]) -> list[str]:
+        return sorted((_level(v, warn, crit) for v in values), key=LEVELS.__getitem__)
+    held, seen = _held(samples, get, minutes, now, gap)
+    level = levels(held)[0] if held else "ok"
+    if crit_minutes < minutes and (short := _held(samples, get, crit_minutes, now, gap)[0]) and levels(short)[0] == "crit":
+        level = "crit"
+    if LEVELS[level] < LEVELS[prev]:
+        # (peaks that do not count are shorter than what raises an alarm)
+        now_at, most = _level(current, warn, crit), levels(seen)[-1 - int(len(seen) * min(PEAKS, crit_minutes / minutes))] if seen else prev
+        level = min(prev, max(now_at, most, key=LEVELS.__getitem__), key=LEVELS.__getitem__)
     return level, current
 
 
@@ -99,6 +138,14 @@ def watched(host: Host, disks: Any) -> list[dict]:
     return [d for d in (disks or []) if isinstance(d, dict) and disk_rule(host, d.get("mount"))["mode"] == "default"]
 
 
+def all_disks(host: Host, live: Any) -> list[dict]:
+    """The disks of the live stream, and those it leaves out as the last probe saw them (ZFS and network drives with an older gate,
+    network drives that do not answer)."""
+    rows = [d for d in (live or []) if isinstance(d, dict)]
+    have = {d.get("mount") for d in rows}
+    return rows + [d for d in (host.facts or {}).get("disks_now") or [] if isinstance(d, dict) and d.get("mount") not in have]
+
+
 def fullest(host: Host, disks: Any) -> float:
     return max([float(d.get("pct") or 0) for d in watched(host, disks)] or [0])
 
@@ -115,20 +162,60 @@ def _top(items: Any) -> list[dict]:
     return sorted(rows, key=pct, reverse=True)[:MAX_MOUNTS]
 
 
+def store(db: Session, host: Host, before: dict[str, Any], after: dict[str, Any]) -> None:
+    """Store what changed between the two in host.alarm_state. The live stream, the probes and the traffic statistics work at the
+    same time: what one of them has written meanwhile stays."""
+    from . import shield
+
+    changed, gone = {k: v for k, v in after.items() if before.get(k) != v}, before.keys() - after.keys()
+    if changed or gone:
+        shield._writing(db, host)
+        db.refresh(host, ["alarm_state"])
+        host.alarm_state = {**{k: v for k, v in (host.alarm_state or {}).items() if k not in gone}, **changed}
+
+
+def known_health(host: Host) -> str | None:
+    """The health status to show: none while no reports arrive (engine.tell_silent)."""
+    return None if (host.alarm_state or {}).get("reports") else host.health_status
+
+
+def awaiting_first_scan(db: Session, host: Host) -> bool:
+    """A server that reports for the first time: what is wrong with it is told in one message with the result of its first scan. For two
+    hours from its first values on, whenever it was added: a push agent may be installed days later."""
+    from . import shield
+
+    if host.last_scan_at is not None or host.scan_told:
+        return False
+    now = time.time()
+    first = float((host.log_cursors or {}).get("first_values") or 0)
+    if not 0 < first <= now:
+        shield.set_marks(db, host, {"first_values": now})
+        return True
+    return now - first < 7200
+
+
 def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str, Any], now: datetime | None = None,
-             samples: list | None = None, parts: tuple[str, ...] = ALL_PARTS) -> list[dict[str, Any]]:
+             samples: list | None = None, parts: tuple[str, ...] = ALL_PARTS, tell: bool = True) -> list[dict[str, Any]]:
     """Update host.alarm_state from the latest measurements and notify level changes. Returns the active alarms.
 
-    ``samples``: measurements to judge sustained levels by (default: the stored 5-minute samples);
-    ``parts``: which alarms this source evaluates (the realtime stream and the probe split the work).
+    ``samples``: the measurements of the live stream to judge sustained levels by (default: the stored ones of probes and scans);
+    ``parts``: which alarms this source evaluates (the realtime stream and the probe split the work);
+    ``tell``: False when the caller reports what is wrong.
     """
+    say = notify if tell else lambda *a, **k: None
     if settings.get("health_alarms") is False:
         return []
     now = now or utcnow()
     s = settings
     minutes = float(s.get("health_sustain_minutes", 10) or 0)
+    live = samples is not None
+    # how far apart measurements are: every 10 seconds (stream), at every probe, or only with every scan
+    every = 1 if live else float(s.get("probe_interval_minutes") or 5) if host.kind != "windows" else float(s.get("scan_interval_minutes") or 360)
+    gap = timedelta(minutes=2.5 * every)
     crit_minutes = float(s.get("health_crit_sustain_minutes", 2) or 0)
-    if samples is None:
+    if not every <= crit_minutes < minutes:  # two measurements further apart do not tell what was between them
+        crit_minutes = minutes
+    if not live:
         samples = (db.query(HealthSample).filter(HealthSample.host_id == host.id, HealthSample.online.is_(True),
                                                  HealthSample.ts >= now - timedelta(days=7)).order_by(HealthSample.ts).all())
     found: dict[str, tuple[str, str, float | None, str]] = {}  # key -> (level, title, value, unit text)
@@ -146,16 +233,16 @@ def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str,
         for d in armed(facts.get("inodes")):
             if d.get("mount") and d.get("size"):
                 found[f"inode:{d['mount']}"] = (_level(float(d.get("pct") or 0), dw, dc), f"Inodes {d['mount']}", d.get("pct"), "% used")
-    recent = [x for x in samples if x.ts >= now - timedelta(minutes=max(minutes, 1) * 2)]
+    before: dict[str, Any] = dict(host.alarm_state or {})
     for key, title, get, w, c in (
-        ("cpu", "CPU", lambda x: x.cpu_pct, float(s.get("health_cpu_warn", 90)), float(s.get("health_cpu_crit", 98))),
+        ("cpu", "CPU", (lambda x: x.cpu_pct) if live else _cpu, float(s.get("health_cpu_warn", 90)), float(s.get("health_cpu_crit", 98))),
         ("load", "Load per core", lambda x: (x.load1 / max(1, x.cpu_count or 1)) if x.load1 is not None else None,
          float(s.get("health_load_warn", 2.0)), float(s.get("health_load_crit", 4.0))),
         ("mem", "Memory", lambda x: x.mem_pct, float(s.get("health_mem_warn", 90)), float(s.get("health_mem_crit", 97))),
         ("swap", "Swap", lambda x: x.swap_pct, float(s.get("health_swap_warn", 50)), float(s.get("health_swap_crit", 90))),
     ):
-        if key in parts and recent and get(recent[-1]) is not None:
-            lv, val = _sustained_level(recent, get, w, c, minutes, now, crit_minutes)
+        if key in parts and samples and now - samples[-1].ts <= gap and get(samples[-1]) is not None:
+            lv, val = _sustained_level(samples, get, w, c, minutes, now, crit_minutes, gap, (before.get(key) or {}).get("level", "ok"))
             found[key] = (lv, title, round(val, 2) if isinstance(val, float) else val, "" if key == "load" else "%")
     days = disk_forecast(samples, now) if "forecast" in parts else None
     horizon = float(s.get("health_disk_forecast_days", 7) or 0)
@@ -163,37 +250,70 @@ def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str,
         lv = "warn" if days is not None and days < horizon else "ok"
         found["disk_forecast"] = (lv, "Disk filling up", round(days, 1) if days is not None else None, " days left")
 
-    state: dict[str, Any] = dict(host.alarm_state or {})
+    state = dict(before)
     link = f"/#/hosts/{host.id}"
     for key, (lv, title, val, unit) in found.items():
         prev = (state.get(key) or {}).get("level", "ok")
         shown = f"{val:g}{unit}" if isinstance(val, (int, float)) else ""
         if lv != prev:
             if LEVELS[lv] > LEVELS[prev]:
-                held = crit_minutes if lv == "crit" and 0 < crit_minutes < minutes else minutes
-                extra = f" - sustained for {held:g} min" if key in ("cpu", "load", "mem", "swap") and minutes > 0 else ""
+                held = crit_minutes if lv == "crit" else minutes
+                extra = "" if key not in ("cpu", "load", "mem", "swap") or minutes <= 0 else \
+                    f" - sustained for {held:g} min" if every <= held else " - in two measurements in a row"
                 text = (f"{title} on {host.name}: {shown}{extra}" if key != "disk_forecast" else
                         f"The fullest disk on {host.name} will be full in about {val:g} days at the current rate.")
-                notify("health", SEVERITY[lv], f"{'CRITICAL' if lv == 'crit' else 'Warning'}: {title} {shown} on {host.name}"
-                       if key != "disk_forecast" else f"Disk on {host.name} fills up in ~{val:g} days", text, host=host.name,
-                       dedup_key=f"alarm:{host.id}:{key}:{lv}", link_path=link)
+                say("health", SEVERITY[lv], f"{'CRITICAL' if lv == 'crit' else 'Warning'}: {title} {shown} on {host.name}"
+                    if key != "disk_forecast" else f"Disk on {host.name} fills up in ~{val:g} days", text, host=host.name,
+                    dedup_key=f"alarm:{host.id}:{key}:{lv}", link_path=link)
             elif lv == "ok":
-                notify("health", "low", f"Recovered: {title} on {host.name}" + (f" ({shown})" if shown and key != "disk_forecast" else ""),
-                       f"Back below the warning threshold after {_since(state.get(key), now)}.", host=host.name,
-                       dedup_key=f"alarm:{host.id}:{key}:ok", link_path=link)
+                say("health", "low", f"Recovered: {title} on {host.name}" + (f" ({shown})" if shown and key != "disk_forecast" else ""),
+                    f"Back below the warning threshold after {_since(state.get(key), now)}.", host=host.name,
+                    dedup_key=f"alarm:{host.id}:{key}:ok", link_path=link)
             if lv == "ok":
                 state.pop(key, None)
-            else:
-                state[key] = {"level": lv, "since": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "value": val, "title": title, "unit": unit}
+            else:  # (since: when the alarm began, at whatever level)
+                state[key] = {"level": lv, "since": (state.get(key) or {}).get("since") or now.strftime("%Y-%m-%dT%H:%M:%SZ"), "value": val, "title": title, "unit": unit}
         elif lv != "ok":
             state[key] = {**(state.get(key) or {}), "value": val, "title": title, "unit": unit}
         else:
             state.pop(key, None)
-    gone = tuple(p + ":" for p in ("disk", "inode") if p in parts)
-    for key in [k for k in state if k not in found and gone and k.startswith(gone)]:
-        state.pop(key)  # a mount that disappeared
-    host.alarm_state = state
+    # A mount that disappeared. Only a report that lists all of them tells: the stream of an older gate leaves out ZFS and network
+    # drives, and both leave out network drives that do not answer (the collector's note about it).
+    if "inode" in parts and not any(str(n).startswith("disk usage:") for n in facts.get("notes") or []):
+        listed = tuple(kind for kind, rows in (("disk:", "disks"), ("inode:", "inodes")) if facts.get(rows))
+        for key in [k for k in state if k not in found and listed and k.startswith(listed)]:
+            state.pop(key)
+            forget(f"alarm:{host.id}:{key}")
+    store(db, host, before, state)
     return [{"key": k, **v} for k, v in state.items() if v.get("level") in ("warn", "crit")]
+
+
+def problems(db: Session, host: Host, findings: list[dict[str, Any]], add_up: bool = False, now: datetime | None = None, tell: bool = True) -> None:
+    """Update host.alarm_state from the health findings of a probe or scan. A check without a result changes nothing, and an
+    accepted risk is no problem. ``add_up``: smaller problems, none of them worth a message, are one when together they make the
+    server degraded (only for probes: a scan looks at more than they do, and the two would take turns). ``tell``: see evaluate."""
+    say = notify if tell else lambda *a, **k: None
+    now, before = now or utcnow(), dict(host.alarm_state or {})
+    state = dict(before)
+    found = [f for f in findings if f["check_id"] in PROBLEMS]
+    if add_up:
+        small = [f for f in findings if f["severity"] not in ("critical", "high") and not f["accepted"]]
+        bad = [f for f in small if f["status"] == "fail"]
+        found.append({"check_id": "several", "title": "Several health problems", "severity": "medium", "accepted": False, "evidence": "",
+                      "status": "fail" if score(small) < 90 and any(f["check_id"] not in METRICS for f in bad) else "pass",
+                      "detail": "\n".join(f"- {f['title']}: {f['detail'][:120]} {f['evidence'][:100]}" for f in bad[:8])})
+    for f in found:
+        key, level = f"health:{f['check_id']}", "warn" if f["severity"] == "medium" else "crit"
+        if f["status"] == "fail" and not f["accepted"]:
+            if key not in state:
+                state[key] = {"level": level, "since": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "value": None, "title": f["title"], "unit": ""}
+                say("health", f["severity"], f"{f['title']} on {host.name}", f"{f['detail']} {f['evidence'][:200]}".strip(), host=host.name,
+                    dedup_key=f"health:{host.id}:{f['check_id']}:{level}", link_path=f"/#/hosts/{host.id}")
+        elif was := state.pop(key, None):
+            if f["status"] == "pass":
+                say("health", "low", f"Recovered: {f['title']} on {host.name}", f"Over after {_since(was, now)}.", host=host.name,
+                    dedup_key=f"health:{host.id}:{f['check_id']}:ok", link_path=f"/#/hosts/{host.id}")
+    store(db, host, before, state)
 
 
 def resources(host: Host, settings: dict[str, Any], sample: Any = None, live: dict[str, Any] | None = None,
@@ -209,7 +329,7 @@ def resources(host: Host, settings: dict[str, Any], sample: Any = None, live: di
     out: dict[str, Any]
     if points and (live or {}).get("connected", True):
         p = points[-1]
-        disks = sorted(watched(host, (live or {}).get("disks")), key=lambda d: -float(d.get("pct") or 0))
+        disks = sorted(watched(host, all_disks(host, (live or {}).get("disks"))), key=lambda d: -float(d.get("pct") or 0))
         out = {"source": "live", "ts": p.get("t"), "cpu": p.get("cpu"), "mem": p.get("mem"), "swap": p.get("swap"),
                "disk": disks[0]["pct"] if disks else p.get("disk"), "disk_mount": disks[0]["mount"] if disks else "",
                "load": p.get("load"), "cpus": (live or {}).get("cpus")}

@@ -116,6 +116,7 @@ async def hello(request: Request, hid: int = Depends(agent_host)):
         if _too_many(w, "hello"):
             raise HTTPException(429, "too many introductions - try again in a minute")
         w.sent["hello"].append(time.monotonic())
+        w.overlap.begin()  # it may have been started again: its next report has what was logged meanwhile
         _introduce(hid, await _body(request, 64 * 1024))
     return _kv({"ok": 1})
 
@@ -127,7 +128,7 @@ def _introduce(hid: int, text: str) -> None:
         rec.update(tier=info["tier"] if info["tier"] in gate.TIERS else "monitor", version=info["version"],
                    state=gate.state_of(info), shield_disabled=info.get("shield_disabled", False),
                    cover=info.get("cover") or list(gate.DEFAULT_COVER), pg=info.get("pg") or [], shield_gate=info.get("shield_gate"),
-                   release=info.get("release", ""), seq=info.get("seq", 0), updates=info.get("updates", ""))
+                   release=info.get("release", ""), seq=info.get("seq", 0), updates=info.get("updates", ""), removes=info.get("removes", False))
     failed = re.search(r"^NOVASHIELD-UPDATE-FAILED (.{1,300})$", text, re.M)
     if failed:
         prev = engine.access_of_id(hid)

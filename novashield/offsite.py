@@ -23,7 +23,9 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
+from cryptography.exceptions import InvalidTag
 
+from . import backup
 from .crypto import get_vault
 from .db import session_scope
 from .integrations.base import parse_xml
@@ -46,8 +48,7 @@ class OffsiteError(Exception):
 
 
 def get_config(db) -> dict[str, Any]:
-    row = db.get(Setting, "offsite")
-    return {**DEFAULT, **(row.value if row is not None and isinstance(row.value, dict) else {})}
+    return {**DEFAULT, **backup.state(db, "offsite")}
 
 
 def public_config(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -130,11 +131,6 @@ def _store(db, cfg: dict[str, Any]) -> None:
         db.add(Setting(key="offsite", value=cfg))
     else:
         row.value = dict(cfg)
-
-
-def _save_status(status: dict[str, Any]) -> None:
-    with session_scope() as db:
-        _store(db, {**get_config(db), **status})
 
 
 def _url(cfg: dict[str, Any], key: str = "", query: str = "") -> str:
@@ -228,15 +224,13 @@ async def upload(cfg: dict[str, Any] | None = None, by_hand: bool = False, clean
 
 
 async def _upload(cfg: dict[str, Any], by_hand: bool, clean_up: bool) -> dict[str, Any]:
-    from . import backup
-
-    passphrase = get_vault().decrypt(cfg["passphrase_enc"], "offsite:passphrase")
     try:
+        passphrase = get_vault().decrypt(cfg["passphrase_enc"], "offsite:passphrase")
         if by_hand:
             old = outdated(cfg, keys := await _list(cfg))
             if full := too_many(cfg, len(keys) - (len(old) if clean_up else 0)):
                 if not cfg.get("enabled"):  # nothing else makes room: shown on the page until the next upload
-                    _save_status({"last_error": full})
+                    backup.remember("offsite", {"last_error": full})
                 return {"ok": False, "error": full, "outdated": len(old)}
         blob = await asyncio.to_thread(backup.create_backup, passphrase, bool(cfg.get("include_key")))
         key = f"{cfg['prefix']}novashield-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.nsbackup"
@@ -248,15 +242,13 @@ async def _upload(cfg: dict[str, Any], by_hand: bool, clean_up: bool) -> dict[st
         status = {"last_upload": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), "last_key": key, "last_size": len(blob),
                   "last_error": ""}
         result = {"ok": True, "key": key, "size": len(blob), "removed": removed}
-    except (OffsiteError, httpx.HTTPError, ET.ParseError) as exc:
-        status = {"last_error": str(exc)[:300]}
-        result = {"ok": False, "error": str(exc)[:300]}
-    _save_status(status)
-    if not result["ok"]:
-        from .notify import notify
-
-        notify("backup", "high", "Off-site backup failed", f"{result['error']}. The local data is fine; the off-site copy is "
-               "missing until the next successful run.", dedup_key="offsite-failed", link_path="/#/settings/backup")
+    except Exception as exc:  # noqa: BLE001 - also what goes wrong before the upload: no space, no key, a damaged database
+        error = "the stored passphrase or key cannot be read - was NOVASHIELD_SECRET_KEY changed?" if isinstance(exc, InvalidTag) else \
+            str(exc)[:300] if isinstance(exc, OffsiteError) else f"{type(exc).__name__}: {exc}"[:300]
+        status, result = {"last_error": error}, {"ok": False, "error": error}
+    if result["ok"] or not by_hand:  # who uploads by hand sees the error
+        status.update(backup.outcome(cfg, "Off-site backup", "offsite", result.get("error", "")))
+    backup.remember("offsite", status)
     return result
 
 

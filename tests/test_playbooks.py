@@ -107,7 +107,7 @@ def test_central_waf_policy():
     script = pbs.render(pbs.get("waf_modsecurity"), info, {"action": "install", "mode": "detect", "server": "nginx"}, "T")
     assert "SecRuleEngine On" in script and f"# NovaShield WAF policy {h}" in script  # the central policy wins
     assert ('SecRule REQUEST_FILENAME "@rx ^/api/upload(?:/|$)" "id:109100,phase:1,pass,nolog,t:none,t:normalizePath,'
-            'ctl:ruleRemoveById=942100"') in script
+            'ctl:ruleRemoveById=942100,ctl:ruleRemoveById=1942100"') in script
     assert 'SecAction "id:109101,phase:1,pass,nolog,t:none,ctl:ruleRemoveById=920350"' in script
     own = pbs.render(pbs.get("waf_modsecurity"), info, {"action": "install", "use_policy": False, "mode": "detect", "server": "nginx"}, "T")
     assert "SecRuleEngine DetectionOnly" in own and "# NovaShield WAF policy none " in own  # per-server values: no policy

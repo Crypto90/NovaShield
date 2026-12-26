@@ -23,6 +23,7 @@ export default {
       <p class="muted">Add your first system: a Linux server (VPS, root server, Raspberry Pi, NAS ...) over SSH for the full audit,
       hardening and live protection, or any device / website for network checks. Use <a href="#/discovery">Discovery</a> to find devices on your local network.</p>
       <a class="btn primary" href="#/hosts/new">＋ Add your first system</a></div>` : ""}
+    ${(d.self || []).map((p) => html`<div class="notice ${p.core ? "bad" : "warn"}">⚠ <b>${p.text}</b>${p.minutes ? ` for ${p.minutes} minutes` : ""}${p.error ? html`: <span class="mono small">${p.error}</span>` : ""}.${p.core ? " Your systems are not monitored while this lasts." : ""} The container's log says more.</div>`)}
     ${d.hosts.hostkey_mismatch ? html`<div class="notice bad">⚠ ${d.hosts.hostkey_mismatch} system(s) presented a <b>changed SSH host key</b>. NovaShield stopped connecting to them. Check the <a href="#/hosts">systems list</a>.</div>` : ""}
     <div class="grid" style="grid-template-columns: 320px 1fr; margin-bottom:16px">
       <div class="card glow"><h4>Fleet security</h4>

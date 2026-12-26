@@ -185,13 +185,15 @@ def test_from_advice(own, monkeypatch):
     monkeypatch.setattr(selfaddr, "reverse_name", lambda ip, timeout=2.0: names.get(ip, ""))
     with session_scope() as db:
         assert selfaddr.from_advice(db, "192.168.1.20") == {"value": "192.168.1.20", "warning": ""}
+        names[OWN] = "static-2.example-hosting.de"
         v6 = selfaddr.from_advice(db, OWN)
         assert v6["value"] == "2001:db8:1:2::/64" and "privacy" in v6["warning"]
         for ip in ("93.184.216.34", "93.184.216.35"):
             adv = selfaddr.from_advice(db, ip)
             assert adv["value"] == "" and "dynamic" in adv["warning"], ip
         assert selfaddr.from_advice(db, "93.184.216.36")["value"] == "93.184.216.36"
-        assert selfaddr.from_advice(db, "93.184.216.37") == {"value": "93.184.216.37", "warning": ""}
+        adv = selfaddr.from_advice(db, "93.184.216.37")  # this name says nothing about the line
+        assert adv["value"] == "" and "reverse DNS mail.example.org" in adv["warning"] and "93.184.216.37 yourself only if it is fixed" in adv["warning"]
         # the address changed: no longer a good from=
         selfaddr.note_seen(db, "93.184.216.37")
         selfaddr.note_seen(db, "93.184.216.38")
@@ -215,7 +217,7 @@ def test_dynamic_reverse_names(name, ip, dynamic):
 
 
 def test_installer_leaves_from_empty_when_servers_see_different_addresses(own, monkeypatch):
-    monkeypatch.setattr(selfaddr, "reverse_name", lambda ip, timeout=2.0: "mail.example.org")  # looks fixed
+    monkeypatch.setattr(selfaddr, "reverse_name", lambda ip, timeout=2.0: "static-37.example-hosting.de")
     with TestClient(create_app(), base_url="https://testserver") as c:
         from tests.test_review_fixes import _login
 

@@ -16,26 +16,27 @@ from typing import Any
 from cryptography.exceptions import InvalidTag
 
 from .audit import audit
-from .connectors.ssh import (MAX_REPORT, Connection, ConnectionLost, HostKeyMismatch, OutputTooLarge, RunResult, SSHError, Target,
-                             connect, fingerprint)
+from .connectors.ssh import (MAX_REPORT, Connection, ConnectionLost, HostKeyMismatch, OutputTooLarge, RootShell, RunResult, SSHError,
+                             Target, connect, fingerprint)
 from .crypto import get_vault
 from .db import session_scope
-from .models import Finding, HealthSample, Host, RiskAcceptance, Scan, Vulnerability, utcnow
+from .models import Finding, HealthSample, Host, Scan, Vulnerability, utcnow
 from .netutil import MIB, TooMuchData, value_count
 from .notify import notify
 from .scanner import checks as checks_mod
 from .scanner import internetdb
 from .scanner.external import external_scan, user_agent
-from .scanner.parse import Report, complete_from, has_meta, parse_all, split_lines
-from .scanner.scoring import category_scores, grade, health_status, score
+from .scanner.parse import CutOff, Report, check_end, complete_from, has_meta, parse_all, split_lines
+from .scanner.scoring import category_scores, deduction, grade, health_status, score
 from .scanner import synology
 from .scanner.vulns import ecosystem_for, lookup
 from .scanner import windows as win
 from .settings_store import all_settings
 from .values import clean, number
-from . import alarms, botnet, gate, integrations, selfaddr, shield, traps
+from . import alarms, botnet, gate, integrations, monitors, selfaddr, service_alarms, shield, traps
+from . import findings as findings_mod
 
-ALARM_CHECKS = {"HLT-001", "HLT-002", "HLT-003", "HLT-004", "HLT-005"}  # notified per metric by alarms.py
+ALARM_CHECKS = {*alarms.METRICS, *alarms.PROBLEMS}  # told by alarms.py and service_alarms.py
 _bg: set = set()  # background tasks (keep references)
 
 log = logging.getLogger("novashield.engine")
@@ -71,7 +72,8 @@ SCAN_RETRY_MIN = (5, 15, 60, 180)  # waits after failed scans in a row - never l
 def scan_due(h: Host, now: datetime, every: timedelta) -> bool:
     """Is it time for the scheduled scan of this system? After a failure the next attempt waits longer each time; only
     a completed scan (or a change of the system's settings) ends the waiting."""
-    if h.last_scan_at is not None and now - h.last_scan_at < every:
+    lost = h.scan_fails and h.status == "offline" and h.kind != "linux"  # no probe tells whether it is back, however new its last scan is
+    if h.last_scan_at is not None and timedelta(0) <= now - h.last_scan_at < every and not lost:  # (a time in the future: the clock was wrong then)
         return False
     if h.last_scan_try is None:
         return True
@@ -388,19 +390,41 @@ def _shield_error(host_id: int, exc: Exception) -> None:
         log.exception("shield status of host %s not stored", host_id)
 
 
+_agent_again: dict[int, int] = {}  # host -> how often its agent was asked to load rules again that had gone missing
+
+
+def agent_rules(db, host: Host, facts: dict[str, Any]) -> None:
+    """A push agent's report shows whether NovaShield's rules are loaded: the shield status goes by that. Rules that should be there
+    and are not (its firewall was restarted) get another hash, so that agents of every version load them again."""
+    seen = facts.get("shield")
+    if not seen:
+        return
+    table, why = "table=1" in seen.get("lines", []), shield_denied(access_of(host))
+    if host.shield_enabled and not why:
+        # (a report that was begun before the agent loaded them says nothing: a probe takes five minutes at most)
+        if seen.get("nft") and not table and host.shield_status == "active" and utcnow() - (host.shield_last_sync or datetime.min) > timedelta(minutes=6):
+            host.shield_status = "error: the rules were gone from the server (was its firewall restarted?) - the agent loads them again"
+            _agent_again[host.id] = _agent_again.get(host.id, 0) + 1
+    elif table and host.shield_status:
+        host.shield_status = f"{STILL_LOADED} - the agent removes them; if they stay, as root there: novashield-gate shield-off"
+    else:
+        host.shield_status, host.shield_hash = why if host.shield_enabled else "", ""
+
+
 def _agent_shield(host_id: int) -> tuple[str, str]:
     """The data is written again only when the blocklist or an option of this server has changed."""
     with session_scope() as db:
         host = db.get(Host, host_id)
         # the agent's gate enforces the tier as well - NovaShield does not even offer rules the server did not allow
-        if host is None or not host.shield_enabled or not gate.allows(access_of(host), "shield"):
+        if host is None or not host.shield_enabled or shield_denied(access_of(host)):
             agent_shields.pop(host_id, None)
             return "off", ""
         settings, name, access = all_settings(db), host.name, access_of(host)
         cover, renderer = access.get("cover"), gate.renderer(access)
         options = (sorted(set((host.facts or {}).get("ssh_ports") or []) | {host.port or 22}), host.shield_ssh_ratelimit, host.shield_drop_invalid,
                    list(host.port_guard or []), bool((host.options or {}).get("shield_observe")), cover)
-    sets, key = shield.fleet_sets(settings), json.dumps([renderer, *options, access.get("pg")])
+    again = f"\n{_agent_again[host_id]}" if host_id in _agent_again else ""
+    sets, key = shield.fleet_sets(settings), json.dumps([renderer, *options, access.get("pg"), again])
     last = agent_shields.get(host_id)
     if last and last[0] is sets and last[1] == key:
         return last[2:]
@@ -409,7 +433,7 @@ def _agent_shield(host_id: int) -> tuple[str, str]:
     import hashlib
 
     # the agent re-applies whenever this hash changes - including after its gate was updated (same data, new rules)
-    h = hashlib.sha256(f"{renderer}\n{data}".encode()).hexdigest()[:24]
+    h = hashlib.sha256(f"{renderer}\n{data}{again}".encode()).hexdigest()[:24]
     agent_shields[host_id] = (sets, key, h, data)
     return h, data
 
@@ -442,12 +466,22 @@ def agent_note(db, host: Host, action: str, detail: str) -> bool:
     return True
 
 
-def _store_access(host_id: int, record: dict[str, Any]) -> dict[str, Any]:
+def renamed(db, host: Host, old: tuple[str, bool]) -> None:
+    """NovaShield logs in another way from now on (old: selfaddr.way_in before). What a server logged until now may be read later."""
+    shield.set_marks(db, host, {"account_before": [*old, int(time.time())]})
+
+
+def _store_access(host_id: int, record: dict[str, Any], user: str = "") -> dict[str, Any]:
+    """``user``: the account NovaShield logs in with from now on, with the gate as its only sudo rule."""
     record = clean(record)
     with session_scope() as db:
         host = db.get(Host, host_id)
         if host is None:
             return record
+        if user:
+            if user != host.username:
+                renamed(db, host, selfaddr.way_in(host))
+            host.username, host.sudo_mode, host.sudo_password_enc = user, "nopasswd", None
         prev = (host.options or {}).get("access") or {}
         host.options = {**(host.options or {}), "access": record}
         if prev and (prev.get("mode"), prev.get("tier")) != (record.get("mode"), record.get("tier")):
@@ -464,7 +498,10 @@ def _store_access(host_id: int, record: dict[str, Any]) -> dict[str, Any]:
             notify("gate", "critical", f"NovaShield gate on {host.name} was modified",
                    "The gate files on the server do not match this NovaShield version although the version number does. "
                    "Someone changed them on the server - check who has root there.", host=host.name,
-                   dedup_key=f"gate-mod:{host_id}", link_path=f"/#/hosts/{host_id}")
+                   dedup_key=f"gate-files:{host_id}:crit", link_path=f"/#/hosts/{host_id}")
+        elif prev.get("state") == "modified" and record.get("state") == "current":
+            notify("gate", "low", f"NovaShield gate on {host.name} is intact again", "Its files match this NovaShield version.",
+                   host=host.name, dedup_key=f"gate-files:{host_id}:ok", link_path=f"/#/hosts/{host_id}")
     return record
 
 
@@ -520,7 +557,7 @@ def _complete(res: RunResult) -> str:
 async def run_collect(conn: Connection, mode: str, cursors: dict[str, Any], refresh: bool = False,
                       trivy: bool = False, access: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """The server's report: (facts, raw)."""
-    report = Report()
+    report, asked = Report(), time.monotonic()
 
     async def read(run, *args: Any, **kw: Any) -> RunResult:
         nonlocal report
@@ -540,7 +577,8 @@ async def run_collect(conn: Connection, mode: str, cursors: dict[str, Any], refr
                                             int(bool(refresh)), int(bool(trivy))))
         if not has_meta(res.stdout):
             raise SSHError(f"gate collector failed (exit {res.exit_status}): {(res.stderr or res.stdout).strip()[:400]}")
-        return await asyncio.to_thread(_parse_report, _complete(res), report)
+        facts, raw = await asyncio.to_thread(_parse_report, _complete(res), report)
+        return facts, {**raw, "asked": asked}
     env = {"NS_MODE": mode, "NS_REFRESH": "1" if refresh else "0",
            "NS_SINCE_SSH": _since(cursors.get("ssh")), "NS_SINCE_WEB": _since(cursors.get("web")),
            "NS_TRIVY": "1" if trivy else "0"}
@@ -551,7 +589,8 @@ async def run_collect(conn: Connection, mode: str, cursors: dict[str, Any], refr
         res = await read(conn.run_script, COLLECT_SCRIPT, privileged=False, env=env)
     if not has_meta(res.stdout):
         raise SSHError(f"collector failed (exit {res.exit_status}): {res.stderr.strip()[:400]}")
-    return await asyncio.to_thread(_parse_report, _complete(res), report, warning)
+    facts, raw = await asyncio.to_thread(_parse_report, _complete(res), report, warning)
+    return facts, {**raw, "asked": asked}  # when it was asked for: it has everything logged until then
 
 
 # --------------------------------------------------------------------------- host bookkeeping
@@ -671,7 +710,10 @@ def _summary_facts(facts: dict[str, Any]) -> dict[str, Any]:
 
 def _ingest_logs(db, host: Host, facts: dict[str, Any], raw: dict[str, Any], settings: dict[str, Any]) -> shield.IngestResult:
     now = utcnow()
-    cut = shield.IngestResult()
+    from . import realtime
+
+    cut, both = shield.IngestResult(), realtime.overlap(host.id)
+    brought, new = both.compare()
     lines = {k: shield.newest_lines(k, raw.get(f"{k}_log") or [], cut) for k in ("ssh", "web", "app")}
     cursors = dict(host.log_cursors or {})
     waf = {"waf": float(cursors.get("waf", 0) or 0), "app": float(cursors.get("app", 0) or 0)}
@@ -680,8 +722,8 @@ def _ingest_logs(db, host: Host, facts: dict[str, Any], raw: dict[str, Any], set
         float(cursors.get("ssh", 0) or 0), float(cursors.get("web", 0) or 0),
         int(settings.get("shield_web_flood_requests", 1500) or 1500), cursors=waf, own_probe=selfaddr.own_requests(db, host),
         app_lines=lines["app"], traffic=lambda info: botnet.observe(host.id, info),
-        trap=traps.Lookup(db, host))
-    read = {k: max(v, float(cursors.get(k, 0) or 0)) for k, v in {"ssh": c_ssh, "web": c_web, **waf}.items()}
+        trap=traps.Lookup(db, host), brought=brought)
+    read = both.report(new, {k: max(v, float(cursors.get(k, 0) or 0)) for k, v in {"ssh": c_ssh, "web": c_web, **waf}.items()}, raw.get("asked"))
     res = shield.ingest(db, host, events, settings, now, read)
     res.lines = cut.lines
     try:
@@ -738,13 +780,16 @@ def _bounded(value: Any, left: list[int], depth: int = 0) -> Any:
     return value
 
 
-def _parse_report(text: str, report: Report | None = None, warning: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
+def _parse_report(text: str, report: Report | None = None, warning: str = "", pushed: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
     """Collector output -> (facts, raw), in a worker thread. The facts are stored with every scan: their size has a limit, and
-    every value in them can be stored. What was left out goes into the status line, lists also into a finding of the scan."""
+    every value in them can be stored. What was left out goes into the status line, lists also into a finding of the scan.
+    ``pushed``: "scan" or "probe" for the report of a push agent, which must be complete."""
     if report is None:  # sent by a push agent: read with the same limits as over SSH
         report = Report()
         report.extend(text.encode("utf-8", "replace"))
         text = report.decode("utf-8", "replace")
+    if pushed:
+        check_end(text, pushed)
     facts, raw = parse_all(text)
     cut, left = facts["meta"].pop("_cut", []), [MAX_FACTS]
     for name, value in facts.items():
@@ -810,6 +855,36 @@ def tell_unscanned(host: Host, error: str) -> None:
         _notify_unscanned(host, error)
 
 
+REPORT_LIMIT = timedelta(hours=1)  # a server that is online but sends no health report for this long (a scan may take 30 minutes)
+
+
+def tell_silent(db, host: Host, now: datetime, waited: timedelta, scan_every: timedelta, probe_every: timedelta) -> None:
+    """A system counts as online, but its health reports or its scans no longer get through - whatever the reason. It is an active
+    alarm and told once. ``waited``: for how long this NovaShield could have received them at these intervals."""
+    from . import realtime
+
+    before, online = dict(host.alarm_state or {}), host.enabled and host.status == "online"
+    told, link = before.get("reports"), f"/#/hosts/{host.id}"
+    last, limit = host.last_report_at or host.last_scan_at or host.created_at or now, max(REPORT_LIMIT, 4 * probe_every)
+    agent = access_of(host).get("mode") == "agent"
+    if told and (not online or now - last <= limit and f"{last:%Y-%m-%dT%H:%M:%SZ}" != told.get("since")):  # (a system that is offline was told as such)
+        alarms.store(db, host, before, {k: v for k, v in before.items() if k != "reports"})
+        if online:
+            notify("host_up", "low", f"{host.name} sends health reports again", host=host.name, dedup_key=f"reports:{host.id}:up", link_path=link)
+    elif online and host.kind == "linux" and min(now - last, waited) > limit and (not agent or realtime.agent_alive(host.id)):
+        why = (f"{'The agent is connected' if agent else 'The server answers'}, but its last {'' if agent else 'complete '}report came on {last:%Y-%m-%d at %H:%M} UTC: "
+               f"health and findings are from then.{f' On the server: systemctl restart novashield-agent; {gate.NO_SYSTEMD}' if agent else ''}")
+        if not told:
+            alarms.store(db, host, before, {**before, "reports": {"level": "warn", "since": f"{last:%Y-%m-%dT%H:%M:%SZ}", "title": "No health reports", "value": None, "unit": ""}})
+            notify("host_down", "medium", f"{host.name} sends no health reports", f"{why} {'' if agent else host.status_detail or ''}".strip(), host=host.name,
+                   dedup_key=f"reports:{host.id}:down", link_path=link)
+        if agent or not host.status_detail:
+            host.status_detail = why
+    elif online and not told and not host.scan_told and min(now - (host.last_scan_at or host.created_at or now), waited) > 3 * scan_every:
+        host.scan_told = True
+        _notify_unscanned(host, f"The last complete scan was on {host.last_scan_at:%Y-%m-%d}." if host.last_scan_at else "There was no complete scan yet.")
+
+
 def _notify_unscanned(host: Host, error: str) -> None:
     notify("host_down", "medium", f"{host.name} could not be scanned", error[:300], host=host.name,
            dedup_key=f"noscan:{host.id}", link_path=f"/#/hosts/{host.id}")
@@ -838,8 +913,24 @@ def _after_block(newly: list) -> None:
 # --------------------------------------------------------------------------- shield sync
 
 
+def shield_denied(access: dict[str, Any]) -> str:
+    """Why a server may have no rules of NovaShield although its shield is switched on here ("": it may)."""
+    if access.get("mode") in ("gate", "agent") and not gate.allows(access, "shield"):
+        return (f"error: this server grants NovaShield '{access.get('tier')}' access - the Active Shield "
+                "needs 'protect' (on the server: novashield-gate set-tier protect)")
+    if access.get("shield_disabled"):
+        return "error: switched off on the server by its admin (novashield-gate shield-on allows it again)"
+    return ""
+
+
+STILL_LOADED = "error: the rules NovaShield loaded before are still on the server"
+
+
 async def sync_shield(conn: Connection, host_id: int, force: bool = False, table_present: bool | None = None) -> str:
     """Bring the server's Active Shield in line with NovaShield's blocklist.
+
+    Where the shield is off - here, on the server, or by the server's tier - no rules stay behind: they are taken back, again at
+    every probe until it worked, and as long as the status says that some may be there.
 
     The server receives data, not rules: the gate validates it, renders the nftables table, loads it and
     starts a dead-man timer. NovaShield then confirms over a NEW connection - if the new rules had locked
@@ -850,20 +941,22 @@ async def sync_shield(conn: Connection, host_id: int, force: bool = False, table
         settings = all_settings(db)
         access = access_of(host)
         name = host.name
-        if access.get("mode") == "gate" and not gate.allows(access, "shield"):
-            if host.shield_enabled:
-                host.shield_status = (f"error: this server grants NovaShield '{access.get('tier')}' access - the Active Shield "
-                                      "needs 'protect' (on the server: novashield-gate set-tier protect)")
-            return "restricted"
-        if host.shield_enabled and access.get("shield_disabled"):
-            host.shield_status = "error: switched off on the server by its admin (novashield-gate shield-on allows it again)"
-            return "disabled on host"
-        remove = not host.shield_enabled and bool(host.shield_status or force)  # any status: rules may be loaded there
-        if not host.shield_enabled and not remove:
-            return "disabled"
-        view = host.observed_source_ip or ""
-    if remove:
-        return await _remove_shield(conn, host_id, access)
+        denied = shield_denied(access)
+        result = "disabled" if not host.shield_enabled else "restricted" if not gate.allows(access, "shield") else "disabled on host"
+        why = denied if host.shield_enabled else ""
+        if not host.shield_enabled and not (host.shield_status or host.shield_hash or force):
+            return result  # any status: rules may be loaded there
+        kept = access.get("shield_gate")  # the gate that made the rules this server loads at its start; "-": none, None: it does not say
+        there = table_present or kept not in (None, "-") or (table_present is None and kept is None)
+        view, off = host.observed_source_ip or "", bool(denied) or not host.shield_enabled
+        if off and not there and (why or not gate.allows(access, "cleanup")):
+            host.shield_status, host.shield_hash = why, ""
+            return result
+        if off and not gate.allows(access, "cleanup"):
+            host.shield_status = f"{STILL_LOADED}; its older gate does not let NovaShield remove them at tier 'monitor'. As root there: novashield-gate shield-off"
+            return result
+    if off:
+        return await _remove_shield(conn, host_id, access, why, result)
     sets = await asyncio.to_thread(shield.fleet_sets, settings, view)
     with session_scope() as db:
         host = db.get(Host, host_id)
@@ -903,18 +996,21 @@ async def _keep_shield(conn: Connection, host_id: int, facts: dict[str, Any]) ->
         _shield_error(host_id, exc)
 
 
-async def _remove_shield(conn: Connection, host_id: int, access: dict[str, Any]) -> str:
+async def _remove_shield(conn: Connection, host_id: int, access: dict[str, Any], why: str = "", result: str = "disabled") -> str:
+    """``why``: the status once the rules are gone (the shield is still switched on here, but the server does not allow it)."""
     # no database session is open while the server answers (a session must never wait across an await)
     res = await gate_call(conn, access, "shield-remove", timeout=60)
     with session_scope() as db:
         host = db.get(Host, host_id)
+        if host is not None and res.exit_status != 0:
+            host.shield_status = f"{STILL_LOADED}: {(res.stdout + res.stderr).strip()[-300:]}"
+            return "error"
         if host is not None:
-            host.shield_status = "" if res.exit_status == 0 else f"error: {res.stdout[-200:]}{res.stderr[-200:]}"
-            host.shield_hash = ""
+            host.shield_status, host.shield_hash = why, ""
             acc = dict((host.options or {}).get("access") or {})
-            if res.exit_status == 0 and acc.get("shield_gate") not in (None, "-"):
+            if acc.get("shield_gate") not in (None, "-"):
                 host.options = {**(host.options or {}), "access": {**acc, "shield_gate": "-"}}
-    return "disabled"
+    return result
 
 
 async def _confirm_shield(host_id: int, name: str, access: dict[str, Any], res, h: str) -> str:
@@ -1004,8 +1100,6 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
                 .order_by(Scan.id.desc()).first())
         prev_facts = prev.facts if prev else None
         prev_score = prev.score if prev else None
-        prev_fail = {(f.check_id, f.title) for f in db.query(Finding).filter(Finding.scan_id == prev.id).all()
-                     if f.status == "fail" and f.severity in ("critical", "high")} if prev else set()
         kind, address, name = host.kind, host.address, host.name
         expected, web_urls = list(host.expected_ports or []), list(host.web_urls or [])
         shield_enabled, username = host.shield_enabled, host.username
@@ -1015,8 +1109,8 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
     reached = False
     if kind == "linux" and pushed is not None:
         try:
-            facts, raw = await asyncio.to_thread(_parse_report, pushed)
-        except OutputTooLarge as exc:
+            facts, raw = await asyncio.to_thread(_parse_report, pushed, pushed="scan")
+        except (OutputTooLarge, CutOff) as exc:
             return _scan_failed(host_id, scan_id, str(exc), reached=True)
         if "meta" not in facts or not facts.get("os"):
             return _scan_failed(host_id, scan_id, "the agent sent no usable collector output", reached=True)
@@ -1163,14 +1257,11 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
                              connect_user=username, previous=prev_facts)
     results = await asyncio.to_thread(checks_mod.run_checks, ctx)
     now = utcnow()
+    findings = [{**r.dict(), "items": findings_mod.items_of(r.items)} for r in results]
     with session_scope() as db:
-        accepted = {(a.check_id) for a in db.query(RiskAcceptance).all()
-                    if (a.host_id in (None, host_id)) and (a.expires_at is None or a.expires_at > now)}
-    findings = []
-    for r in results:
-        d = r.dict()
-        d["accepted"] = r.check_id in accepted and r.status in ("fail", "warn")
-        findings.append(d)
+        findings_mod.mark_accepted(db, host_id, findings, now)
+        known = findings_mod.known(db, host_id, scan_id, findings)
+        fresh_vulns = findings_mod.new_vulns(db, host_id, scan_id, vulns)
     sec = [f for f in findings if f["category"] != "health"]
     hlt = [f for f in findings if f["category"] == "health"]
     s = score(sec) if sec else None
@@ -1222,8 +1313,11 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
                                 disk_pct=alarms.fullest(db.get(Host, host_id), facts.get("disks", [])),
                                 failed_units=len(h.get("failed_units", [])), attacks=stats.get("ssh_failures_24h", 0)))
             db.flush()
-            alarms.evaluate(db, host, facts, settings, parts=_alarm_parts(host_id))
-    _scan_notifications(host_id, name, findings, prev_fail, s, prev_score, vulns, prev_facts is not None)
+            alarms.evaluate(db, host, facts, settings, parts=_alarm_parts(host_id), tell=prev_facts is not None)
+            service_alarms.evaluate(db, host, facts, settings, tell=prev_facts is not None)
+            host.last_report_at = utcnow()
+        alarms.problems(db, host, hlt, tell=prev_facts is not None)
+    _scan_notifications(host_id, name, findings, known, s, prev_score, fresh_vulns, prev_facts is not None)
     log.info("scan %s of %s finished: score=%s grade=%s health=%s (%.1fs)", scan_id, name, s, g, hs, time.monotonic() - started)
     if kind == "linux":
         await _maybe_auto_gate(host_id)
@@ -1231,8 +1325,8 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
 
 
 async def _maybe_auto_gate(host_id: int) -> None:
-    """A new server that still gives NovaShield root or full sudo is switched to the gate after its first scan -
-    with the tier chosen when it was added, and the key bound to the address the server saw NovaShield at."""
+    """A new server that still gives NovaShield root or full sudo is switched to the gate after its first scan - with the tier
+    chosen when it was added, and the key bound to the address the server saw NovaShield at if that one is known to stay."""
     with session_scope() as db:
         h = db.get(Host, host_id)
         tier = (h.options or {}).get("auto_gate") if h else None
@@ -1242,8 +1336,6 @@ async def _maybe_auto_gate(host_id: int) -> None:
         if access_of(h).get("mode") != "legacy":
             return  # already on the gate (or the agent)
         name, seen = h.name, h.observed_source_ip or ""
-        # bind the key to that address - unless it changes (home connection, IPv6 privacy address: its /64 instead)
-        src = selfaddr.from_advice(db, seen)["value"] if seen else ""
         key_login = h.credential is not None and h.credential.kind == "ssh_key"
     if not key_login:
         notify("gate", "medium", f"{name} still gives NovaShield full root access",
@@ -1251,58 +1343,112 @@ async def _maybe_auto_gate(host_id: int) -> None:
                "Host page -> Access -> Restrict access.", host=name, dedup_key=f"autogate:{host_id}", link_path=f"/#/hosts/{host_id}")
         return
     try:
-        await restrict_access(host_id, tier, from_=src, actor="system (new server)")
+        src = (await asyncio.to_thread(_from_advice, seen))["value"] if seen else ""
+        done = await restrict_access(host_id, tier, from_=src, actor="system (new server)")
         notify("gate", "low", f"{name} now uses the NovaShield gate ({tier})",
-               f"NovaShield's key works only through the gate{f' and only from {src}' if src else ''}; sudo allows nothing else. "
-               "Change the tier on the server: novashield-gate set-tier <tier>.", host=name, dedup_key=f"autogate:{host_id}",
-               link_path=f"/#/hosts/{host_id}")
-    except Exception as exc:  # noqa: BLE001 - the previous access stays in place (restrict_access restores it)
-        notify("gate", "medium", f"{name} could not be switched to the gate", f"{str(exc)[:400]} The server keeps its "
-               "previous access for now (finding NSA-001).", host=name, dedup_key=f"autogate:{host_id}",
-               link_path=f"/#/hosts/{host_id}")
+               f"NovaShield's key works only through the gate{f' and only from {src}' if src else ''}; sudo allows its account nothing else. "
+               f"{' '.join([*done.get('notes', []), ''])}Change the tier on the server: novashield-gate set-tier <tier>.", host=name,
+               dedup_key=f"autogate:{host_id}", link_path=f"/#/hosts/{host_id}")
+    except asyncio.CancelledError:  # NovaShield stops: the next scan goes on with it (the installer starts from the state before)
+        with session_scope() as db:
+            h = db.get(Host, host_id)
+            h.options = {**(h.options or {}), "auto_gate": tier}
+        raise
+    except Exception as exc:  # noqa: BLE001 - restrict_access says what became of the access
+        notify("gate", "medium", f"{name} could not be switched to the gate", f"{str(exc)[:600]} (finding NSA-001)", host=name,
+               dedup_key=f"autogate:{host_id}", link_path=f"/#/hosts/{host_id}")
 
 
-def _scan_notifications(host_id: int, name: str, findings: list[dict], prev_fail: set, s: int | None,
+def _from_advice(ip: str) -> dict[str, str]:
+    """In a worker thread: it may ask the DNS."""
+    with session_scope() as db:
+        return selfaddr.from_advice(db, ip)
+
+
+# findings that say that somebody else may already be in control: their message offers to isolate the server
+COMPROMISE = ("INT-001", "INT-003", "INT-004", "ACC-001", "CTR-015", "EXP-103")
+
+
+def _isolate(host_id: int, name: str, bad: list[dict]) -> list[dict[str, Any]] | None:
+    return [{"action": "isolate_host", "params": {"host_id": host_id, "host": name}, "label": "Isolate server"}] \
+        if any(f["check_id"] in COMPROMISE for f in bad) else None
+
+
+def _first_scan_note(host_id: int, name: str, findings: list[dict], g: str | None) -> None:
+    """Everything serious that is wrong with a system when it is added, in one message. Later scans tell what is new."""
+    bad = [f for f in findings if f["status"] == "fail" and not f["accepted"] and (f["severity"] in ("critical", "high") or f["category"] == "health")]
+    if not bad:
+        return
+    order = ("critical", "high", "medium", "low")
+    bad.sort(key=lambda f: (order.index(f["severity"]) if f["severity"] in order else 9, f["check_id"] not in COMPROMISE))
+    n = {sev: sum(f["severity"] == sev for f in bad) for sev in order}
+    notify("finding" if any(f["category"] != "health" for f in bad) else "health", bad[0]["severity"],
+           f"First scan of {name}: {f'grade {g}, ' if g else ''}{', '.join(f'{c} {sev}' for sev, c in n.items() if c)}",
+           "\n".join(f"- [{f['severity']}] {f['title']}: {f['detail'][:140]}{f' ({ev[:80]})' if (ev := f['evidence']) else ''}" for f in bad[:10])
+           + (f"\n... and {len(bad) - 10} more" if len(bad) > 10 else ""),
+           host=name, dedup_key=f"first:{host_id}", link_path=f"/#/hosts/{host_id}", actions=_isolate(host_id, name, bad))
+
+
+def _named(fresh: findings_mod.News) -> str:
+    """The new things of a finding, for a message."""
+    shown = [i for i in fresh.items if i != findings_mod.WHOLE]
+    return (f" ({', '.join(shown[:5])[:200]}{f' and {len(shown) - 5} more' if len(shown) > 5 else ''})" if shown else "") + _often(fresh)
+
+
+def _often(fresh: findings_mod.News) -> str:
+    return " - this keeps coming and going, more about it when it stays" if fresh.often else ""
+
+
+def _scan_notifications(host_id: int, name: str, findings: list[dict], known: dict, s: int | None,
                         prev_score: int | None, vulns: list[dict], had_previous: bool) -> None:
+    """``known``: what the scans before have found (findings.known); ``vulns``: those they did not have. A state that
+    is known and has not changed is no message."""
+    if not had_previous:
+        return _first_scan_note(host_id, name, findings, grade(s))
     link = f"/#/hosts/{host_id}"
-    new_bad = [f for f in findings if f["status"] == "fail" and f["severity"] in ("critical", "high")
-               and not f["accepted"] and (f["check_id"], f["title"]) not in prev_fail and f["category"] != "health"]
-    if new_bad and had_previous:
-        worst = "critical" if any(f["severity"] == "critical" for f in new_bad) else "high"
-        compromise = any(f["check_id"] in ("INT-001", "INT-003", "INT-004", "EXP-103") for f in new_bad)
-        notify("finding", worst, f"{len(new_bad)} new security issue(s) on {name}",
-               "\n".join(f"- [{f['severity']}] {f['title']}: {f['detail'][:140]}" for f in new_bad[:6]),
-               host=name, dedup_key=f"finding:{host_id}:{','.join(sorted(f['check_id'] for f in new_bad))}", link_path=link,
-               actions=[{"action": "isolate_host", "params": {"host_id": host_id, "host": name}, "label": "Isolate server"}]
-               if compromise else None)
-    if s is not None and prev_score is not None and prev_score - s >= 10:
-        notify("score_drop", "medium", f"Security score of {name} dropped {prev_score} -> {s}", host=name,
-               dedup_key=f"drop:{host_id}:{s}", link_path=link)
+    once = f"{host_id}:{time.time_ns()}"  # what is told here is news: the cooldown for repetitions has no say in it
+    news = [(f, fresh) for f in sorted(findings, key=lambda f: f["severity"] != "critical") if f["status"] == "fail" and f["severity"] in ("critical", "high")
+            and not f["accepted"] and (fresh := findings_mod.news(f, known))]
+    new_bad = [(f, fresh) for f, fresh in news if f["category"] != "health"]
+    since = [f for f in findings if f["status"] in ("fail", "warn") and f["category"] != "health" and not f["accepted"] and findings_mod.unseen(f, known)]
+    dropped = s is not None and prev_score is not None and prev_score - s >= 10 and sum(map(deduction, since)) >= 10
+    if new_bad:
+        text = "\n".join(f"- [{f['severity']}] {f['title']}{_named(fresh)}: {f['detail'][:140]}" for f, fresh in new_bad[:6])
+        if len(new_bad) > 6:
+            text += f"\n... and {len(new_bad) - 6} more on the server's page"
+        if dropped:
+            text += f"\nSecurity score: {prev_score} -> {s}"
+        notify("finding", new_bad[0][0]["severity"], f"{len(new_bad)} new security issue(s) on {name}", text,
+               host=name, dedup_key=f"finding:{once}", link_path=link, actions=_isolate(host_id, name, [f for f, _ in new_bad]))
+    elif dropped:
+        notify("score_drop", "medium", f"Security score of {name} dropped {prev_score} -> {s}",
+               "\n".join(f"- [{f['severity']}] {f['title']}" for f in since[:8]) + (f"\n... and {len(since) - 8} more" if len(since) > 8 else ""), host=name,
+               dedup_key=f"drop:{once}", link_path=link)
     changes = [f for f in findings if f["check_id"].startswith("CHG-") and f["status"] == "warn"]
     if changes:
         sev = "high" if any(f["severity"] == "high" for f in changes) else "medium"
         notify("change", sev, f"Changes detected on {name}",
                "\n".join(f"- {f['title']}: {f['evidence'][:200]}" for f in changes), host=name,
                dedup_key=f"chg:{host_id}:{hash(tuple(f['evidence'] for f in changes))}", link_path=link)
-    hb = [f for f in findings if f["category"] == "health" and f["status"] == "fail" and f["severity"] in ("high", "critical")
-          and f["check_id"] not in ALARM_CHECKS]  # disk/CPU/memory/swap have their own alarms
+    hb = [(f, fresh) for f, fresh in news if f["category"] == "health" and f["check_id"] not in ALARM_CHECKS]
     if hb:
-        notify("health", "high" if all(f["severity"] != "critical" for f in hb) else "critical",
-               f"Health problems on {name}", "\n".join(f"- {f['title']}: {f['detail'][:140]} {f['evidence'][:120]}" for f in hb),
-               host=name, dedup_key=f"health:{host_id}:{','.join(sorted(f['check_id'] for f in hb))}", link_path=link)
+        notify("health", hb[0][0]["severity"], f"Health problems on {name}",
+               "\n".join(f"- {f['title']}{_often(fresh)}: {f['detail'][:140]} {f['evidence'][:120]}" for f, fresh in hb),
+               host=name, dedup_key=f"health:{once}", link_path=link)
     crit_v = [v for v in vulns if v["severity"] == "critical" and v["fixed_version"]]
     syno = [v for v in crit_v if v.get("source") == "synology"]
     if syno:  # Synology DSM: one advisory bundles several CVEs - name the advisory, its CVEs and the fixed release
         ids = sorted({v["vuln_id"] for v in syno})
-        notify("vulnerability", "critical", f"{len(ids)} critical Synology security advisories with fixes on {name}",
+        notify("vulnerability", "critical", f"{len(ids)} new critical Synology security advisories with fixes on {name}",
                "\n".join(f"- {v['vuln_id']} ({v['package']} {v['installed_version']}, fixed in {v['fixed_version']}): "
                          f"{', '.join((v.get('aliases') or [])[:6])}" for v in sorted(syno, key=lambda v: v["vuln_id"])[:10])
                + "\nInstall the updates in DSM: Control Panel > Update & Restore (DSM), Package Center (packages).", host=name,
-               dedup_key=f"vuln:{host_id}:{','.join(ids)}", link_path=link)
+               dedup_key=f"vuln:{once}", link_path=link)
     elif crit_v:
-        notify("vulnerability", "critical", f"{len(crit_v)} critical CVEs with fixes on {name}",
-               ", ".join(sorted({v["vuln_id"] for v in crit_v})[:12]), host=name,
-               dedup_key=f"vuln:{host_id}:{len(crit_v)}", link_path=link)
+        ids = sorted({v["vuln_id"] for v in crit_v})
+        notify("vulnerability", "critical", f"{len(ids)} new critical CVEs with fixes on {name}",
+               ", ".join(ids[:12]) + (f" and {len(ids) - 12} more" if len(ids) > 12 else ""), host=name,
+               dedup_key=f"vuln:{once}", link_path=link)
 
 
 # --------------------------------------------------------------------------- probe (health + attacks, every few minutes)
@@ -1368,9 +1514,8 @@ async def _probe(host_id: int, pushed: str | None = None, final: bool = False) -
         host = db.get(Host, host_id)
         if host is None or host.kind != "linux" or host.status == "hostkey_mismatch":
             return
-        settings = all_settings(db)
-        name, address = host.name, host.address
-        prev_health = host.health_status
+        settings = {**all_settings(db), "_disk_alarms": dict((host.options or {}).get("disk_alarms") or {})}
+        address = host.address
         agent = access_of(host).get("mode") == "agent"
         if not agent:
             host.last_probe_at = utcnow()  # already now: if NovaShield stops during a probe, it does not start with the same one again
@@ -1380,10 +1525,10 @@ async def _probe(host_id: int, pushed: str | None = None, final: bool = False) -
         return  # the agent reports by itself
     try:
         if pushed is not None:
-            facts, raw = await asyncio.to_thread(_parse_report, pushed)
-            if "meta" not in facts:
-                return
+            facts, raw = await asyncio.to_thread(_parse_report, pushed, pushed="probe")
             await _learn_addresses(host_id, address)
+            with session_scope() as db:
+                agent_rules(db, db.get(Host, host_id), facts)
         else:
             conn = await open_host(host_id, "probe")
             async with conn:
@@ -1407,6 +1552,10 @@ async def _probe(host_id: int, pushed: str | None = None, final: bool = False) -
                     await _keep_shield(conn, host_id, {})
                     raise
                 await _keep_shield(conn, host_id, facts)
+    except CutOff as exc:  # what was known before stays: health and alarms do not go by half a report
+        with session_scope() as db:
+            db.get(Host, host_id).status_detail = f"The last health report was not used: {exc}."
+        return
     except (SSHError, OSError, asyncio.TimeoutError) as exc:
         if isinstance(exc, ConnectionLost) and not final:
             raise
@@ -1419,15 +1568,15 @@ async def _probe(host_id: int, pushed: str | None = None, final: bool = False) -
         _mark_offline(host_id, str(exc) or type(exc).__name__)
         return
     hres = await asyncio.to_thread(checks_mod.health_results, facts, settings)
-    hd = [r.dict() for r in hres]
-    hs = score(hd) if hd else None
-    hstat = health_status(hs, hd)
+    hd = [{**r.dict(), "items": findings_mod.items_of(r.items)} for r in hres]
     with session_scope() as db:
         host = db.get(Host, host_id)
         _mark_online(db, host, facts, pushed is not None)
         host.last_probe_at = utcnow()
-        if hs is not None:
-            host.health_score, host.health_status = hs, hstat
+        findings_mod.mark_accepted(db, host_id, hd, utcnow(), scan=False)
+        if hd:
+            host.health_score = score(hd)
+            host.health_status = health_status(host.health_score, hd)
         f = dict(host.facts or {})
         f["health_now"] = {k: facts["health"].get(k) for k in ("load1", "load5", "load15", "nproc", "cpu_pct", "mem_pct", "swap_pct")}
         if "reboot_required" in facts["health"]:
@@ -1436,6 +1585,8 @@ async def _probe(host_id: int, pushed: str | None = None, final: bool = False) -
         f["failing_health"] = [{"title": r["title"], "detail": r["detail"], "evidence": r["evidence"], "severity": r["severity"]}
                                for r in hd if r["status"] in ("fail", "warn")]
         f["uptime_s"] = _uptime(facts)
+        if host_id not in _reboot_watch:  # NovaShield was restarted while the server was: nobody waits for it any more
+            f.pop("rebooting_since", None)
         f["shield_counters"] = [l.strip() for l in facts.get("shield", {}).get("lines", []) if "counter packets" in l][:40]
         host.facts = f
     ires, newly, _ = await asyncio.to_thread(_read_logs, host_id, "linux", facts, raw, settings)
@@ -1452,12 +1603,86 @@ async def _probe(host_id: int, pushed: str | None = None, final: bool = False) -
                             failed_units=len(h.get("failed_units", [])), attacks=ires.attack_events,
                             latency_ms=round(latency, 1) if latency is not None else None))
         db.flush()
+        host.last_report_at = utcnow()
+        if alarms.awaiting_first_scan(db, host):
+            return
         alarms.evaluate(db, host, facts, settings, parts=_alarm_parts(host_id))
-    bad = [r for r in hd if r["status"] == "fail" and r["check_id"] not in ALARM_CHECKS]
-    if hstat and hstat != prev_health and hstat in ("degraded", "critical") and bad:
-        notify("health", "critical" if hstat == "critical" else "medium", f"{name} health is {hstat}",
-               "\n".join(f"- {r['title']}: {r['detail'][:120]} {r['evidence'][:100]}" for r in bad[:8]), host=name,
-               dedup_key=f"hstate:{host_id}:{hstat}", link_path=f"/#/hosts/{host_id}")
+        service_alarms.evaluate(db, host, facts, settings)
+        if hd:
+            alarms.problems(db, host, hd, add_up=True)
+
+
+REACH_AGAIN_S = 30  # a system that does not answer gets a second chance after this time
+_reaching = asyncio.Semaphore(20)
+
+
+def _reach_ports(db, host: Host) -> list[int]:
+    """TCP ports that tell whether a system without probes is there. None for AWS: its "address" is a region."""
+    if host.kind == "windows":
+        return [host.port or 22]
+    if host.kind in integrations.API_KINDS and host.kind != "aws":
+        return [host.port or int(number((host.options or {}).get("port"), 1, 65535, 0) or integrations.MODULES[host.kind].DEFAULTS["port"])]
+    if host.kind == "endpoint":  # what was open when a scan last found something - port 22 last: SSH servers count connections without a login
+        for (summary,) in db.query(Scan.summary).filter(Scan.host_id == host.id, Scan.status == "done").order_by(Scan.id.desc()).limit(20):
+            if ports := [int(p) for p in (summary or {}).get("open_ports") or [] if number(p, 1, 65535)]:
+                return sorted(ports, key=lambda p: (p == 22, p not in (443, 80), p))[:3]
+    return []
+
+
+async def _no_answer(address: str, ports: list[int]) -> str:
+    """Why none of the ports takes a connection, "" when one does. Nothing is sent and nobody signs in."""
+    why = []
+    async with _reaching:
+        for port in ports:
+            ok, _, _, err = await monitors.check_tcp(f"{address}:{port}", 10)
+            if ok:
+                return ""
+            why.append(f"port {port}: {err}")
+    return ", ".join(why)
+
+
+async def reach_host(host_id: int) -> None:
+    """Between two scans of a system that has no probes: does it still answer? It counts as unreachable after two attempts, and
+    as back when it answers again after this check has found it away. A device without a login is back as soon as it answers, whoever
+    found it away. Whether a login works is up to the scans: when the last one failed, the next one follows now and tells."""
+    if host_id in _running_probes or host_id in _running_scans or _demo():
+        return
+    _running_probes.add(host_id)
+    try:
+        with session_scope() as db:
+            host = db.get(Host, host_id)
+            if host is None:
+                return
+            host.last_probe_at = utcnow()
+            address, was, ports = host.address, host.status, _reach_ports(db, host)
+            away = was == "offline" if host.kind == "endpoint" else bool((host.log_cursors or {}).get("away"))
+        if not ports or was not in ("online", "error", "offline"):
+            return
+        why = await _no_answer(address, ports)
+        if why and not away:
+            await asyncio.sleep(REACH_AGAIN_S)
+            why = await _no_answer(address, ports)
+        if host_id in _running_scans:
+            return  # it says more
+        if why:
+            _mark_offline(host_id, f"no answer ({why})")
+        if bool(why) != away:
+            with session_scope() as db:
+                host = db.get(Host, host_id)
+                if host is None:
+                    return
+                shield.set_marks(db, host, {"away": int(bool(why))})
+                if not why and host.status == "offline" and host.scan_fails:
+                    host.last_scan_try = None
+                elif not why and host.status == "offline":
+                    host.status, host.status_detail, host.last_seen = "online", "", utcnow()
+                    if (host.log_cursors or {}).get("reboot_until", 0) <= time.time():
+                        notify("host_up", "low", f"{host.name} is reachable again", host=host.name, dedup_key=f"up:{host_id}",
+                               link_path=f"/#/hosts/{host_id}")
+    except Exception:  # noqa: BLE001 - the next check follows at its time
+        log.exception("reachability check of host %s failed", host_id)
+    finally:
+        _running_probes.discard(host_id)
 
 
 _reboot_watch: set[int] = set()
@@ -1561,6 +1786,10 @@ async def switch_to_dedicated_user(host_id: int, user: str = "novashield", actor
     body = setup_body(pub, user, remove_root_key=False)
     conn = await open_host(host_id, "switch-user")
     try:
+        r = await conn.run_script(gate.local_script(["whose", user, pub.split()[1]]), privileged=True, timeout=60)
+        whose = (split_lines(r.stdout.strip()) or [""])[-1]
+        if r.exit_status == 0 and whose not in ("new", "own"):
+            raise ValueError(f"the account {user} on the server is not NovaShield's alone: {whose}. Choose another name - NovaShield creates the account")
         res = await conn.run_script("set -e\n" + body, privileged=True, timeout=300)
     finally:
         await conn.close()
@@ -1580,6 +1809,7 @@ async def switch_to_dedicated_user(host_id: int, user: str = "novashield", actor
         with session_scope() as db:
             host = db.get(Host, host_id)
             old = host.username
+            renamed(db, host, selfaddr.way_in(host))
             host.username, host.sudo_mode, host.sudo_password_enc = user, "nopasswd", None
             audit(db, actor, "host.switched_user", name, f"{old} -> {user}")
         if remove_root_key:
@@ -1595,14 +1825,16 @@ async def restrict_access(host_id: int, tier: str, from_: str = "", actor: str =
     """Switch a server from full sudo to the NovaShield gate (or lower the gate's tier).
 
     1. over the current connection open a root shell that stays open throughout
-    2. install the gate, bind NovaShield's key to it (restrict, command=, from=) and limit sudo to the gate
-    3. log in again through the gate and check the tier and root access
-    4. anything wrong: the open root shell restores the previous sudo rule and keys
+    2. ask the server whose the account is that NovaShield logs in with: one that is somebody's - or root - stays as it is, and
+       NovaShield gets an account of its own
+    3. install the gate, bind NovaShield's key to it (restrict, command=, from=) and limit the account's sudo to the gate
+    4. log in again through the gate and check the tier and root access
+    5. anything wrong: the open root shell puts back what was changed; otherwise the old account loses NovaShield's key
     NovaShield can only lower its access this way - raising the tier is done on the server.
     """
     import dataclasses
 
-    from .api.host_routes import remove_root_key_snippet
+    from .api.host_routes import remove_key_snippet, remove_rule_snippet
 
     if tier not in gate.TIERS:
         raise ValueError("tier must be monitor, protect or manage")
@@ -1615,11 +1847,10 @@ async def restrict_access(host_id: int, tier: str, from_: str = "", actor: str =
         cred = host.credential
         if cred is None or cred.kind != "ssh_key" or not cred.public_key:
             raise ValueError("the gate needs SSH key login (e.g. the NovaShield key) - a password cannot be bound to the gate")
-        pub, name, target = cred.public_key, host.name, build_target(host)
+        pub, name, target, generated = cred.public_key, host.name, build_target(host), cred.managed
         old_user = host.username or "root"
     if access_of_id(host_id).get("mode") == "agent":
         raise gate.Restricted("this server uses the push agent - change its tier on the server: novashield-gate set-tier <tier>")
-    user = old_user if old_user != "root" else "novashield"
     conn = await open_host(host_id, "restrict")
     async with conn:
         access = await detect_access(conn, host_id)
@@ -1629,6 +1860,10 @@ async def restrict_access(host_id: int, tier: str, from_: str = "", actor: str =
                 raise gate.Restricted(f"NovaShield cannot raise its own access. On the server, as root: novashield-gate set-tier {tier}")
             if tier == cur:
                 return {"ok": True, "tier": tier, "user": old_user, "output": "nothing to change"}
+            if tier == "monitor" and not access.get("removes") and gate.allows(access, "cleanup"):
+                # the firewall rules go first: at this tier an older gate would not let NovaShield take them back
+                if await _remove_shield(conn, host_id, access) == "error":
+                    raise SSHError("the Active Shield rules could not be removed from the server, so the tier was not lowered - its page shows why")
             r = await gate_call(conn, access, "lower", tier, timeout=60)  # allowed at every tier, can only go down
             out = (r.stdout + r.stderr).strip()
             if r.exit_status != 0:
@@ -1636,9 +1871,18 @@ async def restrict_access(host_id: int, tier: str, from_: str = "", actor: str =
             access = await detect_access(conn, host_id)
             with session_scope() as db:
                 audit(db, actor, "access.lowered", name, f"{cur} -> {tier}")
+            if tier == "monitor":  # no rules are left, and the status says so
+                await sync_shield(conn, host_id, table_present=False)
             return {"ok": access.get("tier") == tier, "tier": access.get("tier"), "user": old_user, "output": out}
         shell = await conn.root_shell()
+        notes: list[str] = []
         try:
+            user, whose = await _own_account(shell, old_user, pub.split()[1])
+            if whose and old_user != "root":
+                notes.append(f"The account {old_user} is not NovaShield's alone ({whose}) and stays as it is; NovaShield now has its own account {user}.")
+                if "(locked)" in whose:
+                    notes.append(f"If somebody uses {old_user}: its password was locked, possibly by the setup of an earlier NovaShield version - "
+                                 f"as root there: passwd -u {old_user}")
             res = await shell.run(gate.installer(user=user, tier=tier, from_=from_, key=pub, keep_root_key=True, backup=True), timeout=600)
             out = res.stdout
             ok, err = res.exit_status == 0 and "gate self-test ok" in out, ""
@@ -1655,28 +1899,67 @@ async def restrict_access(host_id: int, tier: str, from_: str = "", actor: str =
                         if info and info["sudo_full"]:
                             err = f"another sudo rule still gives {user} full root - remove it first (sudo -l -U {user})"
                 except SSHError as exc:
-                    ok, err = False, str(exc)
+                    ok, err = False, " ".join([str(exc), *(l for l in split_lines(out) if l.startswith("NOTE: sshd only allows"))])
             else:
                 err = out.strip()[-600:]
+            if ok:
+                try:  # stored before anything of the old access goes: from here on it is the one NovaShield uses
+                    record = await asyncio.to_thread(_store_access, host_id, gate.access_record(info, utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")), user)
+                except Exception as exc:  # noqa: BLE001
+                    ok, err = False, f"it could not be stored ({exc})"
             if not ok:
-                rb = await shell.run(gate.rollback_script(user), timeout=120)
-                raise SSHError(f"switching to the gate failed - the previous access was restored ({rb.stdout.strip()[-120:]}). "
-                               f"Reason: {err}")
-            cleanup = gate.cleanup_backups_script() + (remove_root_key_snippet(pub) if old_user == "root" else "")
-            await shell.run(cleanup, timeout=60)
+                raise SSHError(f"switching to the gate failed ({err}) - {await _put_back(shell, user)}.")
+            cleanup = gate.cleanup_backups_script()
+            if old_user != user and generated:
+                cleanup += remove_key_snippet(pub, old_user)
+            elif old_user != user:  # an imported key may be the one its owner logs in with
+                notes.append(f"The key NovaShield uses was imported, not made by NovaShield: it still opens {old_user}. Remove it there if nobody else needs it.")
+            if old_user != user:
+                cleanup += remove_rule_snippet(old_user)
+            try:
+                r = await shell.run(cleanup, timeout=60)
+                said = split_lines(r.stdout.strip())
+                notes += [l[6:] for l in said if l.startswith("NOTE: ")]
+                if old_user != user and generated and "removed the NovaShield key" not in r.stdout:
+                    notes.append(f"NovaShield's key is still in the authorized_keys file of {old_user} - remove it there. ({' '.join(l for l in said if not l.startswith('NOTE: '))[-200:]})")
+            except SSHError as exc:
+                notes.append(f"The connection was lost while NovaShield's key was removed from {old_user} - check its authorized_keys file. ({exc})")
         finally:
             await shell.close()
-    record = _store_access(host_id, gate.access_record(info, utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")))
     with session_scope() as db:
-        host = db.get(Host, host_id)
-        host.username, host.sudo_mode, host.sudo_password_enc = user, "nopasswd", None
         audit(db, actor, "access.restricted", name, f"gate tier {tier}, user {user}, from={from_ or 'any address'}")
     from . import realtime
 
     realtime.forget(host_id)
     realtime.reconcile()
     fps = [l for l in split_lines(out) if "SHA256:" in l]
-    return {"ok": True, "tier": record.get("tier"), "user": user, "from": from_, "host_keys": fps, "output": out[-2000:]}
+    return {"ok": True, "tier": record.get("tier"), "user": user, "from": from_, "host_keys": fps, "output": out[-2000:], "notes": notes}
+
+
+async def _own_account(shell: RootShell, current: str, key: str) -> tuple[str, str]:
+    """(the account the gate is set up for, whose the current one is - "" if it is NovaShield's own). The installer locks and limits the
+    account, so it is one that nobody else uses: the server looks (gate.sh: whose), before anything is changed there."""
+    why, seen = "", []
+    for user in dict.fromkeys((current, *gate.ACCOUNTS)):
+        answer = "it is root" if user == "root" else "NovaShield uses other names for its own"
+        if user != "root" and gate.USER_RE.match(user):
+            r = await shell.run(gate.local_script(["whose", user, key]), timeout=60)
+            answer = (split_lines(r.stdout.strip()) or [""])[-1].strip() if r.exit_status == 0 else f"it could not be checked: {r.stdout.strip()[-200:]}"
+        if answer in ("new", "own"):
+            return user, why
+        why = why or answer
+        seen.append(f"{user}: {answer}")
+    raise SSHError(f"no account on the server can be NovaShield's own, nothing was changed ({'; '.join(seen)[:600]})")
+
+
+async def _put_back(shell: RootShell, user: str) -> str:
+    """Undo a switch that failed, and say what became of it. (An installer that failed has already done so itself.)"""
+    try:
+        r = await shell.run(gate.rollback_script(user), timeout=120)
+    except SSHError as exc:
+        return (f"NovaShield could not check whether the previous access was restored ({exc}); what was changed is noted on the server in "
+                "/etc/novashield/backup.account")
+    return "the previous access is in place" if r.exit_status == 0 else r.stdout.strip()[-600:]
 
 
 def signed_update_possible(access: dict[str, Any] | None) -> bool:
@@ -1730,7 +2013,7 @@ async def _after_gate_update(conn: Connection, host_id: int, actor: str, out: st
     shield_result = ""
     with session_scope() as db:
         h = db.get(Host, host_id)
-        rebuild = h.shield_enabled or h.shield_status == "active"
+        rebuild = h.shield_enabled or bool(h.shield_status)  # (switched off, but its rules may still be there)
     if rebuild:
         try:
             shield_result = await sync_shield(conn, host_id, force=True)
@@ -1769,9 +2052,11 @@ async def remove_from_host(host_id: int) -> str:
     async with conn:
         access = await detect_access(conn, host_id)
         by_hand = ""
-        if access.get("mode") == "gate" and blob != "-" and not generated:
-            blob = "-"  # the line that starts the gate is found by its command: an imported key on other lines may be the owner's own
-            if access.get("version") != gate.version() and not gate.allows(access, "run"):  # this version's removal names such lines
+        if blob != "-" and not generated:
+            blob = "-"  # an imported key may be the owner's own, also in other accounts. The line that starts the gate is found by its command
+            if access.get("mode") != "gate":
+                by_hand = ". NOTE: the SSH key NovaShield used here was imported and may be your own, so it stays on the server: remove its line by hand if only NovaShield used it"
+            elif access.get("version") != gate.version() and not gate.allows(access, "run"):  # this version's removal names such lines
                 by_hand = ". NOTE: if root or another account also has NovaShield's key without the gate, remove that line by hand"
         if access.get("mode") == "gate" and access.get("version") != gate.version() and gate.allows(access, "run"):
             # an older gate may leave parts behind that it does not know: this version's removal does the work
@@ -1790,7 +2075,7 @@ async def remove_from_host(host_id: int) -> str:
                 return f"nothing changed (older gate, monitor tier) - {finish}"
     if r.exit_status != 0:
         raise SSHError(f"removal failed (exit {r.exit_status}): {out[-300:]}")
-    return ("; ".join(l.strip() for l in split_lines(out) if l.strip())[-600:] or "removed") + by_hand
+    return ("; ".join(l.strip() for l in split_lines(out) if l.strip())[-1500:] or "removed") + by_hand
 
 
 async def test_connection(host_id: int) -> dict[str, Any]:
@@ -1814,7 +2099,7 @@ async def _test_connection(host_id: int) -> dict[str, Any]:
         alive = realtime.agent_alive(host_id)
         return {"ok": alive, "uname": "push agent - the server reports to NovaShield (no inbound access)",
                 "root": True, "host_key_fp": "n/a (agent)", "access": access,
-                "error": "" if alive else "the agent has not reported in the last 2 minutes - systemctl status novashield-agent"}
+                "error": "" if alive else f"the agent has not reported in the last 2 minutes - systemctl status novashield-agent; {gate.NO_SYSTEMD}"}
     if api is not None:
         try:
             await pin_on_first_use(host_id, api)

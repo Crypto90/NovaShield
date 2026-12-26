@@ -70,9 +70,12 @@ def test_computed_again_only_after_a_change(computed):
         {"blocked_until": utcnow() - timedelta(seconds=1)}))  # its time is over
     assert change(lambda db: db.query(BlockFeed).update({"entries": ["198.51.100.0/24", "203.0.113.128/28"], "last_fetch": utcnow()})) == [
         "198.51.100.0/24", "203.0.113.128/28"]
+    # one of the own systems, and an address on the allowlist: the networks around them stay blocked
+    around = ["198.51.100.0/31", "198.51.100.2/32", *(f"198.51.100.{2 ** i}/{32 - i}" for i in range(2, 8))]
     assert change(lambda db: db.add(Host(name=f"cache-{time.time_ns()}", address="198.51.100.3", kind="linux", host_key="k", enabled=False))) == [
-        "203.0.113.128/28"]  # never a block that hits one of the own systems
-    assert change(lambda db: None, shield_allowlist=["203.0.113.130"]) == []
+        *around, "203.0.113.128/28"]
+    assert change(lambda db: None, shield_allowlist=["203.0.113.128/29"]) == [*around, "203.0.113.136/29"]
+    assert change(lambda db: None, shield_allowlist=["203.0.113.0/24"]) == around
     assert change(lambda db: db.query(BlockFeed).update({"enabled": False})) == []
 
 

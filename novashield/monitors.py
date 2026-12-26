@@ -23,6 +23,7 @@ import httpx
 from .db import session_scope
 from .models import Monitor, MonitorDaily, MonitorResult, utcnow
 from .notify import notify
+from . import vitals
 
 log = logging.getLogger("novashield.monitors")
 
@@ -133,12 +134,14 @@ async def run_check(mid: int) -> dict[str, Any] | None:
                 except Exception:  # noqa: BLE001
                     days = None
                 name = target
+                before = None
                 with session_scope() as db:
                     m = db.get(Monitor, mid)
                     if m is not None:
+                        before = m.cert_days_left
                         m.cert_checked, m.cert_days_left = utcnow(), days
                         name = m.name
-                if days is not None and days < 14:
+                if days is not None and any(days < left and (before is None or before >= left) for left in (14, 7, 3, 1, 0)):
                     notify("monitor", "high" if days < 5 else "medium", f"Certificate of {name} expires in {days} days",
                            target, dedup_key=f"cert:{mid}", link_path="/#/monitors")
     now = utcnow()
@@ -207,8 +210,10 @@ async def loop() -> None:
             for mid in due:
                 _running.add(mid)
                 asyncio.get_running_loop().create_task(_guarded(mid))
-        except Exception:  # noqa: BLE001
+            vitals.ok("monitors")
+        except Exception as exc:  # noqa: BLE001
             log.exception("monitor loop failed")
+            vitals.failed("monitors", exc)
         await asyncio.sleep(5)
 
 

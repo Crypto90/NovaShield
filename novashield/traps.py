@@ -52,6 +52,9 @@ KINDS = ("trap_fetch", "trap_crawl", "trap_use")  # LogEvent kinds; scored by th
 STATE_DIR = "/var/lib/novashield-traps"
 WEB_DIR = "/var/lib/novashield-traps-web"
 CHECK_UA = "ns-trap-check"  # the playbook's own test requests (they come from the server itself)
+LAYOUT = 2  # of what the playbooks write; servers with an earlier one get it written again (webrules.py)
+LAYOUT_TEXT = f"layout {LAYOUT}"
+RETIRED = {"/root/.aws/credentials"}  # earlier place of a fake file that tools open by themselves: says nothing about anybody
 
 STEMS = ("deploy", "backup", "svc", "sync", "ops", "release", "replica", "migrate")
 TAG_CHARS = "abcdefghjkmnpqrstuvwxyz23456789"
@@ -84,9 +87,16 @@ COMMON = {"admin", "administrator", "root", "user", "test", "guest", "ubuntu", "
           "jsmith", "jdoe", "jbrown", "mjones", "dsmith", "msmith", "asmith", "jwilson", "jjohnson", "jmiller", "bwhite", "ajones"}
 WORDS = ("atlas", "borealis", "cobalt", "ember", "falcon", "granite", "harbor", "indigo", "juniper", "kepler", "lumen", "meridian",
          "nimbus", "orchid", "pinnacle", "quartz", "saffron", "tundra", "vertex", "willow", "zephyr", "maple", "onyx", "raven")
+_WORD = f"({'|'.join(WORDS)})"
+# What the fake website files of every version, installation and server have in common (extended regex, the same for grep -E and Python):
+# an invented project where a real file names its database, host or profile, and a login that ends in the time it was served.
+FAKE_NAME = (rf"^DB_DATABASE={_WORD}_prod$|^-- Host: localhost    Database: {_WORD}_prod$|^define\('DB_NAME', '{_WORD}_prod'\);$|"
+             rf"@git\.{_WORD}\.internal/{_WORD}/{_WORD}\.git$|^\[{_WORD}-backup\]$")
+FAKE_LOGIN = (r"(^DB_USERNAME=|VALUES \(1,'|'DB_USER', '|://|^# console: )([a-z]+[._]?[a-z]+[0-9]{5}|"
+              rf"({'|'.join(STEMS)})_[a-z0-9]{{7}}_[0-9]{{10}})(['\": ]|$)")
 TS = "@TS@"  # in web files: replaced by the web server with the second of the request
 STOP_TEXT_MAX = 1000
-HIT_DAY_LIMIT = 2000  # rows per server and day; the attack events keep counting
+HIT_DAY_LIMIT = 2000  # rows per server and day (used logins separately); the attack events keep counting
 
 
 # --------------------------------------------------------------------------- bait
@@ -199,7 +209,8 @@ def ensure(db: "Session", place: str, host: Host | None = None, fresh: bool = Fa
         while tag in tags:
             tag = "".join(sysrand.choice(TAG_CHARS) for _ in range(TAG_LEN))
         row = TrapBait(place=place, host_id=hid, host_name=host.name if host is not None else "", tag=tag,
-                       username=new_name(sysrand, taken(db)), password=_password(sysrand), seed=secrets.token_hex(16))
+                       username=new_name(sysrand, taken(db)), password=_password(sysrand),
+                       seed=row.seed if row is not None else secrets.token_hex(16))  # the same paths and project names as before
         db.add(row)
         db.flush()
         reset_index()
@@ -248,6 +259,8 @@ def served_at(db: "Session", bait: Bait, digits: int, now: float | None = None) 
 def is_bait_body(body: bytes) -> bool:
     """A file NovaShield's own website scan found: is it one of our fakes?"""
     text = body[:65536].decode("latin-1")
+    if re.search(FAKE_NAME, text, re.M) and re.search(FAKE_LOGIN, text, re.M):
+        return True  # also of another NovaShield, or of one whose database is gone
     from .db import session_scope
 
     with session_scope() as db:
@@ -413,11 +426,13 @@ def host_files(bait: Bait, settings: dict[str, Any], now: datetime | None = None
     notes = "\n".join([f"{n['db']} production database", "", f"jump:  {where}", f"pass:  {bait.password}",
                        f"db:    mysql -u {bait.username} -p'{bait.password}' {n['app']}_prod", "dumps: nightly in /var/backups"]) + "\n"
     aws = f"[{n['app']}-backup]\naws_access_key_id = {kid}\naws_secret_access_key = {sec}\n"
-    return [{"path": f"/opt/{n['app']}/.env", "mode": "0644", "body": env_file(bait, settings, bait.username), "watch": True},
-            {"path": f"/opt/{n['app']}/SECURITY-REVIEW.md", "mode": "0644", "body": security_review(bait, now or utcnow()), "watch": False},
+    # only_new_dir: a directory that exists already belongs to somebody
+    return [{"path": f"/opt/{n['app']}/.env", "mode": "0644", "body": env_file(bait, settings, bait.username), "watch": True, "only_new_dir": True},
+            {"path": f"/opt/{n['app']}/SECURITY-REVIEW.md", "mode": "0644", "body": security_review(bait, now or utcnow()), "watch": False, "only_new_dir": True},
             {"path": f"/var/backups/{n['app']}-accounts.sql", "mode": "0644", "body": sql_dump(bait, bait.username), "watch": True},
             {"path": f"/root/{n['db']}-access.txt", "mode": "0600", "body": notes, "watch": True},
-            {"path": "/root/.aws/credentials", "mode": "0600", "body": aws, "watch": True, "only_new_dir": True}]
+            # not ~/.aws: the AWS tools open their file there at every start, and "aws configure" writes to it
+            {"path": "/root/.aws.old/credentials", "mode": "0600", "body": aws, "watch": True, "only_new_dir": True}]
 
 
 def crawl_snippet(bait: Bait) -> dict[str, str]:
@@ -458,30 +473,37 @@ def playbook_info(db: "Session", host: Host, playbook: str) -> dict[str, Any]:
 
 
 _RESULT = re.compile(r"^NS_TRAPS ((?:[a-z]+=\d+ ?)+)\s*$", re.M)
+_REAL = re.compile(r"WARNING: (\S+) (?:is|was) a REAL file")
 
 
 def job_done(db: "Session", host: Host, playbook: str, params: dict[str, Any], status: str, output: str) -> None:
     """Remember what is installed where (the log parsers need the paths) - called by the job runner."""
-    if status != "success":
-        return
     place = PLAYBOOKS[playbook]
+    m = _RESULT.search(output or "")
+    res = {k: int(v) for k, v in (p.split("=") for p in m.group(1).split())} if m else {}
+    if status != "success":
+        if res.get("off"):  # taken out again after the check
+            _set_state(host, place, None)
+        return
     if str((params or {}).get("action") or "install") == "remove":
         _set_state(host, place, None)
         return
-    m = _RESULT.search(output or "")
-    res = {k: int(v) for k, v in (p.split("=") for p in m.group(1).split())} if m else {}
     bait, stamp = ensure(db, place, host), utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
     if place == "web":
         files = web_files(bait, {})
-        _set_state(host, "web", {"at": stamp, "paths": [f["path"] for f in files if f["type"] == "text"], "crawl": names(bait)["crawl"],
+        _set_state(host, "web", {"at": stamp, "layout": LAYOUT, "paths": [f["path"] for f in files if f["type"] == "text"], "crawl": names(bait)["crawl"],
                                  "sites": res.get("sites", 0), "served": res.get("served", 0)})
         if res.get("real"):
+            where = _REAL.findall(output or "")
+            more = len(where) - 5
             notify("trap", "high", f"Real secret files were public on {host.name}",
-                   f"Before the traps were installed, {res['real']} of the paths on its websites answered with a REAL file (see the job output). "
-                   "The fake ones hide them now, but whoever fetched them before has the content: change those passwords and keys, and "
-                   "move the files out of the web directory.", host=host.name, dedup_key=f"trap-real:{host.id}", link_path=f"/#/hosts/{host.id}")
+                   f"{res['real']} of the paths the traps use answered with a REAL file until now: {', '.join(where[:5])}"
+                   + (f" and {more} more (see the job output). " if more > 0 else ". ")
+                   + (f"{res['open']} of them can still be downloaded, because the site answers in another way than with the trap. " if res.get("open") else "")
+                   + "Whoever fetched them before has the content: change those passwords and keys, and move the files out of the web directory.",
+                   host=host.name, dedup_key=f"trap-real:{host.id}", link_path=f"/#/hosts/{host.id}")
     else:
-        _set_state(host, "files", {"at": stamp, "count": res.get("files", 0), "skipped": res.get("skipped", 0), "alarm": bool(res.get("alarm")),
+        _set_state(host, "files", {"at": stamp, "layout": LAYOUT, "count": res.get("files", 0), "skipped": res.get("skipped", 0), "alarm": bool(res.get("alarm")),
                                    "paths": [f["path"] for f in host_files(bait, {}) if f["watch"]]})
 
 
@@ -534,13 +556,21 @@ class Lookup:
         return None
 
 
-def _add_hit(db: "Session", now: datetime, **kw: Any) -> TrapHit:
-    """One row per source and kind within ten minutes (a fetch keeps its second: bait names refer to it)."""
+def _add_hit(db: "Session", now: datetime, settings: dict[str, Any] | None = None, **kw: Any) -> TrapHit:
+    """One row per source and kind within ten minutes (a fetch keeps its second: bait names refer to it), and at most
+    HIT_DAY_LIMIT used logins and read files a day. A source is what the Active Shield scores as one: an address or an IPv6 network."""
+    from . import shield
+
     if kw["kind"] != "fetch":
-        old = (db.query(TrapHit).filter(TrapHit.kind == kw["kind"], TrapHit.ip == kw.get("ip", ""), TrapHit.bait_id == kw.get("bait_id"),
-                                        TrapHit.host_id == kw.get("host_id"), TrapHit.ts >= now - timedelta(minutes=10))
-               .order_by(TrapHit.id.desc()).first())
-        if old is not None and (kw["kind"] != "read" or old.detail == kw.get("detail")):
+        rows = (db.query(TrapHit).filter(TrapHit.kind == kw["kind"], TrapHit.bait_id == kw.get("bait_id"), TrapHit.host_id == kw.get("host_id"))
+                .order_by(TrapHit.id.desc()))
+        ip = kw.get("ip", "")
+        for old in rows.filter(TrapHit.ts >= now - timedelta(minutes=10), *([] if kw["kind"] == "use" and ":" in ip else [TrapHit.ip == ip])).limit(200):
+            if shield.threat_key(old.ip, settings)[0] == shield.threat_key(ip, settings)[0] and (kw["kind"] != "read" or old.detail == kw.get("detail")):
+                old.count, old.last_at = (old.count or 1) + 1, now
+                return old
+        if kw["kind"] in ("use", "read") and rows.filter(TrapHit.ts >= now - timedelta(days=1)).count() >= HIT_DAY_LIMIT:
+            old = rows.first()
             old.count, old.last_at = (old.count or 1) + 1, now
             return old
     row = TrapHit(**kw)
@@ -595,7 +625,7 @@ def report_use(db: "Session", bait: Bait, served: int, seen_on: Host | None, ip:
     on = seen_on.name if seen_on is not None else "the SSH honeypot"
     level = "critical" if bait.place == "files" else "high"
     by = fetched_by(db, bait, served)
-    hit = _add_hit(db, now, ts=now, kind="use", bait_id=bait.id, host_id=seen_on.id if seen_on is not None else None, ip=ip, level=level,
+    hit = _add_hit(db, now, settings, ts=now, kind="use", bait_id=bait.id, host_id=seen_on.id if seen_on is not None else None, ip=ip, level=level,
                    detail=f"{how} on {on} with the bait from {origin} ({bait.place})" + (f", served to {', '.join(by[:3])}" if by else ""))
     protected = shield.protected_reason(ip, shield.protected_entries(db, settings)) if ip else ""
     if seen_on is None:
@@ -621,8 +651,10 @@ def report_use(db: "Session", bait: Bait, served: int, seen_on: Host | None, ip:
     else:
         title = f"Trap: {ip} used a login from the SSH honeypot"
         msg = f"It tried {bait.username} ({how}) on {on}. This login works nowhere; it is only shown in the fake shell of the SSH honeypot."
-    notify("trap", level, title, f"{msg} {fate}", host=origin if bait.place == "files" else on, dedup_key=f"trap:{bait.id}:{ip}",
-           link_path="/#/shield/traps", actions=actions)
+    # logins shown on a website or in the honeypot come back from many addresses: the first one is told at once, the others of the hour
+    # together - except an address nobody blocks, and a login that can only be read on the server itself
+    notify("trap", level, title, f"{msg} {fate}", host=origin if bait.place == "files" else on, dedup_key=f"trap:{bait.id}:{shield.threat_key(ip, settings)[0]}",
+           link_path="/#/shield/traps", actions=actions, collect="" if bait.place == "files" or protected else "bait")
     return hit
 
 
@@ -631,7 +663,8 @@ def read_line(db: "Session", host: Host, line: str, now: datetime | None = None)
     now = now or utcnow()
     parts = line.split(" ", 2)
     files = state(host).get("files") or {}
-    if len(parts) != 3 or not re.fullmatch(r"[0-9]{1,12}", parts[0]) or parts[1] not in ("direct", "bulk") or parts[2] not in (files.get("paths") or []):
+    if len(parts) != 3 or not re.fullmatch(r"[0-9]{1,12}", parts[0]) or parts[1] not in ("direct", "bulk") or parts[2] not in (files.get("paths") or []) \
+            or parts[2] in RETIRED:
         return
     at = datetime.fromtimestamp(min(int(parts[0]), int(now.replace(tzinfo=timezone.utc).timestamp())), timezone.utc).replace(tzinfo=None)
     if files.get("at") and at <= datetime.strptime(files["at"], "%Y-%m-%dT%H:%M:%SZ"):
@@ -662,7 +695,7 @@ def nginx_conf(info: dict[str, Any]) -> tuple[str, str]:
         return '"' + s.replace("$", "").replace("\\", "\\\\").replace('"', '\\"').replace(TS, "${ns_trap_ts}") + '"'
 
     bodies = {f["id"]: f for f in info["files"]}
-    http = ["# Managed by NovaShield: traps (fake secrets for bots). Remove: playbook traps_web, action=remove",
+    http = [f"# Managed by NovaShield: traps (fake secrets for bots), {LAYOUT_TEXT}. Remove: playbook traps_web, action=remove",
             "map $msec $ns_trap_ts {", "    default 00000;", '    "~^[0-9]*(?<ns_trap_sec>[0-9]{5})[.]" $ns_trap_sec;', "}",
             "map $uri $ns_trap {", '    default "";']
     for f in info["files"]:
@@ -671,7 +704,10 @@ def nginx_conf(info: dict[str, Any]) -> tuple[str, str]:
     http += [f'    "/{loc}/{"p" if f["type"] == "html" else "t"}/{i}" {quote(f["body"])};' for i, f in bodies.items()]
     http += ["}"]
     html = "|".join(i for i, f in bodies.items() if f["type"] == "html")
-    slow = " limit_rate 40;" if info.get("slow") else ""  # a bot waits about half a minute for a fake .env
+    slow = ""
+    if info.get("slow"):  # a bot waits about half a minute for a fake .env, the playbook's own check does not
+        http += ['map "$remote_addr $server_addr $http_user_agent" $ns_trap_rate {', "    default 40;", f'    "~^(\\\\S+) \\\\1 {CHECK_UA}$" 0;', "}"]
+        slow = " set $limit_rate $ns_trap_rate;"
     server = ["# Managed by NovaShield (server context): traps",
               f'if ($ns_trap ~ "^({html})$") {{ rewrite ^ /{loc}/p/$ns_trap last; }}',
               f"if ($ns_trap) {{ rewrite ^ /{loc}/t/$ns_trap last; }}",
@@ -702,7 +738,7 @@ def apache_conf(info: dict[str, Any], web_dir: str = WEB_DIR) -> tuple[str, dict
     files = {f"{i}.{'html' if f['type'] == 'html' else 'txt'}": (SSI_PRE if TS in f["body"] else "") + f["body"].replace(TS, SSI_TS)
              for i, f in ids.items()}
     rx = []
-    conf = ["# Managed by NovaShield: traps (fake secrets for bots). Remove: playbook traps_web, action=remove", "<IfModule mod_alias.c>"]
+    conf = [f"# Managed by NovaShield: traps (fake secrets for bots), {LAYOUT_TEXT}. Remove: playbook traps_web, action=remove", "<IfModule mod_alias.c>"]
     for f in info["files"]:
         p = re.escape(f["path"]) + ("(/.*)?" if f["type"] == "html" else "")
         rx.append(p)
@@ -710,11 +746,14 @@ def apache_conf(info: dict[str, Any], web_dir: str = WEB_DIR) -> tuple[str, dict
     conf += ["</IfModule>", f'<Directory "{web_dir}">', "    AllowOverride None", "    Require all granted", "    Options None", "    AcceptPathInfo On",
              "    <IfModule mod_include.c>", "        Options IncludesNOEXEC", "        SetOutputFilter INCLUDES", "    </IfModule>",
              '    <Files "*.txt">', "        ForceType text/plain", "    </Files>", '    <Files "*.html">', "        ForceType text/html", "    </Files>"]
-    if info.get("slow"):  # 1 KB/s is the slowest mod_ratelimit allows
-        conf += ["    <IfModule mod_ratelimit.c>", "        SetEnv rate-limit 1", "        SetEnv rate-initial-burst 0",
+    if info.get("slow"):  # 1 KB/s is the slowest mod_ratelimit allows; the playbook's own check does not wait
+        conf.insert(1, '<IfModule mod_setenvif.c>\n    SetEnvIf Server_Addr "^(.*)$" ns_here=$1\n</IfModule>')
+        conf += ["    <IfModule mod_ratelimit.c>", "        <IfModule mod_env.c>", f"        <If \"%{{REMOTE_ADDR}} != %{{reqenv:ns_here}} || %{{HTTP_USER_AGENT}} != '{CHECK_UA}'\">",
+                 "            SetEnv rate-limit 1", "            SetEnv rate-initial-burst 0", "        </If>", "        </IfModule>",
                  "        AddOutputFilter RATE_LIMIT .txt .html", "    </IfModule>"]
-    conf += ["</Directory>", "# these paths answer even where another rule (web protection) refuses them",
-             f'<LocationMatch "^({"|".join(rx)})$">', "    AuthMerging Off", "    Require all granted", "</LocationMatch>"]
+    conf += ["</Directory>", "# On these paths the web protection makes way for the fake file - and only for it: a site that finds something else",
+             "# there (a proxied application, a rewritten URL) keeps it closed.",
+             f'<LocationMatch "^({"|".join(rx)})$">', "    AuthMerging Off", f"    Require expr %{{REQUEST_FILENAME}} -strmatch '{web_dir}/*'", "</LocationMatch>"]
     return "\n".join(conf) + "\n", files
 
 

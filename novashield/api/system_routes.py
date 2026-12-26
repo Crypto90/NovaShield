@@ -21,10 +21,10 @@ from ..audit import REFUSED, audit
 from ..auth import Principal, current_principal, require, step_up
 from ..db import DbRoute, get_db
 from ..models import (AuditLog, BlockFeed, DiscoveredDevice, Finding, HoneypotSession, Host, Job, NotificationChannel, Scan,
-                      ThreatEvent, ThreatIP, utcnow)
+                      Setting, ThreatEvent, ThreatIP, utcnow)
 from ..notify import CHANNEL_KINDS, EVENTS, SECRET_FIELDS, deliver_test, encrypt_config, _decrypt_config
 from ..settings_store import DEFAULTS, all_settings, set_settings
-from .. import discovery, geo, honeypot, honeyworld, intel, realtime, selfaddr, shield, ssh_honeypot
+from .. import alarms, discovery, geo, honeypot, honeyworld, intel, realtime, selfaddr, service_alarms, shield, ssh_honeypot, vitals
 from .common import iso, model_dict
 from .host_routes import spawn
 
@@ -84,6 +84,7 @@ def build_dashboard(db: Session) -> dict[str, Any]:
                 exposure.append({"host_id": hid, "host": name.get(hid, "?"), "ip": v["ip"], "ports": v.get("ports", [])[:20],
                                  "vulns": len(v.get("vulns", [])), "tags": v.get("tags", [])[:6]})
     return {
+        "self": vitals.problems(),
         "hosts": {"total": len(hosts), "online": sum(1 for h in hosts if h.status == "online"),
                   "offline": sum(1 for h in hosts if h.status in ("offline", "error")),
                   "hostkey_mismatch": sum(1 for h in hosts if h.status == "hostkey_mismatch"),
@@ -95,7 +96,7 @@ def build_dashboard(db: Session) -> dict[str, Any]:
         "grades": dict(grades),
         "severity_counts": dict(sev_counts),
         "ranking": [{"id": h.id, "name": h.name, "score": h.score, "grade": h.grade, "health_score": h.health_score,
-                     "health_status": h.health_status, "status": h.status, "kind": h.kind, "os": h.os_name,
+                     "health_status": alarms.known_health(h), "status": h.status, "kind": h.kind, "os": h.os_name,
                      "critical": (latest[h.id].summary or {}).get("counts", {}).get("critical", 0) if h.id in latest else 0,
                      "high": (latest[h.id].summary or {}).get("counts", {}).get("high", 0) if h.id in latest else 0}
                     for h in sorted(hosts, key=lambda h: (h.score if h.score is not None else 999))],
@@ -109,12 +110,12 @@ def build_dashboard(db: Session) -> dict[str, Any]:
                     "total": sum((s.summary or {}).get("pending_updates", 0) for s in latest.values()),
                     "critical_cves": sum((s.summary or {}).get("vuln_counts", {}).get("critical", 0) for s in latest.values()),
                     "high_cves": sum((s.summary or {}).get("vuln_counts", {}).get("high", 0) for s in latest.values())},
-        "health": {"healthy": sum(1 for h in hosts if h.health_status == "healthy"),
-                   "degraded": sum(1 for h in hosts if h.health_status == "degraded"),
-                   "critical": sum(1 for h in hosts if h.health_status == "critical")},
+        "health": {"healthy": sum(1 for h in hosts if alarms.known_health(h) == "healthy"),
+                   "degraded": sum(1 for h in hosts if alarms.known_health(h) == "degraded"),
+                   "critical": sum(1 for h in hosts if alarms.known_health(h) == "critical")},
         "certs_expiring": certs,
         "internet_exposure": exposure,
-        "alarms": sorted([{"host_id": h.id, "host": h.name, **v} for h in hosts for k, v in (h.alarm_state or {}).items()
+        "alarms": sorted([{"host_id": h.id, "host": h.name, **{f: x for f, x in v.items() if f not in service_alarms.MEMORY}} for h in hosts for k, v in (h.alarm_state or {}).items()
                           if isinstance(v, dict) and v.get("level") in ("warn", "crit")],
                          key=lambda a: (a["level"] != "crit", a["host"])),
         "shield_mode": all_settings(db).get("shield_mode"),
@@ -155,6 +156,7 @@ def shield_overview(p: Principal = Depends(current_principal), db: Session = Dep
         asked = [x for x in asked if not x.system or on_list.touches(x.net) or held.touches(x.net)]
     top = db.query(ThreatIP).order_by(ThreatIP.last_seen.desc()).limit(500).all()
     half = float(settings.get("shield_score_decay_hours", 24))
+    left_out = shield.left_out(db, never)
     return {
         "mode": settings["shield_mode"], "threshold": settings["shield_threshold"],
         "counts": {"blocked": db.query(ThreatIP).filter(ThreatIP.status == "blocked").count(),
@@ -167,6 +169,7 @@ def shield_overview(p: Principal = Depends(current_principal), db: Session = Dep
         "own_address": [{"network": str(n), "address": str(n.network_address) if n.prefixlen == n.max_prefixlen else str(n), "host": h.name,
                          "name": h.address if system else "", "blocked": on_list.touches(n)} for n, h, _, system in asked],
         "feeds": [{"id": f.id, "name": f.name, "url": f.url, "enabled": f.enabled, "entries": len(f.entries or []),
+                   "own_out": left_out.get(f.id, ([], 0))[0], "around": left_out.get(f.id, ([], 0))[1],
                    "last_fetch": iso(f.last_fetch), "last_error": f.last_error} for f in db.query(BlockFeed).all()],
         "top": [{**model_dict(t, THREAT_FIELDS), "current_score": round(shield.decayed(t.score, t.last_seen, now, half), 1),
                  "protected": bool(why), "protected_reason": why, "target": shield.target(t), "prefix_len": t.prefix_len or 0}
@@ -893,7 +896,7 @@ def backup_info(p: Principal = Depends(require("admin")), db: Session = Depends(
     from .. import backup as bk
 
     s = all_settings(db)
-    return {"auto": s.get("backup_auto"), "keep": s.get("backup_keep"), "snapshots": bk.list_backups()}
+    return {"auto": s.get("backup_auto"), "keep": s.get("backup_keep"), "snapshots": bk.list_backups(), "error": bk.state(db, "backup_state").get("error", "")}
 
 
 @router.post("/backup/create")

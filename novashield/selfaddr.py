@@ -191,20 +191,36 @@ def confirmed_networks(hosts: Iterable[Any], said: dict[str, bool]) -> list[tupl
     return out
 
 
-def expected_logins(db: Any, h: Any) -> Callable[[str, str, datetime], bool]:
-    """own(user, address, time) for the logins a server reports: does it come from where the server sees NovaShield - or saw it then,
-    a log may be read after the address has changed? NovaShield's account may also log in from every other address in the /64 of
+def way_in(h: Any) -> tuple[str, bool]:
+    """How NovaShield logs in to a server: the account, and whether with a key (or a password)."""
+    return h.username or "root", h.credential is None or h.credential.kind == "ssh_key"
+
+
+def ways_in(h: Any) -> list[tuple[str, bool, datetime]]:
+    """How NovaShield logs in now and how it did before (engine.renamed), each with the time until which."""
+    user, with_key, until = (h.log_cursors or {}).get("account_before") or ("", True, 0)
+    return [(*way_in(h), datetime.max), (user, with_key, datetime.fromtimestamp(until, timezone.utc).replace(tzinfo=None) + timedelta(seconds=SLACK_S))]
+
+
+def login_sources(db: Any, h: Any) -> Callable[[Any], str]:
+    """For the logins a server reports: "own" - NovaShield itself; "shared" - somebody else from the address NovaShield has there, a
+    device behind the same router for example; "" - from anywhere else. The address is where the server sees NovaShield - or saw it
+    then, a log may be read after the address has changed. NovaShield itself may also come from every other address in the /64 of
     these (IPv6), from what this machine uses, and from what two servers or an admin say."""
     if is_agent(h):
-        return lambda user, ip, ts: False  # NovaShield does not log in there
+        return lambda ev: ""  # NovaShield does not log in there
     before = (h.observed_since or datetime.min) + timedelta(seconds=SLACK_S) if h.observed_before else datetime.min
     nets = [n for n, _ in own_networks() + confirmed_networks(host_rows(db), answers(db))]
+    ways = ways_in(h)
 
-    def own(user: str, ip: str, ts: datetime) -> bool:
-        a, seen = ip_obj(ip), [h.observed_source_ip, *([h.observed_before] if ts <= before else [])]
-        return ip in seen or (a is not None and user == h.username and any(
-            n is not None and a.version == n.version and a in n for n in [*nets, *map(view_network, seen)]))
-    return own
+    def source(ev: Any) -> str:
+        a, seen = ip_obj(ev.ip), [h.observed_source_ip, *([h.observed_before] if ev.ts <= before else [])]
+        with_key = ev.extra.get("method", "publickey") == "publickey"
+        if any((ev.user, with_key) == (user, key) and ev.ts <= until for user, key, until in ways) and (
+                ev.ip in seen or (a is not None and any(n is not None and a.version == n.version and a in n for n in [*nets, *map(view_network, seen)]))):
+            return "own"
+        return "shared" if ev.ip in seen else ""
+    return source
 
 
 def unconfirmed(db: Any) -> list[Named]:
@@ -558,8 +574,7 @@ def own_requests(db: Any, host: Any) -> Callable[..., bool]:
 # home connection that address changes - a key bound to it would lock NovaShield out after the next change.
 
 KEEP_SEEN_S = 90 * 86400
-_rdns: dict[str, tuple[float, str]] = {}
-_ULA = ipaddress.ip_network("fc00::/7")
+_rdns: dict[str, tuple[float, str]] = {}  # address -> (counts until, its name)
 # a label (letters only) starting with one of these: pools, dynamicip, dhcp-pool, dialup, cable-customers ...
 _DYN_PREFIXES = ("dyn", "dip", "dhcp", "pool", "dsl", "adsl", "vdsl", "xdsl", "cable", "kabel", "cust", "dial", "ppp",
                  "broadband", "residential", "cpe", "hsi", "ftth", "fttb", "fttx", "mobile", "lte", "cgnat", "wwan")
@@ -599,24 +614,23 @@ def seen_addresses(db: Any) -> list[str]:
 
 
 def reverse_name(ip: str, timeout: float = 2.0) -> str:
-    """PTR name of an address ("" if none or too slow); cached for a day."""
+    """PTR name of an address ("" if none or too slow). A name counts for a day, no name for an hour, no answer for five minutes."""
     hit = _rdns.get(ip)
-    if hit and time.time() - hit[0] < 86400:
+    if hit and hit[0] > time.time():
         return hit[1]
-    out: list[str] = []
+    _rdns.pop(ip, None)
 
     def run() -> None:
         try:
-            out.append(socket.gethostbyaddr(ip)[0])
+            name = socket.gethostbyaddr(ip)[0].lower().rstrip(".")
         except (OSError, UnicodeError):
-            out.append("")
+            name = ""
+        _rdns[ip] = (time.time() + (86400 if name else 3600), name)
 
     th = threading.Thread(target=run, daemon=True)
     th.start()
     th.join(timeout)
-    name = (out[0] if out else "").lower().rstrip(".")
-    _rdns[ip] = (time.time(), name)
-    return name
+    return _rdns.setdefault(ip, (time.time() + 300, ""))[1]
 
 
 def looks_dynamic(name: str, ip: str) -> bool:
@@ -625,7 +639,7 @@ def looks_dynamic(name: str, ip: str) -> bool:
     if not name:
         return False
     labels = [re.sub(r"[^a-z]", "", t) for t in re.split(r"[.\-_]", name)]
-    if any(t.startswith("static") or t in ("fixed", "stat") for t in labels):
+    if any(t.startswith("static") for t in labels):
         return False
     if any(t.startswith(_DYN_PREFIXES) or any(w in t for w in _DYN_WORDS) for t in labels if t):
         return True
@@ -641,36 +655,67 @@ def looks_dynamic(name: str, ip: str) -> bool:
     return octets in runs or octets[::-1] in runs
 
 
+def stays(db: Any, addr: str) -> tuple[bool, str]:
+    """Is an address NovaShield comes from known to be fixed - and if not, why? Yes: one in a LAN or VPN, and one whose reverse DNS name
+    says "static", as long as the servers saw NovaShield nowhere else. What nobody can tell counts as not fixed: a key or a permanent
+    rule bound to it would lock NovaShield out after the next change. May ask the DNS."""
+    net = view_network(addr)
+    if net is None:
+        return False, "NovaShield's address is not known yet"
+    if _private(net):
+        return True, ""
+    a, what = ip_obj(addr), "IPv6 network" if net.version == 6 else "public address"
+    seen = {n for n in map(view_network, seen_addresses(db)) if n is not None and n.version == net.version and not _private(n)} - {net}
+    if seen:
+        return False, f"NovaShield's {what} changed recently ({', '.join(map(_plain, [net, *sorted(seen)[:3]]))})"
+    name = reverse_name(str(a))
+    if looks_dynamic(name, str(a)):
+        return False, f"{_plain(net)} looks like a dynamic home connection (reverse DNS {name})"
+    if any(t.startswith("static") for t in re.split(r"[.\-_]", name)):
+        return True, ""
+    return False, f"nothing shows that NovaShield's {what} {_plain(net)} is a fixed one ({f'reverse DNS {name}' if name else 'it has no reverse DNS name'})"
+
+
+def moving_networks(db: Any, listed: Any, views: Iterable[str] = ()) -> list[IPNet]:
+    """NovaShield's own addresses in the networks of a blocklist (shield.NetSet) that are not known to be fixed: this machine's, the one two
+    servers or an admin name, its router's - and those that single servers see it at (views). May ask the DNS, but only about these."""
+    hosts = host_rows(db)
+    own = {n: str(n.network_address) for n, _ in own_networks() + confirmed_networks(hosts, answers(db))}
+    own.update((n, a) for h in hosts if h.kind not in ("linux", "windows") for a in system_addresses(h) for n in [view_network(a)] if n is not None)
+    own.update((n, a) for a in views for n in [view_network(a)] if n is not None)
+    return [n for n, a in own.items() if listed.touches(n) and not stays(db, a)[0]]
+
+
+def _plain(n: IPNet) -> str:
+    return str(n.network_address) if n.prefixlen == n.max_prefixlen else str(n)
+
+
 def from_advice(db: Any, addr: str) -> dict[str, str]:
     """What to bind NovaShield's key to (from=) for an address a server sees NovaShield at, and why not the address.
 
     {"value": from= value or "", "warning": text or ""}"""
-    a = ip_obj(addr)
-    if a is None:
+    net = view_network(addr)
+    if net is None:
         return {"value": "", "warning": ""}
-    if a.version == 6:
-        if a in _ULA or a.is_link_local:
-            return {"value": str(a), "warning": ""}
-        net = ipaddress.ip_network(f"{a}/64", strict=False)
-        nets = {str(ipaddress.ip_network(f"{x}/64", strict=False)) for x in seen_addresses(db) if ":" in x}
-        nets.add(str(net))
-        if len(nets) > 1:
-            return {"value": "", "warning": f"NovaShield's IPv6 network changed recently ({', '.join(sorted(nets)[:3])}) - a key bound "
-                                            "to it would lock NovaShield out after the next change. Left empty: enter a fixed "
-                                            "address or network if you have one."}
-        return {"value": str(net), "warning": f"NovaShield reaches the servers over IPv6 ({a}). Such addresses change "
-                                              f"daily (privacy extensions), so the key is bound to their network {net}."}
-    if not a.is_global:  # LAN, VPN, CGNAT: stays as it is
-        return {"value": str(a), "warning": ""}
-    others = sorted(x for x in seen_addresses(db) if x != str(a) and (ip_obj(x) is not None and ip_obj(x).version == 4
-                                                                   and ip_obj(x).is_global))
-    if others:
-        return {"value": "", "warning": f"NovaShield's public address changed recently ({', '.join([str(a)] + others[:3])}) - a key "
-                                        "bound to it would lock NovaShield out after the next change. Left empty: use a fixed "
-                                        "address (static IP, VPN) to bind the key."}
-    name = reverse_name(str(a))
-    if looks_dynamic(name, str(a)):
-        return {"value": "", "warning": f"{a} looks like a dynamic home connection (reverse DNS {name}) - a key bound to it "
-                                        "would lock NovaShield out after the next address change. Left empty: enter it "
-                                        "yourself only if the address is fixed."}
-    return {"value": str(a), "warning": ""}
+    fixed, why = stays(db, addr)
+    if not fixed:
+        return {"value": "", "warning": f"{why[:1].upper()}{why[1:]} - a key bound to it would lock NovaShield out after the next change. "
+                                        f"Left empty: enter {_plain(net)} yourself only if it is fixed, or another fixed address (VPN)."}
+    if net.version == 6:
+        return {"value": str(net), "warning": f"NovaShield reaches the servers over IPv6 ({ip_obj(addr)}). Such addresses change daily "
+                                              f"(privacy extensions), so the key is bound to their network {net}."}
+    return {"value": _plain(net), "warning": ""}
+
+
+def rule_address(db: Any, addr: str) -> dict[str, Any]:
+    """NovaShield's address for the permanent rules of playbooks: {"net": address or IPv6 /64, "stays": is it known to be fixed? None:
+    the DNS was not asked yet (on the event loop, which does not wait for it), "why": why not}."""
+    from .db import _on_event_loop
+
+    net = view_network(addr)
+    if net is None:
+        return {"net": "", "stays": False, "why": ""}
+    if _on_event_loop() and not _private(net) and _rdns.get(str(ip_obj(addr)), (0,))[0] <= time.time():
+        return {"net": _plain(net), "stays": None, "why": ""}
+    fixed, why = stays(db, addr)
+    return {"net": _plain(net), "stays": fixed, "why": why}

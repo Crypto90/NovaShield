@@ -144,7 +144,7 @@ def test_metrics_keep_what_was_measured():
 def test_the_pages_of_all_systems_with_unusual_metrics_of_one(monkeypatch):
     sent = notes(monkeypatch, alarms)
     tok, th = agent_routes.new_token()
-    hid = add_host("metrics", options={"agent_token_hash": th, "access": {"mode": "agent", "tier": "monitor"}})
+    hid = add_host("metrics", last_scan_at=utcnow(), options={"agent_token_hash": th, "access": {"mode": "agent", "tier": "monitor"}})
     pages = ("/api/hosts", f"/api/hosts/{hid}", f"/api/hosts/{hid}/live", "/api/dashboard")
     odd = ["M 1 inf 2 10 20 0" + DISK, "M 1 nan 2 10 20 0" + DISK, f"M 1 1 {'9' * 400} 10 20 0" + DISK, f"M 1 1 2 10 20 0|/dev/sda1 {'9' * 400}% /", "M 1 1 2 nan inf 0" + DISK]
     with TestClient(create_app(), base_url="https://testserver") as c:

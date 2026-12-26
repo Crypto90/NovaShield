@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shlex
 from datetime import timedelta
-from typing import Any
+from typing import Any, Iterable
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import PlainTextResponse, Response
@@ -25,7 +26,7 @@ from ..models import (Credential, Finding, HealthSample, Host, Job, RiskAcceptan
 from ..remediation import playbooks as pbs
 from ..remediation import runner
 from ..scanner.checks import CATEGORIES
-from .. import engine, gate, realtime
+from .. import alarms, engine, findings, gate, notify, realtime, selfaddr
 from .common import ADDRESS_RE, clean_tags, iso, model_dict
 
 router = APIRouter(prefix="/api", route_class=DbRoute)
@@ -69,6 +70,31 @@ def remove_root_key_snippet(public_key: str) -> str:
     return gate.KEY_FILES + f"if drop_key /root/.ssh/authorized_keys '{blob}'; then echo 'removed the NovaShield key from root'; fi\n"
 
 
+def remove_key_snippet(public_key: str, user: str = "root") -> str:
+    """Take NovaShield's key out of an account's authorized_keys: root writes there only where root owns every directory on the way."""
+    if user == "root":
+        return remove_root_key_snippet(public_key)
+    if not gate.USER_RE.match(user):
+        return ""
+    return (f"U={user}; B={shlex.quote(public_key.split()[1])}\n{gate.KEY_FILES}{gate.UNDO}"
+            'H=$(field /etc/passwd 6); AK=$H/.ssh/authorized_keys\n'
+            f"DROP={shlex.quote(gate.KEY_FILES + 'drop_key ' + chr(34) + '$1' + chr(34) + ' ' + chr(34) + '$2' + chr(34))}\n"
+            'if rootdir "$H" && rootdir "$H/.ssh"; then sh -c "$DROP" sh "$AK" "$B"; else asuser "$DROP" "$B" </dev/null; fi && '
+            f"echo 'removed the NovaShield key from {user}'\n")
+
+
+def remove_rule_snippet(user: str) -> str:
+    """Take back the sudo rule setup_body wrote for an account that NovaShield does not use any more: the file next to a rule of the
+    account's own goes. A rule that may be the account's only one is just named - its owner decides."""
+    if user == "root" or not gate.USER_RE.match(user):
+        return ""
+    s = f"/etc/sudoers.d/{user}"
+    return (f"if [ -f {s}-novashield ]; then rm -f {s}-novashield; fi\n"
+            f"[ \"$(grep -v '^Defaults:' {s} 2>/dev/null)\" != '{user} ALL=(ALL) NOPASSWD:ALL' ] || "
+            f"echo 'NOTE: {s} gives {user} root without a password. NovaShield wrote such a rule when it was set up there with full sudo and does "
+            f"not need it any more - delete the file if {user} does not need it either.'\n")
+
+
 def setup_body(public_key: str, user: str = "novashield", remove_root_key: bool = True) -> str:
     """POSIX sh run as root: dedicated SSH user with passwordless sudo and the NovaShield key.
 
@@ -81,11 +107,14 @@ def setup_body(public_key: str, user: str = "novashield", remove_root_key: bool 
     return f"""U={user}
 K='{public_key}'
 command -v sudo >/dev/null 2>&1 || apt-get install -y sudo || dnf install -y sudo || yum install -y sudo || apk add sudo
-id "$U" >/dev/null 2>&1 || useradd -m -s /bin/bash "$U" 2>/dev/null || adduser -D -s /bin/sh "$U"
-passwd -l "$U" >/dev/null 2>&1 || true
-if sshd -T 2>/dev/null | grep -qi '^usepam no'; then usermod -p '*' "$U" 2>/dev/null || sed -i "s/^$U:[^:]*:/$U:*:/" /etc/shadow; fi
+if ! id "$U" >/dev/null 2>&1; then
+  useradd -m -s /bin/bash "$U" 2>/dev/null || adduser -D -s /bin/sh "$U"
+  passwd -l "$U" >/dev/null 2>&1 || true
+  if sshd -T 2>/dev/null | grep -qi '^usepam no'; then usermod -p '*' "$U" 2>/dev/null || sed -i "s/^$U:[^:]*:/$U:*:/" /etc/shadow; fi
+fi
 mkdir -p /etc/sudoers.d
 S=/etc/sudoers.d/$U
+[ ! -s "$S" ] || grep -q "^$U ALL=(ALL) NOPASSWD:ALL" "$S" || S=$S-novashield  # a rule of its own stays
 printf 'Defaults:%s !requiretty\\n%s ALL=(ALL) NOPASSWD:ALL\\n' "$U" "$U" > "$S" && chmod 440 "$S"
 visudo -cf "$S" >/dev/null || {{ rm -f "$S"; echo "sudoers check failed"; exit 1; }}
 H=$(awk -F: -v u="$U" '$1==u{{print $6}}' /etc/passwd); G=$(id -gn "$U")
@@ -186,11 +215,10 @@ def credential_install(cid: int, request: Request, user: str = "novashield", tie
     seen, seen_source = suggested_from(db, request)
     if from_ is None:  # not chosen yet: NovaShield's address as the existing servers see it
         from_, source = seen, seen_source
-        if source == "observed":  # a dynamic address would lock NovaShield out after its next change
-            from .. import selfaddr
-
+        if from_:  # an address that is not known to stay would lock NovaShield out after its next change
             adv = selfaddr.from_advice(db, from_)
             from_, warning = adv["value"], adv["warning"]
+        if source == "observed":
             views = sorted({h.observed_source_ip for h in db.query(Host).all() if h.observed_source_ip})
             if len(views) > 1:  # which one the new server will see is unknown: a wrong guess locks NovaShield out
                 from_ = ""
@@ -351,8 +379,6 @@ def _latest_scan(db: Session, host_id: int, done_only: bool = True) -> Scan | No
 
 
 def _resources(db: Session, h: Host, settings: dict[str, Any], summary: dict[str, Any]) -> dict[str, Any] | None:
-    from .. import alarms
-
     live = realtime.live(h.id) if realtime.live_fresh(h.id) else None
     sample = None
     if not live:
@@ -365,6 +391,7 @@ def host_out(db: Session, h: Host, full: bool = False, settings: dict[str, Any] 
     d = model_dict(h, HOST_FIELDS)
     d["options"] = {k: v for k, v in (d.get("options") or {}).items() if k not in ("tls_pin_pem", "agent_token_hash")}
     d["facts"] = h.facts or {}
+    d["health_status"] = alarms.known_health(h)
     d["scanning"] = engine.is_scanning(h.id)
     d["has_sudo_password"] = bool(h.sudo_password_enc)
     d["credential_name"] = h.credential.name if h.credential else None
@@ -390,8 +417,6 @@ def host_out(db: Session, h: Host, full: bool = False, settings: dict[str, Any] 
                           "started_at": iso(last_any.started_at), "finished_at": iso(last_any.finished_at)} if last_any else None
         d["categories"] = CATEGORIES
         if h.observed_source_ip and h.kind == "linux":
-            from .. import selfaddr
-
             d["from_advice"] = selfaddr.from_advice(db, h.observed_source_ip)
     return d
 
@@ -457,6 +482,8 @@ def _apply(db: Session, h: Host, data: dict[str, Any], actor: str, role: str = "
     vault = get_vault()
     _check_secret_routing(db, h, data, role, new_host)
     kind = data.get("kind") or h.kind
+    before = selfaddr.way_in(h)
+    with_key = before[1]
     if "address" in data and data["address"] is not None:
         new = _validate_address(data["address"])
         if new != h.address and h.address:
@@ -476,23 +503,28 @@ def _apply(db: Session, h: Host, data: dict[str, Any], actor: str, role: str = "
             db.add(cur)
         cur.secret_enc = vault.encrypt(data["password"], "credential")
         db.flush()
-        h.credential_id = cur.id
+        h.credential_id, with_key = cur.id, False
     elif "credential_id" in data and data["credential_id"] is not None:
         c = db.get(Credential, data["credential_id"])
         if not c:
             raise HTTPException(400, "credential not found")
         if c.kind == "ssh_key" and kind not in SSH_KINDS:
             raise HTTPException(400, "an SSH key can only be used for SSH systems (Linux, Windows)")
-        h.credential_id = c.id
+        h.credential_id, with_key = c.id, c.kind == "ssh_key"
     if data.get("sudo_password"):
         h.sudo_password_enc = vault.encrypt(data["sudo_password"], "sudo")
     if data.get("shield_enabled") and not h.shield_enabled and not gate.allows(engine.access_of(h), "shield"):
         raise HTTPException(409, f"this server grants NovaShield '{engine.access_of(h).get('tier', 'monitor')}' access - the "
                                  "Active Shield needs 'protect' (on the server, as root: novashield-gate set-tier protect)")
+    if not new_host and h.kind == "linux" and (data.get("username") or before[0], with_key) != before:
+        engine.renamed(db, h, before)
+    switched = data.get("shield_enabled") not in (None, h.shield_enabled)
     for f in ("name", "kind", "port", "username", "sudo_mode", "notes", "enabled", "auto_security_updates",
               "auto_harden", "auto_reboot", "shield_enabled", "shield_ssh_ratelimit", "shield_drop_invalid"):
         if f in data and data[f] is not None:
             setattr(h, f, data[f])
+    if switched and not new_host:
+        realtime.broadcast_block([])  # load or remove the rules now, not at the next health check
     if data.get("port_guard") is not None:
         from ..portguard import clean_rules
 
@@ -595,31 +627,33 @@ async def create_host(body: HostIn, request: Request, p: Principal = Depends(req
     return out
 
 
+def own_pin() -> str:
+    """The key of NovaShield's own certificate (often a self-signed one), whatever address the agents use: an agent that meets another
+    certificate there - a reverse proxy's - accepts that one only when it is valid for the address (agent.sh: trust)."""
+    import os
+
+    try:
+        with open(os.environ.get("NOVASHIELD_TLS_CERT") or str(get_settings().data_dir / "tls.crt"), "rb") as f:
+            return gate.tls_pin(f.read())
+    except (OSError, ValueError):
+        return ""
+
+
 def agent_setup(request: Request, db: Session, tier: str, token: str) -> str:
     from ..settings_store import get_setting
 
     public = (get_setting(db, "public_url") or "").rstrip("/")
-    pin = ""
     if public:
         base = public
     elif request.url.scheme == "https" and not request.headers.get("x-forwarded-proto"):
-        # NovaShield serves TLS itself (often a self-signed certificate): the agent trusts exactly its key
-        import os
-
         base = str(request.base_url).rstrip("/")
-        cert = os.environ.get("NOVASHIELD_TLS_CERT") or str(get_settings().data_dir / "tls.crt")
-        try:
-            with open(cert, "rb") as f:
-                pin = gate.tls_pin(f.read())
-        except (OSError, ValueError):
-            pin = ""
     else:
         raise HTTPException(400, "Push agents only talk to NovaShield over https. Set NovaShield's public https:// address "
                                  "in Settings -> General (public URL) first.")
     if not base.startswith("https://"):
         raise HTTPException(400, "The public URL must start with https:// - push agents send their token with every request.")
     try:
-        return gate.agent_setup_command(base + "/api/gate/install.sh", base, tier, token, pin)
+        return gate.agent_setup_command(base + "/api/gate/install.sh", base, tier, token, own_pin())
     except gate.GateError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -640,8 +674,8 @@ def agent_token(hid: int, request: Request, p: Principal = Depends(require("admi
     return {"agent_setup": agent_setup(request, db, tier, tok)}
 
 
-def fleet_row(h: Host, rel: dict | None, rt: dict, now, realtime_on: bool = True) -> dict[str, Any]:
-    """The state of NovaShield's access to one server, and what needs attention there."""
+def fleet_row(h: Host, rel: dict | None, rt: dict, now, realtime_on: bool = True, accepted: Iterable[str] = ()) -> dict[str, Any]:
+    """The state of NovaShield's access to one server, and what needs attention there (not what was ``accepted`` as a finding)."""
     a = engine.access_of(h) if h.kind == "linux" else {}
     mode = a.get("mode", "legacy") if h.kind == "linux" else ("ssh" if h.kind == "windows" else "api")
     live = rt.get(h.id) or {}
@@ -671,16 +705,22 @@ def fleet_row(h: Host, rel: dict | None, rt: dict, now, realtime_on: bool = True
             issues.append(("medium", "loaded firewall rules come from an older gate"))
         if h.shield_enabled and str(h.shield_status or "").startswith("error"):
             issues.append(("medium", f"shield: {str(h.shield_status)[7:120]}"))
+        elif not h.shield_enabled and h.shield_status:
+            issues.append(("medium", "the Active Shield is off, but its rules may still be loaded - NovaShield removes them as soon as it reaches the server"))
+        if a.get("account") and "NSA-010" not in accepted:
+            issues.append(("medium", f"NovaShield's account there may be somebody's: {a['account'][:120]}"))
         if mode == "agent" and not realtime.agent_alive(h.id, 180):
             issues.append(("high", "agent is not reporting"))
         elif realtime_on and mode != "agent" and h.enabled and h.status == "online" and not live.get("connected"):
             issues.append(("low", "no live stream (realtime detection and 10-second health are off)"))
-        if mode == "gate" and not a.get("from"):
+        if mode == "gate" and not a.get("from") and "NSA-002" not in accepted:
             issues.append(("low", "key accepted from any address (no from=)"))
     if h.status in ("offline", "error", "hostkey_mismatch"):
         issues.append(("high" if h.status != "offline" else "medium", f"{h.status}: {str(h.status_detail or '')[:100]}"))
-    elif h.scan_fails and not engine.is_scanning(h.id):
-        issues.append(("medium", "the last scan failed - its page shows why"))
+    elif (h.alarm_state or {}).get("reports"):
+        issues.append(("high", f"no health report since {str(h.alarm_state['reports'].get('since'))[:16].replace('T', ' ')} UTC"))
+    elif (h.scan_fails and not engine.is_scanning(h.id)) or h.scan_told:
+        issues.append(("medium", "the last scan failed - its page shows why" if h.scan_fails else "no complete scan for a long time"))
     order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     issues.sort(key=lambda x: order.get(x[0], 9))
     return {
@@ -710,7 +750,8 @@ def fleet_state(p: Principal = Depends(current_principal), db: Session = Depends
     from ..settings_store import get_setting
 
     realtime_on = get_setting(db, "realtime_enabled") is not False
-    rows = [fleet_row(h, rel, rt, now, realtime_on) for h in db.query(Host).order_by(Host.name).all() if h.kind in ("linux", "windows")]
+    accepted = findings.accepted_checks(db)
+    rows = [fleet_row(h, rel, rt, now, realtime_on, accepted.get(h.id, ())) for h in db.query(Host).order_by(Host.name).all() if h.kind in ("linux", "windows")]
     count: dict[str, int] = {}
     for r in rows:
         count[r["mode"]] = count.get(r["mode"], 0) + 1
@@ -757,7 +798,8 @@ async def _cleanup_host(hid: int, uninstall: bool = False) -> str:
         async with conn:
             access = await engine.detect_access(conn, hid)
             if not gate.allows(access, "cleanup"):
-                return "skipped (monitor tier: NovaShield changed nothing on this server)"
+                return ("not removed: at tier 'monitor' this server's older gate does not let NovaShield take back firewall rules that it "
+                        "loaded before - if there are any, as root there: novashield-gate shield-off")
             r = await engine.gate_call(conn, access, "cleanup", timeout=60)
         return "removed" if r.exit_status == 0 else f"failed: {(r.stdout + r.stderr)[-200:]}"
     except Exception as exc:  # noqa: BLE001
@@ -978,7 +1020,7 @@ def host_findings(hid: int, p: Principal = Depends(current_principal), db: Sessi
     return {"scan": {"id": s.id, "finished_at": iso(s.finished_at), "score": s.score, "grade": s.grade,
                      "health_score": s.health_score, "summary": s.summary},
             "findings": [model_dict(f, ["id", "check_id", "category", "title", "severity", "status", "detail",
-                                        "evidence", "remediation", "playbook", "accepted"]) for f in rows]}
+                                        "evidence", "remediation", "playbook", "accepted", "items"]) for f in rows]}
 
 
 @router.get("/hosts/{hid}/scans")
@@ -1064,11 +1106,9 @@ class DiskRuleIn(BaseModel):
 
 
 def _disks_view(db: Session, h: Host) -> dict[str, Any]:
-    from .. import alarms
-
     live = realtime.live(h.id) if realtime.live_fresh(h.id) else None
     if live and live.get("disks"):
-        disks, source = live["disks"], "live"
+        disks, source = alarms.all_disks(h, live["disks"]), "live"
     else:
         s = _latest_scan(db, h.id)
         disks, source = ((s.facts if s else {}) or {}).get("disks") or [], "scan"
@@ -1094,8 +1134,6 @@ def host_disks(hid: int, p: Principal = Depends(require("viewer")), db: Session 
 @router.put("/hosts/{hid}/disks")
 def set_disk_rule(hid: int, body: DiskRuleIn, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
     """Per drive: the global thresholds, its own, or no alarm (a drive that is full by design)."""
-    from .. import alarms
-
     h = db.get(Host, hid)
     if not h:
         raise HTTPException(404, "not found")
@@ -1122,6 +1160,7 @@ def set_disk_rule(hid: int, body: DiskRuleIn, p: Principal = Depends(require("op
         state = dict(h.alarm_state or {})
         for key in (f"disk:{mount}", f"inode:{mount}") if body.mode == "off" else (f"disk:{mount}",):
             state.pop(key, None)
+            notify.forget(f"alarm:{h.id}:{key}")
         h.alarm_state = state
     what = ("global thresholds" if body.mode == "default" else "no alarm" if body.mode == "off"
             else f"own thresholds {body.warn:g}/{body.crit:g} %")
@@ -1182,7 +1221,7 @@ def preview(body: JobIn, p: Principal = Depends(require("operator"))):
     try:
         pb = pbs.get(body.playbook)
         _check_playbook_allowed(pb, p)
-        return {"script": runner.preview(body.host_id, body.playbook, body.params)}
+        return runner.preview(body.host_id, body.playbook, body.params)
     except pbs.PlaybookError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -1238,39 +1277,37 @@ class AcceptIn(BaseModel):
     host_id: int | None = None
     reason: str = Field(min_length=3, max_length=2000)
     days: int | None = Field(default=None, ge=1, le=3650)
+    finding_id: int | None = None  # only this finding; without it all that the check finds now
 
 
 @router.get("/acceptances")
 def list_acceptances(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     names = {h.id: h.name for h in db.query(Host).all()}
-    return [{**model_dict(a, ["id", "check_id", "host_id", "reason", "created_by", "created_at", "expires_at"]),
-             "host_name": names.get(a.host_id, "all hosts")} for a in db.query(RiskAcceptance).all()]
+    out = []
+    for a in db.query(RiskAcceptance).all():
+        row = {**model_dict(a, ["id", "check_id", "host_id", "reason", "created_by", "created_at", "expires_at"]),
+               "host_name": names.get(a.host_id, "all hosts"), "title": "", "items": [],
+               "covers": a.covers is None or findings.waits(a, names)}  # (False: of an earlier version, and nothing was there)
+        out += [{**row, "title": title, "covers": bool(c["items"] or c.get("next")) or row["covers"], "items": [i for i in c["items"] if i != findings.WHOLE], "reason": c.get("reason") or a.reason,
+                 "created_by": c.get("by") or a.created_by, "created_at": c.get("at") or row["created_at"],
+                 "expires_at": c["until"] if "until" in c else row["expires_at"]} for title, c in (a.covers or {}).items()] or [row]
+    return out
 
 
 @router.post("/acceptances")
 def create_acceptance(body: AcceptIn, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
-    existing = db.query(RiskAcceptance).filter(RiskAcceptance.check_id == body.check_id,
-                                               RiskAcceptance.host_id == body.host_id).first()
-    a = existing or RiskAcceptance(check_id=body.check_id, host_id=body.host_id)
-    a.reason, a.created_by = body.reason, p.username
-    a.expires_at = utcnow() + timedelta(days=body.days) if body.days else None
-    if not existing:
-        db.add(a)
-    # reflect immediately on the latest findings
-    q = db.query(Finding).filter(Finding.check_id == body.check_id)
-    if body.host_id:
-        q = q.filter(Finding.host_id == body.host_id)
-    for f in q.all():
-        f.accepted = f.status in ("fail", "warn")
+    if not findings.accept(db, body.check_id, body.host_id, body.finding_id, body.reason, p.username,
+                           utcnow() + timedelta(days=body.days) if body.days else None):
+        raise HTTPException(400, "nothing to accept: this check finds nothing right now")
     audit(db, p.username, "risk.accepted", body.check_id, f"host={body.host_id} reason={body.reason}", ip=p.ip)
     return {"ok": True}
 
 
 @router.delete("/acceptances/{aid}")
-def delete_acceptance(aid: int, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+def delete_acceptance(aid: int, title: str | None = None, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
     a = db.get(RiskAcceptance, aid)
     if not a:
         raise HTTPException(404, "not found")
-    db.delete(a)
-    audit(db, p.username, "risk.revoked", a.check_id, f"host={a.host_id}", ip=p.ip)
+    findings.revoke(db, a, title)
+    audit(db, p.username, "risk.revoked", a.check_id, f"host={a.host_id}" + (f" {title}" if title else ""), ip=p.ip)
     return {"ok": True}

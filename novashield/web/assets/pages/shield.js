@@ -72,7 +72,7 @@ export default {
           <div class="field"><button class="btn">Add to allowlist</button></div></form></div>
       <div class="card"><h3>Shielded systems</h3><table><thead><tr><th>System</th><th>Shield</th><th>Realtime</th><th>Last sync</th></tr></thead><tbody>
         ${o.hosts.map((h) => html`<tr class="click" data-action="go" data-href="/hosts/${h.id}/network"><td>${h.name}</td>
-          <td>${h.shield_enabled ? html`<span class="pill ${String(h.shield_status).startsWith("error") ? "bad" : "ok"}" title="${h.shield_status}">${String(h.shield_status || "pending").slice(0, 24)}</span>` : html`<span class="pill">off</span>`}</td>
+          <td>${h.shield_enabled ? html`<span class="pill ${String(h.shield_status).startsWith("error") ? "bad" : "ok"}" title="${h.shield_status}">${String(h.shield_status || "pending").slice(0, 24)}</span>` : h.shield_status ? html`<span class="pill warn" title="${h.shield_status}">off - rules still loaded</span>` : html`<span class="pill">off</span>`}</td>
           <td>${h.realtime ? (h.realtime.connected ? html`<span class="pill cyan">● live · ${num(h.realtime.lines)} lines</span>` : html`<span class="pill warn" title="${h.realtime.error}">reconnecting</span>`) : html`<span class="pill">off</span>`}</td>
           <td class="small muted">${ago(h.shield_last_sync)}</td></tr>`)}</tbody></table></div>
     </div>
@@ -87,7 +87,7 @@ export default {
     </div>
     <div class="card"><div class="head"><h3>Blocklist feeds</h3><span class="small muted">public IP reputation lists, refreshed every 12h; private ranges are always filtered out</span></div>
       ${o.feeds.length ? html`<table><thead><tr><th>Name</th><th>Source</th><th>Entries</th><th>Last fetch</th><th></th></tr></thead><tbody>${o.feeds.map((f) => html`<tr><td>${f.name}</td><td class="small mono">${f.url.startsWith("https://") ? f.url : f.url.startsWith("asn:") ? "network block (ASN)" : "country block"}</td>
-        <td>${num(f.entries)}</td><td class="small ${f.last_error ? "st-fail" : "muted"}">${f.last_error || ago(f.last_fetch)}</td><td><button class="btn sm ghost" data-action="delFeed" data-id="${f.id}">remove</button></td></tr>`)}</tbody></table>` : html`<p class="muted small">No feeds. Example: Spamhaus DROP (hijacked netblocks) or your own list in plain text (one IP/CIDR per line).</p>`}
+        <td>${num(f.entries)}${f.own_out.length ? html`<div class="small muted">${f.own_out.slice(0, 3).join(", ")}${f.own_out.length > 3 ? ` and ${f.own_out.length - 3} more` : ""}: not blocked on servers that NovaShield reaches from there - its next address may be another one in it</div>` : ""}${f.around ? html`<div class="small muted" title="on the allowlist, private, a CDN, an admin's or one of your own addresses">${num(f.around)} ${f.around === 1 ? "network contains" : "networks contain"} protected addresses: only those are not blocked</div>` : ""}</td><td class="small ${f.last_error ? "st-fail" : "muted"}">${f.last_error || ago(f.last_fetch)}</td><td><button class="btn sm ghost" data-action="delFeed" data-id="${f.id}">remove</button></td></tr>`)}</tbody></table>` : html`<p class="muted small">No feeds. Example: Spamhaus DROP (hijacked netblocks) or your own list in plain text (one IP/CIDR per line).</p>`}
       <form data-form="feed" class="row" style="align-items:end;margin-top:8px"><div class="field" style="width:200px"><label>Name</label><input name="name" required placeholder="Spamhaus DROP"></div>
         <div class="field grow"><label>HTTPS URL (plain text, one IP/CIDR per line)</label><input name="url" required placeholder="https://..."></div><div class="field"><button class="btn">Add feed</button></div></form>
     </div>`;
@@ -114,7 +114,9 @@ export default {
     },
     async wafExclude(el) {
       const rule = Number(el.dataset.rule), path = el.dataset.path || "";
-      const scope = await confirmDialog(`Exclude rule ${rule}?`, `Rule ${rule} will no longer fire for requests to ${path || "any path"} on every server once the policy is rolled out. Only do this for false positives (legitimate requests of your applications).`, { ok: path ? `Exclude for ${path}` : "Exclude everywhere" });
+      const what = { [state.data.waf.size_rule]: "Larger bodies", 200002: "Bodies the WAF cannot read", 200003: "Bodies the WAF cannot read", 200007: "Requests with 1000 or more values" }[rule];
+      const body = what ? ` ${what} then reach the application there without a check.` : "";
+      const scope = await confirmDialog(`Exclude rule ${rule}?`, `Rule ${rule} will no longer fire for ${wafScope(path)} on every server once the policy is rolled out.${body} Only do this for false positives (legitimate requests of your applications).`, { ok: path ? `Exclude for ${path}` : "Exclude everywhere" });
       if (!scope) return;
       await post("/waf/exclusions", { id: rule, path, note: `false positive (${el.dataset.count} hits)` });
       toast(`Rule ${rule} excluded - roll the policy out to apply it`, "ok"); reload();
@@ -124,6 +126,11 @@ export default {
       const rules = pol.rules.filter((_, i) => i !== Number(el.dataset.i));
       await put("/waf/policy", { ...pol, rules });
       toast("Exclusion removed - roll the policy out to apply it", "ok"); reload();
+    },
+    async wafEverywhere(el) {
+      const pol = state.data.waf.policy, rule = pol.rules[Number(el.dataset.i)];
+      await put("/waf/policy", { ...pol, rules: [{ ...rule, path: "" }, ...pol.rules.filter((r) => r.id !== rule.id)] });
+      toast(`Rule ${rule.id} is excluded for all pages - roll the policy out to apply it`, "ok"); reload();
     },
     async sensorOn(el) {
       const { id, name } = el.dataset;
@@ -157,11 +164,14 @@ export default {
       setTimeout(reload, 1500);
     },
     async wafRollout(el) {
-      const install = el.dataset.install === "1";
+      const install = el.dataset.install === "1", waf = state.data.waf;
+      const start = waf.servers.some((s) => s.waf.length && !s.foreign && !s.in_sync) ? [...new Set(waf.policy.rules.filter((r) => r.path === "/").map((r) => r.id))] : [];
       if (!(await confirmDialog(install ? "Install the WAF everywhere?" : "Roll out the WAF policy?",
-        (install ? "Installs ModSecurity + OWASP CRS on every web server that has none, with the central policy. " : "Applies the central policy to every server with the NovaShield WAF. ") +
+        (install ? "Installs ModSecurity + OWASP CRS on every web server that has none, with the central policy. " : "Applies the central policy to every server with the NovaShield WAF. A ModSecurity you configured yourself is left alone. ") +
         "One server goes first; the others follow in small groups only when it succeeded and its web server still answers. " +
-        "Each server's config is validated before the web server reloads and restored on error. A first installation only detects.", { ok: install ? "Install" : "Roll out" }))) return;
+        "Each server's config is validated before the web server reloads and restored on error. A first installation only detects."
+        + (!install && start.length ? ` Exclusions for "/" (rule ${start.join(", ")}) count for the start page alone; with the rules of NovaShield 0.6.2 and before they counted for every page. If other pages need them, press "All pages" next to them first.` : "")
+        + (!install && waf.policy.mode === "block" ? " In block mode the WAF also refuses requests that are larger than what it reads or that it cannot read (the limits are on this page) - with the rules of NovaShield 0.6.2 and before it did not." : ""), { ok: install ? "Install" : "Roll out" }))) return;
       const r = await post("/waf/rollout", { install });
       toast(`${r.started.length ? `${r.started[0].name} goes first` : "Nothing started"}${(r.queued || []).length ? `, then ${r.queued.length} more` : ""}${r.manual.length ? ` - ${r.manual.length} need you: ${r.manual.map((m) => `${m.name} (${m.reason})`).join(", ")}` : ""}`, r.manual.length ? "" : "ok");
       setTimeout(reload, 1500);
@@ -297,7 +307,7 @@ function trapsView({ traps: t }) {
       : html`<div class="empty small">${t.honeypot.listening ? "None so far." : "Needs the SSH honeypot with the fake shell (Configure)."}</div>`}</div>
   </div>
   ${crawl.length ? html`<div class="card"><h3>Catch crawlers that ignore robots.txt <span class="faint small">optional, you add it yourself</span></h3>
-    <p class="small muted">Forbid the path in robots.txt and put the invisible link into the footer of the site. Search engines and people stay out; a scraper that follows the link is scored, and the distributed-scraper alarm counts it for its browser signature.</p>
+    <p class="small muted">Forbid the path in robots.txt - if the file has groups for single search engines, in each of them, because those read only their own group - and put the invisible link into the footer of the site a day later. Search engines and people stay out; a scraper that follows the link is scored, and the distributed-scraper alarm counts it for its browser signature.</p>
     ${crawl.map((h) => html`<div style="margin-top:10px"><b>${h.name}</b><pre class="mono small" style="white-space:pre-wrap;overflow-wrap:anywhere">${h.crawl.robots}\n\n${h.crawl.link}</pre></div>`)}</div>` : ""}`;
 }
 
@@ -379,9 +389,11 @@ function ipDetail({ ipView, ip }) {
       <div class="small faint mono">${e.sample}</div></span></div>`)}</div></div>`;
 }
 
+const wafScope = (path) => !path ? "all paths" : path === "/" ? "the start page (/ itself, nothing below it)" : path.endsWith("/") ? `everything below ${path}` : `${path} and everything below it`;
+
 function wafView({ waf }) {
   const pol = waf.policy;
-  const withWaf = waf.servers.filter((s) => s.waf.length);
+  const withWaf = waf.servers.filter((s) => s.waf.length && !s.foreign);
   const drift = withWaf.filter((s) => !s.in_sync);
   return html`
   <div class="pagehead"><div><h1>Active Shield</h1><div class="sub">One WAF policy for every web server: set it once, see which servers follow it, turn false positives into fleet-wide exclusions.</div></div>
@@ -395,29 +407,32 @@ function wafView({ waf }) {
         <div class="field"><label>Anomaly score threshold</label><input name="threshold" type="number" min="2" max="100" value="${pol.threshold}"></div>
         <div class="field"><label>Application exclusions</label><input name="exclusions" value="${pol.exclusions}" placeholder="${waf.known_exclusions.join(", ")}"></div>
       </div>
-      <p class="small muted">Start with detect, watch the hits below for a few days, exclude what is legitimate, then switch to block. Paranoia 1 has few false positives; higher levels need tuning.</p>
+      <p class="small muted">Start with detect, watch the hits below for a few days, exclude what is legitimate, then switch to block. The shield counts the attacks the WAF sees in both modes. While it only detects, a method or a detail of the protocol alone (rules 911xxx and 920xxx: PUT, DELETE, WebDAV ...) shows in the hits and counts nothing. Block mode refuses PUT, PATCH, DELETE, WebDAV, git and uploads of container images with 403, and a few refusals block the visitor on every server: where your applications need them, first exclude the rules the hits show for them (911100, 920420, 920450). Paranoia 1 has few false positives; higher levels need tuning.</p>
+      <p class="small muted">The WAF reads forms, JSON and XML up to 500 KB with fewer than 1000 values, and forms with files up to 13 MB (Apache: 130 MB) with up to 500 KB of text. In block mode larger ones get the answer 413 and those it cannot parse 422 - they show in the hits as rule ${waf.size_rule} or 200002 to 200007 and can be excluded for a path. On nginx a larger form with files passes without being read: how large it may be there is up to client_max_body_size of the site. Other uploads (WebDAV, git, container images) have no size limit; over 500 KB they are not read.</p>
       <button class="btn primary">Save policy</button></form>
     <div class="card"><h3>Servers <span class="faint small">${withWaf.length} with WAF · ${drift.length} differ</span></h3>
       ${waf.servers.length ? html`<table><thead><tr><th>Server</th><th>WAF</th><th>Mode</th><th>Policy</th></tr></thead><tbody>${waf.servers.map((s) => html`<tr>
         <td><a href="#/hosts/${s.host_id}">${s.name}</a> <span class="faint small">${s.web.join(", ")}</span></td>
         <td>${s.waf.length ? s.waf.join(", ").replace(/modsecurity-/g, "") : html`<span class="st-warn">none</span>`}</td>
         <td>${s.mode || "–"}</td>
-        <td>${!s.waf.length ? "" : s.in_sync ? html`<span class="pill ok">in sync</span>` : html`<span class="pill warn" title="${s.policy || "configured by hand"}">differs</span>`}
+        <td>${!s.waf.length ? "" : s.foreign ? html`<span class="pill" title="This ModSecurity was not set up by NovaShield, a roll-out leaves it alone. To put it under this policy (Apache), run the WAF playbook with 'Take over an existing ModSecurity'.">own configuration</span>`
+          : s.in_sync ? html`<span class="pill ok">in sync</span>` : s.old_rules ? html`<span class="pill warn" title="Same policy, but with the base rules of an older NovaShield version. ${s.waits ? `They come with your next roll-out, because ${s.waits}` : "NovaShield writes them again by itself where it may run playbooks"}">older rules</span>` : html`<span class="pill warn" title="${s.policy || "configured by hand"}">differs</span>`}
           ${s.can_run ? "" : html`<span class="pill" title="NovaShield may not run scripts there - use the playbook preview to apply it by hand">manual (${s.access === "agent" ? "agent" : s.tier})</span>`}</td></tr>`)}</tbody></table>`
         : html`<div class="empty">No nginx or Apache server found yet.</div>`}</div>
   </div>
   <div class="grid g2">
     <div class="card"><h3>Rule exclusions <span class="faint small">${pol.rules.length}</span></h3>
       ${pol.rules.length ? html`<table><thead><tr><th>Rule</th><th>Path</th><th>Note</th><th></th></tr></thead><tbody>${pol.rules.map((r, i) => html`<tr>
-        <td class="mono">${r.id}</td><td class="mono small">${r.path || "all paths"}</td><td class="small muted">${r.note} ${r.added ? `· ${r.added}` : ""}</td>
-        <td><button class="btn sm" data-action="wafRemoveRule" data-i="${i}">Remove</button></td></tr>`)}</tbody></table>`
+        <td class="mono">${r.id}</td><td class="small">${wafScope(r.path)}</td><td class="small muted">${r.note} ${r.added ? `· ${r.added}` : ""}</td>
+        <td class="nowrap">${r.path === "/" ? html`<button class="btn sm" data-action="wafEverywhere" data-i="${i}" title="Up to NovaShield 0.6.2 an exclusion for / counted for every page">All pages</button> ` : ""}<button class="btn sm" data-action="wafRemoveRule" data-i="${i}">Remove</button></td></tr>`)}</tbody></table>`
         : html`<div class="empty small">None. Exclude a rule from the hits on the right when it fires on legitimate requests.</div>`}</div>
     <div class="card"><h3>WAF hits · 7 days <span class="faint small">by rule and path</span></h3>
       ${waf.hits.length ? html`<div class="table-wrap" style="max-height:520px;overflow:auto"><table><thead><tr><th>Rule</th><th>Path</th><th>Hits</th><th>IPs</th><th>Servers</th><th></th></tr></thead><tbody>${waf.hits.map((h) => html`<tr title="${h.sample}">
-        <td class="mono">${h.rule}</td><td class="mono small" style="min-width:170px;max-width:280px;word-break:break-all">${h.path}</td><td>${num(h.count)}${h.blocked ? html` <span class="faint small">(${h.blocked} blocked)</span>` : ""}</td>
+        <td class="mono">${h.rule || html`<span class="st-warn">many</span>`}</td><td class="mono small" style="min-width:170px;max-width:280px;word-break:break-all">${h.path}</td><td>${num(h.count)}${h.blocked ? html` <span class="faint small">(${h.blocked} blocked)</span>` : ""}</td>
         <td>${h.ips}</td><td class="small">${h.hosts.join(", ")}</td>
-        <td class="nowrap"><button class="btn sm" data-action="wafExclude" data-rule="${h.rule}" data-path="${h.path}" data-count="${h.count}" title="False positive on this path">Exclude here</button>
-          <button class="btn sm" data-action="wafExclude" data-rule="${h.rule}" data-path="" data-count="${h.count}" title="False positive everywhere">everywhere</button></td></tr>`)}</tbody></table></div>
+        ${h.rule ? html`<td class="nowrap">${h.here ? html`<button class="btn sm" data-action="wafExclude" data-rule="${h.rule}" data-path="${h.path}" data-count="${h.count}" title="False positive on ${wafScope(h.path)}">Exclude here</button>` : ""}
+          <button class="btn sm" data-action="wafExclude" data-rule="${h.rule}" data-path="" data-count="${h.count}" title="False positive everywhere">everywhere</button></td>`
+          : html`<td class="small muted">More hits in one request than the log lists. The same form with fewer fields shows the rules.</td>`}</tr>`)}</tbody></table></div>
         <p class="small muted">Many hits from one or two IPs are usually an attack; the same rule firing for many different visitors on one path of your application is usually a false positive.</p>`
         : html`<div class="empty small">No WAF events in the last 7 days.</div>`}</div>
   </div>`;

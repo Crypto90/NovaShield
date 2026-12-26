@@ -41,7 +41,9 @@ TIER_TEXT = {
 }
 # what each NovaShield feature needs
 CAPABILITY = {"collect": "monitor", "watch": "monitor", "uptime": "monitor", "shield": "protect", "block": "protect",
-              "cleanup": "protect", "run": "manage"}
+              "cleanup": "protect", "run": "manage"}  # (cleanup: gates since 0.6.3 allow it at every tier, see allows)
+NO_SYSTEMD = "without systemd start the agent again as root: /usr/local/lib/novashield/gate agent"
+ACCOUNTS = ("novashield", "novashield-gate")  # NovaShield's own account on a server that it reaches as root or with somebody's account
 FROM_RE = re.compile(r"^[0-9A-Za-z.:/*?!,-]{1,400}$")
 TOKEN_RE = re.compile(r"token=([a-z0-9]{6,40})")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
@@ -76,6 +78,57 @@ drop_key() {  # FILE KEY - status 0 when the key was in the file and is gone
   else echo "could not write $1 - a complete copy of the new file: $n"; return 1; fi
 }
 """
+
+
+# What the installer changes for the account $U is noted in /etc/novashield/backup.* first, and undo puts exactly that back: the
+# installer runs it itself when it does not get to its end ("done" is noted there), rollback_script when NovaShield cannot log in with
+# the new access.
+UNDO = r"""field() { awk -F: -v u="$U" -v n="$2" '$1 == u { print $n }' "$1"; }
+state() { stat -c '%u:%g %a' "$1" 2>/dev/null || echo none -; }
+# The account owns its home: root writes there only where root owns every directory on the way, anywhere else the account
+# writes its own file - a link it planted cannot redirect a write by root.
+rootdir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -n "$(find "$1" -maxdepth 0 -user 0 ! -perm -0020 ! -perm -0002 2>/dev/null)" ]; }
+asuser() { (cd / && su -s /bin/sh -c "$1" "$U" sh "$AK" "${2:-}"); }
+PUT='@@PUT_FILE@@'
+put_keys() {  # BYTES - stdin becomes the key file
+  if rootdir "$H" && rootdir "$H/.ssh"; then [ ! -L "$AK" ] && sh -c "$PUT" sh "$AK" "$1"; else asuser "$PUT" "$1"; fi
+}
+get_keys() { if rootdir "$H" && rootdir "$H/.ssh"; then [ -f "$AK" ] && [ ! -L "$AK" ] && cat "$AK"; else asuser '[ -f "$1" ] && cat "$1"' </dev/null; fi; }
+undo() {  # 0: everything is as it was
+  [ -f "$E/backup.account" ] || return 0
+  bad=""
+  U=$(sed -n 's/^user //p' "$E/backup.account"); S=/etc/sudoers.d/$U; H=$(field /etc/passwd 6); AK=$H/.ssh/authorized_keys
+  if [ -f "$E/backup.sudoers" ]; then
+    { cmp -s "$E/backup.sudoers" "$S" || { cp -p "$E/backup.sudoers" "$S.old" && mv -f "$S.old" "$S"; }; } || { rm -f "$S.old"; bad="$bad, the sudo rule (a copy: $E/backup.sudoers)"; }
+  elif [ -f "$E/backup.sudoers.none" ]; then rm -f "$S"; fi
+  if [ -n "$H" ] && [ -f "$E/backup.keys" ]; then
+    { put_keys "$(wc -c < "$E/backup.keys" | tr -d ' ')" < "$E/backup.keys" && get_keys | cmp -s - "$E/backup.keys"; } || bad="$bad, $AK (a copy: $E/backup.keys)"
+  elif [ -n "$H" ] && [ -f "$E/backup.keys.none" ]; then
+    if rootdir "$H" && rootdir "$H/.ssh"; then rm -f "$AK"; else asuser 'rm -f "$1"' </dev/null || true; fi
+  fi
+  x=$(sed -n 's/^shell //p' "$E/backup.account")
+  [ -z "$x" ] || [ "$(field /etc/passwd 7)" = "$x" ] || usermod -s "$x" "$U" >/dev/null 2>&1 || bad="$bad, the shell ($x)"
+  x=$(sed -n 's/^password //p' "$E/backup.account")  # there was none, only a mark like ! or *
+  [ -z "$x" ] || [ "$(field /etc/shadow 2)" = "$x" ] || usermod -p "$x" "$U" >/dev/null 2>&1 || bad="$bad, the mark in /etc/shadow ($x)"
+  # from the inside out: root owns the directories around what it hands back
+  while read -r k o m p; do
+    [ "$k" = own ] || continue
+    if [ "$o" = none ]; then rmdir "$p" 2>/dev/null || true
+    elif [ "$(state "$p")" != "$o $m" ]; then { [ ! -L "$p" ] && chown -h "$o" "$p" && chmod "$m" "$p"; } || bad="$bad, owner and mode of $p ($o $m)"; fi
+  done < "$E/backup.account"
+  if grep -q '^new$' "$E/backup.account"; then
+    for t in 1 2 3 4 5 6; do  # a session that has just ended may still have processes
+      id "$U" >/dev/null 2>&1 || break
+      [ $t = 1 ] || sleep 2
+      userdel -r "$U" </dev/null >/dev/null 2>&1 || deluser --remove-home "$U" </dev/null >/dev/null 2>&1 || true
+    done
+    ! id "$U" >/dev/null 2>&1 || bad="$bad, the new account $U could not be removed (it has no key and no sudo rule)"
+  fi
+  [ -z "$bad" ] || { echo "not everything is as it was before: ${bad#, }"; return 1; }
+  rm -f "$E"/backup.*
+  echo "restored the previous access"
+}
+""".replace("@@PUT_FILE@@", PUT_FILE)
 
 
 class GateError(Exception):
@@ -163,8 +216,9 @@ def installer(user: str = "", tier: str = "", from_: str = "", key: str = "", pr
         if EOF_MARK in body:
             raise GateError("file contains the heredoc marker")
         out.append(f"cat > \"$L/.{name}.new\" <<'{EOF_MARK}'\n{body}{'' if body.endswith(chr(10)) else chr(10)}{EOF_MARK}\n")
+    out.append(KEY_FILES + UNDO + ACCOUNT_CHECK)
     out.append(_release_block())
-    out.append(_INSTALL_TAIL.replace("@@VERSION@@", v).replace("@@KEY_FILES@@", KEY_FILES).replace("@@PUT_FILE@@", PUT_FILE))
+    out.append(_INSTALL_TAIL.replace("@@VERSION@@", v))
     return "".join(out)
 
 
@@ -183,6 +237,30 @@ PRECHECK = r"""if [ -n "$NS_KEY" ]; then
     echo "NovaShield: create it yourself (with a shell and a home directory) or use the push agent. Nothing was changed."
     exit 1
   fi
+fi
+"""
+
+
+# ... and is the account NovaShield's own (gate: whose)? The installer locks its password, limits its sudo to the gate and lets root own
+# its home. An account that somebody uses stays as it is: NovaShield gets one of its own.
+ACCOUNT_CHECK = r"""chmod 755 "$L/.gate.new"
+if [ -n "$NS_KEY" ]; then
+  U=${NS_USER:-novashield}
+  refuse() { rm -f "$L"/.*.new; rmdir "$L" "$E" 2>/dev/null || true; echo "NovaShield: $1"; exit 1; }
+  case "$U" in root|''|*[!a-z0-9_-]*) refuse "invalid user name '$U'" ;; esac
+  case "$NS_FROM" in *[!0-9A-Za-z.:/*?!,-]*) refuse "invalid NS_FROM" ;; esac
+  case "$NS_KEY" in *[\"\'\\]*) refuse "invalid key" ;; ssh-*|ecdsa-*|sk-*) ;; *) refuse "invalid key" ;; esac
+  B=$(printf '%s\n' "$NS_KEY" | awk '{print $2}')
+  if [ "$(sed -n 's/^user //p' "$E/backup.account" 2>/dev/null)" = "$U" ]; then
+    # notes of an earlier run. It got to its end, and now somebody sets the account up by hand: it stays, the notes are out of date.
+    # Otherwise that attempt was interrupted, by itself or by NovaShield, which did not get to log in: start from the state before it
+    if [ "$NS_BACKUP" != 1 ] && grep -q '^done$' "$E/backup.account"; then rm -f "$E"/backup.*; else undo || true; fi
+  fi
+  W=$(unset SUDO_UID SUDO_GID SUDO_USER SUDO_COMMAND; sh "$L/.gate.new" whose "$U" "$B" </dev/null) || W=""
+  case "$W" in
+    new|own) ;;
+    *) refuse "the account $U is not NovaShield's alone: ${W:-it could not be checked}. It stays as it is - nothing was changed. Choose another name for NovaShield's account (its SSH user), for example $([ "$U" = novashield ] && echo novashield-gate || echo novashield): the installer creates it." ;;
+  esac
 fi
 """
 
@@ -217,7 +295,7 @@ def self_update_command(base_url: str) -> str:
     return f"sudo novashield-gate self-update {base}"
 
 
-_INSTALL_TAIL = r"""@@KEY_FILES@@for f in gate collect.sh watch.sh agent.sh; do mv -f "$L/.$f.new" "$L/$f"; done
+_INSTALL_TAIL = r"""for f in collect.sh watch.sh agent.sh gate; do mv -f "$L/.$f.new" "$L/$f"; done
 chown root:root "$L" "$L/gate" "$L/collect.sh" "$L/watch.sh" "$L/agent.sh" 2>/dev/null || chown 0:0 "$L" "$L"/*
 chmod 755 "$L/gate"; chmod 644 "$L/collect.sh" "$L/watch.sh" "$L/agent.sh"
 mkdir -p /usr/local/bin && ln -sf "$L/gate" /usr/local/bin/novashield-gate
@@ -228,22 +306,28 @@ case "$NS_TIER" in ''|monitor|protect|manage) ;; *) echo "NovaShield: invalid ti
 case "$NS_PROTECT" in *[!0-9A-Za-z.:/,-]*) echo "NovaShield: invalid NS_PROTECT"; exit 1 ;; esac
 [ -n "$NS_PROTECT" ] && setconf PROTECT "$NS_PROTECT"
 if [ -n "$NS_KEY" ]; then
-  U=${NS_USER:-novashield}
-  case "$U" in root|''|*[!a-z0-9_-]*) echo "NovaShield: invalid user name '$U'"; exit 1 ;; esac
-  case "$NS_FROM" in *[!0-9A-Za-z.:/*?!,-]*) echo "NovaShield: invalid NS_FROM"; exit 1 ;; esac
-  case "$NS_KEY" in *[\"\'\\]*) echo "NovaShield: invalid key"; exit 1 ;; ssh-*|ecdsa-*|sk-*) ;; *) echo "NovaShield: invalid key"; exit 1 ;; esac
+  trap 'rc=$?; trap "" HUP INT TERM; [ $rc = 0 ] || undo || true; exit $rc' EXIT
+  trap 'exit 1' HUP INT TERM; trap '' PIPE
   command -v sudo >/dev/null 2>&1 || apt-get install -y sudo || dnf install -y sudo || yum install -y sudo || apk add sudo
-  id "$U" >/dev/null 2>&1 || useradd -m -s /bin/sh "$U" 2>/dev/null || adduser -D -s /bin/sh "$U"
-  passwd -l "$U" >/dev/null 2>&1 || true
-  usermod -s /bin/sh "$U" >/dev/null 2>&1 || true
-  if sshd -T 2>/dev/null | grep -qi '^usepam no'; then usermod -p '*' "$U" 2>/dev/null || sed -i "s/^$U:[^:]*:/$U:*:/" /etc/shadow; fi
+  rm -f "$E"/backup.*
+  note() { (umask 077; printf '%s\n' "$1" >> "$E/backup.account"); }
+  note "user $U"
+  if [ "$W" = new ]; then note new; useradd -m -s /bin/sh "$U" 2>/dev/null || adduser -D -s /bin/sh "$U"; fi
+  H=$(field /etc/passwd 6)
+  [ -n "$H" ] && [ "$H" != / ] || { echo "NovaShield: $U has no home directory"; exit 1; }
+  AK=$H/.ssh/authorized_keys
+  for p in "$H" "$H/.ssh" "$AK"; do [ ! -L "$p" ] || { echo "NovaShield: $p is a symbolic link - not touching it"; exit 1; }; done
+  note "shell $(field /etc/passwd 7)"
+  note "password $(field /etc/shadow 2)"
+  for p in "$AK" "$H/.ssh" "$H"; do note "own $(state "$p") $p"; done
   # sudo: nothing but the gate
   S=/etc/sudoers.d/$U
   mkdir -p /etc/sudoers.d
-  [ "$NS_BACKUP" = 1 ] && { [ -f "$S" ] && cp -p "$S" "$E/backup.sudoers" || : > "$E/backup.sudoers.none"; }
+  if [ -f "$S" ]; then cp -p "$S" "$E/backup.sudoers"; else : > "$E/backup.sudoers.none"; fi
   printf 'Defaults:%s !requiretty\n%s ALL=(root) NOPASSWD: %s/gate\n' "$U" "$U" "$L" > "$E/.sudoers.new"
   visudo -cf "$E/.sudoers.new" >/dev/null || { rm -f "$E/.sudoers.new"; echo "NovaShield: sudoers check failed"; exit 1; }
-  cat "$E/.sudoers.new" > "$S"; rm -f "$E/.sudoers.new"; chmod 440 "$S"
+  chmod 440 "$E/.sudoers.new"; cp -p "$E/.sudoers.new" "$S.new"; mv -f "$S.new" "$S"  # (sudo reads no file with a dot in its name)
+  rm -f "$E/.sudoers.new"
   # the gate is only a boundary if nothing else gives the account root
   X=$(sudo -l -U "$U" 2>/dev/null | grep -E '\) *([A-Z_]+: *)*ALL *$' || true)
   if [ -n "$X" ]; then
@@ -251,59 +335,42 @@ if [ -n "$NS_KEY" ]; then
     echo "NovaShield: remove it (or take $U out of the sudo/wheel group) and run this again - no key was installed."
     exit 1
   fi
-  # the key may start the gate and nothing else (no shell, no forwarding, no pty). The account owns its home:
-  # root writes there only where root owns every directory on the way, anywhere else the account writes
-  # its own file - a link it planted cannot redirect a write by root.
-  H=$(awk -F: -v u="$U" '$1==u{print $6}' /etc/passwd)
-  [ -n "$H" ] && [ "$H" != / ] || { echo "NovaShield: $U has no home directory"; exit 1; }
-  AK=$H/.ssh/authorized_keys
-  for p in "$H" "$H/.ssh" "$AK"; do [ ! -L "$p" ] || { echo "NovaShield: $p is a symbolic link - not touching it"; exit 1; }; done
-  rootdir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -n "$(find "$1" -maxdepth 0 -user 0 ! -perm -0020 ! -perm -0002 2>/dev/null)" ]; }
-  asuser() { (cd / && su -s /bin/sh -c "$1" "$U" sh "$AK" "${2:-}"); }
+  # the key may start the gate and nothing else (no shell, no forwarding, no pty)
   [ -d "$H" ] || { mkdir -p "$H"; chown 0:0 "$H"; chmod 755 "$H"; }
   if rootdir "$H"; then mkdir -p "$H/.ssh"; else asuser 'mkdir -p "${1%/*}"' </dev/null; fi
-  T=$(mktemp "$E/.keys.XXXXXX")
-  if rootdir "$H" && rootdir "$H/.ssh"; then
-    ROOTOWNED=1
-    { [ -f "$AK" ] && [ ! -L "$AK" ] && cat "$AK"; } > "$T" 2>/dev/null || true
-  else
-    ROOTOWNED=0
-    asuser '[ -f "$1" ] && cat "$1"' </dev/null > "$T" 2>/dev/null || true
-  fi
-  [ "$NS_BACKUP" = 1 ] && { [ -s "$T" ] && cp "$T" "$E/backup.authorized_keys" || : > "$E/backup.authorized_keys.none"; }
-  B=$(printf '%s\n' "$NS_KEY" | awk '{print $2}')
+  T=$(umask 077; mktemp "$E/backup.tmp.XXXXXX")
+  get_keys > "$T" 2>/dev/null || true
+  if [ "$(state "$AK")" = "none -" ]; then : > "$E/backup.keys.none"; else cp "$T" "$E/backup.keys"; fi
   O="restrict,command=\"$L/gate\""
   [ -n "$NS_FROM" ] && O="$O,from=\"$NS_FROM\""
   { keys_without "$T" "$B"; printf '%s %s\n' "$O" "$NS_KEY"; } > "$T.new"
   SIZE=$(wc -c < "$T.new" | tr -d ' ')
   [ "$SIZE" = "$({ keys_without "$T" "$B"; printf '%s %s\n' "$O" "$NS_KEY"; } | wc -c | tr -d ' ')" ] || \
-    { rm -f "$T" "$T.new"; echo "NovaShield: could not write to $E (is the disk full?) - the keys of $U were not changed"; exit 1; }
-  OTHER=$(keys_without "$T.new" "$B" | grep -v ' novashield-honeypot-sensor$' | grep -cv '^[[:space:]]*\(#\|$\)' || true)
-  PUT='@@PUT_FILE@@'
-  if [ "$ROOTOWNED" = 1 ]; then sh -c "$PUT" sh "$AK" "$SIZE" < "$T.new"; else asuser "$PUT" "$SIZE" < "$T.new"; fi || \
-    { rm -f "$T" "$T.new"; echo "NovaShield: could not write $AK (is the disk full, or does it belong to another account than $U?) - it was not changed"; exit 1; }
+    { echo "NovaShield: could not write to $E (is the disk full?) - the keys of $U were not changed"; exit 1; }
+  put_keys "$SIZE" < "$T.new" || \
+    { echo "NovaShield: could not write $AK (is the disk full, or does it belong to another account than $U?) - it was not changed"; exit 1; }
   rm -f "$T" "$T.new"
-  if [ "${OTHER:-0}" = 0 ]; then
-    # only NovaShield logs in here: root owns home, .ssh and the key file, so the account can't lift its
-    # restrictions. Ownership moves outside-in, so the account cannot swap what root takes over next.
-    chown -h 0:0 "$H"; chmod 755 "$H"
-    [ -d "$H/.ssh" ] && [ ! -L "$H/.ssh" ] || { echo "NovaShield: $H/.ssh is a symbolic link - not touching it"; exit 1; }
-    chown -h 0:0 "$H/.ssh"; chmod 755 "$H/.ssh"
-    [ -f "$AK" ] && [ ! -L "$AK" ] && [ -n "$(find "$AK" -maxdepth 0 -links 1 2>/dev/null)" ] || \
-      { echo "NovaShield: $AK is a link - not touching it"; exit 1; }
-    chown -h 0:0 "$AK"; chmod 644 "$AK"
-  else
-    [ "$ROOTOWNED" = 1 ] || asuser 'chmod 700 "${1%/*}"; chmod 600 "$1"' </dev/null
-    echo "NOTE: $U has other SSH keys too - a dedicated account for NovaShield is safer"
-  fi
+  R=$(cd / && su -s /bin/sh "$U" -c "SSH_ORIGINAL_COMMAND='novashield-gate version' SSH_CLIENT='127.0.0.1 1 22' HOME='$H' $L/gate" </dev/null 2>&1 || true)
+  echo "$R"
+  case "$R" in *root=ok*) echo "gate self-test ok" ;; *) echo "NovaShield: gate self-test FAILED"; exit 1 ;; esac
+  # everything works: only NovaShield logs in here. No password, no shell of its own, and root owns home, .ssh and the key file, so
+  # the account can't lift its restrictions. Ownership moves outside-in, so it cannot swap what root takes over next.
+  passwd -l "$U" </dev/null >/dev/null 2>&1 || true
+  usermod -s /bin/sh "$U" >/dev/null 2>&1 || true
+  if sshd -T 2>/dev/null | grep -qi '^usepam no'; then usermod -p '*' "$U" 2>/dev/null || sed -i "s/^$U:[^:]*:/$U:*:/" /etc/shadow; fi
+  chown -h 0:0 "$H"; chmod 755 "$H"
+  [ -d "$H/.ssh" ] && [ ! -L "$H/.ssh" ] || { echo "NovaShield: $H/.ssh is a symbolic link - not touching it"; exit 1; }
+  chown -h 0:0 "$H/.ssh"; chmod 755 "$H/.ssh"
+  [ -f "$AK" ] && [ ! -L "$AK" ] && [ -n "$(find "$AK" -maxdepth 0 -links 1 2>/dev/null)" ] || \
+    { echo "NovaShield: $AK is a link - not touching it"; exit 1; }
+  chown -h 0:0 "$AK"; chmod 644 "$AK"
   command -v restorecon >/dev/null 2>&1 && restorecon -R "$H/.ssh" || true
+  trap - EXIT HUP INT TERM  # done: NovaShield itself undoes it when it cannot log in (NS_BACKUP)
+  if [ "$NS_BACKUP" = 1 ]; then note "done"; else rm -f "$E"/backup.*; fi
   if [ "$NS_KEEP_ROOT_KEY" != 1 ] && drop_key /root/.ssh/authorized_keys "$B"; then echo "removed the NovaShield key from root"; fi
   A=$(sshd -T 2>/dev/null | grep -iE '^(allowusers|allowgroups) ' || true)
   [ -z "$A" ] || echo "NOTE: sshd only allows some users ($A) - add $U there"
-  R=$(cd / && su -s /bin/sh "$U" -c "SSH_ORIGINAL_COMMAND='novashield-gate version' SSH_CLIENT='127.0.0.1 1 22' HOME='$H' $L/gate" 2>&1 || true)
-  echo "$R"
-  case "$R" in *root=ok*) echo "gate self-test ok" ;; *) echo "NovaShield: gate self-test FAILED"; exit 1 ;; esac
-  for f in /etc/ssh/ssh_host_*_key.pub; do [ -f "$f" ] && ssh-keygen -lf "$f"; done
+  for f in /etc/ssh/ssh_host_*_key.pub; do [ ! -f "$f" ] || ssh-keygen -lf "$f" || true; done
 fi
 if [ -n "$NS_AGENT_URL" ]; then
   # push agent: the server reports to NovaShield, NovaShield never logs in here
@@ -386,29 +453,11 @@ def update_command(url: str) -> str:
 
 
 def rollback_script(user: str) -> str:
-    """Undo a failed switch to the gate (restores the account's previous sudo rule and keys)."""
+    """Undo a failed switch to the gate: sudo rule, keys, password mark, shell, owners and modes, and the account if it is a new one."""
     if not USER_RE.match(user):
         raise GateError("invalid user")
-    return f"""E=/etc/novashield; U={user}
-H=$(awk -F: -v u="$U" '$1==u{{print $6}}' /etc/passwd)
-AK=$H/.ssh/authorized_keys
-if [ -f "$E/backup.sudoers" ]; then cat "$E/backup.sudoers" > /etc/sudoers.d/$U; chmod 440 /etc/sudoers.d/$U; elif [ -f "$E/backup.sudoers.none" ]; then rm -f /etc/sudoers.d/$U; fi
-# root writes in the account's home only where root owns the directories; elsewhere the account does it itself
-rootdir() {{ [ -d "$1" ] && [ ! -L "$1" ] && [ -n "$(find "$1" -maxdepth 0 -user 0 ! -perm -0020 ! -perm -0002 2>/dev/null)" ]; }}
-PUT='{PUT_FILE}'
-OK=1
-if [ -f "$E/backup.authorized_keys" ]; then SIZE=$(wc -c < "$E/backup.authorized_keys" | tr -d ' '); fi
-if [ -n "$H" ] && rootdir "$H" && rootdir "$H/.ssh"; then
-  if [ -f "$E/backup.authorized_keys" ]; then [ ! -L "$AK" ] && sh -c "$PUT" sh "$AK" "$SIZE" < "$E/backup.authorized_keys" || OK=0
-  elif [ -f "$E/backup.authorized_keys.none" ]; then rm -f "$AK"; fi
-elif [ -n "$H" ]; then
-  if [ -f "$E/backup.authorized_keys" ]; then (cd / && su -s /bin/sh -c "$PUT" "$U" sh "$AK" "$SIZE" < "$E/backup.authorized_keys") || OK=0
-  elif [ -f "$E/backup.authorized_keys.none" ]; then (cd / && su -s /bin/sh -c 'rm -f "$1"' "$U" sh "$AK" </dev/null); fi
-fi
-if [ $OK = 0 ]; then echo "could not write $AK - the previous keys are in $E/backup.authorized_keys"; exit 1; fi
-rm -f "$E"/backup.*
-echo "restored the previous access"
-"""
+    return (f"E=/etc/novashield; U={user}\n{UNDO}"
+            '[ "$(sed -n \'s/^user //p\' "$E/backup.account" 2>/dev/null)" = "$U" ] || { echo "nothing to restore"; exit 0; }\nundo\n')
 
 
 def cleanup_backups_script() -> str:
@@ -539,6 +588,9 @@ def parse_version(text: str) -> dict[str, Any] | None:
             "files": kv.get("files", ""), "root_ok": "root=ok" in text,
             "shield_disabled": "shield=disabled-on-host" in text, "sudo_full": "sudo=full" in text.split(),
             "cover": _cover(kv.get("cover", "")),
+            "removes": kv.get("removes") == "1",  # NovaShield may take back its firewall rules at every tier
+            # the account NovaShield uses is somebody's: what shows it
+            "account": (re.search(r"^account=([\x20-\x7e]{1,300})", text, re.M) or [None, ""])[1],
             # lowest Port Guard limits of this server; [] = a gate that does not know port ranges either
             "pg": [int(x) for x in kv["pg"].split(",")] if re.fullmatch(r"\d{1,7},\d{1,7},\d{1,7}", kv.get("pg", "")) else [],
             # gate version that rendered the loaded ruleset; "old" = before gates recorded it; None = gate does not report it
@@ -571,14 +623,15 @@ def state_of(info: dict[str, Any] | None) -> str:
 
 
 def access_record(info: dict[str, Any] | None, checked: str) -> dict[str, Any]:
+    whose = {"account": info["account"]} if info and info.get("account") else {}
     if info and info.get("forced"):
         return {"mode": "gate", "tier": info["tier"] if info["tier"] in TIERS else "monitor", "version": info["version"],
                 "state": state_of(info), "from": info.get("from", ""), "user": info.get("user", ""),
                 "shield_disabled": info.get("shield_disabled", False), "sudo_full": info.get("sudo_full", False),
                 "cover": info.get("cover") or list(DEFAULT_COVER), "pg": info.get("pg") or [], "shield_gate": info.get("shield_gate"),
                 "release": info.get("release", ""), "seq": info.get("seq", 0), "updates": info.get("updates", ""),
-                "checked": checked}
-    return {"mode": "legacy", "gate_installed": bool(info), "checked": checked}
+                "removes": info.get("removes", False), "checked": checked, **whose}
+    return {"mode": "legacy", "gate_installed": bool(info), "checked": checked, **whose}
 
 
 def renderer(access: dict[str, Any] | None) -> str:
@@ -600,6 +653,8 @@ def allows(access: dict[str, Any] | None, capability: str) -> bool:
             TIER_RANK.get(access.get("tier", "monitor"), 1) >= TIER_RANK[CAPABILITY[capability]]
     if access.get("mode") != "gate":
         return True  # legacy: NovaShield has full sudo
+    if capability == "cleanup" and access.get("removes"):
+        return True
     return TIER_RANK.get(access.get("tier", "monitor"), 1) >= TIER_RANK[CAPABILITY[capability]]
 
 

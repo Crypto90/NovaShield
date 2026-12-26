@@ -18,7 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, geo, honeypot, honeyworld, sensors, monitors, notify, realtime, scheduler, ssh_honeypot, telegram_bot
+from . import __version__, geo, honeypot, honeyworld, sensors, monitors, notify, realtime, scheduler, ssh_honeypot, telegram_bot, vitals
 from .api import act_routes, agent_routes, ai_routes, auth_routes, host_routes, monitor_routes, sso_routes, system_routes, trap_routes, waf_routes
 from .api.common import SafeJSONResponse
 from .config import get_settings
@@ -74,7 +74,9 @@ async def lifespan(app: FastAPI):
                                        app_settings.get("honeypot_ssh_ai", True), honeyworld.options(app_settings))
         sensors.reconcile()
         await asyncio.to_thread(geo.load_local)
+        vitals.start()
         task = asyncio.get_running_loop().create_task(scheduler.loop())  # its first tick refreshes the network blocks from that data
+        vital_task = asyncio.get_running_loop().create_task(vitals.loop())
     log.info("NovaShield %s started (data: %s)", __version__, settings.data_dir)
     try:
         from . import autoupdate
@@ -85,8 +87,11 @@ async def lifespan(app: FastAPI):
     yield
     if task:
         task.cancel()
+        vital_task.cancel()
+        vitals.stop()
         mon_task.cancel()
         tg_task.cancel()
+    await notify.stop()
     realtime.stop_all()
     dog.stop()
     sensors.stop_all()
@@ -333,8 +338,8 @@ def create_app() -> FastAPI:
     app.include_router(trap_routes.router)
 
     @app.get("/healthz", include_in_schema=False)
-    async def healthz():  # needs no worker thread and no database: it answers as long as the event loop runs
-        return {"ok": True}
+    async def healthz():  # needs no worker thread and no database: the background loops have said how they are (vitals.py)
+        return {"ok": True} if vitals.healthy() else JSONResponse({"ok": False}, status_code=503)
 
     app.mount("/assets", StaticFiles(directory=WEB / "assets"), name="assets")
 

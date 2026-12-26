@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from .models import Setting
+from .values import number
 
 DEFAULTS: dict[str, Any] = {
     # Scanning
@@ -99,7 +100,7 @@ DEFAULTS: dict[str, Any] = {
     # Notifications
     "notify_cooldown_minutes": 60,
     "notify_summary_minutes": 60,  # blocked attackers & honeypot hits: one summary per window (0 = one message each)
-    "notify_max_per_hour": 20,  # per channel; critical alerts always go out (0 = no limit)
+    "notify_max_per_hour": 20,  # per channel, critical alerts on top (0 = no limit)
     "notify_actions": True,  # action buttons in notifications (block, approve, isolate ...) - links need public_url
     "notify_action_hours": 24,  # how long an action link stays valid
     "public_url": "",
@@ -110,18 +111,43 @@ DEFAULTS: dict[str, Any] = {
 }
 
 
+MAX_BAN_HOURS = 24 * 365 * 10
+# Durations outside these limits are cut to them, when they are saved and when they are read: whatever somebody typed for
+# "forever" is a time the rest of NovaShield can calculate with.
+LIMITS: dict[str, tuple[float, float]] = {
+    "scan_interval_minutes": (15, 30 * 1440), "probe_interval_minutes": (1, 1440), "discovery_interval_minutes": (0, 365 * 1440),
+    "retention_days": (7, 3650), "backup_keep": (0, 365), "shield_score_decay_hours": (0, MAX_BAN_HOURS),
+    "shield_botnet_auto_block_hours": (0, MAX_BAN_HOURS), "shield_botnet_auto_block_expire_days": (0, 3650),
+    "health_sustain_minutes": (0, 90), "health_crit_sustain_minutes": (0, 90),  # the live stream keeps the values of an hour
+    "health_disk_forecast_days": (0, 365), "notify_cooldown_minutes": (0, 7 * 1440), "notify_summary_minutes": (0, 1440),
+    "notify_action_hours": (1, 8760),
+}
+
+
+def limited(key: str, value: Any) -> Any:
+    """The value of a setting within its limits - the default for something that is no number."""
+    if key == "shield_ban_hours":
+        hours = [number(h, 0, float("inf"), 0) for h in (value if isinstance(value, list) else [value])]
+        return [min(h, MAX_BAN_HOURS) for h in hours if h > 0] or copy.deepcopy(DEFAULTS[key])
+    if key not in LIMITS:
+        return value
+    low, high = LIMITS[key]
+    n = min(high, max(low, number(value, float("-inf"), float("inf"), DEFAULTS[key])))
+    return int(n) if isinstance(DEFAULTS[key], int) else n
+
+
 def get_setting(db: Session, key: str) -> Any:
     row = db.get(Setting, key)
     if row is None:
         return copy.deepcopy(DEFAULTS.get(key))
-    return row.value
+    return limited(key, row.value)
 
 
 def all_settings(db: Session) -> dict[str, Any]:
     out = copy.deepcopy(DEFAULTS)
     for row in db.query(Setting).all():
         if row.key in DEFAULTS:
-            out[row.key] = row.value
+            out[row.key] = limited(row.key, row.value)
     return out
 
 
@@ -133,11 +159,13 @@ def set_settings(db: Session, values: dict[str, Any]) -> dict[str, Any]:
         if isinstance(default, bool):
             value = bool(value)
         elif isinstance(default, int) and not isinstance(default, bool):
-            value = int(value)
+            value = int(limited(key, float(value)))
         elif isinstance(default, float):
             value = float(value)
         elif isinstance(default, list) and not isinstance(value, list):
             raise ValueError(f"{key} must be a list")
+        elif isinstance(default, list):
+            value = limited(key, value)
         elif isinstance(default, str):
             value = str(value)
         row = db.get(Setting, key)

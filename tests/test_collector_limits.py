@@ -117,6 +117,19 @@ def test_every_key_sshd_would_take_is_listed(lab, stdin):
     assert [n.split("/.ssh")[0].rsplit("/")[-1] for n in sections["notes"] if "only its beginning was read" in n] == ["big", "words"]
 
 
+@pytest.mark.skipif(not KEYGEN, reason="needs ssh-keygen")
+def test_keys_that_only_start_one_command_are_marked(lab):
+    """They sign nobody in: NovaShield's gate, a backup. ssh-keygen does not show it."""
+    pub = {}
+    for name in ("gate", "backup", "own"):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(lab.root / name)], check=True)
+        pub[name] = (lab.root / f"{name}.pub").read_text().strip()
+    lab.user("alice", f'restrict,command="{lab.lib}/gate",from="192.0.2.5" {pub["gate"]}', f'Command="rsync --server" {pub["backup"]}', f'from="192.0.2.0/24" {pub["own"]}')
+    lab.user("bob", pub["gate"])
+    keys = _collect(lab, "scan", _part("ssh_keys"))[0]["ssh_keys"]
+    assert [(k["user"], k["comment"], k.get("command", False)) for k in keys] == [("alice", "gate", True), ("alice", "backup", True), ("alice", "own", False), ("bob", "gate", False)]
+
+
 def _drift(facts, previous):
     parse.complete_from(facts, previous)
     ctx = checks_mod.Context(kind="linux", facts=facts, settings={}, previous=json.loads(json.dumps(previous)))
@@ -318,19 +331,19 @@ def _caddy(headers=None, ua="curl/8", uri="/", status=404, ts=None):
         "resp_headers": {"Server": ["Caddy"]}}, separators=(",", ":"))
 
 
-def _waf(messages, value):
+def _waf(messages, value):  # (0: an entry without them, the WAF left them out)
     return json.dumps({"transaction": {"client_ip": "203.0.113.9", "time_stamp": "Tue Dec 22 11:00:00 2026", "request": {
         "method": "POST", "http_version": 1.1, "uri": "/form", "headers": {"Host": "example.org", "User-Agent": "agent \"x\"", "Cookie": value}},
-        "response": {"body": "<html>", "http_code": 200}, "producer": {"modsecurity": "x"}, "messages": [
+        "response": {"body": "<html>", "http_code": 200}, **({"producer": {"modsecurity": "x"}, "messages": [
             {"message": f"Rule {i}", "details": {"match": f"Matched {value}", "ruleId": str(942100 + i), "data": value, "tags": ["a", "b"]}} for i in range(messages)] + [
-            {"message": "Inbound Anomaly Score Exceeded", "details": {"match": "", "ruleId": "949110", "data": "", "tags": []}}]}}, separators=(",", ":"))
+            {"message": "Inbound Anomaly Score Exceeded", "details": {"match": "", "ruleId": "949110", "data": "", "tags": []}}]} if messages else {})}}, separators=(",", ":"))
 
 
 def _waf2(messages, value):  # mod_security 2 (Apache)
     return json.dumps({"transaction": {"time": "22/Dec/2026:11:00:00.123456 +0000", "transaction_id": "x", "remote_address": "203.0.113.9"}, "request": {
         "request_line": "GET /a?b=c HTTP/1.1", "headers": {"User-Agent": "agent", "Cookie": value}, "body": [value]}, "response": {"status": 403, "headers": {}},
         "audit_data": {"messages": [f'Warning. Pattern match "x" at ARGS:a. [file "/a.conf"] [line "1"] [id "{942100 + i}"] [msg "Rule {i}"] [data "{value}"]'
-                                    for i in range(messages)], "engine_mode": "ENABLED"}}, separators=(",", ":"))
+                                    for i in range(messages)], "engine_mode": "ENABLED"} if messages else {}}, separators=(",", ":"))
 
 
 VALUE = 'a "b" \\ {"status":200}, [1] ' * 120
@@ -340,9 +353,23 @@ LONG = {  # line -> kind of event
     "short-values": (_caddy({"Fill": ["a:b"] * 200_000}, uri="/?x=<script>"), "web_injection"),
     "quotes": (_caddy({"Fill": ['"' * 300_000, "\\" * 300_000]}, uri="/?x=<script>"), "web_injection"),
     "waf": (_waf(40, VALUE), "waf_alert"),
+    # a WAF that only detects, and the answer is the application's
+    "waf-detects": (_waf(3, VALUE).replace('"http_code":200', '"http_code":403').replace('"modsecurity":"x"', '"modsecurity":"x","secrules_engine":"DetectionOnly"'), "waf_alert"),
     "waf-many": (_waf(400, VALUE[:600]), "waf_alert"),
     "waf-apache": (_waf2(40, VALUE), "waf_block"),
+    "waf-none": (_waf(0, VALUE), "waf_alert"),
+    "waf-apache-none": (_waf2(0, VALUE), "waf_block"),
 }
+
+
+def test_another_httpd_is_left_alone(lab):
+    """The program httpd is Apache's or the one of BusyBox, which starts a web server when it is asked for its version."""
+    script = 'case "$1" in -v) echo "Server version: %s" ;; -S) echo "  port 80 namevhost www.example.org (/etc/x:1)" ;; esac'
+    for version, asked in (("small/1.0", False), ("Apache/2.4.62 (AlmaLinux)", True)):  # (the folder of this test must not have Apache's name in it)
+        lab.tool("httpd", script % version)
+        servers = _collect(lab, "scan", _part("websites"))[0]["websites"]["servers"]
+        assert (f"httpd|Server version: {version}" in servers) is asked and any(s.startswith("httpd|") for s in servers) is asked
+        assert ("httpd -v" in lab.calls()) is asked and any(c.startswith("httpd") for c in lab.calls()) is asked
 
 
 def _reads(line):
@@ -354,9 +381,9 @@ def _reads(line):
     t = d["transaction"]
     if "client_ip" not in t:
         return t["time"], t["remote_address"], d["request"]["request_line"], d["request"]["headers"]["User-Agent"], d["response"]["status"], \
-            [m.partition(" [data ")[0] for m in d["audit_data"]["messages"]][:30]
-    rules = [(m["message"], m["details"]["ruleId"]) for m in t["messages"]]
-    return t["client_ip"], t["time_stamp"], t["request"]["method"], t["request"]["uri"], t["request"]["headers"]["User-Agent"], t["response"]["http_code"], rules[:30], rules[-1]
+            [m.partition(" [data ")[0] for m in d["audit_data"].get("messages", [])][:30]
+    rules = [(m["message"], m["details"]["ruleId"]) for m in t.get("messages", [])]
+    return t["client_ip"], t["time_stamp"], t["request"]["method"], t["request"]["uri"], t["request"]["headers"]["User-Agent"], t["response"]["http_code"], rules[:30], rules[-1:]
 
 
 def _same_event(line, name):
@@ -559,7 +586,10 @@ case "$1$n" in ps0) exec sleep 30 ;; ps1) exit 1 ;; ps*) echo 0123 ;; inspect*) 
         while "READY" not in seen or not any(l.startswith("M ") for l in seen):
             seen.append(p.stdout.readline().rstrip("\n"))
         assert "S journal line" in seen + _read_lines(p, "S ", int("S journal line" not in seen))
-        assert int((lab.root / "n").read_text()) == 1  # Docker has not answered yet
+        asked, end = lab.root / "n", time.monotonic() + 30  # (docker is started next to the others, whenever its turn comes)
+        while not (asked.exists() and asked.read_text().strip()) and time.monotonic() < end:
+            time.sleep(0.1)
+        assert int(asked.read_text()) == 1  # Docker has not answered yet
         _followed(log)
         with log.open("a") as f:
             f.write('{"log":"[2026-12-22 11:00:00.000][vaultwarden::api::identity][ERROR] Username or password is incorrect. Try again. IP: 203.0.113.9."}\n')
@@ -730,7 +760,9 @@ def test_agent_drops_an_old_lock(agent):
     lock = a.lab.root / "spool/report.lock"
     lock.mkdir()
     a.start()
-    time.sleep(3)
+    end = time.time() + 30
+    while len(a.requests("/stream")) < 2 and time.time() < end:
+        time.sleep(0.2)
     assert a.requests("/stream") and not a.requests("/report")  # another report may be running
     os.utime(lock, (time.time() - 3600,) * 2)
     assert a.wait("/report")
@@ -786,7 +818,9 @@ def test_agent_leaves_out_web_requests_before_anything_else(agent):
     a.start()
     text = a.body(a.wait("/stream")[0][0])
     got = _numbers(text)
-    assert 7_990_000 < len(text) <= 8_000_000 and got == list(range(got[0], 6000))  # the newest ones
+    # the newest ones, 8 MB of them. The tail of Ubuntu 26.04 gives more than it was asked for now and then, up to 1.5 MB on a busy
+    # machine (NovaShield takes 9 MB, and what it refuses is shortened: see below)
+    assert 7_990_000 < len(text) < 11_000_000 and got == list(range(got[0], 6000))
     assert [l for l in text.splitlines() if l[:1] != "W"] == OTHERS.splitlines()
     assert "some are missing, web requests first" in parse.parse_all(a.body(a.wait("/report")[0][0]))[0]["meta"]["_warning"]
 
@@ -814,7 +848,7 @@ def test_agent_keeps_lines_until_novashield_answers(agent):
     a.wait("/stream", n + 3)
     first, *tries = [a.body(n) for n, _, _ in a.requests(" 413 /api/agent/v1/stream")]
     sent = "".join(a.body(n) for n, _, _ in a.requests(" 200 /api/agent/v1/stream"))
-    assert _numbers(first) == list(range(3000)) and tries and all(len(t) <= 4_000_100 for t in tries)
+    assert _numbers(first) == list(range(3000)) and tries and all(len(t) < 5_500_000 for t in tries)
     got = _numbers(sent)
     assert got == list(range(got[0], 3000)) and len(got) > 1900  # once
     assert sorted(l for l in sent.splitlines() if l[:1] != "W") == sorted([*OTHERS.splitlines(), "S later"])

@@ -20,12 +20,15 @@ import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import __version__
 from .config import get_settings
 from .crypto import Vault
+from .db import session_scope
+from .models import Setting
 
 log = logging.getLogger("novashield.backup")
 MAGIC = b"NSBACKUP1\n"
@@ -324,6 +327,45 @@ def auto_backup(keep: int = 7) -> Path:
     for old in snaps[:-(keep if keep > 0 else 7)]:
         old.unlink(missing_ok=True)
     return dest
+
+
+_unsaved: dict[str, dict[str, Any]] = {}  # what the database did not take, for example because the volume is full
+
+
+def state(db, setting: str) -> dict[str, Any]:
+    """What is remembered about the backups under this setting: "backup_state" or "offsite"."""
+    row = db.get(Setting, setting)
+    return {**(row.value if row is not None and isinstance(row.value, dict) else {}), **_unsaved.get(setting, {})}
+
+
+def remember(setting: str, values: dict[str, Any]) -> None:
+    """Whether a failure was told must be known the next time, whatever became of the database."""
+    try:
+        with session_scope() as db:
+            db.merge(Setting(key=setting, value={**state(db, setting), **values}))
+    except Exception as exc:  # noqa: BLE001
+        _unsaved[setting] = {**_unsaved.get(setting, {}), **values}
+        log.warning("%s cannot be stored: %s", setting, exc)
+    else:
+        _unsaved.pop(setting, None)
+
+
+def outcome(before: dict[str, Any], name: str, key: str, error: str) -> dict[str, Any]:
+    """What to remember after an automatic backup. That it fails is told once, and every week it goes on; then that it works again."""
+    from .notify import notify
+
+    now, told = time.time(), before.get("failed_told") or 0
+    if not error:
+        if told:
+            notify("backup", "low", f"{name} works again", dedup_key=f"{key}:ok", link_path="/#/settings/backup", heard="high")
+        return {"failed_since": 0, "failed_told": 0}
+    since = before.get("failed_since") or now
+    if now - told >= 7 * 86400:
+        days = int((now - since) / 86400)
+        notify("backup", "high", f"{name} failed" + (f" for {days} days" if days else ""),
+               f"{error[:300]}. NovaShield keeps trying and says when it works again.", dedup_key=f"{key}:fail", link_path="/#/settings/backup")
+        told = now
+    return {"failed_since": since, "failed_told": told}
 
 
 def snapshot_overdue(hours: float = 48) -> bool:

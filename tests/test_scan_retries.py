@@ -124,6 +124,11 @@ def test_waiting_times_grow_and_stay_below_the_interval():
     assert wait() == 360
     h.kind, h.scan_fails = "windows", 6  # no probes there: looked at often enough to notice that it is back
     assert wait() == 15
+    h.last_scan_at = now - timedelta(minutes=30)  # also when only a scan somebody asked for has failed
+    assert wait() == 15
+    h.scan_fails = 0
+    assert not engine.scan_due(h, now + timedelta(hours=5), EVERY)
+    h.last_scan_at, h.scan_fails = now - timedelta(hours=8), 6
     h.status = "error"
     assert wait() == 180
 
@@ -409,14 +414,15 @@ def test_silence_of_an_agent_counts_only_after_a_moment(monkeypatch, only):
     monkeypatch.setattr(scheduler, "_started", time.time() - 10)
     tick()
     assert host(hid).status == "online"  # NovaShield itself has just started
-    monkeypatch.setattr(scheduler, "_started", time.time() - 200)
+    monkeypatch.setattr(scheduler, "_started", time.time() - 400)
     tick()
     assert host(hid).status == "offline" and "stopped reporting" in host(hid).status_detail
+    assert all("/usr/local/lib/novashield/gate agent" in t for t in (host(hid).status_detail, asyncio.run(engine.test_connection(hid))["error"]))
 
 
 def test_an_agent_that_streams_without_reports(monkeypatch, only):
     sent = notes(monkeypatch)
-    hid = add_host("agent-stream", status="online", last_probe_at=utcnow() - timedelta(minutes=50), last_scan_at=utcnow() - timedelta(hours=2),
+    hid = add_host("agent-stream", status="online", last_report_at=utcnow() - timedelta(minutes=50), last_scan_at=utcnow() - timedelta(hours=2),
                    options={"access": {"mode": "agent", "tier": "monitor"}})
     only(hid)
     connect(monkeypatch, Server())
@@ -424,16 +430,18 @@ def test_an_agent_that_streams_without_reports(monkeypatch, only):
     realtime.agent_watcher(hid).last_push = time.time()
     tick()
     assert not host(hid).status_detail  # a long scan may be running
-    change(hid, last_probe_at=utcnow() - timedelta(minutes=70))
+    change(hid, last_report_at=utcnow() - timedelta(minutes=70))
     monkeypatch.setattr(scheduler, "_started", time.time() - 60)
     tick()
     assert not host(hid).status_detail  # NovaShield itself was away
     monkeypatch.setattr(scheduler, "_started", time.time() - 7200)
     tick()
-    assert host(hid).status == "online" and "its last report came on" in host(hid).status_detail and sent == []
+    assert host(hid).status == "online" and "its last report came on" in host(hid).status_detail
+    tick()
+    assert [(e, s) for e, s, _ in sent] == [("host_down", "medium")] and "no health reports" in sent[0][2]
     asyncio.run(engine.probe_host(hid, pushed=report()))
     tick()
-    assert not host(hid).status_detail
+    assert not host(hid).status_detail and [(e, s) for e, s, _ in sent[1:]] == [("host_up", "low")]
     realtime.forget(hid)
 
 
@@ -506,7 +514,7 @@ def test_a_windows_server_that_answers_nonsense_shows_an_error_once(monkeypatch)
     assert [(e, s) for e, s, _ in sent] == [("host_down", "medium")] and "could not be scanned" in sent[0][2]
     connect(monkeypatch, Server(windows()))
     asyncio.run(engine.scan_host(hid))
-    assert host(hid).status == "online" and host(hid).scan_fails == 0 and len(sent) == 1
+    assert host(hid).status == "online" and host(hid).scan_fails == 0 and [t.split(" of ")[0] for _, _, t in sent[1:]] == ["First scan"]
 
 
 # --------------------------------------------------------------------------- releases

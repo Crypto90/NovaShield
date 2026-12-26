@@ -38,7 +38,7 @@ CUT='
   BEGIN {
     BS = "\\\\\\\\"; while (length(BS) < 4096) BS = BS BS
     i = split("ts time time_stamp status user_id client_ip remote_ip remote_address remoteaddr method uri request request_line headers " \
-              "transaction response http_code audit_data messages message details ruleid log parts", x, " ")
+              "transaction response http_code producer secrules_engine audit_data messages message details ruleid log parts", x, " ")
     for (; i > 0; i--) WANT[x[i]] = 1
     HEAD["user-agent"] = HEAD["referer"] = 1
   }
@@ -218,7 +218,7 @@ metrics() {
       f == 1 && $1 == "cpu" { t = 0; for (i = 2; i <= 9 && i <= NF; i++) t += $i; idle = $5 + $6 }
       f == 2 { sub(":", "", $1); m[$1] = $2 }
       f == 3 { load = $1 }
-      f == 4 && FNR > 1 && $5 ~ /%$/ && $1 ~ /^\// { mnt = $6; for (i = 7; i <= NF; i++) mnt = mnt " " $i; d = d "|" $1 " " $5 " " mnt }
+      f == 4 && FNR > 1 && $5 ~ /%$/ && $1 !~ /^(tmpfs|devtmpfs|overlay|squashfs|shm|udev|none|efivarfs|nsfs|cgroup2?)$/ { mnt = $6; for (i = 7; i <= NF; i++) mnt = mnt " " $i; d = d "|" $1 " " $5 " " mnt }
       END {
         split(prev, p, " "); cpu = -1
         if (p[1] > 0 && t - p[1] > 0) cpu = 100 * (1 - (idle - p[2]) / (t - p[1]))

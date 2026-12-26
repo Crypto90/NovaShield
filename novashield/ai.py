@@ -834,7 +834,7 @@ async def chat(user_id: int, username: str, message: str, conversation_id: int |
 # --------------------------------------------------------------------------- Autopilot
 
 _incident_times: deque = deque()
-_budget_notice = [0.0]
+_hour_told = 0.0  # when the used-up hourly limit was reported
 _recent_keys: dict[str, float] = {}
 _tasks: set[asyncio.Task] = set()
 
@@ -859,6 +859,7 @@ def on_event(event: str, severity: str, title: str, message: str, host: str, ded
 
 
 async def _maybe_triage(event: str, severity: str, title: str, message: str, host: str, dedup_key: str | None) -> None:
+    global _hour_told
     try:
         with session_scope() as db:
             cfg = get_config(db)
@@ -887,11 +888,11 @@ async def _maybe_triage(event: str, severity: str, title: str, message: str, hos
         reserve = max(1, budget // 4)  # the last quarter of the budget is kept for critical events
         if len(_incident_times) >= budget or (severity != "critical" and len(_incident_times) >= budget - reserve):
             log.warning("AI Autopilot incident budget exhausted, skipping: %s", title)
-            if now - _budget_notice[0] > 3600:
-                _budget_notice[0] = now
+            if now - _hour_told > 86400:
+                _hour_told = now
                 notify("ai", "medium", "AI Autopilot budget reached",
                        f"{len(_incident_times)} incidents in the last hour - further events are not triaged by the AI until "
-                       "the hour is over (critical events keep a reserve). Normal alerts and the Active Shield continue. "
+                       "the hour is over (critical events keep a reserve). Normal alerts and the Active Shield continue. Said once a day. "
                        "Many incidents from one network usually mean a noisy attacker, not many attacks.",
                        dedup_key="ai-budget")
             return

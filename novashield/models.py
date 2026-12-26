@@ -117,6 +117,7 @@ class Host(Base):
     scan_fails: Mapped[Optional[int]] = mapped_column(Integer, default=0, nullable=True)  # attempts since the last completed scan
     scan_told: Mapped[Optional[bool]] = mapped_column(Boolean, default=False, nullable=True)  # ... and whether somebody was told
     last_probe_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    last_report_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # the last scan or probe that got through
     score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     grade: Mapped[Optional[str]] = mapped_column(String(4), nullable=True)
     health_score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -189,6 +190,7 @@ class Finding(Base):
     remediation: Mapped[str] = mapped_column(Text, default="")
     playbook: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     accepted: Mapped[bool] = mapped_column(Boolean, default=False)
+    items: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)  # what the check named (findings.py); null: a scan before 0.6.3
 
 
 class Vulnerability(Base):
@@ -249,7 +251,7 @@ class Job(Base):
 
 
 class RiskAcceptance(Base):
-    """An accepted risk: the check no longer counts against the score."""
+    """An accepted risk: what a check found then no longer counts against the score and is not told."""
 
     __tablename__ = "risk_acceptances"
     __table_args__ = (UniqueConstraint("check_id", "host_id"),)
@@ -260,6 +262,10 @@ class RiskAcceptance(Base):
     created_by: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # title of the finding -> {severity, items, reason, by, at, until, next: servers whose next scan names the items}; null: accepted
+    # before 0.6.3, the check as a whole
+    covers: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    taken: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)  # such a one: the servers whose findings are in covers
 
 
 class ThreatIP(Base):
@@ -294,6 +300,7 @@ class ThreatIP(Base):
     # whose word the score is: server id -> [points, when they arrived], "0" for NovaShield's own decoys (shield.credit)
     shares: Mapped[Optional[dict]] = mapped_column(JSON, default=dict, nullable=True)
     held_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)  # not blocked yet: this server's blocks of the hour are used up
+    told_until: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # monitor mode: the same attacker is no news before this time
 
 
 class ThreatEvent(Base):

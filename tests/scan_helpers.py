@@ -94,7 +94,7 @@ def quiet_scheduler(monkeypatch, *due: str) -> None:
     async def nothing(*args, **kwargs):
         return None
 
-    monkeypatch.setattr(scheduler, "_state", {k: 0.0 if k in due else time.time() + 1e6 for k in scheduler._state})
+    monkeypatch.setattr(scheduler, "_state", {k: 0.0 if k in (*due, "deciding") else time.time() + 1e6 for k in scheduler._state})
     monkeypatch.setattr(scheduler, "_briefing_day", scheduler.datetime.now().strftime("%Y-%m-%d"))
     monkeypatch.setattr(scheduler, "in_window", lambda *a: False)
     monkeypatch.setattr(scheduler, "_offsite_tick", lambda: None)

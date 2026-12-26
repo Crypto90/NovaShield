@@ -9,7 +9,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import event
 
-from novashield import honeypot, realtime, scheduler, shield
+from novashield import honeypot, realtime, scheduler, shield, vitals
 from novashield.db import get_engine, session_scope
 from novashield.models import Host, Setting, ThreatEvent, ThreatIP, utcnow
 
@@ -226,6 +226,22 @@ def test_the_scheduler_decides_beside_the_event_loop_and_once_at_a_time(servers,
         return waited
     assert asyncio.run(run_twice()) < 0.3 and runs == [False]
     assert pushed == [["203.0.113.9"]]  # a block goes out at once, whoever decided it
+
+
+def test_nothing_is_decided_while_the_database_cannot_be_written(servers, monkeypatch):
+    """The decision could not be stored: the same source would be blocked again with every run and use up the server's hour."""
+    a, _, _ = servers
+    report(a, ["203.0.113.9"], shield_mode="off")
+    runs = []
+    monkeypatch.setattr(scheduler, "_decide_blocks", lambda: runs.append(1))
+    vitals.failed("database", "database or disk is full")
+    try:
+        asyncio.run(scheduler._decide())
+        assert runs == []
+    finally:
+        vitals.ok("database")
+    asyncio.run(scheduler._decide())
+    assert runs == [1]
 
 
 def test_a_decision_does_not_depend_on_how_many_events_are_stored(servers):

@@ -4,13 +4,17 @@ import pytest
 from fastapi.testclient import TestClient
 
 from novashield.api import auth_routes
+from novashield.db import session_scope
 from novashield.main import create_app
+from novashield.models import User
 
 H = {"X-NovaShield": "1"}
 
 
 @pytest.fixture(scope="module")
 def client():
+    with session_scope() as db:  # here NovaShield starts for the first time, whatever ran before in this process
+        db.query(User).delete()
     with TestClient(create_app(), base_url="https://testserver") as c:
         yield c
 

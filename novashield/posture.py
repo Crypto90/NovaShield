@@ -16,7 +16,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from .models import ApiToken, Host, Passkey, Scan, User, utcnow
+from .models import ApiToken, Host, NotificationChannel, Passkey, Scan, User, utcnow
 from .settings_store import all_settings
 
 
@@ -175,6 +175,21 @@ def evaluate(db: Session, request_scheme: str = "https", request_ip: str = "", p
                              "give the other." if risky else ""),
                          "Keep this server on the 'monitor' tier (or the push agent), protect its root accounts, and keep "
                          "the vault key outside the data volume (NOVASHIELD_SECRET_KEY)."))
+
+    # does it work, and does anybody hear about it
+    from . import vitals
+
+    wrong = vitals.problems()
+    out.append(_item("NS-SELF", "NovaShield's own background work", "fail" if wrong else "pass",
+                     "; ".join(f"{p['text']}{' (' + p['error'] + ')' if p['error'] else ''}" for p in wrong) or "Scans, probes, block decisions and the database work.",
+                     "docker logs novashield says more. Check the disk with NovaShield's data, then restart the container." if wrong else ""))
+    channels = db.query(NotificationChannel).filter(NotificationChannel.enabled.is_(True)).all()
+    broken = [c.name for c in channels if str(c.last_status or "").startswith("error")]
+    if not channels or len(broken) == len(channels):
+        out.append(_item("NS-ALERTS", "Alarms reach somebody", "fail" if broken else "warn",
+                         f"The last message could not be delivered on any channel: {', '.join(broken[:5])}." if broken else
+                         "No notification channel is switched on: alarms are only shown here.",
+                         "Settings -> Notifications: set up a channel and press Test.", "#/settings/notifications"))
 
     # outward links and tokens
     if s.get("notify_actions", True) and s.get("public_url"):

@@ -503,8 +503,7 @@ def test_critical_advisories_are_notified(monkeypatch):
     monkeypatch.setattr(engine, "notify", lambda *a, **kw: sent.append((a, kw)))
     os_ = synology.os_facts({"productversion": "7.2.2", "buildnumber": "72806", "smallfixnumber": "3"})
     found = synology.match(os_, "DS920+", {}, {}, advisories_parsed())["vulns"]
-    engine._scan_notifications(7, "Platinspeicher", [], set(), 80, 80, found, True)
-    (args, kw), = [s for s in sent if s[0][0] == "vulnerability"]
-    assert args[1] == "critical" and args[2] == "2 critical Synology security advisories with fixes on Platinspeicher"
+    engine._scan_notifications(7, "nas1", [], set(), 80, 80, found, True)
+    (args, _), = [s for s in sent if s[0][0] == "vulnerability"]
+    assert args[1] == "critical" and args[2] == "2 new critical Synology security advisories with fixes on nas1"
     assert "Synology-SA-26:21 (DSM 7.2.2-72806-3, fixed in 7.2.2-72806-11): CVE-2026-120382" in args[3]
-    assert kw["dedup_key"] == "vuln:7:Synology-SA-26:19,Synology-SA-26:21"

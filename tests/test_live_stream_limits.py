@@ -224,7 +224,7 @@ def test_repeated_and_many_alerts_leave_room_for_the_others(host):
     wrong = line("sudo: www-data : 1 incorrect password attempt ; TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/bin/sh")
     disk = [line(f"kernel: Buffer I/O error on dev sdb1, logical block {i}, async page read") for i in range(60)]
     realtime.agent_push(host.id, "\n".join([wrong] * 60 + disk + last))
-    assert sorted(host.sent) == sorted({f"Failed sudo password for www-data on {name}", f"Disk / filesystem errors on {name}"} | named)
+    assert sorted(host.sent) == sorted({f"Failed sudo password for www-data on {name}", f"Disk / filesystem errors (sdb) on {name}"} | named)
     assert realtime.skipped_note(host.id) == ""  # every line was read
     host.sent.clear()
     many = [line(f"su[9]: FAILED SU (to user{i}) www-data on pts/0") for i in range(realtime.MAX_ALERTS + 5)] * 2

@@ -41,6 +41,25 @@ def split_lines(text: str) -> list[str]:
     return [x[:-1] if x.endswith("\r") else x for x in lines]
 
 
+class CutOff(Exception):
+    """A report that ends too early: its collector was stopped, or there was no room to write it."""
+
+
+def check_end(output: str, mode: str) -> None:
+    """Raises CutOff when the report of a push agent ends too early. (Over SSH the exit status tells.) A probe that ends in its logs is
+    complete enough: everything about the server's health stands in front of them."""
+    tag = re.search(r"^@@NS-([0-9a-f]{8,32}):meta\s*$", output, re.M)
+    if tag is None:  # headers without a tag are from before there were push agents
+        return
+    found = list(re.finditer(rf"^@@NS-{tag.group(1)}:(\w{{1,40}})\r?$", output, re.M | re.A))
+    names = [m.group(1) for m in found]
+    named = len(found) > 1 and "\nend=notes\n" in output[found[0].end():found[1].start()]  # (collectors before 0.6.2 end with the data of "proxmox")
+    if "notes" in names or (mode == "probe" and "processes" in names) or (names[-1] == "proxmox" and not named):
+        return
+    raise CutOff(f"the report ends in the middle (in its part \"{names[-1].replace('_', ' ')}\"): the collector on the server was stopped, or there "
+                 "was no room left for its output (df /run)")
+
+
 def split_sections(output: str) -> dict[str, list[str]]:
     """Split collector output into sections.
 
@@ -283,8 +302,8 @@ def parse_health(lines: list[str]) -> dict[str, Any]:
     else:
         h["swap_total_mb"] = 0
         h["swap_pct"] = 0.0
-    opts = (d.get("rootfs_opts") or "").split(",")
-    h["rootfs_ro"] = "ro" in opts
+    if d.get("rootfs_opts"):
+        h["rootfs_ro"] = "ro" in d["rootfs_opts"].split(",")
     if "failed_units" in d:
         h["failed_units"] = [u for u in d["failed_units"].split() if u]
     for k in ("system_state",):
@@ -509,23 +528,23 @@ def parse_firewall(lines: list[str]) -> dict[str, Any]:
     if m:
         fw["backends"].append("nftables")
         fw["details"]["nft_rules"] = _int(m.group(1), 0)
-        if any("policy drop" in l.partition("hook input ")[2] for l in lines):
+        if any("policy drop" in l.partition("hook input ")[2] and not l.startswith("ip6:") for l in lines):  # IPv4 decides, see below
             fw["active"] = True
             fw["default_deny"] = True
     if "#iptables" in text:
         fw["backends"].append("iptables")
         ipt = [l for l in lines if l.startswith("-P INPUT") or l.startswith("-A INPUT")]
-        policy_drop = any(l.startswith("-P INPUT DROP") or l.startswith("-P INPUT REJECT") for l in ipt)
         rules = [l for l in ipt if l.startswith("-A INPUT")]
         fw["details"]["iptables_input_rules"] = len(rules)
-        if policy_drop:
+        # denied by default: by the policy, or by a last rule that takes everything. IPv4 decides: the list for IPv6 behind it is one
+        # of its own, and only its beginning is known
+        four = [l for l in text.partition("#ip6tables")[0].splitlines() if l.startswith(("-P INPUT", "-A INPUT"))]
+        if any(l.startswith(("-P INPUT DROP", "-P INPUT REJECT")) for l in four) or four and re.match(r"-A INPUT -j (DROP|REJECT)( |$)", four[-1]):
             fw["active"] = True
             fw["default_deny"] = True
-        else:
-            # rules that are not just fail2ban/docker/kubernetes/novashield plumbing
-            meaningful = [l for l in rules if not any(x in l for x in ("f2b-", "DOCKER", "novashield", "cali-", "KUBE-"))]
-            if meaningful:
-                fw["active"] = True
+        # rules that are not just fail2ban/docker/kubernetes/novashield plumbing
+        elif any(not any(x in l for x in ("f2b-", "DOCKER", "novashield", "cali-", "KUBE-")) for l in ipt if not l.startswith("-P INPUT ACCEPT")):
+            fw["active"] = True
     return fw
 
 
@@ -635,6 +654,7 @@ def parse_accounts(lines: list[str]) -> dict[str, Any]:
     return {
         "uid0": m.get("uid0", []),
         "shell_users": [s.split(":")[0] for s in m.get("shell", [])],
+        "people": [s.split(":")[0] for s in m.get("shell", []) if (uid := _int((s.split(":") + [""])[1], -1)) == 0 or 1000 <= uid < 60000],
         "empty_password": m.get("emptypw", []),
         "shadow_readable": bool(m.get("shadow_readable")),
         "nopasswd": m.get("nopasswd", []),
@@ -746,7 +766,7 @@ def parse_containers(lines: list[str]) -> dict[str, Any]:
     daemon = {}
     for raw in m.get("daemon_json", []):
         daemon = _json_object(raw)
-    return {"runtimes": runtimes, "containers": containers, "sock": (m.get("sock") or [""])[0],
+    return {"runtimes": runtimes, "containers": containers, "sock": (m.get("sock") or [""])[0], "swarm": (m.get("swarm") or [""])[0],
             "daemon": daemon, "trivy": trivy, "kubernetes": m.get("k8s", [])}
 
 
@@ -762,18 +782,21 @@ def parse_kernel(lines: list[str]) -> dict[str, Any]:
             "cpu_vulns": cpu, "installed": first("installed").split(), "cpu_model": first("cpu_model")}
 
 
-def parse_ssh_keys(lines: list[str]) -> list[dict[str, str]]:
-    out = []
+def parse_ssh_keys(lines: list[str]) -> list[dict[str, Any]]:
+    out, bound = [], set()
     for line in lines:
         user, _, rest = line.partition("|")
         parts = rest.split()
         if len(parts) >= 2:
             # "256 SHA256:abc comment (ED25519)"
             fp = parts[1]
+            if parts[0] == "command":  # such a line of this key only starts one command
+                bound.add((user, fp))
+                continue
             ktype = parts[-1].strip("()") if parts[-1].startswith("(") else ""
             comment = " ".join(parts[2:-1]) if ktype else " ".join(parts[2:])
             out.append({"user": user, "fingerprint": fp, "type": ktype, "comment": comment[:120]})
-    return out
+    return [{**k, "command": True} if (k["user"], k["fingerprint"]) in bound else k for k in out]
 
 
 def parse_persistence(lines: list[str]) -> dict[str, Any]:
@@ -813,11 +836,23 @@ def complete_from(facts: dict[str, Any], previous: dict[str, Any] | None) -> Non
         facts["listening"] = sorted(facts["listening"] + old[:max(0, MAX_PORTS - len(have))], key=lambda l: (l["proto"], l["port"]))
 
 
+def _web_rules(values: list[str]) -> dict[str, dict[str, int]] | None:
+    """NovaShield's own files in the web servers: {playbook: {web server: layout}} (None: this collector does not know or could not read all)."""
+    if "read" not in values:
+        return None
+    out: dict[str, dict[str, int]] = {}
+    for m in filter(None, (re.fullmatch(r"([a-z_]{1,40})\|(nginx|apache)\|([0-9]{1,4})", v) for v in values)):
+        out.setdefault(m[1], {})[m[2]] = int(m[3])
+    return out
+
+
 def parse_websites(lines: list[str]) -> dict[str, Any]:
     m = kv_multi(lines)
     domains = sorted({d.lower() for d in m.get("domain", []) if d != "localhost" and DOMAIN_RE.fullmatch(d.lower())})
     return {"servers": m.get("server", []), "domains": domains, "ns_protect": bool(m.get("ns_protect")),
+            "rules": _web_rules(m.get("webrules", [])),
             "waf": m.get("waf", []), "waf_mode": (m.get("waf_mode") or [""])[0], "waf_policy": (m.get("waf_policy") or [""])[0],
+            "waf_own": bool(m.get("waf_own") or m.get("waf_policy")),  # NovaShield's file is there (an older gate only names its policy)
             "waf_edited": (m.get("waf_edited") or [""])[0] == "1", "waf_first": (m.get("waf_first") or [""])[0] == "1",
             "samba": (m.get("samba") or [""])[0], "samba_min_protocol": (m.get("samba_min_protocol") or [""])[0]}
 
@@ -903,7 +938,8 @@ def parse_all(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
         "process_names": [l.strip() for l in s.get("process_names", []) if l.strip()],
         "restarts": parse_restarts(s.get("restarts", [])),
         "fail2ban": parse_fail2ban(s.get("fail2ban", [])),
-        "shield": {"nft": "nft=1" in s.get("shield", []), "lines": [l for l in s.get("shield", []) if l != "nft=1" and l != "nft=0"]},
+        # ({}: a report that ends before this part)
+        "shield": {"nft": "nft=1" in s["shield"], "lines": [l for l in s["shield"] if l != "nft=1" and l != "nft=0"]} if "shield" in s else {},
     }
     if "sshd" in s:
         facts.update({

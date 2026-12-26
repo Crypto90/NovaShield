@@ -104,7 +104,7 @@ export default {
       } finally { el.disabled = false; }
     },
     async delToken(el) { await del(`/tokens/${el.dataset.id}`); reload(); },
-    async delRisk(el) { await del(`/acceptances/${el.dataset.id}`); toast("Risk acceptance revoked - applies from the next scan", "ok"); reload(); },
+    async delRisk(el) { await del(`/acceptances/${el.dataset.id}${el.dataset.title ? `?title=${encodeURIComponent(el.dataset.title)}` : ""}`); toast("Risk acceptance revoked - applies from the next scan", "ok"); reload(); },
     async totpSetup() {
       const r = await post("/auth/totp/setup");
       modal(html`<h2>Enable two-factor authentication</h2>
@@ -369,7 +369,7 @@ const VIEWS = {
         <a class="btn primary" href="${state.status.support_url}" target="_blank" rel="noopener noreferrer">☕ Support on Ko-fi</a></div></div>
     <form data-form="general" class="grid g2">
       <div class="card"><h3>Scanning</h3>${num("Full scan every (minutes)", "scan_interval_minutes", s.scan_interval_minutes)}
-        ${num("Health & attack probe every (minutes)", "probe_interval_minutes", s.probe_interval_minutes, "Lightweight: load, memory, disks, services, attack logs, shield sync.")}
+        ${num("Health & attack probe every (minutes)", "probe_interval_minutes", s.probe_interval_minutes, "Lightweight: load, memory, disks, services, attack logs, shield sync. Windows servers, routers and other devices: only whether they still answer - everything else about them comes with the full scan.")}
         ${chk("Match installed packages against known CVEs (OSV.dev)", "osv_enabled", s.osv_enabled)}
         ${chk("Refresh package lists during scans (apt/dnf update)", "refresh_package_index", s.refresh_package_index)}
         ${chk("External exposure checks (ports, TLS, headers, leaked files)", "external_scan_enabled", s.external_scan_enabled)}
@@ -379,8 +379,8 @@ const VIEWS = {
           <div class="help">Auto-patching, auto-hardening and auto-reboots only run inside this window.</div></div>
         ${num("Keep history (days)", "retention_days", s.retention_days, "Of the SSH honeypot at most the newest 5,000 sessions with a login and 20,000 without one are kept.")}
         ${num("Repeat identical alerts after (minutes)", "notify_cooldown_minutes", s.notify_cooldown_minutes)}
-        ${num("Blocked attackers & honeypot hits: one summary every (minutes)", "notify_summary_minutes", s.notify_summary_minutes, "Instead of one message per attacker. 0 = one message each (very noisy). Critical alerts are never held back.")}
-        ${num("At most messages per channel and hour", "notify_max_per_hour", s.notify_max_per_hour, "Critical alerts always go out; the next message says how many were held back. 0 = no limit.")}
+        ${num("Blocked attackers & honeypot hits: one summary every (minutes)", "notify_summary_minutes", s.notify_summary_minutes, "Instead of one message per attacker. 0 = one message each (very noisy). Critical alerts and a device of your own network go out at once.")}
+        ${num("At most messages per channel and hour", "notify_max_per_hour", s.notify_max_per_hour, "One server gets at most a quarter of it. What is over the limit follows as one message, important things within minutes. Less important messages never keep a more severe one back. 0 = no limit.")}
         <div class="field"><label>Public URL of NovaShield (for links in alerts)</label><input name="public_url" value="${s.public_url}" placeholder="https://novashield.home.lan:8443"></div>
         ${chk("Action buttons in notifications (block attacker, approve AI proposal, isolate server)", "notify_actions", s.notify_actions)}
         <div class="help" style="margin-top:-4px">Telegram buttons work right away; ntfy, e-mail and chat links need the public URL above (reachable from your phone, e.g. via VPN).
@@ -396,7 +396,7 @@ const VIEWS = {
     const s = d.settings.values;
     return html`<form data-form="shield" class="grid g2">
       <div class="card"><h3>Detection & blocking</h3>${num("Block threshold (threat score)", "shield_threshold", s.shield_threshold, "≈20 failed SSH logins, 4 exploit probes, 2 injection attempts, 1 login attempt at the SSH honeypot or 1 visitor of a decoy port who answers it or speaks another protocol (details below).")}
-        <div class="field"><label>Ban durations in hours (escalating)</label><input name="shield_ban_hours" value="${(s.shield_ban_hours || []).join(", ")}"></div>
+        <div class="field"><label>Ban durations in hours (escalating)</label><input name="shield_ban_hours" value="${(s.shield_ban_hours || []).join(", ")}"><div class="help">1st, 2nd, 3rd ... time. At most 87600 (ten years).</div></div>
         ${num("Score half-life (hours)", "shield_score_decay_hours", s.shield_score_decay_hours)}
         ${num("L7 flood: requests per IP in 5 minutes", "shield_web_flood_requests", s.shield_web_flood_requests)}
         <div class="field"><label>IPv6 attackers count per</label><select name="shield_ipv6_prefix">${[[64, "/64 network (recommended)"], [56, "/56 network"], [48, "/48 network"], [128, "single address"]].map(([v, l]) => html`<option value="${v}" ${Number(s.shield_ipv6_prefix || 64) === v ? "selected" : ""}>${l}</option>`)}</select>
@@ -418,7 +418,7 @@ const VIEWS = {
         ${num("Remove the rule after days without the signature (0 = keep)", "shield_botnet_auto_block_expire_days", s.shield_botnet_auto_block_expire_days)}</div>
       <div class="card"><h3>Never block</h3>
         <div class="field"><label>Allowlist (IPs / CIDRs)</label><textarea name="shield_allowlist" placeholder="one IP or CIDR per line">${(s.shield_allowlist || []).join("\n")}</textarea>
-          <div class="help">Has the last word everywhere: the firewall, web protection, the WAF, the scraper rule and fail2ban never block these addresses. After a change NovaShield writes those rules again on every server where it installed them. Behind a proxy or CDN the web server must see the visitor's real address (real_ip / mod_remoteip).</div></div>
+          <div class="help">Has the last word everywhere: the firewall, web protection, the WAF, the scraper rule and fail2ban never block these addresses. After a change NovaShield writes those rules again on every server where it installed them. Behind a proxy or CDN the web server must see the visitor's real address (real_ip / mod_remoteip) - until then its rules apply to everybody the proxy hands on.</div></div>
         ${chk("Private / reserved ranges (LAN, VPN, CGNAT)", "shield_protect_private", s.shield_protect_private)}
         ${chk("IP addresses admins logged in from (last 30 days)", "shield_allowlist_admin_ips", s.shield_allowlist_admin_ips)}
         <p class="small faint">Always protected: your managed systems (at the address you entered, or where NovaShield logs in to them), NovaShield's own address and Cloudflare's edge network. If only one server sees NovaShield's address, or only the DNS names an address for a system, the Active Shield page asks you whether it is yours; until then it is not blocked automatically.</p>
@@ -475,17 +475,18 @@ const VIEWS = {
   health(d) {
     const s = d.settings.values;
     return html`<form data-form="health" class="card" style="max-width:760px"><h3>Resource alarms</h3>
-      ${chk("Send alarms for disk, CPU, memory and swap (each metric separately, with a message when it recovers)", "health_alarms", s.health_alarms)}
+      ${chk("Send alarms for disk, CPU, memory, swap and services (each separately, with a message when it recovers)", "health_alarms", s.health_alarms)}
       <div class="grid g2" style="margin-top:8px">${num("Disk / inodes warning %", "health_disk_warn", s.health_disk_warn)}${num("Disk / inodes critical %", "health_disk_crit", s.health_disk_crit)}
       ${num("CPU busy warning %", "health_cpu_warn", s.health_cpu_warn)}${num("CPU busy critical %", "health_cpu_crit", s.health_cpu_crit)}
       ${num("Memory warning %", "health_mem_warn", s.health_mem_warn)}${num("Memory critical %", "health_mem_crit", s.health_mem_crit)}
       ${num("Swap warning %", "health_swap_warn", s.health_swap_warn)}${num("Swap critical %", "health_swap_crit", s.health_swap_crit)}
       ${num("Load per CPU core - warning", "health_load_warn", s.health_load_warn)}${num("Load per CPU core - critical", "health_load_crit", s.health_load_crit)}
       ${num("Warning: CPU, load, memory and swap must stay high for (minutes)", "health_sustain_minutes", s.health_sustain_minutes, "Short spikes do not alarm. 0 = alarm on the first measurement.")}
-      ${num("Critical: must stay above the critical level for (minutes)", "health_crit_sustain_minutes", s.health_crit_sustain_minutes, "Servers with the realtime stream report every 10 seconds, so a critical alarm arrives within this time.")}
+      ${num("Critical: must stay above the critical level for (minutes)", "health_crit_sustain_minutes", s.health_crit_sustain_minutes, "Servers with the realtime stream report every 10 seconds, so a critical alarm arrives within this time. The others need as long as for a warning.")}
       ${num("Warn when a disk will be full within (days)", "health_disk_forecast_days", s.health_disk_forecast_days, "Trend of the last 7 days. 0 = off.")}</div>
-      <p class="small faint">Servers with the realtime stream push CPU, load, memory, swap and disk usage <b>every 10 seconds</b> and are evaluated as the samples arrive; the others every probe (default 5 minutes). Alarms go to channels subscribed to "Health problem".</p>
-      <p class="small faint">Also detected automatically: failed services, restart loops, OOM kills, zombie and stuck processes, runaway CPU hogs, kernel errors, read-only root filesystem, unhealthy containers.</p>
+      <p class="small faint">Servers with the realtime stream push CPU, load, memory, swap and disk usage <b>every 10 seconds</b> and are evaluated as the samples arrive; the others every probe (default 5 minutes), Windows servers every full scan. An alarm ends when the value is below the warning threshold and was so for most of that time. Alarms go to channels subscribed to "Health problem".</p>
+      <p class="small faint">Also told automatically, once and again when it is over: failed services (after two reports in a row), services that restart five times within an hour, containers that crash or are unhealthy (seen at every full scan), and servers whose health reports or scans no longer arrive. What nobody sees running (the job of a timer, a mount) counts as working again when it has not failed for a day and a half; until then it is not mentioned a second time. The same goes for what fails for the third time, each time within two days.</p>
+      <p class="small faint">Also detected: OOM kills, zombie and stuck processes, runaway CPU hogs, kernel errors, read-only root filesystem.</p>
       <button class="btn primary" ${admin() ? "" : "disabled"}>Save</button></form>`;
   },
   notifications(d) {
@@ -580,6 +581,7 @@ const VIEWS = {
         <div class="field"><label>Keep the last</label><input name="backup_keep" type="number" min="1" max="365" value="${b.keep}"></div>
         ${passwordField("Your password (needed to keep fewer or to switch it off)")}
         <button class="btn">Save</button>
+        ${b.auto && b.error ? html`<div class="notice bad">The last snapshot failed: ${b.error}</div>` : ""}
         ${b.snapshots.length ? html`<table style="margin-top:12px"><thead><tr><th>Snapshot</th><th>Size</th><th>Created</th><th></th></tr></thead><tbody>${b.snapshots.map((x) => html`<tr>
           <td><a class="mono small" href="/api/backup/snapshots/${encodeURIComponent(x.name)}">${x.name}</a>${x.encrypted ? "" : html` <span class="pill warn">unencrypted</span>`}</td><td class="small">${(x.size / 1048576).toFixed(1)} MB</td><td class="small muted">${ago(x.created)}</td>
           <td><button type="button" class="btn sm danger" data-action="restoreSnapshot" data-name="${x.name}">Restore</button></td></tr>`)}</tbody></table>`
@@ -610,8 +612,8 @@ const VIEWS = {
         : html`<div class="notice warn">Protect your NovaShield account with an authenticator app - this account controls all your servers.</div><button class="btn primary" data-action="totpSetup">Enable 2FA</button>`}</div></div>`;
   },
   risks(d) {
-    return html`<div class="card"><h3>Accepted risks</h3><p class="small muted">Accepted findings stay visible but no longer lower the score.</p>
-      ${d.risks.length ? html`<table><thead><tr><th>Check</th><th>Scope</th><th>Reason</th><th>By</th><th>Expires</th><th></th></tr></thead><tbody>${d.risks.map((r) => html`<tr><td class="mono">${r.check_id}</td><td>${r.host_name}</td>
-        <td>${r.reason}</td><td class="small">${r.created_by} · ${ago(r.created_at)}</td><td class="small">${r.expires_at ? dt(r.expires_at) : "never"}</td><td><button class="btn sm ghost" data-action="delRisk" data-id="${r.id}">Revoke</button></td></tr>`)}</tbody></table>` : html`<div class="empty">No accepted risks</div>`}</div>`;
+    return html`<div class="card"><h3>Accepted risks</h3><p class="small muted">Accepted findings stay visible but no longer lower the score and are not reported. What a check finds beyond that, or with a higher severity, counts as usual.</p>
+      ${d.risks.length ? html`<div class="table-wrap"><table><thead><tr><th>Check</th><th>Scope</th><th>Reason</th><th></th></tr></thead><tbody>${d.risks.map((r) => html`<tr><td style="min-width:130px"><span class="mono">${r.check_id}</span> ${r.title}${r.items.length ? html`<div class="small muted mono" style="overflow-wrap:anywhere">${r.items.slice(0, 8).join(", ")}${r.items.length > 8 ? ` and ${r.items.length - 8} more` : ""}</div>` : r.covers ? "" : html`<div class="small muted">covers nothing: it was found before 0.6.3, and the first scan after the update did not find it</div>`}</td><td>${r.host_name}</td>
+        <td>${r.reason}<div class="small muted">${r.created_by} · ${ago(r.created_at)} · ${r.expires_at ? `expires ${dt(r.expires_at)}` : "never expires"}</div></td><td><button class="btn sm ghost" data-action="delRisk" data-id="${r.id}" data-title="${r.title}">Revoke</button></td></tr>`)}</tbody></table></div>` : html`<div class="empty">No accepted risks</div>`}</div>`;
   },
 };

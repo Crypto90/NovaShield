@@ -15,18 +15,23 @@ from sqlalchemy import func, inspect, select
 from .db import session_scope
 from .models import (AIIncident, AIPendingAction, AuditLog, BlockFeed, Finding, HealthSample, HoneypotSession, Host, Job, Scan,
                      ThreatEvent, ThreatIP, UserSession, VulnCache, utcnow)
-from .settings_store import all_settings
-from . import discovery, engine, gate, realtime, shield
+from .settings_store import all_settings, limited
+from . import discovery, engine, gate, realtime, shield, vitals
 
 log = logging.getLogger("novashield.scheduler")
 
 _tasks: set[asyncio.Task] = set()
 _state: dict[str, float] = {"feeds": 0.0, "retention": 0.0, "discovery": 0.0, "realtime": 0.0, "updates": 0.0, "backup": 0.0,
-                           "geo": 0.0, "intel": 0.0, "releases": 0.0, "tokens": 0.0, "tidy": 0.0}
+                           "geo": 0.0, "intel": 0.0, "releases": 0.0, "tokens": 0.0, "tidy": 0.0,
+                           "webrules": time.time()}  # (not among the many connections of the start)
 _briefing_day = ""
-_started = 0.0  # when the loop began: push agents get a moment to report before one counts as silent
+_started = 0.0  # since when the loop runs without a break
+_since: dict[int, float] = {}  # host -> since when it is online and not paused, if that changed while NovaShield was running
+_every: tuple[timedelta, ...] = ()  # the intervals of scans and probes at the last tick ...
+_shorter = 0.0  # ... and when one of them was last made shorter, or a report could not be stored
 TICK = 20
-REPORT_LIMIT_S = 3600  # a push agent that is connected but sends no report for this long: its page says so (a scan may take 30 minutes)
+PAUSED_S = 120  # ticks further apart: the process or its machine stood still, or the clock was set. Agents count as gone after 180 s
+AGENT_GRACE_S = 360  # push agents get this long to report again: one may be waiting 5 minutes for the answer to its last request
 GEO_LIMIT_S = 1800  # one GeoIP/ASN update (about 7 MB), also over a slow line
 
 
@@ -40,16 +45,20 @@ async def _logged(what: str, coro) -> None:
     """Anything that takes long runs beside the ticks, never in them; its errors go to the log."""
     try:
         await coro
-    except Exception:  # noqa: BLE001
+        vitals.ok(what)
+    except Exception as exc:  # noqa: BLE001
         log.exception("%s failed", what)
+        vitals.failed(what, exc)
 
 
 def _step(fn, *args) -> None:
     """One part of a tick. An error in it is logged and does not keep the other parts from running."""
     try:
         fn(*args)
-    except Exception:  # noqa: BLE001
+        vitals.ok(fn.__name__)
+    except Exception as exc:  # noqa: BLE001
         log.exception("scheduler: %s failed", fn.__name__)
+        vitals.failed(fn.__name__, exc)
 
 
 def _due(what: str, every_s: float) -> bool:
@@ -74,9 +83,12 @@ def in_window(window: str, now: datetime | None = None) -> bool:
 
 async def loop() -> None:
     global _started
-    _started = time.time()
+    _started = last = time.time()
     await asyncio.sleep(3)
     while True:
+        if not 0 <= time.time() - last <= PAUSED_S:  # nothing could arrive meanwhile
+            _started = time.time()
+        last = time.time()
         try:
             await tick()
         except Exception:  # noqa: BLE001
@@ -123,55 +135,64 @@ def _decide_blocks() -> None:
 
 
 async def _decide() -> None:
-    if _state.get("deciding"):
-        return  # the last run is not finished yet
-    _state["deciding"] = True
+    if vitals.fails("database"):  # nothing it decides could be stored: every run would block, count and tell the same again
+        return
+    if began := _state.get("deciding"):  # the last run is not finished yet
+        if time.time() - began > 1800:
+            vitals.failed("blocks", "the last run does not end")
+        return
+    _state["deciding"] = time.time()
     try:
         await asyncio.to_thread(_decide_blocks)
-    except Exception:  # noqa: BLE001
+        vitals.ok("blocks")
+    except Exception as exc:  # noqa: BLE001
         log.exception("block decisions failed")
+        vitals.failed("blocks", exc)
     finally:
-        _state["deciding"] = False
+        _state["deciding"] = 0.0
 
 
-def _missing_reports(h: Host, now: datetime, probe_every: timedelta) -> None:
-    """The live stream of an agent goes on when its collector hangs: said on the server's page until the next report."""
-    last = max((t for t in (h.last_probe_at, h.last_scan_at) if t), default=h.created_at)
-    limit = max(REPORT_LIMIT_S, 4 * probe_every.total_seconds())
-    if last and h.status == "online" and realtime.agent_alive(h.id) and min((now - last).total_seconds(), time.time() - _started) > limit:
-        h.status_detail = (f"The agent is connected, but its last report came on {last:%Y-%m-%d at %H:%M} UTC: health and findings are from "
-                           "then. On the server: systemctl restart novashield-agent")
+def _due_again(last: datetime | None, now: datetime, every: timedelta) -> bool:
+    """(A time in the future is from a clock that was wrong then.)"""
+    return last is None or not timedelta(0) <= now - last < every
 
 
 def _watch_hosts(settings: dict[str, Any]) -> None:
-    """Start the scans and probes that are due and notice push agents that went quiet."""
+    """Start the scans and probes that are due, and notice what no longer reports."""
+    global _every, _shorter
     now = utcnow()
-    scan_every = timedelta(minutes=max(15, int(settings["scan_interval_minutes"])))
-    probe_every = timedelta(minutes=max(1, int(settings["probe_interval_minutes"])))
+    every = scan_every, probe_every = timedelta(minutes=settings["scan_interval_minutes"]), timedelta(minutes=settings["probe_interval_minutes"])
+    unstored = vitals.fails("database")
+    if unstored or any(new < old for new, old in zip(every, _every)):
+        _shorter = time.time()  # the systems have kept to the longer one until now - or their reports arrive, but NovaShield cannot store them
+    _every = every
     with session_scope() as db:
         hosts = []
-        for h in db.query(Host).filter(Host.enabled.is_(True)).all():
+        for h in db.query(Host).all():
+            if not h.enabled or h.status != "online":
+                _since[h.id] = time.time()
+            waited = time.time() - max(_started, _since.get(h.id, 0))
+            engine.tell_silent(db, h, now, timedelta(seconds=min(waited, time.time() - _shorter)), scan_every, probe_every)
+            if not h.enabled:
+                continue
             agent, scan = engine.access_of(h).get("mode") == "agent", engine.scan_due(h, now, scan_every)
             if agent:  # the agent scans at its own interval - NovaShield only asks again for a scan that failed
-                scan = bool(scan and h.scan_fails and realtime.agent_alive(h.id))
+                scan = bool(scan and h.scan_fails and not unstored and realtime.agent_alive(h.id))
                 if scan:
                     engine.tell_unscanned(h, "The agent was asked for a scan several times and has sent no complete report.")
                     h.last_scan_try, h.scan_fails = now, h.scan_fails + 1
-                _missing_reports(h, now, probe_every)
-            hosts.append((h.id, h.kind, scan, h.last_probe_at, h.status, h.shield_enabled, agent, h.created_at))
+            hosts.append((h.id, h.kind, scan, h.last_probe_at, h.status, bool(h.shield_enabled or h.shield_status), agent, waited))
     sync_now = realtime.take_sync_request()
-    for hid, kind, scan, last_probe, status, shield_on, agent, created in hosts:
+    for hid, kind, scan, last_probe, status, shield_on, agent, waited in hosts:
         if status == "hostkey_mismatch":
             continue
         if scan and not engine.is_scanning(hid):
             _step(engine.start_scan, hid, "schedule")
         elif agent:  # push agents report by themselves - only notice when one goes quiet
-            if status == "online" and not realtime.agent_alive(hid, 180) and time.time() - _started > 180 \
-                    and (created is None or now - created > timedelta(minutes=5)):
-                _step(engine._mark_offline, hid, "the NovaShield agent stopped reporting (systemctl status novashield-agent on the server)")
-        elif kind == "linux" and (last_probe is None or now - last_probe >= probe_every or
-                                  (sync_now and shield_on and status == "online")):
-            spawn(engine.probe_host(hid))
+            if status == "online" and not realtime.agent_alive(hid, 180) and waited > AGENT_GRACE_S:
+                _step(engine._mark_offline, hid, f"the NovaShield agent stopped reporting (on the server: systemctl status novashield-agent; {gate.NO_SYSTEMD})")
+        elif _due_again(last_probe, now, probe_every) or (kind == "linux" and sync_now and shield_on and status == "online"):
+            spawn(engine.probe_host(hid) if kind == "linux" else engine.reach_host(hid))
 
 
 async def tick() -> None:
@@ -179,7 +200,7 @@ async def tick() -> None:
     global _briefing_day
     with session_scope() as db:
         settings = all_settings(db)
-    from . import ai, backup, notify, releases, updates
+    from . import ai, backup, notify, releases, updates, webrules
 
     _step(_watch_hosts, settings)
     spawn(_decide())
@@ -188,6 +209,8 @@ async def tick() -> None:
     _step(_offsite_tick)
     if _due("tokens", 3600):  # no API token lives forever; reminders before one expires
         _step(_tokens)
+    if _due("webrules", 300):  # one job per server each time
+        _step(webrules.renew)
     if _due("realtime", 60):
         _step(realtime.reconcile)
     if _due("feeds", 12 * 3600):
@@ -239,8 +262,14 @@ async def _backup(settings: dict[str, Any]) -> None:
     try:
         path = await asyncio.to_thread(backup.auto_backup, int(settings.get("backup_keep", 7) or 7))
         log.info("automatic backup written: %s", path.name)
+        error = ""
     except Exception as exc:  # noqa: BLE001
-        log.warning("automatic backup failed: %s", exc)
+        error = f"{type(exc).__name__}: {exc}"[:300]
+        log.warning("automatic backup failed: %s", error)
+        _state["backup"] = time.time() - 19 * 3600  # again in an hour
+    with session_scope() as db:
+        before = backup.state(db, "backup_state")
+    backup.remember("backup_state", {"error": error, **backup.outcome(before, "Daily database snapshot", "snapshot", error)})
 
 
 def automation(settings: dict[str, Any]) -> None:
@@ -271,20 +300,18 @@ def automation(settings: dict[str, Any]) -> None:
             def due(action: str) -> bool:
                 return time.time() - float(done.get(action, 0)) > day
 
+            # one change per tick and server: updates first, a reboot when nothing else is left to do
+            job = None
             if h.auto_security_updates and ({"UPD-001", "VUL-001"} & failing.keys()) and due("security_updates"):
-                jobs.append((h.id, "security_updates"))
-                done["security_updates"] = time.time()
+                job = "security_updates"
             elif h.auto_harden:
-                for cid, f in failing.items():
-                    pb = pbs.PLAYBOOKS.get(f.playbook or "")
-                    if pb and pb.auto_safe and due(pb.id) and (h.id, pb.id) not in jobs:
-                        jobs.append((h.id, pb.id))
-                        done[pb.id] = time.time()
-                        break  # one change per tick and host
-            elif h.auto_reboot and "UPD-004" in failing and due("reboot"):
-                jobs.append((h.id, "reboot"))
-                done["reboot"] = time.time()
-            shield.set_marks(db, h, {"auto": done})
+                fixes = (pbs.PLAYBOOKS.get(f.playbook or "") for f in failing.values())
+                job = next((pb.id for pb in fixes if pb and pb.auto_safe and due(pb.id)), None)
+            if job is None and h.auto_reboot and "UPD-004" in failing and due("reboot"):
+                job = "reboot"
+            if job:
+                jobs.append((h.id, job))
+                shield.set_marks(db, h, {"auto": {**done, job: time.time()}})
     for hid, pb in jobs:
         try:
             start_job(hid, pb, {}, "automation")
@@ -387,7 +414,7 @@ def _prune(model, *conditions, batch: int = 1000) -> int:
 
 def retention(settings: dict[str, Any]) -> None:
     """Delete what is older than "Keep history (days)". Runs in a worker thread, in portions (large rows in small ones)."""
-    days = max(7, int(settings.get("retention_days", 90)))
+    days = limited("retention_days", settings.get("retention_days", 90))
 
     def before(n: float) -> datetime:
         return utcnow() - timedelta(days=n)

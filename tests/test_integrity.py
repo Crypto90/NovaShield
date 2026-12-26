@@ -90,7 +90,7 @@ def test_internetdb_lookup_and_checks(monkeypatch):
     r = _run({"internet_view": res})
     assert r["EXP-101"].status == "fail" and "3306 MySQL" in r["EXP-101"].detail
     assert r["EXP-102"].status == "warn" and "CVE-2024-6387" in r["EXP-102"].evidence
-    assert r["EXP-104"].status == "warn" and "EXP-103" not in r
+    assert r["EXP-104"].status == "warn" and r["EXP-103"].status == "pass"
     res[0]["tags"] = ["compromised"]
     assert _run({"internet_view": res})["EXP-103"].severity == "critical"
     r = _run({"internet_view": [{**nothing}]})

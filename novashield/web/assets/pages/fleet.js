@@ -26,7 +26,7 @@ function gateCell(r, d) {
 }
 
 function shieldCell(r) {
-  if (!r.shield_enabled) return html`<span class="muted">off</span>`;
+  if (!r.shield_enabled) return r.shield_status ? html`<span class="pill warn" title="${r.shield_status}">off - rules still loaded</span>` : html`<span class="muted">off</span>`;
   const err = r.shield_status.startsWith("error");
   return html`<span class="pill ${err ? "bad" : r.shield_observe ? "warn" : "ok"}">${err ? "error" : r.shield_observe ? "observe" : r.shield_status || "pending"}</span>
     ${r.ruleset_current ? "" : html` <span class="pill warn" title="loaded rules come from gate ${r.ruleset_gate}">old rules</span>`}

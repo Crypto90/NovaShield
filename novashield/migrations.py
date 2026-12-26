@@ -69,7 +69,16 @@ def _m3_finite_values(db: Session) -> None:
         db.query(HealthSample).filter(or_(col > 1e300, col < -1e300)).update({f: None}, synchronize_session=False)
 
 
-MIGRATIONS: list[tuple[int, Callable[[Session], None]]] = [(1, _m1_baseline), (2, _m2_host_options), (3, _m3_finite_values)]
+def _m4_last_report(db: Session) -> None:
+    """When the last report of a server came (new in 0.6.3), as far as it is known: with its last scan, or the last probe an agent sent."""
+    from .models import Host
+
+    for h in db.query(Host).filter(Host.last_report_at.is_(None)).all():
+        agent = ((h.options or {}).get("access") or {}).get("mode") == "agent"
+        h.last_report_at = max((t for t in (h.last_scan_at, h.last_probe_at if agent else None) if t), default=None)
+
+
+MIGRATIONS: list[tuple[int, Callable[[Session], None]]] = [(1, _m1_baseline), (2, _m2_host_options), (3, _m3_finite_values), (4, _m4_last_report)]
 
 
 def run(db: Session) -> int:

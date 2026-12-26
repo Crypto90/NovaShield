@@ -60,7 +60,7 @@ export default {
           <div class="row" style="gap:6px;margin-top:6px">${h.enabled === false ? html`<span class="pill warn">monitoring paused</span>` : ""}${healthPill(h.health_status)}
             ${f.rebooting_since ? html`<span class="pill cyan"><span class="spinner"></span> rebooting</span>` : f.reboot_required ? html`<span class="pill warn" title="Installed updates (e.g. a new kernel) only take effect after a restart">⟳ reboot required</span>` : ""}
             ${f.release_upgrade ? html`<a class="pill violet" href="#/hosts/${h.id}/findings" title="A newer OS release is available">⬆ ${f.release_upgrade} available</a>` : ""}
-            ${h.kind !== "linux" ? "" : h.shield_enabled ? html`<span class="pill ok">⛨ shield ${h.shield_status || ""}</span>` : html`<span class="pill">shield off</span>`}
+            ${h.kind !== "linux" ? "" : h.shield_enabled ? html`<span class="pill ok">⛨ shield ${h.shield_status || ""}</span>` : h.shield_status ? html`<span class="pill warn">shield off - rules still loaded</span>` : html`<span class="pill">shield off</span>`}
             ${h.realtime && h.realtime.connected ? html`<span class="pill cyan">● realtime protection</span>` : ""}
             ${h.kind !== "linux" ? "" : accessPill(h)}
             ${(h.tags || []).map((t) => html`<span class="pill violet">${t}</span>`)}</div></div></div>
@@ -214,8 +214,12 @@ export default {
     async runPlaybook(el) { await openPlaybookDialog(state.data.host, el.dataset.pb || ""); },
     async fix(el) { await openPlaybookDialog(state.data.host, el.dataset.pb); },
     async accept(el) {
-      const m = modal(html`<h2>Accept risk</h2><p class="muted">${el.dataset.title} (${el.dataset.check}) will no longer lower the score. It stays visible and is logged.</p>
-        <form data-form="accept" data-check="${el.dataset.check}">
+      const x = state.data.findings.find((f) => f.id === Number(el.dataset.id));
+      const named = (x.items || []).filter((i) => i !== "*");
+      const m = modal(html`<h2>Accept risk</h2><p class="muted">${x.title} (${x.check_id}) will no longer lower the score, and no messages are sent about it. It stays visible and is logged.</p>
+        ${named.length ? html`<p class="small">This accepts: <span class="mono">${named.slice(0, 12).join(", ")}${named.length > 12 ? ` and ${named.length - 12} more` : ""}</span></p>` : ""}
+        <p class="small muted">${named.length ? "Anything else this check finds later" : "The same finding with a higher severity"} counts and is reported as usual.${x.check_id === "VUL-001" ? " Every new critical vulnerability with a fix is still told." : ""}</p>
+        <form data-form="accept" data-check="${x.check_id}" data-id="${x.id}">
           <div class="field"><label>Reason (required)</label><input name="reason" required placeholder="e.g. port 3306 is only reachable through the VPN"></div>
           <div class="grid g2"><div class="field"><label>Scope</label><select name="scope"><option value="host">This system</option><option value="all">All systems</option></select></div>
           <div class="field"><label>Expires after (days, empty = never)</label><input name="days" type="number" min="1"></div></div>
@@ -266,13 +270,15 @@ export default {
     async saveHost(form) { await saveHostForm(form); if (form.dataset.id) reload(); },
     async accept(form) {
       const d = formData(form);
-      await post("/acceptances", { check_id: form.dataset.check, host_id: d.scope === "all" ? null : state.data.host.id, reason: d.reason, days: d.days || null });
+      await post("/acceptances", { check_id: form.dataset.check, finding_id: Number(form.dataset.id), host_id: d.scope === "all" ? null : state.data.host.id, reason: d.reason, days: d.days || null });
       closeModal(); toast("Risk accepted", "ok"); reload();
     },
     async playbook(form) {
       const body = playbookBody(form);
       const pb = state.playbooks.find((p) => p.id === body.playbook);
-      if (pb && pb.risk === "high" && !(await confirmDialog(`Run "${pb.title}"?`, "This is a high-risk change. NovaShield validates it and rolls back automatically if it loses SSH access, but review the parameters first.", { ok: "Run now", danger: true }))) return;
+      if (pb && pb.risk === "high" && !(await confirmDialog(`Run "${pb.title}"?`, pb.confirm_reconnect
+        ? "This is a high-risk change. It is undone automatically only if NovaShield itself cannot sign in afterwards - it does not notice who or what else loses access. Review the parameters and the notes first."
+        : "This is a high-risk change and is not undone automatically. Review the parameters first.", { ok: "Run now", danger: true }))) return;
       const r = await post("/jobs", body);
       closeModal(); toast("Job started", "ok"); location.hash = `#/jobs/${r.id}`;
     },
@@ -362,7 +368,8 @@ function accessCard(h) {
     <div class="grid g2"><div class="kv">
       <div>Mode</div><div>${gated ? html`<b>NovaShield gate</b> · tier <b>${a.tier}</b>` : html`<span class="st-warn">unrestricted (${h.username === "root" ? "root login" : "sudo for everything"})</span>`}</div>
       ${gated ? html`<div>Account</div><div class="mono">${a.user || h.username}</div>
-        <div>Key accepted from</div><div>${a.from ? html`<span class="mono">${a.from}</span>` : html`<span class="st-warn">any address</span>`}</div>
+        <div>Key accepted from</div><div>${a.from ? html`<span class="mono">${a.from}</span>${h.from_advice && !h.from_advice.value && h.from_advice.warning ? html`<div class="small st-warn">This address may change: NovaShield would then be locked out until root removes from= in the account's authorized_keys file (${h.from_advice.warning})</div>` : ""}`
+          : html`<span class="st-warn">any address</span>`}</div>
         <div>Gate</div><div class="mono small">${a.version || "?"} ${stateTxt}</div>` : ""}
       <div>Checked</div><div class="small muted">${a.checked ? ago(a.checked) : "at the next scan"}</div></div>
       <div>${CAN.map(([label, need]) => html`<div class="row" style="gap:8px;padding:3px 0">${rank >= TIER_ORDER.indexOf(need) ? html`<span class="st-pass">✓</span>` : html`<span class="faint">✗</span>`}<span class="${rank >= TIER_ORDER.indexOf(need) ? "" : "faint"}">${label}</span></div>`)}
@@ -401,12 +408,13 @@ function restrictModal(h) {
   const tiers = [["monitor", "Monitor - read-only: audit, health, log stream"], ["protect", "Protect - monitor + Active Shield (recommended)"], ["manage", "Manage - protect + playbooks (scripts as root)"]]
     .filter(([t]) => TIER_ORDER.indexOf(t) <= max);
   const m = modal(html`<h2>${a.mode === "gate" ? "Lower" : "Restrict"} NovaShield's access to ${h.name}</h2>
-    ${a.mode === "gate" ? html`<p class="muted">The gate is installed. NovaShield can lower its own tier; raising it again is only possible on the server.</p>` : html`
+    ${a.mode === "gate" ? html`<p class="muted">The gate is installed. NovaShield can lower its own tier; raising it again is only possible on the server. At tier monitor the Active Shield's rules are removed there.</p>` : html`
     <p class="muted">Over its current connection NovaShield will:</p>
-    <ol class="small" style="margin:0 0 12px 18px;padding:0;line-height:1.7"><li>install the gate (root-owned, <span class="mono">/usr/local/lib/novashield</span>) and limit sudo to it${h.username === "root" ? " - for a new account <b>novashield</b>" : ""}</li>
+    <ol class="small" style="margin:0 0 12px 18px;padding:0;line-height:1.7"><li>ask the server whose account <span class="mono">${h.username || "root"}</span> is: root's and any account that somebody uses stay as they are, and NovaShield gets a new one of its own</li>
+      <li>install the gate (root-owned, <span class="mono">/usr/local/lib/novashield</span>) and limit the sudo rights of NovaShield's account to it</li>
       <li>bind NovaShield's key to the gate: no shell, no forwarding, no pty${" "}- optionally only from the address below</li>
       <li>log in again through the gate and check the tier and root access</li>
-      <li>if anything fails: restore the previous access (a root shell stays open the whole time)</li></ol>`}
+      <li>if anything fails: put back everything it has changed (a root shell stays open the whole time)</li></ol>`}
     <div class="field"><label>Access NovaShield keeps</label><select id="rs-tier">${tiers.map(([v, l]) => html`<option value="${v}" ${v === (a.mode === "gate" ? a.tier : "protect") ? "selected" : ""}>${l}</option>`)}</select></div>
     ${a.mode === "gate" ? "" : html`<div class="field"><label>Only accept the key from</label><input id="rs-from" value="${h.from_advice ? h.from_advice.value : h.observed_source_ip || ""}" placeholder="empty = any address">
       <div class="help">NovaShield's address as this server sees it${h.observed_source_ip ? ` (seen: ${h.observed_source_ip})` : ""}. Leave empty if it changes (dynamic IP).</div>
@@ -421,6 +429,7 @@ function restrictModal(h) {
       const fromEl = m.querySelector("#rs-from");
       const r = await post(`/hosts/${h.id}/restrict`, { tier: m.querySelector("#rs-tier").value, from: fromEl ? fromEl.value.trim() : "" });
       m.querySelector("#rs-out").innerHTML = html`<div class="notice ok">Done - NovaShield now works through the gate with tier <b>${r.tier}</b> as <b>${r.user}</b>${r.from ? ` (key only from ${r.from})` : ""}.
+        ${(r.notes || []).map((n) => html`<div style="margin-top:6px">${n}</div>`)}
         ${(r.host_keys || []).length ? html`<div class="small" style="margin-top:6px">Host keys of the server:</div><pre>${r.host_keys.join("\n")}</pre>` : ""}</div>`.toString();
       go.hidden = true; toast(`${h.name}: access restricted to '${r.tier}'`, "ok"); reload();
     } catch (e) { m.querySelector("#rs-out").innerHTML = html`<div class="notice bad">${e.message}</div>`.toString(); go.disabled = false; go.textContent = "Retry"; }
@@ -530,7 +539,8 @@ const TAB_VIEWS = {
     ${h.kind !== "linux" ? "" : html`<div class="grid g2" style="margin-bottom:16px">
       <div class="card"><div class="head"><h3>Active Shield on this host</h3><button class="btn sm ${h.shield_enabled ? "danger" : "primary"}" data-action="shieldToggle">${h.shield_enabled ? "Disable" : "Enable"}</button></div>
         <p class="muted small">Drops blocked attackers before your firewall and Docker see them, rate-limits SSH and enforces Port Guard. Rules live in a separate nftables table (<code>inet novashield</code>) and survive reboots.</p>
-        <div class="kv"><div>Status</div><div>${h.shield_enabled ? html`<span class="pill ${String(h.shield_status || "").startsWith("error") ? "bad" : "ok"}">${h.shield_status || "pending sync"}</span>` : html`<span class="pill">off</span>`}</div>
+        <div class="kv"><div>Status</div><div>${h.shield_enabled ? html`<span class="pill ${String(h.shield_status || "").startsWith("error") ? "bad" : "ok"}">${h.shield_status || "pending sync"}</span>` : h.shield_status ? html`<span class="pill warn">off - its rules may still be loaded</span>
+          <div class="small muted">NovaShield removes them as soon as it reaches the server.${h.shield_status === "active" ? "" : ` Last answer: ${h.shield_status}`}</div>` : html`<span class="pill">off</span>`}</div>
         <div>Mode</div><div>${(h.options || {}).shield_observe ? html`<span class="pill warn">observe - counts, drops nothing</span>` : html`<span class="pill ok">enforce</span>`}
           <button class="btn sm" data-action="shieldObserve">${(h.options || {}).shield_observe ? "Start enforcing" : "Observe only"}</button></div>
         <div>Safety</div><div class="small muted">Rules are rendered and validated on the server; NovaShield's own address is always allowed; every change must be confirmed over a new connection within 90 s or the server restores the previous rules. Emergency on the server: <span class="mono">novashield-gate shield-off</span>.</div>
@@ -542,6 +552,7 @@ const TAB_VIEWS = {
           <td class="mono">${r.proto}/${r.ports}</td><td>${r.label || (pg.profiles[r.profile] || {}).label || r.profile}</td>
           <td class="small">${r.proto === "tcp" ? `${r.new_per_sec} new conn/s${r.max_conns ? `, max ${r.max_conns} concurrent` : ""}` : `${r.pps} packets/s`}</td>
           <td><button class="btn sm ghost" data-action="pgRemove" data-i="${i}">remove</button></td></tr>`)}</tbody></table>` : html`<p class="muted small">No rules. ${pg.suggested.length ? `Suggested for this host: ${pg.suggested.map((s) => `${s.label || s.profile} ${s.proto}/${s.ports}`).join(", ")}` : ""}</p>`}
+        <p class="small faint">Connections to this server count, per source address - not what it forwards for its containers. All visitors behind a CDN or proxy have its address: put its networks on the allowlist before you limit web ports.</p>
         <form data-form="pgAdd" class="grid g4" style="margin-top:10px;align-items:end">
           <div class="field"><label>Proto</label><select name="proto"><option>tcp</option><option>udp</option></select></div>
           <div class="field"><label>Ports</label><input name="ports" required placeholder="25565 or 27015-27020"></div>
@@ -634,7 +645,7 @@ function findingRow(x, h) {
     <div class="body">${x.detail ? html`<div class="kv"><div>Details</div><div>${x.detail}</div></div>` : ""}
       ${x.evidence ? html`<div class="kv"><div>Evidence</div><div class="mono small">${x.evidence}</div></div>` : ""}
       ${x.remediation ? html`<div class="kv"><div>Remediation</div><div>${x.remediation}</div></div>` : ""}
-      ${open && !x.accepted ? html`<div class="row" style="margin-top:8px"><button class="btn sm" data-action="accept" data-check="${x.check_id}" data-title="${x.title}">Accept risk ...</button></div>` : ""}
+      ${open && !x.accepted ? html`<div class="row" style="margin-top:8px"><button class="btn sm" data-action="accept" data-id="${x.id}">Accept risk ...</button></div>` : ""}
     </div></details>`;
 }
 
@@ -655,18 +666,22 @@ export async function openPlaybookDialog(h, pbId) {
     <form data-form="playbook" data-host="${h.id}">
       <div class="field"><label>Playbook</label><select name="playbook" data-change="pbSelect">${state.playbooks.map((p) => html`<option value="${p.id}" ${p.id === pb.id ? "selected" : ""}>${p.title} · ${p.risk} risk</option>`)}</select></div>
       <div class="notice ${pb.risk === "high" ? "warn" : ""}">${pb.description}
-        ${pb.confirm_reconnect ? html`<div class="small" style="margin-top:6px">🛟 Safety net: rolled back automatically within 2 minutes if NovaShield cannot reconnect afterwards.</div>` : ""}</div>
+        ${!pb.confirm_reconnect || (!allowed && pb.id === "isolate_host") ? "" : html`<div class="small" style="margin-top:6px">🛟 ${allowed ? "Safety net: the earlier state comes back within a few minutes if NovaShield cannot reconnect afterwards."
+          : "Run by hand, the script says at its end when a change has to be confirmed and how - without that it is undone after a few minutes."}</div>`}</div>
+      <div id="pb-notes">${notesList(pb.notes)}</div>
       ${pb.params.map((p) => paramField(p))}
-      <details style="margin:10px 0" ${allowed ? "" : "open"}><summary class="small muted" style="cursor:pointer">Show the exact script that will run</summary><pre id="pb-preview" class="small">Click "Preview" to render it with your parameters.</pre>
+      <details style="margin:10px 0" ${allowed ? "" : "open"}><summary class="small muted" style="cursor:pointer">Show the script that will run</summary><pre id="pb-preview" class="small">Click "Preview" to render it with your parameters.</pre>
         <button type="button" class="btn sm" data-action="preview" style="margin-top:6px">Preview</button></details>
       <div class="foot"><button type="button" class="btn" data-action="close">${allowed ? "Cancel" : "Close"}</button>${allowed ? html`<button class="btn primary">▶ Run</button>` : ""}</div>
     </form>`, { wide: true });
 }
 
+const notesList = (notes) => (notes || []).length ? html`<div class="notice warn small"><ul style="margin:0;padding-left:18px">${notes.map((n) => html`<li>${n}</li>`)}</ul></div>` : "";
+
 function paramField(p) {
   const id = `pb-${p.name}`;
   if (p.type === "bool") return html`<label class="check"><input type="checkbox" name="p_${p.name}" ${p.default ? "checked" : ""}> ${p.label}</label>${p.help ? html`<div class="help small faint">${p.help}</div>` : ""}`;
-  if (p.type === "choice") return html`<div class="field"><label for="${id}">${p.label}</label><select id="${id}" name="p_${p.name}">${p.choices.map((c) => html`<option ${c === p.default ? "selected" : ""}>${c}</option>`)}</select></div>`;
+  if (p.type === "choice") return html`<div class="field"><label for="${id}">${p.label}</label><select id="${id}" name="p_${p.name}">${p.choices.map((c) => html`<option ${c === p.default ? "selected" : ""}>${c}</option>`)}</select>${p.help ? html`<div class="help">${p.help}</div>` : ""}</div>`;
   if (p.type === "text") return html`<div class="field"><label>${p.label}</label><textarea name="p_${p.name}">${p.default || ""}</textarea></div>`;
   return html`<div class="field"><label for="${id}">${p.label}</label><input id="${id}" name="p_${p.name}" ${p.type === "int" ? raw('type="number"') : ""} value="${p.default ?? ""}">${p.help ? html`<div class="help">${p.help}</div>` : ""}</div>`;
 }
@@ -683,5 +698,6 @@ async function previewPlaybook(el) {
   try {
     const r = await post("/playbooks/preview", playbookBody(form));
     form.querySelector("#pb-preview").textContent = r.script;
+    form.querySelector("#pb-notes").innerHTML = String(notesList(r.notes));
   } catch (e) { form.querySelector("#pb-preview").textContent = "Refused: " + e.message; }
 }

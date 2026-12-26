@@ -47,6 +47,7 @@ def fritzbox(ctx: Context) -> list[Result]:
                           evidence="; ".join(f"{m['protocol']} {m['external_port']} -> {m['internal_client']}:{m['internal_port']} ({m['description'] or 'no description'})"
                                              + (f" [{RISKY_FORWARD_PORTS.get(m['internal_port']) or RISKY_FORWARD_PORTS.get(m['external_port'])}]" if m in risky else "")
                                              for m in maps[:20]),
+                          items=[f"{m['protocol']} {m['external_port']} -> {m['internal_client']}:{m['internal_port']}" for m in risky] or None,
                           remediation="Remove forwardings you don't need; reach services through the FRITZ!Box VPN instead of opening ports."))
     else:
         out.append(_pass("FRB-005", "exposure", "Ports forwarded to the internet", "high", "No port forwardings reported by the router."))
@@ -55,13 +56,14 @@ def fritzbox(ctx: Context) -> list[Result]:
             continue
         b = (w.get("beacon") or "").lower()
         guest = w.get("index") == 3
-        label = f"Wi-Fi security ({w.get('ssid')})"
+        label, band = f"Wi-Fi security ({w.get('ssid')})", [f"radio {w.get('index')}"]  # 2.4 and 5 GHz often have the same name
         if b in ("none", "basic", ""):
             out.append(Result("FRB-006", "network", label, "medium" if guest else "critical", "fail",
-                              "This Wi-Fi network is open or uses broken WEP encryption." + (" (guest network)" if guest else ""),
+                              "This Wi-Fi network is open or uses broken WEP encryption." + (" (guest network)" if guest else ""), items=band,
                               remediation="Use WPA2 + WPA3 (Wi-Fi > Security)."))
         elif b == "wpa":
-            out.append(Result("FRB-006", "network", label, "high", "fail", "Only legacy WPA (TKIP) is used.", remediation="Switch to WPA2 + WPA3."))
+            out.append(Result("FRB-006", "network", label, "high", "fail", "Only legacy WPA (TKIP) is used.", items=band,
+                              remediation="Switch to WPA2 + WPA3."))
         else:
             out.append(_pass("FRB-006", "network", label, "high", f"Encryption: {w.get('beacon')}"))
         wps = (w.get("wps") or "").lower()
@@ -84,13 +86,13 @@ def portainer(ctx: Context) -> list[Result]:
     down = [e["name"] for e in p.get("environments", []) if not e.get("up")]
     out.append(Result("PTN-001", "health", "Portainer environments unreachable", "high", "fail" if down else "pass",
                       "These Docker environments are down or their agent is unreachable." if down else f"{len(p.get('environments', []))} environments up.",
-                      evidence=", ".join(down)))
+                      evidence=", ".join(down), items=down))
     cts = ctx.facts.get("containers", {}).get("containers", [])
     sick = [c for c in cts if c.get("health") == "unhealthy" or c.get("state") == "restarting" or (c.get("restarts") or 0) >= 5
             or (c.get("state") == "exited" and c.get("exit_code") not in (0, None) and c.get("restart_policy") not in ("", "no"))]
     out.append(Result("PTN-002", "health", "Unhealthy or crashing containers", "medium", "fail" if sick else "pass",
                       "Containers are unhealthy, crash-looping or died with an error." if sick else f"{sum(1 for c in cts if c.get('state') == 'running')} containers running.",
-                      evidence=", ".join(f"{c['name']} ({c.get('health') or c.get('state')}, exit {c.get('exit_code')})" for c in sick[:15])))
+                      evidence=", ".join(f"{c['name']} ({c.get('health') or c.get('state')}, exit {c.get('exit_code')})" for c in sick[:15]), items=[c["name"] for c in sick]))
     latest = p.get("latest_release", "")
     if latest and _ver(latest) > _ver(p.get("version", "")):
         out.append(Result("PTN-003", "updates", "Portainer is outdated", "medium", "fail",
@@ -162,7 +164,7 @@ def mikrotik(ctx: Context) -> list[Result]:
     insecure = [n for n in ("telnet", "ftp", "www", "api") if n in svcs]
     out.append(Result("MKT-002", "network", "Insecure management services", "high", "fail" if insecure else "pass",
                       "Unencrypted management services are enabled." if insecure else "No plaintext management services.",
-                      evidence=", ".join(f"{n} (port {svcs[n]['port']})" for n in insecure),
+                      evidence=", ".join(f"{n} (port {svcs[n]['port']})" for n in insecure), items=insecure,
                       remediation="/ip service disable telnet,ftp,www,api - use winbox/ssh/www-ssl only."))
     open_mgmt = [n for n in ("winbox", "ssh", "www-ssl", "api-ssl") if n in svcs and not svcs[n].get("address")]
     out.append(Result("MKT-003", "network", "Management services not restricted to trusted networks", "medium", "warn" if open_mgmt else "pass",
@@ -223,7 +225,9 @@ def windows(ctx: Context) -> list[Result]:
                       "The firewall is off for these profiles." if off else "Firewall on for all profiles.", evidence=", ".join(off),
                       remediation="Set-NetFirewallProfile -All -Enabled True"))
     rdp = w.get("rdp") or {}
-    if rdp.get("enabled"):
+    if rdp.get("enabled") is False:
+        out.append(_pass("WIN-004", "network", "Remote Desktop without Network Level Authentication", "high", "Remote Desktop is off."))
+    elif rdp.get("enabled"):
         out.append(Result("WIN-004", "network", "Remote Desktop without Network Level Authentication", "high", "pass" if rdp.get("nla") else "fail",
                           "RDP requires NLA." if rdp.get("nla") else "RDP accepts connections before authentication (BlueKeep-class attack surface, brute force).",
                           evidence=f"RDP on port {rdp.get('port')}", remediation="Enable NLA; expose RDP only via VPN or RD Gateway."))
@@ -353,7 +357,7 @@ def aws(ctx: Context) -> list[Result]:
     out.append(Result("AWS-001", "network", "Security groups open to the internet", sev, "fail" if lines else "pass",
                       "Instances accept connections from anywhere (0.0.0.0/0 or ::/0) on sensitive ports. Bots find them within minutes."
                       if lines else "No security group in use exposes sensitive ports to the whole internet.",
-                      evidence="; ".join(lines[:12]),
+                      evidence="; ".join(lines[:12]), items=lines,
                       remediation="Restrict the rules to your own addresses / a VPN, use SSM Session Manager instead of open SSH/RDP, "
                                   "and put databases in private subnets."))
     v1 = [i for i in live if i.get("imds_endpoint") != "disabled" and i.get("imds_tokens") != "required"]
@@ -362,13 +366,13 @@ def aws(ctx: Context) -> list[Result]:
                       "fail" if v1 else "pass",
                       "IMDSv1 hands out the instance's IAM credentials to any request - one SSRF bug in a web app is enough "
                       "to steal them (the Capital One breach)." if v1 else "All instances require IMDSv2 session tokens.",
-                      evidence=", ".join(f"{i['name'] or i['id']}" for i in v1[:15]),
+                      evidence=", ".join(f"{i['name'] or i['id']}" for i in v1[:15]), items=[i["name"] or i["id"] for i in v1],
                       remediation="Use 'Enforce IMDSv2' on the Inventory tab (ModifyInstanceMetadataOptions HttpTokens=required) and set "
                                   "it as the account default for new instances."))
     if a.get("public_snapshots"):
         out.append(Result("AWS-003", "exposure", "EBS snapshots shared publicly", "critical", "fail",
                           "Anyone with an AWS account can copy these disk snapshots - including databases, keys and secrets on them.",
-                          evidence=", ".join(a["public_snapshots"][:15]),
+                          evidence=", ".join(a["public_snapshots"][:15]), items=a["public_snapshots"],
                           remediation="Remove the 'all' create-volume permission (EC2 > Snapshots > Modify permissions > Private) and enable "
                                       "'Block public access for EBS snapshots' for the region."))
     elif "snapshots" not in a.get("errors", {}):
@@ -376,7 +380,9 @@ def aws(ctx: Context) -> list[Result]:
     if a.get("public_images"):
         out.append(Result("AWS-004", "exposure", "Machine images (AMIs) shared publicly", "high", "fail",
                           "Your own AMIs are public - they often contain configuration, keys or application code.",
-                          evidence=", ".join(a["public_images"][:15]), remediation="Make the AMIs private and enable 'Block public access for AMIs'."))
+                          evidence=", ".join(a["public_images"][:15]), items=a["public_images"], remediation="Make the AMIs private and enable 'Block public access for AMIs'."))
+    elif "images" not in a.get("errors", {}):
+        out.append(_pass("AWS-004", "exposure", "Machine images (AMIs) shared publicly", "high", "No public AMIs."))
     unenc = a.get("unencrypted_volumes") or []
     out.append(Result("AWS-005", "hardening", "Unencrypted EBS volumes", "medium", "warn" if unenc else "pass",
                       "These disks are not encrypted at rest (snapshots of them are not either)." if unenc else "All EBS volumes are encrypted.",
@@ -398,6 +404,8 @@ def aws(ctx: Context) -> list[Result]:
                               "high" if h == "Red" else "medium", "fail" if h == "Red" else "warn",
                               f"Health {h} ({e.get('health_status') or 'no detail'}), status {e.get('status')}.",
                               remediation="Check the environment's events and logs (or enable enhanced health reporting)."))
+        elif h == "Green":
+            out.append(_pass(f"EB-001-{e['name']}"[:32], "health", f"Beanstalk environment health: {label}", "high", "Health Green."))
         state = (e.get("platform_branch_state") or "").lower()
         if state in ("retired", "deprecated") or (e.get("platform_lifecycle") or "").lower() == "deprecated" and not state:
             retired = state == "retired"

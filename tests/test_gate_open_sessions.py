@@ -86,16 +86,15 @@ def test_switched_off_while_the_rules_are_loaded(lab):
 def test_a_lower_tier_counts_for_open_sessions(lab):
     first = lab.ssh("shield-sync", data=DATA)
     assert lab.ssh("shield-confirm", TOKEN.search(first.stdout).group(1)).returncode == 0
-    confirmed = lab.table.read_text()
     p = _waiting(lab, "shield-sync")
     assert lab.run("set-tier", "monitor").returncode == 0
     out, err = p.communicate(DATA.replace("203.0.113.0", "198.51.100.0"), timeout=20)
-    assert p.returncode == 77 and "needs access tier 'protect'" in err and lab.table.read_text() == confirmed
-    # lowered while the rules are being loaded: the confirmed rules come back
+    assert p.returncode == 77 and "needs access tier 'protect'" in err and not lab.table.exists()  # no rules at this tier
+    # lowered while the rules are being loaded: they go again
     lab.conf(TIER="protect")
     lab.hook.write_text(f"echo TIER=monitor > {lab.etc}/gate.conf; rm -f {lab.hook}\n")
     r = lab.ssh("shield-sync", data=DATA.replace("203.0.113.0", "198.51.100.0"))
-    assert r.returncode == 7 and lab.table.read_text() == confirmed and not (lab.etc / "shield.token").exists()
+    assert r.returncode == 7 and not lab.table.exists() and not (lab.etc / "shield.token").exists()
 
 
 def test_a_script_is_not_started_after_the_tier_was_lowered(lab):

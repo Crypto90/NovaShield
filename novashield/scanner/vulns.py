@@ -151,11 +151,11 @@ async def lookup(packages: dict[str, str], ecosystem: str, client: httpx.AsyncCl
                     ids_by_pkg[name] = cve_level or vids
         wanted = sorted({v for vs in ids_by_pkg.values() for v in vs})[:MAX_DETAILS]
         details: dict[str, dict[str, Any]] = {}
+        older: dict[str, dict[str, Any]] = {}
         cutoff = utcnow() - timedelta(days=CACHE_DAYS)
         with session_scope() as db:
             for row in db.query(VulnCache).filter(VulnCache.vuln_id.in_(wanted)).all():
-                if row.fetched_at >= cutoff:
-                    details[row.vuln_id] = row.data
+                (details if row.fetched_at >= cutoff else older)[row.vuln_id] = row.data
         missing = [v for v in wanted if v not in details]
         eco_base = ecosystem.split(":")[0]
         sem = asyncio.Semaphore(12)
@@ -172,6 +172,7 @@ async def lookup(packages: dict[str, str], ecosystem: str, client: httpx.AsyncCl
                 for vid in missing:
                     if vid in details:
                         db.merge(VulnCache(vuln_id=vid, data=details[vid], fetched_at=utcnow()))
+        details = {**older, **details}  # a record that could not be fetched again: what is known of it, not nothing
         matches: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
         for pkg, vids in ids_by_pkg.items():

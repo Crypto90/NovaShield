@@ -65,7 +65,7 @@ def test_release_upgrade_playbook():
     deb = {"os": {"id": "debian", "version_id": "12", "pretty": "Debian 12"}, "facts": {}}
     s = pbs.build_release_upgrade(deb, {"confirm": "UPGRADE", "reboot": True})
     assert "CUR=bookworm; NEXT=trixie" in s and "systemd-run" in s and "--force-confold" in s and "5 GB" in s
-    assert "debian\\.org" in s  # only Debian's own sources are switched
+    assert "$(ORIGIN)" in s  # only the sources that are Debian's own are switched
     import shutil
     import subprocess
 

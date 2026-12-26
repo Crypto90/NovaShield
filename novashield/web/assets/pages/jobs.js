@@ -15,7 +15,7 @@ export default {
       const j = d.job;
       return html`<div class="pagehead"><div><h1>${j.title}</h1><div class="sub"><a href="#/hosts/${j.host_id}">${j.host_name}</a> · job #${j.id} · by ${j.triggered_by} · ${dt(j.started_at)}</div></div>
         <span class="pill ${jobCls(j.status)}" style="font-size:14px">${["queued", "running"].includes(j.status) ? html`<span class="spinner"></span> ` : ""}${j.status}${j.exit_code !== null && j.exit_code !== undefined ? ` (exit ${j.exit_code})` : ""}</span></div>
-        ${j.status === "rolled_back" ? html`<div class="notice bad">NovaShield could not reconnect after this change, so the host rolls it back automatically within 2 minutes.</div>` : ""}
+        ${j.status === "rolled_back" ? html`<div class="notice bad">NovaShield could not confirm this change, so the server puts the earlier state back by itself within a few minutes.</div>` : ""}
         ${Object.keys(j.params || {}).length ? html`<div class="card" style="margin-bottom:12px"><span class="small muted">Parameters</span> <span class="mono small">${JSON.stringify(j.params)}</span></div>` : ""}
         <div class="card"><pre id="joblog" data-keep-scroll style="max-height:70vh">${j.output || "waiting for output ..."}</pre></div>`;
     }

@@ -57,7 +57,7 @@ class _Out:
 
 
 def render(db: Session) -> str:
-    from . import __version__, gate, realtime, release
+    from . import __version__, findings, gate, realtime, release
     from .api.host_routes import fleet_row
     from .settings_store import get_setting
 
@@ -119,7 +119,8 @@ def render(db: Session) -> str:
 
     # NovaShield's access to the servers
     servers = [h for h in hosts if h.kind in ("linux", "windows")]
-    rows = [fleet_row(h, rel, rt, now, realtime_on) for h in servers]
+    accepted = findings.accepted_checks(db)
+    rows = [fleet_row(h, rel, rt, now, realtime_on, accepted.get(h.id, ())) for h in servers]
     o.metric("host_access", "gauge", "how NovaShield reaches the server (1 for the current mode)",
              [({"host": r["name"], "mode": r["mode"], "tier": r["tier"]}, 1) for r in rows])
     o.metric("host_gate_current", "gauge", "1 if the server runs the current gate",

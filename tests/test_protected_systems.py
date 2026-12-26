@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Whose word counts for an address that is never blocked: NovaShield's own one and those of the systems it manages."""
 import asyncio
+import ipaddress
 import time
 from datetime import timedelta
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ def fleet(monkeypatch):
     """fleet(name, **columns) adds a server; everything is gone after the test."""
     monkeypatch.setattr(selfaddr, "interface_addresses", lambda: ["192.168.1.20"])
     monkeypatch.setattr(selfaddr, "default_sources", lambda: ["192.168.1.20"])
+    monkeypatch.setattr(selfaddr, "reverse_name", lambda ip, timeout=2.0: "")
     monkeypatch.setattr(shield, "notify", lambda event, sev, title, msg="", **k: add.sent.append((title, msg)))
     monkeypatch.setattr(realtime, "broadcast_block", lambda *a, **k: None)
     monkeypatch.setattr(realtime, "notify", lambda *a, **k: None)
@@ -108,6 +110,14 @@ def pass_time(seconds: float) -> None:
 def blocklist(view: str = "") -> list[str]:
     s = shield.fleet_sets(SETTINGS, view)
     return s["block4"] + s["block6"]
+
+
+def without(network: str, *addresses: str) -> list[str]:
+    """What is left of a blocked network around protected addresses."""
+    nets = [ipaddress.ip_network(network)]
+    for a in map(ipaddress.ip_network, addresses):
+        nets = [p for n in nets for p in (n.address_exclude(a) if a.subnet_of(n) else [n])]
+    return [str(n) for n in sorted(nets)]
 
 
 def push(host_id: int, client: str) -> None:
@@ -521,7 +531,7 @@ def test_the_page_asks_about_the_dns_only_when_it_matters(fleet, names):
         assert asked() == [("198.51.100.12", "nas.example.net", False), ("203.0.113.65", "nas.example.net", True)]
         for network in ("198.51.100.12/32", "203.0.113.65/32"):
             assert admin.post("/api/shield/own-address", json={"network": network, "own": True}, headers={"X-NovaShield": "1"}).status_code == 200
-        assert asked() == [] and blocklist() == []
+        assert asked() == [] and blocklist() == without("203.0.113.64/27", "203.0.113.65")
     with session_scope() as db:
         assert db.query(AuditLog).filter(AuditLog.action == "shield.own_address", AuditLog.detail.like("an address of nas-%")).count() == 2
 

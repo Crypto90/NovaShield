@@ -33,13 +33,13 @@ def heredocs(script):
 def test_every_rule_carries_the_allowlist():
     allow = ["203.0.113.0/24", "2001:db8::/48"]
     s = render("nginx_protection", allow)
-    assert "geo $ns_allow_p {" in s and "    203.0.113.0/24 1;" in s and "    2001:db8::/48 1;" in s
+    assert "geo $ns_visitor_p $ns_allow_p {" in s and "    203.0.113.0/24 1;" in s and "    2001:db8::/48 1;" in s
     assert 'map "$ns_allow_p$ns_bad_ua_r" $ns_bad_ua' in s and "limit_req_zone $ns_limit_key" in s
     a = render("apache_protection", allow)
     assert "SetEnvIfExpr \"-R '203.0.113.0/24' || -R '2001:db8::/48'\" ns_allow=1" in a and "SetEnvIf ns_allow ^1$ !ns_block" in a
     assert a.index("!ns_block") < a.index('<Location "/">')
     sn = render("web_scraper_block", allow, user_agents=UA, server="nginx")
-    assert "geo $ns_allow_s {" in sn and 'map "$ns_allow_s$ns_scraper_r" $ns_scraper' in sn
+    assert "geo $ns_visitor_s $ns_allow_s {" in sn and 'map "$ns_allow_s$ns_scraper_r" $ns_scraper' in sn
     assert "SetEnvIf ns_allow ^1$ !ns_scraper" in render("web_scraper_block", allow, user_agents=UA, server="apache")
     w = render("waf_modsecurity", allow, server="nginx")
     assert 'SecRule REMOTE_ADDR "@ipMatch 203.0.113.0/24,2001:db8::/48" "id:109003,phase:1,pass,nolog,t:none,ctl:ruleEngine=Off"' in w
@@ -47,7 +47,7 @@ def test_every_rule_carries_the_allowlist():
     assert "ignoreip = 127.0.0.1/8 ::1 198.51.100.250/32 203.0.113.0/24 2001:db8::/48" in f
     # without an allowlist nothing extra and nothing broken
     assert "SecRule REMOTE_ADDR" not in render("waf_modsecurity", [], server="nginx") and "ns_allow=1" not in render("apache_protection", [])
-    assert "geo $ns_allow_p {\n    default 0;\n}" in render("nginx_protection", [])
+    assert "geo $ns_visitor_p $ns_allow_p {\n    default 0;\n}" in render("nginx_protection", [])
     for bad in (["0.0.0.0/0"], ["1.2.3.4; reboot"], ["10.0.0.0/4"]):
         with pytest.raises(pbs.PlaybookError):
             render("nginx_protection", bad)
@@ -68,7 +68,7 @@ def _port():
 def _get(port, path="/", ua="curl/8", ref=""):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        c.request("GET", path, headers={"User-Agent": ua, **({"Referer": ref} if ref else {})})
+        c.request("GET", path, headers={"User-Agent": ua, "X-Real-IP": "198.51.100.9", **({"Referer": ref} if ref else {})})
         return c.getresponse().status
     except (ConnectionError, http.client.RemoteDisconnected):
         return 444  # nginx closed the connection without an answer
@@ -107,10 +107,10 @@ def _nginx(tmp_path, http_confs, snippets):
 
 @pytest.mark.parametrize("allowed", [False, True])
 def test_real_nginx_lets_allowlisted_clients_through(tmp_path, allowed):
-    allow = ["127.0.0.1/32"] if allowed else []
+    allow = ["198.51.100.9/32"] if allowed else []  # a visitor from outside: the own network has no limit
     prot = heredocs(render("nginx_protection", allow, rate_limit_rps=1, rate_limit_burst=1))
     scr = heredocs(render("web_scraper_block", allow, user_agents=UA, server="nginx"))
-    p, port = _nginx(tmp_path, [prot[0], scr[0]], [prot[1].replace("server_tokens off;", ""), scr[1]])
+    p, port = _nginx(tmp_path, ["set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP;", prot[0], scr[0]], [prot[1].replace("server_tokens off;", ""), scr[1]])
     try:
         assert _get(port) == 200
         results = {"scanner": _get(port, ua="sqlmap/1.8"), "exploit": _get(port, "/.git/config"), "scraper": _get(port, ua=UA),

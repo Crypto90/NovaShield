@@ -51,6 +51,7 @@ KERNEL_RULES = [
     (re.compile(r"Possible SYN flooding on port (\d+)"), "attack_detected", "high", "SYN flood against port {0} (kernel is sending SYN cookies)"),
     (re.compile(r"nf_conntrack: table full"), "attack_detected", "high", "Connection tracking table full (possible DDoS)"),
 ]
+DISK = re.compile(r"\b(?:[shv]d[a-z]+|xvd[a-z]+|sata\d+|nvme\d+|mmcblk\d+|md\d+|dm-\d+)")  # the disk in a kernel message, without the partition
 
 
 # Lines of one server waiting to be read. More than this arrives only when a web server is flooded (or the server floods
@@ -62,7 +63,7 @@ BATCH = 2000  # lines read at a time
 # Caddy takes 1 MB of them and may need six characters for a byte. (shield.clip_line then shortens its fields)
 MAX_PARTIAL = 8_000_000
 MAX_CHARS_S, MAX_LINES_S = 8_000_000, 50_000  # per second; watch.sh itself manages about 20,000 lines
-MAX_ALERTS = 10  # different alerts of one account rule per batch; the others are reported as one
+MAX_ALERTS = 10  # different alerts of one rule per batch; the others are reported as one
 # Caddy's request, as it begins: what the server writes itself, before any text of the client
 JSON_SOURCE = re.compile(r'"request": ?\{"remote_ip": ?"([^"]{1,60})"(?:, ?"remote_port": ?"\d*")?(?:, ?"client_ip": ?"([^"]{1,60})")?')
 
@@ -154,6 +155,79 @@ class Window:
         self.seen.pop(key, None)
 
 
+class Overlap:
+    """The live stream delivers what is logged from its beginning on, a report has a log since the position it was read to. The lines
+    both of them have are recognised by what they say (line_key): every line counts once, whoever brings it first.
+
+    What was logged before a stream began is only in the log. Until a report that was asked for later has read that (``open``), the
+    lines of the stream do not move the stored positions: the report would leave out everything older."""
+
+    MAX_LINES = 50_000
+    KEEP_S = 120  # the stream is behind a report by seconds
+
+    def __init__(self) -> None:
+        self.open, self.began = False, 0.0
+        self.streamed: Counter = Counter()  # while it is open: the lines of the stream ...
+        self.newest: dict[str, float] = {}  # ... and how far they went
+        self.reported: Counter = Counter()  # new lines of the last report: the stream may still bring them
+        self.reported_at = 0.0
+
+    def begin(self) -> None:
+        """A stream begins now (or lines of it were lost)."""
+        self.open, self.began = True, time.monotonic()
+
+    def _close(self) -> None:
+        self.open, self.streamed, self.newest = False, Counter(), {}
+
+    def stream(self, keys: list[tuple[str, int]], read: dict[str, float]) -> None:
+        """These lines of the stream, which reach up to ``read``, are counted now."""
+        if self.open:
+            self.streamed.update(keys)
+            self.newest.update({k: max(v, self.newest.get(k, 0)) for k, v in read.items()})
+            if len(self.streamed) > self.MAX_LINES:  # a flood: too much to compare
+                self._close()
+
+    def had(self, key: tuple[str, int]) -> bool:
+        """Did the last report have this line of the stream?"""
+        n = self.reported.get(key, 0)
+        if n and time.monotonic() - self.reported_at < self.KEEP_S:
+            self.reported[key] = n - 1
+            return True
+        return False
+
+    def compare(self) -> tuple[Callable[..., bool], dict[str, deque]]:
+        """For the lines of one report: (whether the stream has brought a line, the last ones it has not brought - by log)."""
+        have, new = self.streamed.copy(), defaultdict(lambda: deque(maxlen=300))
+
+        def brought(*line: Any) -> bool:
+            key = line_key(*line)
+            if have.get(key, 0):
+                have[key] -= 1
+                return True
+            new[key[0]].append(key)
+            return False
+        return brought, new
+
+    def report(self, new: dict[str, deque], read: dict[str, float], asked: float | None) -> dict[str, float]:
+        """A report has these new lines and reaches up to ``read``. ``asked``: when it was asked for (an agent sends its own).
+        Returns the positions to store."""
+        if not self.began:
+            return read  # there is no stream
+        self.reported, self.reported_at = Counter(k for keys in new.values() for k in keys), time.monotonic()
+        if self.open and (asked is None or asked >= self.began):
+            read = {k: max(v, self.newest.get(k, 0)) for k, v in read.items()}
+            self._close()
+        return read
+
+
+def line_key(kind: str, ev: Any, info: dict[str, Any] | None) -> tuple[str, int]:
+    """(the log, what the line says about time, address and request or login). Not its text: a report shortens long lines, the
+    stream only very long ones."""
+    if info is not None:
+        return "waf" if info.get("waf") else "web", hash((info["ts"], info["ip"], info["method"][:20], info["url"][:300]))
+    return kind, hash((ev.ts, ev.ip, ev.kind, ev.user, ev.sample[:100]))
+
+
 def _guarded(fn: Callable[..., Any], *args: Any, default: Any = None) -> Any:
     """One line that cannot be read is skipped - it never ends the stream or the request it came with."""
     try:
@@ -186,6 +260,7 @@ class Watcher:
         self.lost_at = 0.0  # when an established live stream dropped
         self.probed = float("-inf")  # when a stream last began with a report
         self.reading = 0.0  # since when the lines of the current stream are judged (0: not yet)
+        self.overlap = Overlap()
         self.ipv6_prefix = 64
         self.lost_reported = False
         self.scan_requested = False
@@ -217,8 +292,8 @@ class Watcher:
                 self.last_error = ""
                 backoff = 5
                 if self.lost_reported:
-                    self.lost_reported = False
-                    notify("host_up", "low", f"Live monitoring of host #{self.host_id} is back", "The realtime stream reconnected.",
+                    name, self.lost_reported = self._name(), False
+                    notify("host_up", "low", f"Live monitoring of {name} is back", "The realtime stream reconnected.", host=name,
                            dedup_key=f"stream-back:{self.host_id}:{int(time.time() // 600)}", link_path=f"/#/hosts/{self.host_id}")
                 self.lost_at = 0.0
                 await self._stream(followed > 30 or time.monotonic() - self.probed > 60)  # no report every time while it breaks right away
@@ -243,12 +318,14 @@ class Watcher:
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 300)
 
-    def _report_lost(self) -> None:
-        """The live stream has been down for minutes: realtime detection and 10-second health are blind there."""
-        self.lost_reported = True
+    def _name(self) -> str:
         with session_scope() as db:
             host = db.get(Host, self.host_id)
-            name = host.name if host else f"#{self.host_id}"
+            return host.name if host else f"#{self.host_id}"
+
+    def _report_lost(self) -> None:
+        """The live stream has been down for minutes: realtime detection and 10-second health are blind there."""
+        self.lost_reported, name = True, self._name()
         notify("host_down", "medium", f"Live monitoring of {name} lost",
                f"The realtime log and health stream from {name} has been down for more than 3 minutes "
                f"({self.last_error or 'connection closed'}). Attacks and health problems there are only seen at the next "
@@ -268,6 +345,7 @@ class Watcher:
         if payload:
             proc.stdin.write(payload)
         proc.stdin.write_eof()
+        self.overlap.begin()
         backlog = Backlog()
         heard = time.monotonic()
         # asyncssh keeps what a paused channel receives without a limit: only a pause of the connection makes a server wait
@@ -296,7 +374,8 @@ class Watcher:
         async def evaluate(lines: list[str], floods: Counter, skipped: int, counted: dict | None = None) -> None:
             try:
                 await asyncio.to_thread(self._process, lines, floods, skipped, counted)  # parsing and scoring never block the event loop
-            except Exception as exc:  # noqa: BLE001 - e.g. the database was busy: these lines are lost, the stream goes on
+            except Exception as exc:  # noqa: BLE001 - e.g. the database was busy: the stream goes on, and the next report has these lines
+                self.overlap.begin()
                 self.last_error = f"log lines not evaluated: {exc}"[:300]
                 log.warning("log lines of host %s not evaluated: %s", self.host_id, exc)
 
@@ -369,10 +448,19 @@ class Watcher:
 
     def _read(self, lines: list[str], floods: Counter, counted: dict[str, tuple[float, float]], each: float) -> None:
         now = last = utcnow()
+        read, keys = {}, []  # how far the lines counted here reach in each log, and which ones they are
 
-        def known(source: str, stamp: float) -> bool:
-            before, last = counted.get(source, (0.0, 0.0))
-            return before < stamp <= last
+        def seen(dated: bool, ts: datetime, *line: Any) -> bool:
+            """Has a report counted this line already? One without a time is always new, and moves no position."""
+            if not dated:
+                return False
+            key, stamp = line_key(*line), shield._epoch(ts)
+            source, (before, upto) = key[0], counted.get(key[0], (0.0, 0.0))
+            if before < stamp <= upto or self.overlap.had(key):
+                return True
+            keys.append(key)
+            read[source] = max(read.get(source, 0.0), stamp)
+            return False
         ssh_lines, web_lines, app_lines, other, trap_lines = [], [], [], [], []
         for l in lines:
             body = shield.clip_line(l[:1], l[2:])
@@ -396,29 +484,17 @@ class Watcher:
             events = []
             for l in ssh_lines:
                 ev = _guarded(shield.parse_ssh_line, l, tz, now)
-                if ev and ev.dated and known("ssh", shield._epoch(ev.ts)):
+                if ev and seen(ev.dated, ev.ts, "ssh", ev, None):
                     continue
                 events += [e for e in (ev, _guarded(trap.line, ev, l, "SSH login")) if e]
             flood = int(settings.get("shield_web_flood_requests", 1500) or 1500)
             own_request = selfaddr.own_requests(db, host)
-            max_web = max_waf = 0.0
             for l in web_lines:
                 ev, info = _guarded(shield.parse_web_line, l, now, tz, default=(None, None))
-                if not info:
-                    continue
-                stamp = info["ts"].replace(tzinfo=timezone.utc).timestamp() if info["dated"] else 0.0  # a line without a time moves no cursor
-                if known("waf" if info.get("waf") else "web", stamp):
+                if not info or seen(info["dated"], info["ts"], "web", ev, info):
                     continue
                 if info.get("ua") and own_request(info["ip"], info["ts"], info["ua"], info["url"], info["method"]):  # NovaShield's own scan and tests
-                    if info.get("waf"):
-                        max_waf = max(max_waf, stamp)
-                    else:
-                        max_web = max(max_web, stamp)
                     continue
-                if info.get("waf"):
-                    max_waf = max(max_waf, stamp)
-                else:
-                    max_web = max(max_web, stamp)
                 if ev:
                     events.append(ev)
                 if not info.get("waf"):  # the access log line of the same request already counts for rate limits
@@ -430,19 +506,17 @@ class Watcher:
                     botnet.observe(self.host_id, info)  # cross-address statistics (distributed scrapers)
             for ip, n in floods.items():
                 events += self._flood(ip, n, last, flood)
-            max_app = 0.0
             for l in app_lines:
                 ev = _guarded(shield.parse_app_line, l, tz, now)
-                if ev and not (ev.dated and known("app", shield._epoch(ev.ts))):
+                if ev and not seen(ev.dated, ev.ts, "app", ev, None):
                     events += [e for e in (ev, _guarded(trap.line, ev, l, "login to a service")) if e]
-                    max_app = max(max_app, ev.ts.replace(tzinfo=timezone.utc).timestamp() if ev.dated else 0.0)
-            max_ssh = max((e.ts.replace(tzinfo=timezone.utc).timestamp() for e in events if e.kind.startswith("ssh") and e.dated), default=0.0)
             cur = host.log_cursors or {}
-            read = {k: max(float(cur.get(k, 0) or 0), v) for k, v in (("app", max_app), ("ssh", max_ssh), ("web", max_web), ("waf", max_waf)) if v}
+            marks = {} if self.overlap.open else {k: max(float(cur.get(k, 0) or 0), v) for k, v in read.items()}
             for l in trap_lines[:100]:
                 traps.read_line(db, host, l, now)
-            res = shield.ingest(db, host, events, settings, now, read)
+            res = shield.ingest(db, host, events, settings, now, marks)
             db.commit()  # the lines are counted now: nothing below may make an agent send them again
+            self.overlap.stream(keys, read)
             name = host.name
             newly: list = []
             try:
@@ -477,7 +551,9 @@ class Watcher:
                 host = db.get(Host, self.host_id)
                 if host is None:
                     return
-                sample.disk_pct = alarms.fullest(host, sample.disks)  # drives without alarm stay out of "fullest disk"
+                sample.disk_pct = alarms.fullest(host, alarms.all_disks(host, sample.disks))  # drives without alarm stay out of "fullest disk"
+                if alarms.awaiting_first_scan(db, host):
+                    return
                 alarms.evaluate(db, host, {"disks": sample.disks}, all_settings(db), samples=list(self.metrics),
                                 parts=alarms.LIVE_PARTS)
         except Exception as exc:  # noqa: BLE001 - a bad sample must not end the stream
@@ -529,21 +605,24 @@ class Watcher:
         for rx, event, sev, tmpl in rules:
             m = rx.search(body)
             if m:
-                key = f"acct:{self.host_id}:{m.group(0)}" if event == "account" else f"kern:{self.host_id}:{tmpl}"
+                what = tmpl.format(*m.groups())
+                if tmpl.startswith("Disk") and (disk := DISK.search(body)):
+                    what += f" ({disk[0]})"
+                key = f"acct:{self.host_id}:{m.group(0)}" if event == "account" else f"kern:{self.host_id}:{what}"  # another program or disk is news
                 if key not in said[tmpl]:
                     said[tmpl].add(key)
                     if len(said[tmpl]) <= MAX_ALERTS:
-                        notify(event, sev, f"{tmpl.format(*m.groups())} on {host_name}", body[:300], host=host_name, dedup_key=key,
+                        notify(event, sev, f"{what} on {host_name}", body[:300], host=host_name, dedup_key=key,
                                link_path=f"/#/hosts/{self.host_id}")
                 return
 
     def _more_alerts(self, host_name: str, said: dict[str, set[str]]) -> None:
-        for _, sev, tmpl in ACCOUNT_RULES:
+        for _, event, sev, tmpl in [(rx, "account", sev, tmpl) for rx, sev, tmpl in ACCOUNT_RULES] + KERNEL_RULES:
             n = len(said[tmpl])
             if n > MAX_ALERTS:
-                notify("account", sev, f"{n - MAX_ALERTS} more on {host_name}: {tmpl.format('...', '...')}",
+                notify(event, sev, f"{n - MAX_ALERTS} more on {host_name}: {tmpl.format('...', '...')}",
                        f"The log of {host_name} names {n} of them at once; the first {MAX_ALERTS} were reported one by one.", host=host_name,
-                       dedup_key=f"acct-more:{self.host_id}:{tmpl}", link_path=f"/#/hosts/{self.host_id}")
+                       dedup_key=f"more:{self.host_id}:{tmpl}", link_path=f"/#/hosts/{self.host_id}")
 
 
 _watchers: dict[int, Watcher] = {}
@@ -624,6 +703,11 @@ def parse_metrics(line: str):
                            swap_pct=swap, disk_pct=max([d["pct"] for d in disks] or [0]), disks=disks)
 
 
+def overlap(host_id: int) -> Overlap:
+    w = _watchers.get(host_id)
+    return w.overlap if w else Overlap()
+
+
 def live(host_id: int) -> dict:
     w = _watchers.get(host_id)
     return w.live() if w else {"connected": False, "points": [], "disks": [], "cpus": None}
@@ -660,6 +744,8 @@ def agent_push(host_id: int, text: str) -> dict:
     w = agent_watcher(host_id)
     first = time.time() - w.last_push > 120
     w.last_push = time.time()
+    if first:  # the agent or its server may have been started again, or it had to leave lines out: its next report has them
+        w.overlap.begin()
     backlog, lines = Backlog(), shield.split_lines(text)
     web = sum(l.startswith("W ") for l in lines)
     each = max(1.0, web / MAX_WAITING)

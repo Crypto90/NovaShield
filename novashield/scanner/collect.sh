@@ -63,7 +63,7 @@ CUT='
   BEGIN {
     BS = "\\\\\\\\"; while (length(BS) < 4096) BS = BS BS
     i = split("ts time time_stamp status user_id client_ip remote_ip remote_address remoteaddr method uri request request_line headers " \
-              "transaction response http_code audit_data messages message details ruleid log parts", x, " ")
+              "transaction response http_code producer secrules_engine audit_data messages message details ruleid log parts", x, " ")
     for (; i > 0; i--) WANT[x[i]] = 1
     HEAD["user-agent"] = HEAD["referer"] = 1
   }
@@ -237,6 +237,7 @@ echo "now=$(date +%s)"
 echo "tz=$(date +%z)"
 echo "uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
 echo "systemd=$SYSTEMD"
+echo "end=notes"  # the last section: without it the report is not complete
 echo "ssh_client=${NS_SSH_CLIENT:-${SSH_CLIENT:-}}"
 if has systemd-detect-virt; then echo "virt=$(lim 10 systemd-detect-virt 2>/dev/null)"; fi
 [ -f /.dockerenv ] && echo "container=docker"
@@ -426,7 +427,7 @@ fi
 sec shield
 if has nft; then
   echo "nft=1"
-  lim 15 nft list table inet novashield >/dev/null 2>&1 && echo "table=1"
+  lim 15 nft list tables 2>/dev/null | grep -qx 'table inet novashield' && echo "table=1"  # (its lists can be long)
   lim 15 nft list table inet novashield 2>/dev/null | grep -E 'counter packets' | head -20
 else
   echo "nft=0"
@@ -470,9 +471,9 @@ sec firewall
 if has ufw; then echo "#ufw"; lim 20 ufw status verbose 2>/dev/null; fi
 if has firewall-cmd; then echo "#firewalld state=$(lim 20 firewall-cmd --state 2>/dev/null)"; lim 20 firewall-cmd --list-all 2>/dev/null; fi
 if has nft; then echo "#nft rules=$(lim 20 nft list ruleset 2>/dev/null | grep -cE '^\s+(ip|ip6|tcp|udp|iif|oif|ct|meta|counter|jump|drop|accept|reject)')"
-  lim 20 nft list chains 2>/dev/null | grep -E 'hook input' | head -20
+  lim 20 nft list chains 2>/dev/null | awk '$1 == "table" { family = $2 } /hook input/ { print family ": " $0 }' | head -20
 fi
-if has iptables; then echo "#iptables"; lim 20 iptables -S INPUT 2>/dev/null | head -60; echo "#iptables_total=$(lim 20 iptables -S 2>/dev/null | wc -l)"; fi
+if has iptables; then echo "#iptables"; lim 20 iptables -S INPUT 2>/dev/null | awk 'NR < 60 { print } { l = $0 } END { if (NR >= 60) print l }'; echo "#iptables_total=$(lim 20 iptables -S 2>/dev/null | wc -l)"; fi
 if has ip6tables; then echo "#ip6tables"; lim 20 ip6tables -S INPUT 2>/dev/null | head -10; fi
 sec firewall_raw
 if has ufw && lim 20 ufw status 2>/dev/null | grep -q active; then lim 20 ufw status numbered 2>/dev/null
@@ -619,6 +620,7 @@ for rt in docker podman; do
   lim 60 $rt info >/dev/null 2>&1 || { echo "runtime=$rt|unreachable"; continue; }
   echo "runtime=$rt|$(lim 30 $rt version --format '{{.Server.Version}}' 2>/dev/null)"
   [ "$rt" = docker ] && echo "sock=$(stat -c '%a %U %G' /var/run/docker.sock 2>/dev/null)"
+  [ "$rt" = docker ] && echo "swarm=$(lim 30 docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null)"
   [ "$rt" = docker ] && [ -f /etc/docker/daemon.json ] && echo "daemon_json=$(tr -d '\n\t' </etc/docker/daemon.json | head -c 4000)"
   ids=$(lim 30 $rt ps -aq 2>/dev/null | head -200)
   [ -n "$ids" ] && lim 60 $rt inspect --format '{{.Name}}|{{.Config.Image}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.RestartCount}}|{{.HostConfig.Privileged}}|{{.HostConfig.NetworkMode}}|{{.HostConfig.PidMode}}|{{join .HostConfig.CapAdd ","}}|{{range .Mounts}}{{.Source}}:{{.Destination}}:{{.RW}};{{end}}|{{.Config.User}}|{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.Memory}}|{{.HostConfig.RestartPolicy.Name}}|{{.Created}}|{{.Image}}|{{range $p, $c := .NetworkSettings.Ports}}{{range $c}}{{.HostIp}}:{{.HostPort}}->{{$p}},{{end}}{{end}}|{{.State.ExitCode}}|{{.State.StartedAt}}' $ids 2>/dev/null | sed "s/^/ctr=$rt|/"
@@ -688,6 +690,8 @@ while IFS=: read -r u home; do
       l=$(printf '%s\n' "$keys" | grep -vE '^[[:space:]]*(#|$)' | awk '{print $1" "substr($2,1,24)"... "$3}')
     fi
     [ -z "$l" ] || printf '%s\n' "$l" | sed "s|^|$u\||" | first 2000 || note "$f has more than 2000 keys - the rest is not in the list"
+    # once more those that only start one command: ssh-keygen does not show the options of a line
+    [ $KG != 1 ] || printf '%s\n' "$keys" | grep -i 'command="' | lim 10 ssh-keygen -lf - 2>/dev/null | head -n 2000 | sed "s/^[0-9]*/$u|command/"
     part $r "keys in $f" "ssh_keys=$u"
   done
 done <<NSPASSWD
@@ -715,20 +719,51 @@ if has nginx; then
   [ -f /etc/nginx/conf.d/novashield-protect.conf ] && echo "ns_protect=1"
 fi
 ACTL=""
-for c in apache2ctl apachectl httpd; do has $c && { ACTL=$c; break; }; done
+# "httpd" is Apache on some systems and the small web server of BusyBox on others, which would start here: only a program with
+# Apache's name in it is asked for its version
+apache() { has "$1" && { [ "$1" != httpd ] || tr '\0' '\n' <"$(command -v httpd)" | grep -qi apache; } 2>/dev/null; }
+for c in apache2ctl apachectl httpd; do apache $c && { ACTL=$c; break; }; done
+# rules and traps of NovaShield: playbook, web server, layout (their first line names it since 0.6.3); the last line says that all could be read
+ok=read
+while read -r p s f; do
+  [ -f "$f" ] || continue
+  [ -r "$f" ] || { ok=""; continue; }
+  v=$(sed -n '1s/^# Managed by NovaShield[^,]*, layout \([0-9]\{1,4\}\)[.:].*/\1/p' "$f")
+  echo "webrules=$p|$s|${v:-1}"
+done <<NSRULES
+nginx_protection nginx /etc/nginx/conf.d/novashield-protect.conf
+web_scraper_block nginx /etc/nginx/conf.d/novashield-scraper.conf
+traps_web nginx /etc/nginx/conf.d/novashield-traps.conf
+apache_protection apache /etc/apache2/conf-enabled/zz-novashield-protect.conf
+web_scraper_block apache /etc/apache2/conf-enabled/zz-novashield-scraper.conf
+traps_web apache /etc/apache2/conf-enabled/zz-novashield-traps.conf
+apache_protection apache /etc/httpd/conf.d/zz-novashield-protect.conf
+web_scraper_block apache /etc/httpd/conf.d/zz-novashield-scraper.conf
+traps_web apache /etc/httpd/conf.d/zz-novashield-traps.conf
+NSRULES
+[ -z "$ok" ] || echo "webrules=$ok"
 for a in apache2 httpd; do
-  has $a || continue
+  apache $a || continue
   echo "server=$a|$(lim 15 $a -v 2>/dev/null | head -1)"
   [ -n "$ACTL" ] && lim 15 $ACTL -S 2>/dev/null | grep -oE '(namevhost|alias) [A-Za-z0-9.-]+\.[A-Za-z]{2,}' | awk '{print "domain="$2}' | sort -u | head -40
 done
 has caddy && echo "server=caddy|$(lim 15 caddy version 2>/dev/null | head -1)"
 if has nginx && lim 60 nginx -T 2>/dev/null | grep -qE '^[[:space:]]*modsecurity[[:space:]]+on'; then echo "waf=modsecurity-nginx"; fi
-if [ -n "$ACTL" ] && lim 15 $ACTL -M 2>/dev/null | grep -q security2_module; then echo "waf=modsecurity-apache"; fi
-grep -hsE '^[[:space:]]*SecRuleEngine' /etc/nginx/novashield-waf/main.conf /etc/modsecurity/novashield-waf.conf /etc/httpd/modsecurity.d/novashield-waf.conf \
-  /etc/modsecurity/modsecurity.conf /etc/httpd/conf.d/mod_security.conf 2>/dev/null | head -1 | awk '{print "waf_mode="$2}'
+m=$(grep -hsE '^[[:space:]]*SecRuleEngine' /etc/nginx/novashield-waf/main.conf /etc/modsecurity/novashield-waf.conf /etc/httpd/modsecurity.d/novashield-waf.conf \
+  /etc/modsecurity/modsecurity.conf /etc/httpd/conf.d/mod_security.conf 2>/dev/null | head -1 | awk '{print $2}')
+if [ -n "$ACTL" ] && lim 15 $ACTL -M 2>/dev/null | grep -q security2_module; then
+  echo "waf=modsecurity-apache"
+  if [ -z "$m" ]; then  # switched on in another file? The module alone does nothing.
+    l=$(lim 15 $ACTL -t -D DUMP_INCLUDES 2>/dev/null | sed -n 's/^ *([^)]*) *//p')
+    [ -z "$l" ] || m=$(printf '%s\n' "$l" | while IFS= read -r f; do grep -hsE '^[[:space:]]*SecRuleEngine' "$f"; done | tail -1 | awk '{print $2}')
+    [ -z "$l" ] || m=${m:-Off}
+  fi
+fi
+[ -z "$m" ] || echo "waf_mode=$m"
 # NovaShield's WAF file names the policy and the SHA-256 of what follows: a hand edit on the server shows up
 for f in /etc/nginx/novashield-waf/main.conf /etc/modsecurity/novashield-waf.conf /etc/httpd/modsecurity.d/novashield-waf.conf; do
   [ -f "$f" ] || continue
+  echo "waf_own=1"
   h=$(grep -m1 '^# NovaShield WAF policy ' "$f" 2>/dev/null)
   [ -n "$h" ] || continue
   echo "$h" | awk '{print "waf_policy="$5}'

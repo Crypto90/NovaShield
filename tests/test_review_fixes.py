@@ -206,7 +206,7 @@ def test_installer_and_uninstall_do_not_write_through_links():
     inst = gate.installer()
     assert "/tmp/novashield-gate" not in gate.update_command("https://ns.example/api/gate/install.sh")
     assert 'F=$(mktemp)' in gate.setup_command("https://ns.example/x", "novashield", "monitor", "", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK x")
-    assert "is a symbolic link - not touching it" in inst and 'asuser "$PUT" "$SIZE" < "$T.new"' in inst
+    assert "is a symbolic link - not touching it" in inst and 'else asuser "$PUT" "$1"' in inst
     assert "chown -h 0:0" in inst and '"$AK.novashield"' not in inst
     assert "another sudo rule still gives $U full root" in inst and "WARNING: other sudo rules" not in inst
     assert "NoNewPrivileges=yes" in inst and "https://*) ;;" in inst
@@ -939,6 +939,7 @@ def test_new_servers_are_switched_to_the_gate(monkeypatch):
         return {"ok": True}
 
     monkeypatch.setattr(engine, "restrict_access", fake_restrict)
+    monkeypatch.setattr(engine.selfaddr, "reverse_name", lambda ip, timeout=2.0: "")
     monkeypatch.setattr(engine, "notify", lambda *a, **k: notes.append(a))
     with session_scope() as db:
         key = Credential(name=f"NovaShield key {time.time_ns()}", kind="ssh_key", secret_enc="x", public_key="ssh-ed25519 AAAA x")
@@ -950,7 +951,7 @@ def test_new_servers_are_switched_to_the_gate(monkeypatch):
         db.flush()
         hid = h.id
     asyncio.run(engine._maybe_auto_gate(hid))
-    assert calls == [(hid, "protect", "198.51.100.10")] and "auto_gate" not in engine.access_of_id(hid) and notes
+    assert calls == [(hid, "protect", "")] and "auto_gate" not in engine.access_of_id(hid) and notes  # not known to be a fixed address
     asyncio.run(engine._maybe_auto_gate(hid))
     assert len(calls) == 1  # one attempt only
 
@@ -985,13 +986,19 @@ def test_blocked_attackers_become_one_summary_and_channels_are_capped(monkeypatc
         assert len(sent) == 1 and "30 attackers blocked" in sent[0].title and "and 22 more" in sent[0].message
         sent.clear()
         for i in range(25):  # many other alerts: at most 20 an hour per channel
-            await notify._deliver(notify.Notification("health", "medium", f"Disk {i}", ""), f"disk:{i}", "")
+            await notify._deliver(notify.Notification("health", "medium", f"Disk {i}", "", f"web{i % 5}"), f"disk:{i}", "")
         assert len(sent) == 19  # the summary above already used one of the 20
         await notify._deliver(notify.Notification("login", "critical", "Login after brute force", ""), "login:1", "")
-        assert len(sent) == 20 and "held back" in sent[-1].message  # critical always goes out, and says what was held
+        assert len(sent) == 20  # critical always goes out
+        notify.flush_summaries(force=True)
+        await asyncio.sleep(0.05)
+        assert len(sent) == 21 and sent[-1].title.startswith("6 more alerts")  # what was held back follows in one message
 
     asyncio.run(scenario())
     notify._loop = None
+    with session_scope() as db:  # the other tests have no phone
+        for c in db.query(NotificationChannel).all():
+            c.enabled = False
 
 
 def test_fleet_state_lists_what_needs_attention():

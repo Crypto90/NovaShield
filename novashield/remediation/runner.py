@@ -7,12 +7,13 @@ import asyncio
 import logging
 import secrets
 import time
+from datetime import timedelta
 from typing import Any
 
 from ..audit import audit
 from ..connectors.ssh import SSHError
 from ..db import session_scope
-from ..models import Host, Job, Scan, utcnow
+from ..models import Credential, Host, Job, Scan, utcnow
 from ..notify import notify
 from . import playbooks as pbs
 
@@ -30,27 +31,31 @@ def host_info(db, host: Host, playbook: str = "") -> dict[str, Any]:
     ports = [int(p) for p in (facts.get("sshd", {}).get("config", {}).get("port", []) or []) if str(p).isdigit()]
     if host.port and host.port not in ports:
         ports.append(host.port)
-    from .. import traps
+    from .. import engine, selfaddr, traps
     from ..settings_store import get_setting
 
+    ns = selfaddr.rule_address(db, host.observed_source_ip or "")  # where the server sees NovaShield (IPv6: the /64)
     sensor = None
     if playbook == "honeypot_sensor":
         from .. import sensors
 
-        sensor = {"key": sensors.key(db)[1], "user": host.username or "", "from": host.observed_source_ip or ""}
+        sensor = {"key": sensors.key(db)[1], "user": host.username or "", "from": ns["net"] if ns["stays"] else ""}
     return {"sensor": sensor, "allowlist": list(get_setting(db, "shield_allowlist") or []),
-            "traps": traps.playbook_info(db, host, playbook) if playbook in traps.PLAYBOOKS else None, "ssh_ports": sorted(set(ports or [22])), "user": host.username, "waf_policy": get_setting(db, "waf_policy"),
+            "traps": traps.playbook_info(db, host, playbook) if playbook in traps.PLAYBOOKS else None, "ssh_ports": sorted(set(ports or [22])), "user": host.username, "access": engine.access_of(host), "waf_policy": get_setting(db, "waf_policy"),
             "cred_kind": host.credential.kind if host.credential else None,
-            "ns_ip": host.observed_source_ip or "", "facts": facts, "os": facts.get("os", {}),
+            "ns_keys": {f for f, in db.query(Credential.fingerprint).filter(Credential.fingerprint.isnot(None))},  # also of a server that has another one by now
+            "ns_ip": ns["net"], "ns_stays": ns["stays"], "ns_why": ns["why"], "ns_before": host.observed_before or "", "facts": facts, "os": facts.get("os", {}),
             "scraper": (host.alarm_state or {}).get("web_botnet") or {}}
 
 
-def preview(host_id: int, playbook: str, params: dict[str, Any]) -> str:
+def preview(host_id: int, playbook: str, params: dict[str, Any]) -> dict[str, Any]:
+    """The script to look at - or to run by hand: then nobody confirms the change, so it says how to do that. Its own token keeps
+    the backups and the timer of two such scripts apart."""
     pb = pbs.get(playbook)
     with session_scope() as db:
         host = db.get(Host, host_id)
         info = host_info(db, host, playbook)
-    return pbs.render(pb, info, params, "PREVIEW")
+    return {"script": pbs.render(pb, info, params, "m" + secrets.token_hex(5), manual=True), "notes": pb.notes_for(info, params)}
 
 
 def start_job(host_id: int, playbook: str, params: dict[str, Any], actor: str) -> int:
@@ -87,8 +92,6 @@ def start_job(host_id: int, playbook: str, params: dict[str, Any], actor: str) -
 def abort_stale_jobs(older_than_hours: float | None = None) -> int:
     """Jobs left "queued" or "running" by an earlier NovaShield process (or stuck for hours) are marked aborted -
     otherwise the scheduler would skip their server for good."""
-    from datetime import timedelta
-
     n = 0
     with session_scope() as db:
         q = db.query(Job).filter(Job.status.in_(["queued", "running"]))
@@ -101,9 +104,49 @@ def abort_stale_jobs(older_than_hours: float | None = None) -> int:
     return n
 
 
-async def run_job(job_id: int) -> None:
-    from .. import engine, gate, traps
+def _ask_dns(job_id: int) -> None:
+    """Whether NovaShield's address stays the same is a matter of its reverse DNS name (host_info): asked in a worker thread."""
+    from .. import selfaddr
 
+    with session_scope() as db:
+        selfaddr.rule_address(db, db.get(Host, db.get(Job, job_id).host_id).observed_source_ip or "")
+
+
+ARMED, UNDONE = "dead-man's switch armed", "putting the earlier state back"  # what the scripts print (playbooks.PRELUDE)
+TRIES, RETRY_S = 3, 15
+NOT_REACHED = "could not connect"  # the output of a job that did not even begin says only this, and why
+
+
+async def confirm_change(host_id: int, access: dict[str, Any], waits: tuple[int, ...], token: str) -> bool:
+    """Keeps a change that has a dead-man's switch: after each of the waits NovaShield has to get in over a new connection, the last
+    one takes the switch away. False when the server was faster and has put the earlier state back. Raises when NovaShield cannot
+    get in, also not with a second and a third try."""
+    from .. import engine
+
+    path = f"/run/novashield-{{}}-{token}"
+    for i, wait in enumerate(waits, 1):
+        await asyncio.sleep(wait)
+        for left in reversed(range(TRIES)):
+            try:
+                async with await engine.open_host(host_id, "verify") as conn:
+                    if i < len(waits):
+                        break
+                    old, new = path.format("rollback") + ".sh", path.format("confirmed")
+                    r = await engine.run_root(conn, access, f"mv {old} {new} 2>/dev/null; [ -f {new} ] && echo confirmed || echo undone", timeout=30)
+                    if "confirmed" not in r.stdout and "undone" not in r.stdout:
+                        raise SSHError(r.stderr or "confirmation failed")
+                    return "confirmed" in r.stdout
+            except SSHError:
+                if not left:
+                    raise
+                await asyncio.sleep(RETRY_S)
+    return False
+
+
+async def run_job(job_id: int) -> None:
+    from .. import engine, gate, traps, webrules
+
+    await asyncio.to_thread(_ask_dns, job_id)
     with session_scope() as db:
         job = db.get(Job, job_id)
         host = db.get(Host, job.host_id)
@@ -142,13 +185,13 @@ async def run_job(job_id: int) -> None:
                 flush()
 
         try:
-            script = pbs.render(pb, info, params, token)
+            script = pbs.render(pb, info, params, token, renew=actor == webrules.ACTOR)
         except pbs.PlaybookError as exc:
             output.append(f"REFUSED: {exc}\n")
             flush("refused")
             return
         flush("running")
-        status, code = "failed", None
+        status, code, conn = "failed", None, None
         try:
             conn = await engine.open_host(host_id, "job")
             async with conn:
@@ -158,24 +201,25 @@ async def run_job(job_id: int) -> None:
         except gate.Restricted as exc:
             output.append(f"\n[novashield] {exc}\n")
         except SSHError as exc:
-            output.append(f"\n[novashield] connection error: {exc}\n")
+            output.append(f"\n[novashield] {'connection error' if conn else NOT_REACHED}: {exc}\n")
             if pb.id == "reboot":
                 status = "success"  # the connection dropping is expected
-        if status == "success" and pb.confirm_reconnect:
-            output.append("\n[novashield] verifying that NovaShield can still connect ...\n")
+        text = "".join(output) if pb.confirm_reconnect else ""
+        if ARMED in text and status == "success":
+            took = sum(pb.verify_waits)
+            output.append("\n[novashield] verifying that NovaShield can still connect" + (f" (this takes {took} seconds)" if took > 10 else "") + " ...\n")
             flush()
-            await asyncio.sleep(3)
             try:
-                conn2 = await engine.open_host(host_id, "verify")
-                async with conn2:
-                    r = await engine.run_root(conn2, access, f"touch /run/novashield-confirm-{token} && echo confirmed", timeout=30)
-                if "confirmed" in r.stdout:
+                if await confirm_change(host_id, access, pb.verify_waits, token):
                     output.append("[novashield] reconnect OK - change confirmed, automatic rollback cancelled.\n")
                 else:
-                    raise SSHError(r.stderr or "confirmation failed")
-            except SSHError as exc:
+                    status = "rolled_back"
+                    output.append("[novashield] this took too long: the server had already put the earlier state back.\n")
+            except (SSHError, gate.Restricted) as exc:
                 status = "rolled_back"
-                output.append(f"[novashield] could NOT reconnect ({exc}). The change is rolled back automatically within 2 minutes.\n")
+                output.append(f"[novashield] could NOT reconnect ({exc}). The server puts the earlier state back by itself within a few minutes.\n")
+        elif ARMED in text and UNDONE not in text:
+            output.append("[novashield] the change is not confirmed: the server puts the earlier state back by itself within a few minutes.\n")
         rebooting = (pb.id == "reboot" and status == "success" and "nothing to do" not in "".join(output)) or \
             (pb.id == "release_upgrade" and status == "success" and "rebooting" in "".join(output))
         if rebooting:
@@ -191,13 +235,19 @@ async def run_job(job_id: int) -> None:
 
                 sensors.job_done(db, db.get(Host, host_id), params, status, "".join(output))
             audit(db, actor, "job.finish", name, f"{pb.id} #{job_id} -> {status} (exit {code})")
+            # the automation tries again every night: a failure is reported once, and that it is over. It is a new one when the run before
+            # went well, also one a person started, or when there was nothing to do for longer than a night
+            before = (db.query(Job.status).filter(Job.host_id == host_id, Job.playbook == pb.id, Job.id < job_id, Job.finished_at > utcnow() - timedelta(days=2),
+                                                  Job.status.in_(("success", "not_applicable", "failed", "rolled_back"))).order_by(Job.id.desc()).first())
+            again = actor == "automation" and before is not None and before[0] in ("failed", "rolled_back")
         if pb.id == "honeypot_sensor" and status == "success":
             from .. import sensors
 
             sensors.restart(host_id)
-        sev = "low" if status in ("success", "not_applicable") else "high"
-        notify("job", sev, f"{pb.title} on {name}: {status}", "".join(output)[-600:], host=name,
-               dedup_key=f"job:{job_id}", link_path=f"/#/jobs/{job_id}")
+        ok = status in ("success", "not_applicable")
+        if actor != webrules.ACTOR and (ok or not again):  # (those of the renewal are summed up in one message)
+            notify("job", "low" if ok else "high", f"{pb.title} on {name}: {status}", "".join(output)[-600:], host=name,
+                   dedup_key=f"job:{job_id}", link_path=f"/#/jobs/{job_id}", heard="high" if again else "")
     if status == "success" and pb.id not in NO_RESCAN and not rebooting:
-        await asyncio.sleep(2)
+        await asyncio.sleep(40 if actor == webrules.ACTOR else 2)  # (a renewal: not close to the connections of its job, see webrules.py)
         await engine.scan_host(host_id, trigger=f"after:{pb.id}")

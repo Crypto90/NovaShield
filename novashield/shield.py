@@ -9,6 +9,8 @@ import heapq
 import ipaddress
 import json
 import logging
+import math
+import posixpath
 import re
 import threading
 import time
@@ -22,11 +24,12 @@ from urllib.parse import unquote_plus
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from . import selfaddr
+from . import selfaddr, webpatterns
 from .netutil import clean_ip, ip_obj, net_obj, single_host_net
 from .models import BlockFeed, Host, ThreatEvent, ThreatIP, User, utcnow
 from .notify import notify
 from .scanner.parse import split_lines
+from .settings_store import limited
 
 log = logging.getLogger("novashield.shield")
 
@@ -47,6 +50,7 @@ WEIGHTS = {
     "web_404": 0.25, "web_flood": 25.0, "web_bruteforce": 1.0, "honeypot": 25.0, "win_logon_failed": 1.0,
     "ssh_honeypot": 25.0, "web_probe": 3.0, "web_auth_fail": 1.0, "web_errors": 0.25,
     "waf_block": 6.0, "waf_alert": 3.0,
+    "waf_body": 0.0, "waf_protocol": 0.0,  # no attack yet: often a large form, or an application that saves with PUT
     # logins of self-hosted services: about ten failures from one source within hours cross the default threshold
     "mail_auth": 2.0, "proxmox_auth": 2.0, "nextcloud_auth": 2.0, "vaultwarden_auth": 2.0, "homeassistant_auth": 2.0,
     # traps (traps.py): whoever uses a bait login is blocked at once, whatever the threshold (see ingest)
@@ -62,9 +66,10 @@ KIND_LABEL = {
     "bad_reputation": "known malicious (reputation)", "web_probe": "protocol / proxy / method probing",
     "web_auth_fail": "web login failures (credential stuffing)", "web_errors": "error burst (400/403/405)",
     "waf_block": "blocked by the WAF (ModSecurity)", "waf_alert": "WAF alert (detection mode)",
+    "waf_body": "request body the WAF cannot read", "waf_protocol": "method or protocol detail noticed by the WAF (detection mode)",
     "mail_auth": "mail login failures (SMTP / IMAP)", "proxmox_auth": "Proxmox login failures",
     "nextcloud_auth": "Nextcloud login failures", "vaultwarden_auth": "Vaultwarden login failures",
-    "homeassistant_auth": "Home Assistant login failures",
+    "homeassistant_auth": "Home Assistant login failures", "ssh_own": "refused passwords for NovaShield's own account",
     "trap_fetch": "fetched a fake secret", "trap_crawl": "crawled a forbidden trap path", "trap_use": "used a fake login",
 }
 
@@ -357,35 +362,41 @@ def parse_app_line(line: str, host_tz: str, now: datetime) -> LogEvent | None:
     return None
 
 
+USER_FOLDER = re.compile("|".join(webpatterns.USER_FILES), re.I)
+DAV_METHODS = {"PROPFIND", "PROPPATCH", "MKCOL", "MKCALENDAR", "MOVE", "COPY", "LOCK", "UNLOCK", "REPORT", "SEARCH", "PUT", "DELETE"}
 EXPLOIT_PATHS = re.compile(
-    r"(/\.env(\.|$|\?|/)|/\.git/|/\.svn/|/\.hg/|/\.aws/|/\.ssh/|/\.htpasswd|/\.DS_Store|/\.vscode/|/\.idea/|"
-    r"/\.(bash_)?history|wp-config\.php(\.|~)|/phpmyadmin|/pma/|/myadmin/|/vendor/phpunit|/cgi-bin/(?:(?!/cgi-bin/).)*\.(sh|cgi)|"
-    r"/boaform|/HNAP1|/GponForm|/setup\.cgi|/shell\?|/actuator/(env|heapdump|gateway)|/solr/admin|/console/login|"
-    r"/manager/html|/jmx-console|/(admin|backup|db|database|dump|sql|site|www)\.(sql|zip|tar|tar\.gz|tgz|rar|7z|bak)$|"
-    r"/server-status|/(phpinfo|info|test|php_info)\.php|/docker-compose\.ya?ml|/containers/json|/v2/_catalog|"
-    r"/remote/(login|fgt_lang)|/dana-na/|/global-protect/|/cgi-bin/luci|/mgmt/tm/|/geoserver/|/telescope/requests|"
-    r"/_ignition/execute-solution|/owa/auth/|/autodiscover/autodiscover\.json|/\.well-known/[^/]*\.php|"
-    r"/wp-content/plugins/[^/]+/readme\.txt|/(xampp|webdav|config|install)/|/etc/passwd|/hudson|/druid/index\.html|"
+    r"(/\.env(?!\.(?:example|sample|dist|template)\b)(\.|$|\?|/)|/\.git/|/\.svn/|/\.hg/|/\.aws/|/\.ssh/|/\.htpasswd|/\.vscode/|/\.idea/|"
+    r"/\.(bash_)?history|wp-config\.php(\.|~)|/vendor/phpunit|/cgi-bin/(?:(?!/cgi-bin/).)*\.(sh|cgi)|"
+    r"/boaform|/HNAP1|/GponForm|/setup\.cgi|/shell\?|/actuator/(env|heapdump|gateway)|"
+    r"/jmx-console|/(admin|backup|db|database|dump|sql|site|www)\.(sql|bak)$|"
+    r"^/((backups?|old|bak|sql|db|tmp|temp)/)?(admin|backup|db|database|dump|sql|site|www)\.(zip|tar|tar\.gz|tgz|rar|7z)$|"
+    r"/server-status|/(phpinfo|info|test|php_info)\.php|/docker-compose\.ya?ml|/containers/json|"
+    r"/remote/fgt_lang|/dana-na/|/cgi-bin/luci|/mgmt/tm/|/geoserver/|/telescope/requests|"
+    r"/_ignition/execute-solution|/autodiscover/autodiscover\.json[^ ]{0,200}?/(powershell|mapi|owa|ews|ecp)|/\.well-known/[^/]*\.php|"
+    r"/wp-content/plugins/[^/]+/readme\.txt|^/(xampp|install)/|/etc/passwd|/hudson|/druid/index\.html|"
     r"/api/v1/pods|/debug/pprof|/_profiler|/sftp-config\.json|/aws\.yml|/config\.json\.bak)",
     re.I,
 )
+# sign-in pages of applications that may well be installed: there, a redirect to the next page is an ordinary answer
+APP_PATHS = re.compile(r"/phpmyadmin(?!$)|/pma/|/myadmin/|/solr/admin|/console/login|/manager/html|/v2/_catalog|/remote/login|/global-protect/|/owa/auth/", re.I)
 MAX_SCAN = 2048
-INJECTION = re.compile(
-    # linear: what may be of any length (a SQL comment, a tag) ends where the same pattern could start again
-    r"(union(?:[\s+]|/\*(?:(?!union[\s+]*/\*[^/])[^*]|\*(?!/))*\*/)+(?:all[\s+]+)?select\s|select\s.{0,200}?from\s+information_schema|"
-    r"sleep\(\s*\d+\s*\)|benchmark\(|"
+INJECTION = re.compile("|".join(map(webpatterns.decoded, (
+    *webpatterns.SPOKEN,
+    # linear: what may be of any length (a tag) ends where the same pattern could start again
     r"\bwaitfor\s+delay\b|extractvalue\(|updatexml\(|'\s*or\s+'?\d+'?\s*=\s*'?\d|\bor\s+1\s*=\s*1\b|"
-    r"<script|javascript:|onerror\s*=|onload\s*=|<svg(?:(?!<svg)[^>])*\bon\w+=|document\.cookie|"
-    r"\.\./\.\./|/proc/self/environ|php://(filter|input)|file://|expect://|data://text|"
-    r"\$\{jndi:|\$\{(\$\{|env:|lower:|upper:|::-)|;\s*(wget|curl)\s|\|\s*(sh|bash)\b|`(wget|curl|id|uname)|"
-    r"\$\((wget|curl|id|uname|cat)|cmd\.exe|/bin/(ba)?sh|base64_decode\(|\beval\(|\bsystem\(|shell_exec|"
-    r"passthru\(|eval-stdin\.php|\bnc\s+-e\b|allow_url_include|auto_prepend_file|169\.254\.169\.254|"
+    r"(?<![?&\w])on(?:error|load)\s*=|<svg(?:(?!<svg)[^>])*\bon\w+=|document\.cookie(?!<_>+\w)|"
+    r"\.\./\.\./|/proc/self/environ|php://(?:filter/|input(?!<_>+\w))|"
+    r"file://[^/\s]{0,60}/(?:(?:etc|proc|root|var/log|var/www|flag)\b|[a-z]:[/\\]+(?:windows|boot\.ini))|"
+    r"expect://|data://text|\$\{jndi:|\$\{(\$\{|env:(?:(?-i:[A-Z])|[^}]{0,60}:-)|lower:|upper:|::-)|"
+    r"(?:wget|curl)\s\S{0,100}?[/.-][^|]{0,200}\|\s?(?:ba)?sh\b|base64\s+--?d\w*\s?\||`(wget|curl|id|uname)|"
+    r"\$\((wget|curl|id|uname|cat)|(?:cmd\.exe|/bin/(?:ba)?sh)(?!<_>+[a-z])|(?:base64_decode|\beval|\bsystem|shell_exec|passthru)\((?!s?\))|"
+    r"(?:\]|[?&](?:f|fn|func|function|callback|cmd|command))=(?:shell_exec|passthru)(?=&|$)|/invokefunction\b|"  # the name of a function as a value
+    r"eval-stdin\.php|\bnc\s+-e\b|allow_url_include|auto_prepend_file|169\.254\.169\.254|"
     r"metadata\.google\.internal|class\.module\.classloader|\{\{\s*\d+\s*\*\s*\d+\s*\}\}|\$\{\d+\*\d+\}|"
     r"<!entity|<!doctype(?:(?!<!doctype)[^>])*\bsystem\b|\[\$(ne|gt|lt|regex|where|nin)\]|\{\s*\"\$(ne|gt|where|regex)\"|"
     r"__proto__|constructor\[prototype\]|\r\n(set-cookie|location|content-length)\s*:|"
-    r"\.\.[/\\](etc|windows|boot\.ini|proc|var/log)|%c0%ae|%252e%252e|\.\.;/|/\.\.\\)",
-    re.I,
-)
+    r"\.\.[/\\](etc|windows|boot\.ini|proc|var/log)|%c0%ae|%252e%252e|\.\.;/|/\.\.\\",
+))), re.I)
 SCANNER_UA = re.compile(
     r"(sqlmap|nikto|nuclei|masscan|zgrab|zmap|nmap|wpscan|dirbuster|gobuster|feroxbuster|ffuf|wfuzz|acunetix|"
     r"nessus|openvas|qualys|netsparker|burpcollaborator|whatweb|jaeles|arachni|skipfish|w3af|commix|xsstrike|"
@@ -406,7 +417,7 @@ AI_CRAWLER_UA = re.compile(
 WEB_LOGIN_PATHS = re.compile(r"(/wp-login\.php|/xmlrpc\.php|/user/login|/administrator/index\.php|/admin/login)", re.I)
 # any application's login/auth endpoint: repeated 401/403 answers there are password guessing / credential stuffing
 AUTH_PATHS = re.compile(r"(login|log-in|signin|sign-in|sign_in|auth|session|token|oauth|account|password|/admin)", re.I)
-BAD_METHODS = {"TRACE", "TRACK", "CONNECT", "DEBUG", "PROPPATCH", "SEARCH"}
+BAD_METHODS = {"TRACE", "TRACK", "CONNECT", "DEBUG"}
 # access log line (nginx, Apache, Traefik): [<server name>] <address> - <user> [<date>] "<request>" <status> <bytes> "<referer>" "<agent>"
 WEB_DATE = re.compile(r' \[([^\[\]"]{1,64})\] "')  # a quote inside the user name has a backslash in front
 _IN_QUOTES = r'[^"\\]*(?:\\.[^"\\]*)*'  # up to the closing quote: a quote inside has a backslash in front (Apache, JSON)
@@ -425,10 +436,14 @@ WAF_RULE = re.compile(r'(?:"ruleId":|\[id \\)"([0-9]{1,9})\\?"')
 
 
 WAF_SCORE_RULES = {"949110", "980130", "980170", "959100"}  # CRS anomaly evaluation / correlation rules
+WAF_BODY_RULES = {"109010", "200002", "200003", "200004", "200005", "200007"}  # too large, too many values or not readable (remediation.playbooks)
 
 
 def _rule_id(v: Any) -> str:
-    return str(v) if re.fullmatch(r"[0-9]{1,9}", str(v)) else ""
+    """The number of a rule. 1942100 is NovaShield's answer to many hits of rule 942100, 1109010 what 109010 is where the WAF only
+    detects (remediation.playbooks): these are named."""
+    m = re.fullmatch(r"1(9[0-9]{5}|109010)|([0-9]{1,9})", str(v))
+    return (m.group(1) or m.group(2)) if m else ""
 
 
 def _status(v: Any) -> int:
@@ -470,6 +485,8 @@ def parse_waf_entry(d: dict[str, Any], now: datetime, host_tz: str = "+0000") ->
         req = _part(t, "request")
         method, uri = _text(req.get("method")), _text(req.get("uri"))
         code = _status(_part(t, "response").get("http_code"))
+        refused = code == 403 and _part(t, "producer").get("secrules_engine") != "DetectionOnly"  # (otherwise the application's own answer)
+        many = "messages" not in t  # left out by NovaShield's rule for entries that would get very long
         msgs = [(_rule_id(_part(m, "details").get("ruleId")), _text(m.get("message"))) for m in t.get("messages") or [] if isinstance(m, dict)]
         try:
             ts = datetime.strptime(" ".join(str(t.get("time_stamp", "")).split()), "%a %b %d %H:%M:%S %Y")
@@ -481,12 +498,16 @@ def parse_waf_entry(d: dict[str, Any], now: datetime, host_tz: str = "+0000") ->
         req = _part(d, "request")
         rl = _text(req.get("request_line")).split(" ")
         method, uri = rl[0], (rl[1] if len(rl) > 1 else "")
-        code = _status(_part(d, "response").get("status"))
+        code, said = _status(_part(d, "response").get("status")), [_text(x) for x in _part(d, "audit_data").get("messages") or []]
+        denied = next((x for x in (re.match(r"(?:Access denied|Request body .{1,100} Deny) with code \(?([1-5][0-9]{2})\b", m) for m in said) if x), None)
+        code = code or (int(denied.group(1)) if denied else 0)  # an entry with its messages has no status
+        refused, many = code == 403, d.get("audit_data") == {} and _status(_part(d, "response").get("status")) > 0  # that rule adds the answer
         msgs = []
-        for m in (_text(x) for x in _part(d, "audit_data").get("messages") or []):
+        for m in said:
             rid = re.search(r'\[id "([0-9]{1,9})"\]', m)
             txt = re.search(r'\[msg "([^"]*)"\]', m)
-            msgs.append((rid.group(1) if rid else "", txt.group(1) if txt else m[:120]))
+            size = "larger than the configured limit" in m and not rid  # said by the engine itself, not by a rule
+            msgs.append((_rule_id(rid.group(1)) if rid else "109010" if size else "", txt.group(1) if txt else m[:120]))
         try:
             ts = datetime.strptime(str(t.get("time", "")).split(".")[0] + " " + str(t.get("time", "")).split(" ")[-1], "%d/%b/%Y:%H:%M:%S %z")
             ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
@@ -497,14 +518,20 @@ def parse_waf_entry(d: dict[str, Any], now: datetime, host_tz: str = "+0000") ->
     ts, dated = _when(ts, now)
     ua = next((_text(v) for k, v in _part(req, "headers").items() if str(k).lower() == "user-agent"), "")[:MAX_SCAN]
     info = {"ip": ip, "ts": ts, "dated": dated, "status": code, "waf": True, "ua": ua, "method": method, "url": uri[:MAX_SCAN]}
-    blocked = code == 403 and bool(msgs)
-    exceeded = any(rid in WAF_SCORE_RULES for rid, _ in msgs)
-    if not (blocked or exceeded):
+    exceeded, unread = many or any(rid in WAF_SCORE_RULES for rid, _ in msgs), any(rid in WAF_BODY_RULES for rid, _ in msgs)
+    if not (exceeded or unread or refused and msgs):
         return None, info
-    reasons = [m for rid, m in msgs if rid not in WAF_SCORE_RULES | {"920350"} and m][:3]  # 920350: numeric Host header (noise)
-    rules = [rid for rid, _ in msgs if rid and rid not in WAF_SCORE_RULES][:6]
+    if many:
+        msgs = [("", "too many hits to list")]
+    # each once: some rules write a message for every field they match
+    reasons = list(dict.fromkeys(m for rid, m in msgs if rid not in WAF_SCORE_RULES | {"920350"} and m))[:3]  # 920350: numeric Host header (noise)
+    rules = list(dict.fromkeys(rid for rid, _ in msgs if rid and rid not in WAF_SCORE_RULES))[:6]
     sample = f"{method} {uri[:160]} -> {code} [{', '.join(rules)}] {'; '.join(reasons)}"[:400]
-    return LogEvent(ts, ip, "waf_block" if code == 403 else "waf_alert", sample, status=code, dated=dated), info
+    # PUT, DELETE, WebDAV, an unusual header: no attack by itself (the collector keeps 30 messages of a long entry, what followed is unknown)
+    hits = {rid for rid, _ in msgs} - WAF_SCORE_RULES - WAF_BODY_RULES
+    protocol = bool(hits) and len(msgs) < 30 and all(rid.startswith(("911", "920")) for rid in hits)
+    kind = "waf_body" if unread and not exceeded else "waf_block" if refused else "waf_protocol" if protocol else "waf_alert"
+    return LogEvent(ts, ip, kind, sample, status=code, dated=dated), info
 
 
 def _waf_entry(line: str) -> dict[str, Any]:
@@ -637,6 +664,12 @@ def parse_web_line(line: str, now: datetime, host_tz: str = "+0000", after: date
     return LogEvent(ts, ip, kind, sample, status=status, dated=dated) if kind else None, info
 
 
+def _file_of(url: str) -> str:
+    """The path of a URL as web servers look it up: decoded, without "..", "." and double slashes."""
+    path = unquote_plus(unquote_plus(url.split("?", 1)[0]))
+    return re.sub("^/+", "/", posixpath.normpath("/" + path)) + ("/" if path.endswith(("/", "/.", "/..")) else "")
+
+
 def _web_kind(method: str, path: str, decoded: str, ua: str, status: int) -> str:
     """What kind of attack one request is ("" = none)."""
     # binary / foreign protocol on the HTTP port (TLS ClientHello, SSH banner, RDP cookie ...), odd methods, open-proxy tests
@@ -647,8 +680,11 @@ def _web_kind(method: str, path: str, decoded: str, ua: str, status: int) -> str
         return "web_injection"
     if SCANNER_UA.search(ua):
         return "web_scanner"
-    if EXPLOIT_PATHS.search(decoded) and status not in (200, 206, 304):
-        return "web_exploit"
+    if not (200 <= status < 300 or status == 304) and method not in DAV_METHODS:
+        file = _file_of(path)  # what follows it stays: "backup.sql?token=..." is the download of an application
+        if not USER_FOLDER.match(file) and (EXPLOIT_PATHS.search(decoded) or EXPLOIT_PATHS.search(file + "".join(path.partition("?")[1:])) or
+                                            status not in (302, 303, 307) and APP_PATHS.search(decoded)):
+            return "web_exploit"
     if AI_CRAWLER_UA.search(ua):
         return "web_ai_crawler"
     if method == "POST" and WEB_LOGIN_PATHS.search(decoded):
@@ -661,8 +697,8 @@ RATES = {"web_404": (20, "x 404"), "web_errors": (30, "x 400/403/405"), "web_aut
 
 
 def rate_kind(info: dict[str, Any]) -> str:
-    """Which of these a request counts for ("" = none)."""
-    return ("web_auth_fail" if info.get("auth") else "web_404" if info["status"] == 404 else
+    """Which of these a request counts for ("" = none). A share is asked for files that do not exist all the time (macOS: ._name)."""
+    return ("web_auth_fail" if info.get("auth") else "web_404" if info["status"] == 404 and info.get("method") not in DAV_METHODS else
             "web_errors" if info["status"] in (400, 403, 405) else "")
 
 
@@ -672,7 +708,8 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
                     own_probe: Callable[[str, datetime, str, str, str], bool] | None = None,
                     app_lines: Iterable[str] = (),
                     traffic: Callable[[dict[str, Any]], None] | None = None,
-                    trap: Any = None) -> tuple[list[LogEvent], float, float]:
+                    trap: Any = None,
+                    brought: Callable[[str, LogEvent | None, dict[str, Any] | None], bool] = lambda *line: False) -> tuple[list[LogEvent], float, float]:
     """Parse collected log tails. Returns (events, new_ssh_cursor, new_web_cursor).
 
     WAF audit entries have their own cursor (cursors["waf"], read and updated in place): they carry the same
@@ -682,6 +719,7 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
     app_lines: logins of self-hosted services (mail, Proxmox, Nextcloud ...) - own cursor cursors["app"].
     traffic(info): called with every new access log request (the cross-address statistics of novashield.botnet).
     trap: a traps.Lookup that recognizes bait logins and fake files.
+    brought(log, event, request info): True for a line the live stream has counted already. Asked once for every new line.
     """
     events: list[LogEvent] = []
     floor = now - timedelta(hours=24)
@@ -697,8 +735,10 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
             continue
         ev = parse_ssh_line(line, host_tz, now)
         if ev and ev.dated and ev.ts > ssh_after:
-            events.append(ev)
             max_ssh = max(max_ssh, ev.ts)
+            if brought("ssh", ev, None):
+                continue
+            events.append(ev)
             hit = trap.line(ev, line, "SSH login") if trap is not None else None
             if hit:
                 events.append(hit)
@@ -717,6 +757,8 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
             max_waf = max(max_waf, info["ts"])
         else:
             max_web = max(max_web, info["ts"])
+        if brought("web", ev, info):
+            continue
         if own_probe is not None and info.get("ua") and own_probe(info["ip"], info["ts"], info["ua"], info["url"], info["method"]):
             continue  # NovaShield's own scan request: moves the cursor, counts for nothing
         if waf:  # the access log already counts the same request for 404/error/flood statistics
@@ -744,8 +786,10 @@ def parse_log_batch(ssh_lines: list[str], web_lines: list[str], host_tz: str, no
             continue
         ev = parse_app_line(line, host_tz, now)
         if ev and ev.dated and ev.ts > app_after:
-            events.append(ev)
             max_app = max(max_app, ev.ts)
+            if brought("app", ev, None):
+                continue
+            events.append(ev)
             hit = trap.line(ev, line, "login to a service") if trap is not None else None
             if hit:
                 events.append(hit)
@@ -825,6 +869,16 @@ class NetSet:
         starts, ends = self.ranges[net.version]
         i = bisect_right(starts, int(net.broadcast_address)) - 1
         return i >= 0 and ends[i] >= int(net.network_address)
+
+    def cut(self, net: IPNet) -> list[IPNet]:
+        """What is left of a network without the parts in these ranges."""
+        starts, ends = self.ranges[net.version]
+        at, last, out, address = int(net.network_address), int(net.broadcast_address), [], type(net.network_address)
+        for i in range(max(0, bisect_right(starts, at) - 1), bisect_right(starts, last)):
+            if at < starts[i]:
+                out += ipaddress.summarize_address_range(address(at), address(starts[i] - 1))
+            at = max(at, ends[i] + 1)
+        return out + (list(ipaddress.summarize_address_range(address(at), address(last))) if at <= last else [])
 
 
 def protected_entries(db: Session, settings: dict[str, Any]) -> list[tuple[IPNet, str]]:
@@ -1087,6 +1141,7 @@ def ingest(db: Session, host: Host, events: list[LogEvent], settings: dict[str, 
     with db.no_autoflush:  # nothing is written - and nobody waits for it - until the points are added up
         scans = selfaddr.ScanTraffic(db)
     view = selfaddr.view_of(host)  # where this server sees NovaShield: its word is enough for its own reports
+    ways = selfaddr.ways_in(host)
     groups: dict[str, dict[tuple[str, str], list[LogEvent]]] = {}
     keys: dict[str, str] = {}
     here: set[str] = set()
@@ -1101,7 +1156,14 @@ def ingest(db: Session, host: Host, events: list[LogEvent], settings: dict[str, 
             key = keys[ev.ip] = threat_key(ev.ip, settings)[0]  # the event keeps the real address, the score adds up per IPv6 /64
             if view is not None and is_protected(ev.ip, [view]):
                 here.add(ev.ip)
-        groups.setdefault(key, {}).setdefault((ev.ip, ev.kind), []).append(ev)
+        kind = ev.kind
+        if ev.ip in here and kind in FAILED_LOGIN:
+            mine = [with_key for user, with_key, until in ways if ev.user == user != "" and ev.ts <= until]
+            if mine and kind != "ssh_failed":
+                continue  # NovaShield's own login was refused (its key is not installed yet, for example)
+            if False in mine:
+                kind = "ssh_own"  # the password NovaShield logs in with was refused: listed, but nobody has to have guessed it
+        groups.setdefault(key, {}).setdefault((ev.ip, kind), []).append(ev)
     counts = {key: {k: min(10 ** 6, sum(int(e.extra.get("count", 1)) for e in evs)) for k, evs in g.items()} for key, g in groups.items()}
     points = {key: sum(weights.get(kind, 1.0) * n for (ip, kind), n in c.items() if ip not in here) for key, c in counts.items()}
     entered = {threat_key(ip, settings)[0] for ip in {e.ip for e in res.logins}}  # who logged in comes first: did it guess before?
@@ -1132,6 +1194,8 @@ def ingest(db: Session, host: Host, events: list[LogEvent], settings: dict[str, 
     finally:
         _storing.discard(host.id)
     try:
+        for part in _chunks([keys[ip] for ip in here], 500):  # never blocked, but not hidden either
+            db.query(ThreatIP).filter(ThreatIP.ip.in_(part), ThreatIP.note == "").update({"note": SHARED_NOTE}, synchronize_session=False)
         set_marks(db, host, marks)
         _handle_logins(db, host, res, settings, now)
         _record_traps(db, host, events, settings, now)
@@ -1144,6 +1208,7 @@ def ingest(db: Session, host: Host, events: list[LogEvent], settings: dict[str, 
 
 
 FAILED_LOGIN = ("ssh_failed", "ssh_invalid_user", "ssh_preauth")
+SHARED_NOTE = "NovaShield uses this address as well: its events are listed, not scored"
 
 
 def _rows_of(host_id: int) -> dict[str, Any]:
@@ -1171,7 +1236,7 @@ def _writing(db: Session, host: Host) -> None:
 
 def set_marks(db: Session, host: Host, marks: dict[str, Any]) -> None:
     """Change some of what is remembered of a server in log_cursors: how far its logs are read, who logged in, a planned reboot,
-    the jobs of the day, the last external scan. Worker threads and the event loop do that at the same time: what others have
+    the jobs of the day, the last external scan, its first values. Worker threads and the event loop do that at the same time: what others have
     written meanwhile stays."""
     if any((host.log_cursors or {}).get(k) != v for k, v in marks.items()):
         _writing(db, host)
@@ -1254,8 +1319,11 @@ def _handle_logins(db: Session, host: Host, res: IngestResult, settings: dict[st
     if not res.logins:
         return
     known: list[str] = list((host.log_cursors or {}).get("login_ips", []))
-    own = selfaddr.expected_logins(db, host)
-    for ev in list({(e.user, e.ip): e for e in res.logins if not own(e.user, e.ip, e.ts)}.values())[-MAX_LOGINS:]:
+    source = selfaddr.login_sources(db, host)
+    others = {(e.user, e.ip, e.extra.get("method")): (e, s) for e in res.logins for s in [source(e)] if s != "own"}
+    for ev, where in list(others.values())[-MAX_LOGINS:]:
+        if where == "shared" and ev.extra.get("method") == "publickey":
+            continue  # a key is not guessed: somebody at the same place as NovaShield, its owner most likely
         key = threat_key(ev.ip, settings)[0]
         nfail = _not_listed(key) + (db.query(func.sum(ThreatEvent.count)).filter(
             ThreatEvent.ip.in_({ev.ip, key}), ThreatEvent.kind.in_(FAILED_LOGIN),
@@ -1264,14 +1332,18 @@ def _handle_logins(db: Session, host: Host, res: IngestResult, settings: dict[st
             msg = f"{ev.user}@{ev.ip} logged in via {ev.extra.get('method')} after {nfail} failed attempts in 24h"
             res.suspicious.append(msg)
             notify("login", "critical", f"Successful SSH login after brute force on {host.name}",
-                   msg + ". Verify this was legitimate - otherwise isolate the host.", host=host.name,
+                   msg + ". " + ("NovaShield uses this address as well: it was a device or person behind the same internet connection, and the "
+                                 "address is not blocked. " if where == "shared" else "")
+                   + "Verify this was legitimate - otherwise isolate the host.", host=host.name,
                    dedup_key=f"susp:{host.id}:{ev.ip}", link_path=f"/#/hosts/{host.id}")
+        elif where == "shared":
+            continue  # nothing new: NovaShield is there as well
         elif ev.ip not in known:
             sev = "high" if ev.user == "root" else "medium"
             notify("login", sev, f"SSH login from new address on {host.name}",
                    f"{ev.user} logged in from {ev.ip} ({ev.extra.get('method')}).", host=host.name,
                    dedup_key=f"login:{host.id}:{ev.ip}", link_path=f"/#/hosts/{host.id}")
-        if ev.ip not in known:
+        if ev.ip not in known and not where:
             known.append(ev.ip)
     set_marks(db, host, {"login_ips": known[-100:]})
 
@@ -1325,7 +1397,7 @@ def _single_host_budget(host_id: int, limit: int, now_ts: float, near: str = "",
 
 
 _BRIEF = (ThreatIP.id, ThreatIP.ip, ThreatIP.score, ThreatIP.last_seen)
-_WHOLE = (*_BRIEF, ThreatIP.prefix_len, ThreatIP.host_ids, ThreatIP.shares, ThreatIP.note, ThreatIP.held_by)
+_WHOLE = (*_BRIEF, ThreatIP.prefix_len, ThreatIP.host_ids, ThreatIP.shares, ThreatIP.note, ThreatIP.held_by, ThreatIP.told_until)
 
 
 def _above(db: Session, threshold: float, half_life: float, now: datetime, *conds: Any, most: int | None = None, cols: tuple = _WHOLE) -> list[tuple[float, Any]]:
@@ -1384,12 +1456,16 @@ def _supplier(r: Any, threshold: float, now_ts: float) -> int | None:
 MAX_BLOCKS = 500  # new blocks per run; the next run (seconds later) takes the next ones
 MAX_DECIDED = 5000  # undecided entries the periodic run looks at
 OWN_NOTE, OWN_BLOCKED = "held: perhaps your own address", "perhaps your own address"
-_reported: dict[int, float] = {}  # entry -> when it was reported in monitor mode
 
 
 def _mark(db: Session, ids: list[int], note: str, held_by: int | None = None) -> None:
     for part in _chunks(ids, 500):
         db.query(ThreatIP).filter(ThreatIP.id.in_(part)).update({"note": note, "held_by": held_by})
+
+
+def _above_until(r: Any, threshold: float, half_life: float) -> datetime:
+    """When an entry has fallen below the threshold if nothing more is reported about it."""
+    return r.last_seen + timedelta(minutes=5, hours=min(half_life * math.log2(r.score / threshold), 24 * 365) if half_life > 0 else 24 * 365)
 
 
 def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = None,
@@ -1399,7 +1475,7 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
     now = now or utcnow()
     mode = settings.get("shield_mode", "monitor")
     threshold = float(settings.get("shield_threshold", 20) or 20)
-    bans = settings.get("shield_ban_hours") or [24, 168, 720]
+    bans = limited("shield_ban_hours", settings.get("shield_ban_hours"))
     half_life = float(settings.get("shield_score_decay_hours", 24) or 24)
     # expire bans
     for t in db.query(ThreatIP).filter(ThreatIP.status == "blocked", ThreatIP.blocked_until.isnot(None),
@@ -1421,7 +1497,8 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
     if ips is not None:
         candidates: Iterable[tuple[float, Any]] = heapq.merge(*(above(ThreatIP.ip.in_(part)) for part in _chunks(list(ips), 500)), key=lambda c: c[0], reverse=True)
     else:  # an entry found protected is looked at again when something new is reported about it
-        candidates = heapq.merge(above(~ThreatIP.note.like("protected%"), *([ThreatIP.held_by.is_(None)] if limit else []), most=MAX_DECIDED),
+        undecided = [ThreatIP.held_by.is_(None)] if limit else [] if mode == "protect" else [or_(ThreatIP.told_until.is_(None), ThreatIP.told_until <= now)]
+        candidates = heapq.merge(above(~ThreatIP.note.like("protected%"), *undecided, most=MAX_DECIDED),
                                  *(_held_back(db, limit, above, STRONG * threshold, time.time()) if limit else []), key=lambda c: c[0], reverse=True)
     lists: tuple[NetSet, ...] = ()
     newly: list[ThreatIP] = []
@@ -1442,14 +1519,14 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
             if r.note != OWN_NOTE and lists[2].touches(net):
                 unsure.append(r)
             continue
-        if mode != "protect":  # reported once a day
-            if time.time() - _reported.get(r.id, 0) < 86400:
+        if mode != "protect":  # reported when it crosses the threshold: once, as long as it stays above it, and at most once a day
+            until = _above_until(r, threshold, half_life)
+            if r.told_until and r.told_until > now:
+                if until > r.told_until:
+                    db.query(ThreatIP).filter(ThreatIP.id == r.id).update({"told_until": until})
                 continue
             if told >= MAX_BLOCKS:
                 break
-            if len(_reported) > 20000:
-                _reported.clear()
-            _reported[r.id] = time.time()
             told += 1
         elif limit:
             by = _supplier(r, threshold, _epoch(now))
@@ -1467,7 +1544,7 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
             t.blocked_until = now + timedelta(hours=float(hours))
             t.block_count = (t.block_count or 0) + 1
             t.held_by = None
-            if (t.note or "").startswith(("held", "protected")):
+            if (t.note or "").startswith(("held", "protected", SHARED_NOTE)):
                 t.note = ""
             newly.append(t)
             from . import intel
@@ -1481,6 +1558,7 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
             if len(newly) >= MAX_BLOCKS:
                 break
         else:
+            t.told_until = max(until, now + timedelta(days=1))
             notify("attack_detected", "medium", f"Attacker {target(t)} crossed the block threshold (monitor mode)",
                    f"Score {t.score:.0f} - {kinds}. Seen on {hosts} system(s). Enable 'protect' mode to block automatically.",
                    dedup_key=f"detect:{t.ip}", link_path=f"/#/shield/ip/{t.ip}",
@@ -1644,17 +1722,40 @@ def _collapse(nets: Iterable[IPNet]) -> tuple[list[str], list[str]]:
     return ([str(n) for n in ipaddress.collapse_addresses(v4)], [str(n) for n in ipaddress.collapse_addresses(v6)])
 
 
-def desired_sets(db: Session, settings: dict[str, Any], now: datetime | None = None) -> dict[str, list[str]]:
-    now = now or utcnow()
-    block: list[IPNet] = []
+MAX_CUT = 50_000  # networks that blocked networks may be split into (a gate takes 500,000 entries)
+
+
+def without(nets: Iterable[IPNet], never: NetSet) -> list[IPNet]:
+    """Blocked networks without the addresses that are never blocked: a network around one of them is split, not left out."""
+    out, extra = [], 0
+    for n in nets:
+        parts = never.cut(n) if never.touches(n) and extra < MAX_CUT else [] if never.touches(n) else [n]
+        extra += max(0, len(parts) - 1)
+        out += parts
+    return out
+
+
+def listed_networks(db: Session, now: datetime | None = None) -> list[IPNet]:
+    """What is to be blocked, before anything that is never blocked is taken out: the attackers, and the networks of every feed and
+    country or provider block (its neighbouring entries are one network)."""
+    now, listed = now or utcnow(), []
     for t in db.query(ThreatIP.ip, ThreatIP.prefix_len, ThreatIP.blocked_until).filter(ThreatIP.status == "blocked"):
-        if t.blocked_until and t.blocked_until < now:
-            continue
-        block += _nets([target(t)])
+        if not (t.blocked_until and t.blocked_until < now):
+            listed += _nets([target(t)])
     for f in db.query(BlockFeed).filter(BlockFeed.enabled.is_(True)).all():
-        block += _nets(f.entries or [])
-    never = NetSet(protected_networks(db, settings))
-    block = [b for b in block if not never.touches(b)]  # never enforce a block that overlaps a protected network
+        listed += _collapse_nets(_nets(f.entries or []))
+    return listed
+
+
+def desired_sets(db: Session, settings: dict[str, Any], now: datetime | None = None, view: str = "", listed: list[IPNet] | None = None) -> dict[str, list[str]]:
+    """``view``: the address one server sees NovaShield at, for its own blocklist."""
+    listed = listed_networks(db, now) if listed is None else listed
+    own = selfaddr.view_network(view)
+    # NovaShield's next address may be any other one of the network that has its address now: that network is not blocked at all, unless
+    # the address is known to be fixed. Around every other protected address the network stays blocked
+    moving = NetSet(selfaddr.moving_networks(db, NetSet(listed), [view]))
+    never = NetSet(protected_networks(db, settings) + ([own] if own else []))
+    block = without((n for n in listed if not moving.touches(n)), never)
     # NovaShield's own address is allowed per server by the gate (from sshd's SSH_CLIENT on that server);
     # what one host reports about itself never goes into the fleet-wide allow sets
     allow = _nets(settings.get("shield_allowlist") or [])
@@ -1664,7 +1765,7 @@ def desired_sets(db: Session, settings: dict[str, Any], now: datetime | None = N
 
 
 _sets_lock = threading.Lock()
-_sets: dict[str, Any] = {"key": None, "sets": {}, "ranges": None}
+_sets: dict[str, Any] = {"key": None, "listed": [], "ranges": None, "sets": {}}
 
 
 def fleet_sets(settings: dict[str, Any], view: str = "") -> dict[str, list[str]]:
@@ -1678,16 +1779,32 @@ def fleet_sets(settings: dict[str, Any], view: str = "") -> dict[str, list[str]]
         ids = [i for i, in db.query(ThreatIP.id).filter(ThreatIP.status == "blocked", or_(ThreatIP.blocked_until.is_(None),
                                                                                          ThreatIP.blocked_until >= now)).order_by(ThreatIP.id)]
         feeds = [tuple(r) for r in db.query(BlockFeed.id, BlockFeed.last_fetch).filter(BlockFeed.enabled.is_(True)).order_by(BlockFeed.id)]
-        key = (ids, feeds, sorted(map(str, _nets(settings.get("shield_allowlist") or []))), [str(n) for n in protected_networks(db, settings)])
+        key = (ids, feeds, sorted(map(str, _nets(settings.get("shield_allowlist") or []))), [str(n) for n in protected_networks(db, settings)],
+               sorted(selfaddr.seen_addresses(db)))
         if _sets["key"] != key:
-            sets = desired_sets(db, settings, now)
-            _sets.update(key=key, sets=sets, ranges=NetSet(_nets(sets["block4"] + sets["block6"])))
-        sets, ranges = _sets["sets"], _sets["ranges"]
-    own = selfaddr.view_network(view)
-    if own is None or not ranges.touches(own):
-        return sets
-    name = f"block{own.version}"
-    return {**sets, name: [n for n in sets[name] if not net_obj(n).overlaps(own)]}
+            listed = listed_networks(db, now)
+            _sets.update(key=key, listed=listed, ranges=NetSet(listed), sets={"": desired_sets(db, settings, now, "", listed)})
+        own = selfaddr.view_network(view)
+        name = str(own) if own is not None and _sets["ranges"].touches(own) else ""
+        if name not in _sets["sets"]:
+            _sets["sets"][name] = desired_sets(db, settings, now, view, _sets["listed"])
+        return _sets["sets"][name]
+
+
+_left_out: dict[str, Any] = {"key": None, "feeds": {}}
+
+
+def left_out(db: Session, never: NetSet) -> dict[int, tuple[list[str], int]]:
+    """What is not blocked of the feeds and country or provider blocks: (networks left out because NovaShield itself comes from there and
+    its address may change, the number of networks around other protected addresses). Counted again after a change."""
+    feeds = db.query(BlockFeed).filter(BlockFeed.enabled.is_(True)).order_by(BlockFeed.id).all()
+    views = sorted({h.observed_source_ip for h in selfaddr.host_rows(db) if selfaddr.view_of(h) is not None})
+    key = ([(f.id, f.name, f.last_fetch, len(f.entries or [])) for f in feeds], never.ranges, views, sorted(selfaddr.seen_addresses(db)))
+    if _left_out["key"] != key:
+        nets = {f.id: _collapse_nets(_nets(f.entries or [])) for f in feeds}
+        moving = NetSet(selfaddr.moving_networks(db, NetSet(n for f in nets.values() for n in f), views))
+        _left_out.update(key=key, feeds={i: ([str(n) for n in f if moving.touches(n)], sum(never.touches(n) and not moving.touches(n) for n in f)) for i, f in nets.items()})
+    return _left_out["feeds"]
 
 
 def sets_hash(sets: dict[str, list[str]], opts: dict[str, Any]) -> str:

@@ -349,7 +349,7 @@ def on_server(shell: list[str], names: list[str], lines: list[str]) -> dict[str,
     out = {}
     for script, call in zip(("watch.sh", "collect.sh"), names):
         src = (SCANNER / script).read_text()
-        parts = re.findall(r"^[A-Z_]+='[^']*'$", src, re.M) + re.findall(r"^\w+\(\) \{(?:[^\n]*\}|\n.*?^\})$", src, re.S | re.M)  # constants, functions
+        parts = re.findall(r"^[A-Z_]+='[^']*'$", src, re.M) + re.findall(r"^\w+\(\) \{(?:[^\n]*\}|(?:  #[^\n]*)?\n.*?^\})$", src, re.S | re.M)  # constants, functions
         run = subprocess.run([*shell, "-c", "\n".join(["export LC_ALL=C", *parts, call])],
                              input="".join(l + "\n" for l in lines).encode(), capture_output=True, timeout=60)
         out[script] = shield.split_lines(run.stdout.decode())

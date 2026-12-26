@@ -110,14 +110,18 @@ def test_long_lines_are_read_in_no_time(parser, line):
 
 def test_patterns_need_time_in_proportion_to_the_text():
     t = time.monotonic()
-    for part in ("<svg", "<svg on", "union/*", "union/*a*/", "union /**", "<!doctype", "/cgi-bin/", "/cgi-bin/.", "select ", "{{ "):
+    for part in ("<svg", "<svg on", "union/*", "union/*a*/", "union /**", "<!doctype", "/cgi-bin/", "/cgi-bin/.", "select ", "{{ ", "union select ", "union select a,", "union select (", "union select ''",
+                 "1 union ", "1)", "((", "from/*", "from(", "sleep (", "and ", "<script a", "javascript: ", ";curl a.", ";nc a-"):
         for rx in (shield.INJECTION, shield.EXPLOIT_PATHS):
             rx.search(part * (40000 // len(part)))
+    for text in ("sleep(5" + "+" * 40000, "sleep(5" + " " * 40000 + "*", "sleep(5" + "+*" * 20000, "benchmark(" + "5" * 40000 + "+" * 40000, "sleep(5.1+++" * 4000):
+        for rx in (shield.INJECTION, shield.EXPLOIT_PATHS):
+            rx.search(text)
     assert time.monotonic() - t < 5
 
 
 @pytest.mark.parametrize("query,hit", [
-    ("union/**/select+1", True), ("union/*a*/all/**/select 1", False), ("union/*a**b*/+/*c*/select 1", True), ("union/*union/*/select 1", True),
+    ("union/**/select+1", True), ("union/*a*/all/**/select 1", True), ("union/*a**b*/+/*c*/select 1", True), ("union/*union/*/select 1", True),
     ("union /*x union /*y*/ select 1", True), ("union+all+select 1", True), ("union of select people", False),
     ("<svg/a='1' onbegin=x>", True), ("<svg><svg onclick=x", True), ("<svg> on the road", False),
     ("<!DOCTYPE a SYSTEM 'x'>", True), ("<!doctype html> system", False)])

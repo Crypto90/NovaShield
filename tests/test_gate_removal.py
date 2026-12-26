@@ -132,6 +132,35 @@ def test_removal_includes_the_honeypot_sensor(lab):
     assert "removed the honeypot sensor" in r.stdout and "left without key and sudo rule" in r.stdout and "novashield-traps" in r.stdout
 
 
+@pytest.mark.parametrize("theirs", [False, True])
+def test_the_account_of_a_person_is_not_called_novashields_own(lab, theirs):
+    """An earlier version bound a person's account to the gate: its password is locked, its home belongs to root."""
+    lab.tool("id", 'case "$1" in -u) echo 0 ;; -nG) echo chris ;; esac')
+    ak = lab.user("chris", lab.gate_line(), sudo=lab.gate_rule("chris"))
+    if theirs:
+        (lab.home / "chris/notes.txt").write_text("mine\n")
+        shadow = lab.root / "etc/shadow"
+        shadow.write_text(shadow.read_text().replace("chris:!:", "chris:!$y$j9T$x:"))
+    r = lab.ssh("uninstall", user="chris")
+    assert r.returncode == 0 and ak.read_text() == "" and not (lab.sudoers / "chris").exists()
+    assert ("userdel" in r.stdout) != theirs and ("passwd -u chris" in r.stdout) == ("notes.txt" in r.stdout) == theirs, r.stdout
+
+
+@pytest.mark.parametrize("args", [(), ("novashield",)], ids=["without a name", "with the account of now"])
+def test_removal_by_hand_names_every_account_that_was_changed(lab, args):
+    """Also one that NovaShield does not use any more: nothing else names it once the gate is gone."""
+    lab.tool("id", 'case "$1" in -u) echo 0 ;; -nG) echo "$2" ;; esac')
+    for name in ("chris", "dana"):
+        lab.user(name, lab.gate_line(), sudo=lab.gate_rule(name))
+        (lab.home / name / "notes.txt").write_text("mine\n")
+    lab.user("novashield", lab.gate_line(), sudo=lab.gate_rule())
+    lab.user("erik", ALICE, sudo="erik ALL=(ALL) ALL\n")
+    r = lab.run("uninstall", *args)
+    assert r.returncode == 0 and not list(lab.sudoers.glob("*r*s")), r.stderr
+    assert [f"passwd -u {n};" in r.stdout for n in ("chris", "dana", "novashield", "erik")] == [True, True, False, False], r.stdout
+    assert ("userdel -r novashield" in r.stdout) == bool(args)
+
+
 def test_sshd_is_not_reloaded_with_a_broken_configuration(lab):
     lab.user("novashield", lab.gate_line())
     lab.tool("sshd", "exit 1")

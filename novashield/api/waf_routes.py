@@ -18,11 +18,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from .. import engine, gate
+from .. import allowsync, engine, gate
 from ..audit import audit
 from ..auth import Principal, require
-from ..db import DbRoute, get_db, session_scope
-from ..models import Host, Job, Scan, ThreatEvent, utcnow
+from ..db import DbRoute, get_db
+from ..models import Host, Scan, ThreatEvent, utcnow
 from ..remediation import playbooks as pbs
 from ..remediation import runner
 from ..settings_store import get_setting, set_settings
@@ -33,17 +33,19 @@ SAMPLE_RE = re.compile(r"^(\S+) (\S+) -> (\d+) \[([^\]]*)\]")
 RULE_RE = re.compile(r"[0-9]{1,9}")
 
 
-def _servers(db: Session, want: str) -> list[dict[str, Any]]:
-    out = []
+def _servers(db: Session, policy: dict[str, Any]) -> list[dict[str, Any]]:
+    out, want, before = [], pbs.waf_policy_hash(policy), pbs.waf_policy_hash(policy, 1)
     for h in db.query(Host).filter(Host.kind == "linux").order_by(Host.name).all():
         scan = db.query(Scan).filter(Scan.host_id == h.id, Scan.status == "done").order_by(Scan.id.desc()).first()
         w = ((scan.facts if scan else {}) or {}).get("websites") or {}
         web = [x.split("|")[0] for x in w.get("servers", []) if x.split("|")[0] in ("nginx", "apache2", "httpd")]
         if not web:
             continue
-        access = engine.access_of(h)
+        access, has = engine.access_of(h), w.get("waf_policy") or ""
         out.append({"host_id": h.id, "name": h.name, "web": web, "waf": w.get("waf") or [], "mode": w.get("waf_mode") or "",
-                    "policy": w.get("waf_policy") or "", "in_sync": bool(w.get("waf")) and w.get("waf_policy") == want,
+                    "foreign": bool(w.get("waf")) and not (w.get("waf_own") or has),  # a ModSecurity somebody configured there: left alone
+                    "policy": has, "in_sync": bool(w.get("waf")) and has == want, "old_rules": has == before,
+                    "waits": pbs.waf_waits(policy, w.get("waf_mode") or "") if has == before else "",
                     "can_run": gate.allows(access, "run"), "access": access.get("mode"), "tier": access.get("tier", "")})
     return out
 
@@ -53,21 +55,24 @@ def _hits(db: Session, days: int = 7) -> list[dict[str, Any]]:
     since = utcnow() - timedelta(days=days)
     groups: dict[tuple[str, str], dict[str, Any]] = defaultdict(lambda: {"count": 0, "ips": set(), "hosts": set(), "blocked": 0})
     names = {h.id: h.name for h in db.query(Host).all()}
-    for ev in db.query(ThreatEvent).filter(ThreatEvent.kind.in_(["waf_block", "waf_alert"]), ThreatEvent.ts >= since) \
+    for ev in db.query(ThreatEvent).filter(ThreatEvent.kind.in_(["waf_block", "waf_alert", "waf_body", "waf_protocol"]), ThreatEvent.ts >= since) \
             .order_by(ThreatEvent.ts.desc()).limit(5000).all():
         m = SAMPLE_RE.match(ev.sample or "")
         if not m:
             continue
-        path = m.group(2).split("?")[0][:120]
-        for rid in [r.strip() for r in m.group(4).split(",") if RULE_RE.fullmatch(r.strip())][:3]:
+        path = m.group(2).split("?")[0]
+        if len(m.group(2)) >= 160 and path == m.group(2):  # the sample is cut here: an exclusion for its folder still matches
+            folder = path.rpartition("/")[0] + "/"
+            path = folder if folder != "/" else path + "…"
+        for rid in [r.strip() for r in m.group(4).split(",") if RULE_RE.fullmatch(r.strip())][:3] or ["0"]:  # 0: the log does not name them
             g = groups[(rid, path)]
             g["count"] += ev.count or 1
             g["ips"].add(ev.ip)
             g["hosts"].add(names.get(ev.host_id, "?"))
-            g["blocked"] += 1 if ev.kind == "waf_block" else 0
+            g["blocked"] += 1 if ev.kind == "waf_block" or ev.kind == "waf_body" and m.group(3) in ("400", "413", "422") else 0
             g.setdefault("last", iso(ev.ts))
             g.setdefault("sample", (ev.sample or "")[:240])
-    rows = [{"rule": int(rid), "path": path, "count": g["count"], "ips": len(g["ips"]), "hosts": sorted(g["hosts"])[:6],
+    rows = [{"rule": int(rid), "path": path, "here": bool(pbs.WAF_PATH_RE.match(path)), "count": g["count"], "ips": len(g["ips"]), "hosts": sorted(g["hosts"])[:6],
              "blocked": g["blocked"], "last": g.get("last"), "sample": g.get("sample", "")} for (rid, path), g in groups.items()]
     return sorted(rows, key=lambda r: -r["count"])[:60]
 
@@ -75,9 +80,8 @@ def _hits(db: Session, days: int = 7) -> list[dict[str, Any]]:
 @router.get("")
 def overview(p: Principal = Depends(require("viewer")), db: Session = Depends(get_db)):
     policy = pbs.waf_policy_clean(get_setting(db, "waf_policy") or {})
-    want = pbs.waf_policy_hash(policy)
-    return {"policy": policy, "hash": want, "servers": _servers(db, want), "hits": _hits(db),
-            "known_exclusions": sorted(pbs.WAF_EXCLUSIONS)}
+    return {"policy": policy, "hash": pbs.waf_policy_hash(policy), "servers": _servers(db, policy), "hits": _hits(db),
+            "known_exclusions": sorted(pbs.WAF_EXCLUSIONS), "size_rule": pbs.WAF_SIZE_RULE}
 
 
 class PolicyIn(BaseModel):
@@ -130,19 +134,22 @@ class RolloutIn(BaseModel):
 
 @router.post("/rollout")
 async def rollout(body: RolloutIn, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
-    """Apply the policy to every server with a WAF (or the chosen ones), staged: one server first (canary); the
+    """Apply the policy to every server with the NovaShield WAF (or the chosen ones), staged: one server first (canary); the
     others follow only when it succeeded and its web server still answers. Servers that do not let NovaShield run
-    scripts are listed with the reason - the playbook preview there shows the script to run by hand."""
-    want = pbs.waf_policy_hash(get_setting(db, "waf_policy") or {})
-    servers = _servers(db, want)
+    scripts are listed with the reason - the playbook preview there shows the script to run by hand. So are those whose
+    ModSecurity was not set up by NovaShield: taking it over is a step of its own, in the playbook."""
+    policy = get_setting(db, "waf_policy") or {}
+    want, servers = pbs.waf_policy_hash(policy), _servers(db, policy)
     if body.host_ids is not None:
         servers = [s for s in servers if s["host_id"] in set(body.host_ids)]
-    elif not body.install:
-        servers = [s for s in servers if s["waf"]]
+    else:  # "install" means those without one: a server that has the WAF gets the policy with a roll-out
+        servers = [s for s in servers if bool(s["waf"]) != body.install]
     db.commit()
     runnable, manual = [], []
     for s in servers:
-        if not s["can_run"]:
+        if s["foreign"]:
+            manual.append({"host_id": s["host_id"], "name": s["name"], "reason": "has its own ModSecurity configuration"})
+        elif not s["can_run"]:
             manual.append({"host_id": s["host_id"], "name": s["name"],
                            "reason": "push agent" if s["access"] == "agent" else f"tier '{s['tier']}'"})
         else:
@@ -174,15 +181,11 @@ async def _after_canary(canary: dict, rest: list[dict], actor: str, batch: int =
     """Wait for the canary job; continue in small batches only if every job so far succeeded."""
     from ..notify import notify
 
-    pending = [canary["job_id"]]
+    pending, worked = [canary["job_id"]], False
     while rest or pending:
-        for _ in range(240):  # up to 20 minutes per batch
-            with session_scope() as db:
-                states = {j: (db.get(Job, j).status if db.get(Job, j) else "failed") for j in pending}
-            if all(st not in ("queued", "running") for st in states.values()):
-                break
-            await asyncio.sleep(5)
-        bad = [j for j, st in states.items() if st not in ("success", "not_applicable")]
+        ends = await allowsync.outcome(pending)
+        bad = [j for j, (st, _) in ends.items() if st not in allowsync.DONE]
+        worked = worked or any(st == "success" for st, _ in ends.values())
         if bad:
             notify("job", "high", "WAF roll-out stopped",
                    f"Job(s) {', '.join('#' + str(j) for j in bad)} did not succeed, so the WAF policy was not rolled out to "
@@ -190,7 +193,7 @@ async def _after_canary(canary: dict, rest: list[dict], actor: str, batch: int =
                    dedup_key=f"waf-rollout:{bad[0]}", link_path=f"/#/jobs/{bad[0]}")
             return
         pending = []
-        while rest and len(pending) < batch:
+        while rest and len(pending) < (batch if worked else 1):  # nothing to do on the first one: the next is the canary
             s = rest.pop(0)
             try:
                 pending.append(_start(s, actor))

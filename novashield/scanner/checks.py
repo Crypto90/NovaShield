@@ -41,6 +41,9 @@ class Result:
     evidence: str = ""
     remediation: str = ""
     playbook: str | None = None
+    # What it found, when that can be several things (processes, files, ports, containers ...): names that stay the same from scan
+    # to scan, without dates, sizes and numbers. A new one is news and not covered by an accepted risk (findings.py).
+    items: list[str] | None = None
 
     def dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -111,9 +114,20 @@ def novashield_access(ctx: Context) -> list[Result]:
         return []
     from .. import gate
 
+    whose = []
+    if a.get("account"):
+        u = a.get("user") or ctx.connect_user
+        whose.append(Result("NSA-010", "access", "NovaShield's account on the server may be somebody's", "medium", "warn",
+                            f"{u}: {a['account']}. An earlier NovaShield version may have changed it: password locked, shell set to /bin/sh - and on "
+                            "the gate its home given to root and its sudo rights limited to the gate.",
+                            evidence=f"account {u}",
+                            remediation=f"If a person uses {u}, as root on the server: passwd -u {u}; usermod -s /bin/bash {u}; chown {u}: ~{u} ~{u}/.ssh "
+                                        f"~{u}/.ssh/authorized_keys; chmod 700 ~{u}/.ssh - and look at its sudo rule (/etc/sudoers.d/{u}). Then give "
+                                        "NovaShield an account of its own: edit the system here, enter another SSH user and run the setup command shown "
+                                        "there as root. If only NovaShield uses the account, accept this finding."))
     if a.get("mode") not in ("gate", "agent"):
         root = ctx.connect_user == "root"
-        return [Result("NSA-001", "access", "NovaShield has unrestricted root access", "medium", "fail",
+        return whose + [Result("NSA-001", "access", "NovaShield has unrestricted root access", "medium", "fail",
                        ("NovaShield logs in as root" if root else f"NovaShield's key ({ctx.connect_user}) may run any command with sudo")
                        + ". Anyone who takes over NovaShield (or its database together with the master key) would own this "
                        "server too, and nothing on the server limits what NovaShield runs.",
@@ -121,7 +135,7 @@ def novashield_access(ctx: Context) -> list[Result]:
                        remediation="Switch this server to the NovaShield gate (host page -> Access -> Restrict access): the key can "
                                    "then only start the gate, sudo only allows the gate, and the server decides the tier "
                                    "(monitor / protect / manage). NovaShield can lower its access but never raise it.")]
-    tier, out = a.get("tier", "monitor"), []
+    tier, out = a.get("tier", "monitor"), whose
     if a.get("mode") == "agent":
         out.append(_pass("NSA-001", "access", "NovaShield has no access to this server (push agent)", "medium",
                          f"The server reports to NovaShield and pulls the blocklist as data; NovaShield never logs in. "
@@ -142,8 +156,8 @@ def novashield_access(ctx: Context) -> list[Result]:
         out.append(Result("NSA-002", "access", "NovaShield's key is accepted from any address", "low", "warn",
                           "A stolen NovaShield key would work from anywhere. Binding it to NovaShield's address (from=) "
                           "makes it useless elsewhere.",
-                          remediation="Host page -> Access -> Restrict access with 'Only from' set, or add "
-                                      'from="<NovaShield IP>" to the key line in the account\'s authorized_keys.'))
+                          remediation='If NovaShield has a fixed address: add from="<that address>" to the options of its key line in the '
+                                      "account's authorized_keys file on the server, as root. With an address that changes, accept this finding."))
     else:
         out.append(_pass("NSA-002", "access", "NovaShield's key only works from NovaShield's address", "low", evidence=f"from={a['from']}"))
     state = a.get("state")
@@ -156,7 +170,10 @@ def novashield_access(ctx: Context) -> list[Result]:
         out.append(Result("NSA-003", "access", "Gate cannot reach root (sudo rule missing)", "high", "fail",
                           "The account may not run the gate with sudo, so NovaShield only sees what an unprivileged user sees.",
                           remediation="Run the gate installer again on the server."))
-    elif state == "outdated":
+    elif state in ("current", "outdated"):
+        out.append(_pass("NSA-003", "access", "NovaShield gate on the server", "critical", "The gate reaches root through its sudo rule" +
+                         (" and its files are those of this NovaShield version." if state == "current" else ".")))
+    if state == "outdated":
         out.append(Result("NSA-004", "access", "Gate update available", "low", "warn",
                           f"The server runs gate {a.get('version')}, NovaShield ships {gate.version()}. New checks may need "
                           "the newer collector.",
@@ -365,9 +382,11 @@ def firewall(ctx: Context) -> list[Result]:
                        playbook="firewall_policy")]
     out = [_pass("NET-001", "network", title, "high", f"Active ({', '.join(fw.get('backends', []))})")]
     if not fw.get("default_deny"):
+        own = not (fw.get("details", {}).get("ufw") == "active" or fw.get("details", {}).get("firewalld") == "running")
         out.append(Result("NET-002", "network", "Firewall default policy", "medium", "fail",
                           "Firewall is active but incoming traffic is not denied by default.",
-                          remediation="Use a default deny policy for inbound traffic.", playbook="firewall_policy"))
+                          remediation="These are your own iptables/nftables rules: let them end with one that drops everything else." if own
+                          else "Use a default deny policy for inbound traffic.", playbook=None if own else "firewall_policy"))
     else:
         out.append(_pass("NET-002", "network", "Firewall default policy", "medium", "Inbound default: deny"))
     return out
@@ -391,8 +410,10 @@ def exposed_services(ctx: Context) -> list[Result]:
     if docker_api:
         out.append(Result("NET-004", "network", "Docker API exposed without TLS", "critical", "fail",
                           "Anyone reaching this port gets root on the host.",
-                          evidence=", ".join(f"{l['addr']}:{l['port']}" for l in docker_api),
+                          evidence=", ".join(f"{l['addr']}:{l['port']}" for l in docker_api), items=[l["addr"] for l in docker_api],
                           remediation="Remove '-H tcp://0.0.0.0:2375' from the Docker daemon; use the unix socket or TLS (2376) + firewall."))
+    else:
+        out.append(_pass("NET-004", "network", "Docker API exposed without TLS", "critical", "Port 2375 does not listen on public interfaces."))
     if risky:
         order = ["critical", "high", "medium", "low"]
         worst = min((r[2] for r in risky), key=order.index)
@@ -404,6 +425,7 @@ def exposed_services(ctx: Context) -> list[Result]:
              ("The firewall currently filters them, but they should bind to 127.0.0.1 or a private interface (defence in depth)."
               if protected else "Without a firewall they are reachable from the internet - a top cause of breaches and ransom attacks.")),
             evidence=", ".join(f"{name} {l['proto']}/{l['port']} on {l['addr']}" for l, name, _ in risky[:15]),
+            items=[f"{name} {l['proto']}/{l['port']}" for l, name, _ in risky],
             remediation="Bind these services to 127.0.0.1/private IPs (e.g. redis 'bind 127.0.0.1', mysql 'bind-address') and firewall the ports.",
             playbook=None if protected else "firewall_policy"))
     else:
@@ -476,7 +498,7 @@ def attack_activity(ctx: Context) -> list[Result]:
         out.append(Result("IPS-003", "protection", "Successful login after brute-force attempts", "high", "warn",
                           "An address that failed to log in many times later logged in successfully. "
                           "Verify this was a legitimate user - otherwise treat the host as compromised.",
-                          evidence="; ".join(sus[:10]),
+                          evidence="; ".join(sus[:10]), items=[x.split(" logged in")[0] for x in sus],
                           remediation="Check 'last', running processes and authorized_keys; rotate credentials if in doubt."))
     return out
 
@@ -835,18 +857,18 @@ def accounts(ctx: Context) -> list[Result]:
     extra_uid0 = [u for u in a.get("uid0", []) if u != "root"]
     out.append(Result("ACC-001", "accounts", "Additional accounts with UID 0", "critical", "fail" if extra_uid0 else "pass",
                       "Accounts other than root have root privileges - a classic backdoor." if extra_uid0 else "",
-                      evidence=", ".join(extra_uid0), remediation="Remove or re-number these accounts after investigation."))
+                      evidence=", ".join(extra_uid0), items=extra_uid0, remediation="Remove or re-number these accounts after investigation."))
     if a.get("shadow_readable"):
         empty = a.get("empty_password", [])
         out.append(Result("ACC-002", "accounts", "Accounts with empty password", "critical", "fail" if empty else "pass",
                           "These accounts can log in without a password." if empty else "",
-                          evidence=", ".join(empty), remediation="Lock them: 'passwd -l <user>' or set a password."))
+                          evidence=", ".join(empty), items=empty, remediation="Lock them: 'passwd -l <user>' or set a password."))
     else:
         out.append(Result("ACC-002", "accounts", "Accounts with empty password", "critical", "na", "Needs root to read /etc/shadow."))
     nop = [n for n in a.get("nopasswd", []) if n.strip()]
     out.append(Result("ACC-003", "accounts", "Password-less sudo rules", "low", "warn" if nop else "pass",
                       "Users can become root without re-entering a password. Acceptable for automation accounts, "
-                      "but a stolen key then equals root." if nop else "", evidence="; ".join(nop[:8])))
+                      "but a stolen key then equals root." if nop else "", evidence="; ".join(nop[:8]), items=nop))
     users = a.get("shell_users", [])
     out.append(Result("ACC-004", "accounts", "Accounts with login shell", "info", "info",
                       f"{len(users)} accounts can log in interactively.", evidence=", ".join(users[:30])))
@@ -856,7 +878,7 @@ def accounts(ctx: Context) -> list[Result]:
 # =========================================================================== hardening
 
 NET_SYSCTL = {
-    "net.ipv4.tcp_syncookies": ("1", "SYN flood (DDoS) protection"),
+    "net.ipv4.tcp_syncookies": ("1|2", "SYN flood (DDoS) protection"),
     "net.ipv4.conf.all.rp_filter": ("1|2", "anti-spoofing"),
     "net.ipv4.conf.default.rp_filter": ("1|2", "anti-spoofing"),
     "net.ipv4.conf.all.accept_redirects": ("0", "ICMP redirect (MITM)"),
@@ -895,7 +917,7 @@ def sysctl_hardening(ctx: Context) -> list[Result]:
     if not sc:
         return [Result("KRN-001", "hardening", "Network stack hardening (sysctl)", "medium", "na", "sysctl values not readable.")]
     net_bad = _sysctl_deviations(sc, NET_SYSCTL)
-    syn = sc.get("net.ipv4.tcp_syncookies", "1") != "1"
+    syn = sc.get("net.ipv4.tcp_syncookies", "1") not in ("1", "2")
     out.append(Result("KRN-001", "hardening", "Network stack hardening (sysctl)", "high" if syn else "medium",
                       "fail" if net_bad else "pass",
                       "Kernel network settings allow spoofing/redirect tricks" + (" and SYN-flood DDoS (syncookies off)" if syn else "") + "."
@@ -974,7 +996,7 @@ def filesystem(ctx: Context) -> list[Result]:
     ww = f.get("world_writable", [])
     out.append(Result("FS-001", "filesystem", "World-writable system files", "high", "fail" if ww else "pass",
                       "Any local user can modify these system files (privilege escalation)." if ww else "",
-                      evidence=", ".join(ww[:15]), remediation="chmod o-w <file> and investigate how it happened."))
+                      evidence=", ".join(ww[:15]), items=ww, remediation="chmod o-w <file> and investigate how it happened."))
     perms = f.get("perms", {})
     bad = []
     for path, limit in (("/etc/shadow", 0o640), ("/etc/gshadow", 0o640), ("/etc/passwd", 0o644),
@@ -989,7 +1011,7 @@ def filesystem(ctx: Context) -> list[Result]:
         if mode & ~limit & 0o777:
             bad.append(f"{path} {p['mode']}")
     out.append(Result("FS-002", "filesystem", "Permissions of sensitive files", "high", "fail" if bad else "pass",
-                      "Sensitive files are more permissive than necessary." if bad else "", evidence=", ".join(bad),
+                      "Sensitive files are more permissive than necessary." if bad else "", evidence=", ".join(bad), items=bad,
                       remediation="chmod 640 /etc/shadow /etc/gshadow; chmod 644 /etc/passwd; chmod 440 /etc/sudoers"))
     return out
 
@@ -1004,6 +1026,26 @@ MGMT_UI_IMAGES = re.compile(
 DANGEROUS_CAPS = {"SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_READ_SEARCH", "SYS_RAWIO", "ALL", "CAP_SYS_ADMIN"}
 SENSITIVE_MOUNTS = ("/", "/etc", "/root", "/proc", "/sys", "/dev", "/home", "/boot", "/var/lib/docker", "/usr")
 RUNTIME_SOCKETS = ("docker.sock", "podman.sock", "containerd.sock", "crio.sock")
+
+
+def _software(c: dict[str, Any]) -> str:
+    """The image of a container without its version: the same after an update, and for every container a build runner starts."""
+    repo = str(c.get("image") or "").split("@")[0]
+    repo = repo.rsplit(":", 1)[0] if ":" in repo.rpartition("/")[2] else repo
+    return c["name"] if not repo or repo == "sha256" or re.fullmatch(r"[0-9a-f]{12,64}", repo) else repo
+
+
+DRIFT_SAMPLE = 6  # so many changed files of a container are named in a report
+
+
+def _places(c: dict[str, Any]) -> list[str]:
+    """Where in a container files changed. Of more than a report names it has any six, others each time: then it is the container
+    as a whole. Swarm and build runners put a random part into the name."""
+    name, drift = re.sub(r"\b(?:[0-9a-f]{8,64}|[a-z0-9]{25})\b", "#", c["name"]), c["drift"]
+    if drift["suspicious"] > DRIFT_SAMPLE or not drift["sample"]:
+        return [f"{name}: more than {DRIFT_SAMPLE} files"]
+    paths = [p.split(" ", 1)[-1] for p in drift["sample"]]
+    return [f"{name}: " + (p if p.startswith("/etc/") else "/".join(p.split("/")[:-1][:3]) or "/") for p in paths]
 
 
 def _public_ports(c: dict[str, Any]) -> list[str]:
@@ -1038,7 +1080,7 @@ def containers(ctx: Context) -> list[Result]:
     priv = [c["name"] for c in running if c.get("privileged") or c.get("pid") == "host"]
     out.append(Result("CTR-002", "containers", "Privileged containers", "high", "fail" if priv else "pass",
                       "Privileged / host-PID containers can trivially escape to the host." if priv else "No privileged containers.",
-                      evidence=", ".join(priv), remediation="Drop --privileged/--pid=host; grant only required capabilities/devices."))
+                      evidence=", ".join(priv), items=[_software(c) for c in running if c["name"] in priv], remediation="Drop --privileged/--pid=host; grant only required capabilities/devices."))
     sock_ctrs = [c for c in running if any(any(s in (m.get("src") or "") for s in RUNTIME_SOCKETS) for m in c.get("mounts", []))]
     if sock_ctrs:
         exposed = [c for c in sock_ctrs if _public_ports(c)]
@@ -1048,27 +1090,28 @@ def containers(ctx: Context) -> list[Result]:
                           "control the host as root. " + ("Some of them publish ports on all interfaces - a compromise of that web UI "
                           "is a full host takeover." if exposed else "Keep them patched and never expose them publicly."),
                           evidence=", ".join(f"{c['name']} ({c['image']})" + (f" ports {', '.join(_public_ports(c))}" if _public_ports(c) else "") for c in sock_ctrs),
+                          items=[_software(c) + (" with public ports" if _public_ports(c) else "") for c in sock_ctrs],
                           remediation="Put management UIs behind VPN/IP allowlist + SSO, use a read-only socket proxy (e.g. tecnativa/docker-socket-proxy), keep images current."))
     else:
         out.append(_pass("CTR-004", "containers", "Containers controlling the container runtime", "high", "No container mounts the runtime socket."))
     mgmt = [c for c in running if MGMT_UI_IMAGES.search(c.get("image", "")) and _public_ports(c)]
     out.append(Result("CTR-005", "containers", "Management UIs published on all interfaces", "high", "fail" if mgmt else "pass",
                       "Admin interfaces are bots' favourite targets (default credentials, auth bypass CVEs)." if mgmt else "",
-                      evidence=", ".join(f"{c['name']} ({c['image']}) {', '.join(_public_ports(c))}" for c in mgmt),
+                      evidence=", ".join(f"{c['name']} ({c['image']}) {', '.join(_public_ports(c))}" for c in mgmt), items=[_software(c) for c in mgmt],
                       remediation="Bind to 127.0.0.1 and reach it via SSH tunnel/VPN, or put it behind an authenticating reverse proxy with IP allowlist.",
                       playbook=None))
     caps = [f"{c['name']}: {', '.join(x for x in c.get('cap_add', []) if x.upper().replace('CAP_', '') in {y.replace('CAP_', '') for y in DANGEROUS_CAPS})}"
             for c in running if any(x.upper().replace("CAP_", "") in {y.replace("CAP_", "") for y in DANGEROUS_CAPS} for x in c.get("cap_add", []))]
     out.append(Result("CTR-007", "containers", "Dangerous container capabilities", "medium", "fail" if caps else "pass",
                       "Capabilities like SYS_ADMIN/NET_ADMIN/SYS_PTRACE weaken container isolation." if caps else "",
-                      evidence="; ".join(caps)))
+                      evidence="; ".join(caps), items=[f"{_software(c)}: {', '.join(sorted(c['cap_add']))}" for c in running if any(x.startswith(f"{c['name']}: ") for x in caps)]))
     mounts = []
     for c in running:
         for m in c.get("mounts", []):
             if m.get("rw") and (m.get("src") or "").rstrip("/") in [x.rstrip("/") or "/" for x in SENSITIVE_MOUNTS]:
                 mounts.append(f"{c['name']}: {m['src']} -> {m['dst']} (rw)")
     out.append(Result("CTR-009", "containers", "Sensitive host paths mounted writable", "medium", "fail" if mounts else "pass",
-                      "Containers can modify critical host directories." if mounts else "", evidence="; ".join(mounts[:10])))
+                      "Containers can modify critical host directories." if mounts else "", evidence="; ".join(mounts[:10]), items=mounts))
     old = []
     for c in running:
         age = _age_days(c.get("image_created", ""), ctx.today)
@@ -1080,7 +1123,7 @@ def containers(ctx: Context) -> list[Result]:
                       else "All running images are less than 6 months old.",
                       evidence="; ".join(old[:12]) + (f". Unpinned ':latest' images: {', '.join(latest[:10])}" if latest else ""),
                       remediation="docker compose pull && docker compose up -d; pin versions and update them deliberately."))
-    if "docker" in d.get("runtimes", {}):
+    if d.get("runtimes", {}).get("docker", "unreachable") != "unreachable":  # its configuration is only read when it answers
         daemon = d.get("daemon") or {}
         log_ok = bool((daemon.get("log-opts") or {}).get("max-size")) or daemon.get("log-driver") in ("journald", "local", "syslog", "none")
         out.append(Result("CTR-011", "containers", "Container log rotation", "medium", "pass" if log_ok else "fail",
@@ -1088,7 +1131,8 @@ def containers(ctx: Context) -> list[Result]:
                           evidence=f"log-driver={daemon.get('log-driver', 'json-file (default)')}, log-opts={daemon.get('log-opts', {})}",
                           remediation='Set {"log-driver":"local"} or {"log-opts":{"max-size":"20m","max-file":"5"}} in /etc/docker/daemon.json.',
                           playbook=None if log_ok else "docker_hardening"))
-        missing = [k for k, want in (("no-new-privileges", True), ("live-restore", True)) if daemon.get(k) != want]
+        swarm = d.get("swarm") not in (None, "", "inactive")  # live-restore cannot be used on a Docker Swarm
+        missing = [k for k in ("no-new-privileges", "live-restore") if daemon.get(k) is not True and not (swarm and k == "live-restore")]
         out.append(Result("CTR-012", "containers", "Docker daemon hardening", "low", "fail" if missing else "pass",
                           ("Recommended daemon options missing: " + ", ".join(missing)) if missing else "Daemon hardening options set.",
                           playbook="docker_hardening" if missing else None))
@@ -1107,7 +1151,8 @@ def containers(ctx: Context) -> list[Result]:
         out.append(Result("CTR-013", "containers", "Vulnerabilities in container images (Trivy)",
                           "critical" if crit else "high", "fail" if crit or high else "pass",
                           f"{crit} critical and {high} high CVEs in running images." if crit or high else "No high/critical CVEs.",
-                          evidence="; ".join(f"{img}: {len(v)}" for img, v in trivy.items() if v)))
+                          evidence="; ".join(f"{img}: {len(v)}" for img, v in trivy.items() if v),
+                          items=[_software({"image": img, "name": img}) for img, v in trivy.items() if any(x["severity"] in ("critical", "high") for x in v)]))
     out += _container_integrity(ctx, ctrs, running)
     root = [c["name"] for c in running if c.get("user") in ("", "0", "root")]
     out.append(Result("CTR-014", "containers", "Containers running as root", "info", "info",
@@ -1130,6 +1175,7 @@ def _container_integrity(ctx: Context, ctrs: list[dict], running: list[dict]) ->
                           "differ from their image. Images are immutable - this happens when an attacker drops tools or a web "
                           "shell into a container, or when someone installs packages into a running container.",
                           evidence="; ".join(f"{c['name']}: {', '.join(c['drift']['sample'][:4])}" for c in bad[:8]),
+                          items=[p for c in bad for p in _places(c)],
                           remediation="Keep the evidence BEFORE restarting or updating: docker diff <name>; docker export <name> > "
                                       "<name>-evidence.tar; docker logs <name>. Then find the entry point, rebuild from a trusted "
                                       "image and rotate the secrets the container held. Do not just pull & redeploy - that "
@@ -1214,26 +1260,30 @@ def drift(ctx: Context) -> list[Result]:
     new_keys = [cur_keys[k] for k in cur_keys if k not in old_keys and k[0] not in unknown.get("ssh_keys", [])]
     out.append(Result("CHG-001", "integrity", "New SSH keys since last scan", "high", "warn" if new_keys else "pass",
                       "New authorized_keys entries appeared. Attackers add keys for persistent access - confirm each one." if new_keys else "",
-                      evidence="; ".join(f"{k['user']}: {k['fingerprint']} {k.get('comment', '')}" for k in new_keys[:10])))
+                      evidence="; ".join(f"{k['user']}: {k['fingerprint']} {k.get('comment', '')}" for k in new_keys[:10]),
+                      items=[f"{k['user']}: {k['fingerprint']}" for k in new_keys]))
     new_users = sorted(set(ctx.facts.get("accounts", {}).get("shell_users", [])) - set(prev.get("accounts", {}).get("shell_users", [])))
     out.append(Result("CHG-002", "integrity", "New login accounts since last scan", "medium", "warn" if new_users else "pass",
-                      "New accounts with a login shell were created." if new_users else "", evidence=", ".join(new_users)))
+                      "New accounts with a login shell were created." if new_users else "", evidence=", ".join(new_users), items=new_users))
     ports = lambda f: {f"{l['proto']}/{l['port']}" + (f" ({l['process']})" if l.get("process") else "") for l in f.get("listening", []) if l.get("exposed")}  # noqa: E731
     new_ports = sorted(p for p in ports(ctx.facts) - ports(prev) if p.partition("/")[0] not in unknown.get("listening", []))
     out.append(Result("CHG-003", "integrity", "New listening ports since last scan", "medium", "warn" if new_ports else "pass",
                       "New services are listening on the network (could be a new deployment or a backdoor)." if new_ports else "",
-                      evidence=", ".join(new_ports)))
+                      evidence=", ".join(new_ports), items=new_ports))
     cp, pp = ctx.facts.get("persistence", {}), prev.get("persistence", {})
-    new_cron = sorted(set(cp.get("cron", [])) - set(pp.get("cron", [])))
-    new_units = [] if "enabled_units" in unknown.get("persistence", []) else sorted(set(cp.get("enabled_units", [])) - set(pp.get("enabled_units", [])))
+    # (the WAF playbook brings a service or, without systemd, a cron job: known by its checksum)
+    new_cron = sorted(set(cp.get("cron", [])) - set(pp.get("cron", [])) - {"/etc/cron.d/novashield-waf-log|3821986651"})
+    new_units = [] if "enabled_units" in unknown.get("persistence", []) else sorted(
+        set(cp.get("enabled_units", [])) - set(pp.get("enabled_units", [])) - {"novashield-waf-log.service"})
     out.append(Result("CHG-004", "integrity", "New/changed cron jobs or autostart services", "medium",
                       "warn" if new_cron or new_units else "pass",
                       "Persistence mechanisms changed since the last scan." if new_cron or new_units else "",
-                      evidence="; ".join([f"cron {c.split('|')[0]}" for c in new_cron[:10]] + [f"service {u}" for u in new_units[:10]])))
+                      evidence="; ".join([f"cron {c.split('|')[0]}" for c in new_cron[:10]] + [f"service {u}" for u in new_units[:10]]),
+                      items=new_cron + new_units))
     new_suid = [] if "suid" in unknown.get("persistence", []) else sorted(set(cp.get("suid", [])) - set(pp.get("suid", [])))
     out.append(Result("CHG-005", "integrity", "New SUID binaries since last scan", "high", "warn" if new_suid else "pass",
                       "New setuid-root programs appeared - a common privilege-escalation backdoor." if new_suid else "",
-                      evidence=", ".join(new_suid[:10])))
+                      evidence=", ".join(new_suid[:10]), items=new_suid))
     ci, pi = ctx.facts.get("integrity") or {}, prev.get("integrity") or {}
     if ci.get("files") and pi.get("files"):
         changed = sorted(p for p, h in ci["files"].items() if p in pi["files"] and pi["files"][p] != h)
@@ -1245,7 +1295,8 @@ def drift(ctx: Context) -> list[Result]:
                           "warn" if touched else "pass",
                           "Security-relevant configuration changed (accounts, sudo, PAM, SSH, shell startup files). Make sure every "
                           "change was made by you or a NovaShield playbook." if touched else "",
-                          evidence="; ".join([f"changed {p}" for p in changed[:12]] + [f"new {p}" for p in added[:6]] + [f"removed {p}" for p in removed[:6]])))
+                          evidence="; ".join([f"changed {p}" for p in changed[:12]] + [f"new {p}" for p in added[:6]] + [f"removed {p}" for p in removed[:6]]),
+                          items=touched))
     if ci.get("bins") and pi.get("bins"):
         changed_bins = sorted(p for p, h in ci["bins"].items() if p in pi["bins"] and pi["bins"][p] != h)
         flagged = {m["path"] for m in ci.get("modified", []) if m.get("content") and not m.get("config")}
@@ -1257,7 +1308,7 @@ def drift(ctx: Context) -> list[Result]:
                               ("Core programs (sudo, ssh, ps, ls ...) changed and the package manager cannot confirm the new files. "
                                "Replaced binaries are a classic rootkit technique." if unexplained else
                                "Core programs were replaced by package updates (verified against the package database)."),
-                              evidence=", ".join(changed_bins[:15])))
+                              evidence=", ".join(changed_bins[:15]), items=changed_bins))
     names = lambda f: {c["name"] for c in f.get("containers", {}).get("containers", [])}  # noqa: E731
     new_ctrs = sorted(names(ctx.facts) - names(prev))
     if new_ctrs:
@@ -1278,13 +1329,13 @@ def integrity(ctx: Context) -> list[Result]:
     hits = sorted(names & MALWARE_PROCS)
     out = [Result("INT-001", "integrity", "Known malware / cryptominer processes", "critical", "fail" if hits else "pass",
                   "Processes with names of known cryptominers/botnets are running. Assume compromise." if hits else
-                  "No known malicious process names.", evidence=", ".join(hits),
+                  "No known malicious process names.", evidence=", ".join(hits), items=hits,
                   remediation="Isolate the host, investigate persistence (cron, systemd, authorized_keys), rebuild from a clean image.")]
     tmpx = ctx.facts.get("files", {}).get("tmp_executables", [])
     if "files" in ctx.facts:
         out.append(Result("INT-002", "integrity", "Executable files in temp directories", "medium", "warn" if tmpx else "pass",
                           "Malware droppers often place binaries in /tmp, /var/tmp or /dev/shm." if tmpx else "",
-                          evidence=", ".join(tmpx[:10])))
+                          evidence=", ".join(tmpx[:10]), items=[next((d for d in ("/dev/shm", "/var/tmp") if f.startswith(d)), "/tmp") for f in tmpx]))
     integ = ctx.facts.get("integrity")
     if integ is not None:
         sysdirs = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/", "/lib/", "/lib64/", "/usr/lib64/", "/usr/libexec/")
@@ -1294,7 +1345,7 @@ def integrity(ctx: Context) -> list[Result]:
                               (f"{len(bad)} program/library file(s) of core packages (ssh, sudo, coreutils, PAM, libc ...) differ from what "
                                f"the package installed ({integ['verify_tool']} verification). Unless you patched them yourself, assume a rootkit."
                                if bad else f"Core packages verified with {integ['verify_tool']}: no modified programs or libraries."),
-                              evidence=", ".join(bad[:15]),
+                              evidence=", ".join(bad[:15]), items=bad,
                               remediation="Isolate the host. Compare with a known-good system, reinstall the affected packages from "
                                           "trusted media and investigate how the attacker got in - or rebuild the server."))
         else:
@@ -1304,7 +1355,7 @@ def integrity(ctx: Context) -> list[Result]:
         out.append(Result("INT-004", "integrity", "Libraries force-loaded into every process (/etc/ld.so.preload)", "high",
                           "fail" if pre else "pass",
                           "Every program loads these libraries first. Userland rootkits use this to hide processes, files and "
-                          "network connections." if pre else "No global preload libraries.", evidence=", ".join(pre),
+                          "network connections." if pre else "No global preload libraries.", evidence=", ".join(pre), items=pre,
                           remediation="Unless you installed this yourself (rare), treat the host as compromised: inspect the library, "
                                       "remove the entry from a rescue system and rebuild."))
     long = ctx.facts.get("too_long")
@@ -1327,6 +1378,7 @@ def waf(ctx: Context) -> list[Result]:
     if not servers:
         return []
     mode = (w.get("waf_mode") or "").lower()
+    own = w.get("waf_own") or w.get("waf_policy")  # NovaShield's WAF - or a ModSecurity somebody configured on the server
     if not w.get("waf"):
         return [Result("WAF-001", "exposure", "Web application firewall", "medium", "fail",
                        f"{', '.join(servers)} serves {len(w.get('domains', [])) or 'your'} site(s) without a WAF. Attacks hidden in POST "
@@ -1337,7 +1389,8 @@ def waf(ctx: Context) -> list[Result]:
         return [Result("WAF-001", "exposure", "Web application firewall", "low", "warn",
                        "ModSecurity runs in detection mode - attacks are logged but not blocked.",
                        remediation="When the alerts look right (no false positives for your apps), switch the WAF policy to "
-                                   "blocking (Active Shield → WAF policy) and roll it out.",
+                                   "blocking (Active Shield → WAF policy) and roll it out." if own else
+                                   "This ModSecurity was configured on the server: set 'SecRuleEngine On' there when its alerts look right.",
                        playbook="waf_modsecurity")] + _waf_policy_drift(ctx, w)
     if mode == "off":
         return [Result("WAF-001", "exposure", "Web application firewall", "medium", "fail", "ModSecurity is installed but its rule engine is off.",
@@ -1347,13 +1400,17 @@ def waf(ctx: Context) -> list[Result]:
 
 
 def _waf_policy_drift(ctx: Context, w: dict[str, Any]) -> list[Result]:
-    from ..remediation.playbooks import PlaybookError, waf_policy_hash
+    from ..remediation.playbooks import PlaybookError, waf_policy_hash, waf_waits
 
     try:
         want = waf_policy_hash(ctx.settings.get("waf_policy") or {})
     except PlaybookError:
         return []
     have = w.get("waf_policy") or ""
+    if not (have or w.get("waf_own")):
+        return [Result("WAF-002", "exposure", "ModSecurity with its own configuration", "info", "info",
+                       "This ModSecurity was not set up by NovaShield. The central WAF policy and its roll-out leave it alone, and its hits do not show "
+                       "in Active Shield.", remediation="To put it under the central policy (Apache), run the WAF playbook with 'Take over an existing ModSecurity'.")]
     have = "" if have == "none" else have
     if have == want and w.get("waf_edited"):
         return [Result("WAF-002", "exposure", "WAF settings were changed on the server", "medium", "warn",
@@ -1369,6 +1426,14 @@ def _waf_policy_drift(ctx: Context, w: dict[str, Any]) -> list[Result]:
                        playbook="waf_modsecurity")]
     if have == want:
         return [_pass("WAF-002", "exposure", "WAF follows the central policy", "low", f"policy {want}")]
+    if have == waf_policy_hash(ctx.settings.get("waf_policy") or {}, 1):
+        why = waf_waits(ctx.settings.get("waf_policy") or {}, w.get("waf_mode") or "")
+        return [Result("WAF-002", "exposure", "WAF has older base rules", "low", "warn",
+                       "The settings are those of the central policy, but NovaShield's base rules on this server are from an older version: "
+                       "limits for large requests and checks for bodies that cannot be read are missing.",
+                       remediation=(f"They come with your next roll-out, because {why}: " if why else
+                                    "NovaShield writes them again by itself where it may run playbooks (see Jobs). Otherwise: ") + "Active Shield → WAF policy → Roll out.",
+                       playbook="waf_modsecurity")]
     return [Result("WAF-002", "exposure", "WAF differs from the central policy", "low", "warn",
                    "This server's ModSecurity settings or rule exclusions are not the ones in Active Shield → WAF policy "
                    + ("(it was configured by hand or with per-server values)." if not have else f"(server: {have}, policy: {want})."),
@@ -1423,6 +1488,8 @@ def server_certs(ctx: Context) -> list[Result]:
         bad = expired + soon + later
         out.append(Result("CRT-001", "exposure", "Certificates used by the web server", sev, st, msg,
                           evidence="; ".join(f"{x['path']} ({x['days_left']} days, {x['subject']})" for x in (bad or certs)[:8]),
+                          items=[f"{x['path']} {what}" for what, group in (("expired", expired), ("expires within 14 days", soon), ("expires within 30 days", later))
+                                 for x in group],
                           remediation="Renew them (certbot renew / your ACME client) and reload the web server. Certificates "
                                       "behind a CDN like Cloudflare are only visible here, not from the internet."))
     if c.get("letsencrypt"):
@@ -1453,14 +1520,14 @@ def internet_view(ctx: Context) -> list[Result]:
                        + ", ".join(f"{p} {RISKY_PORTS[p]}" for _, p in risky[:8]) + ". Attackers query the same databases."
                        if risky else ("Visible to internet scanners: " + ", ".join(f"{ip}:{p}" for ip, p in seen[:20]) if seen else
                                       "Internet scanners list no open ports for this address.")),
-                      evidence=", ".join(f"{ip}:{p}" for ip, p in seen[:30]),
+                      evidence=", ".join(f"{ip}:{p}" for ip, p in seen[:30]), items=[f"port {p}" for _, p in risky],  # the address may change every day
                       remediation="Close these ports in the firewall / router (port forwarding) or restrict them to a VPN."))
     vulns = sorted({c for v in views for c in v.get("vulns", [])})
     out.append(Result("EXP-102", "exposure", "Known vulnerabilities visible from the internet", "high", "warn" if vulns else "pass",
                       (f"Shodan matches {len(vulns)} CVE(s) to the software versions your public services announce. "
                        "It guesses from banners, so some may already be patched - but attackers see the same list."
                        if vulns else "No CVEs inferred from your public service banners."),
-                      evidence=", ".join(vulns[:25]),
+                      evidence=", ".join(vulns[:25]), items=vulns,
                       remediation="Update the exposed services and hide version banners (server_tokens off, ServerTokens Prod)."))
     tags = sorted({t for v in views for t in v.get("tags", [])})
     bad = [t for t in tags if t in BAD_TAGS]
@@ -1468,7 +1535,9 @@ def internet_view(ctx: Context) -> list[Result]:
     if bad:
         out.append(Result("EXP-103", "exposure", "Address flagged as compromised or malicious", "critical", "fail",
                           f"Internet scanners tag this address as {', '.join(bad)}. It may be infected or have been abused before.",
-                          evidence=", ".join(tags), remediation="Investigate the system immediately (processes, persistence, outgoing connections)."))
+                          evidence=", ".join(tags), items=bad, remediation="Investigate the system immediately (processes, persistence, outgoing connections)."))
+    else:
+        out.append(_pass("EXP-103", "exposure", "Address flagged as compromised or malicious", "critical", "No internet scanner reports this address."))
     if eol:
         out.append(Result("EXP-104", "exposure", "End-of-life software visible from the internet", "medium", "warn",
                           "Scanners detect unsupported software versions on this address - they no longer get security fixes.",
@@ -1485,6 +1554,7 @@ def exposure(ctx: Context) -> list[Result]:
     if not ext:
         return []
     out = []
+    fw = ctx.facts.get("firewall") or {}
     open_ports: list[int] = ext.get("open_ports", [])
     risky = [(p, RISKY_SERVICES[p]) for p in open_ports if p in RISKY_SERVICES]
     if risky:
@@ -1493,8 +1563,10 @@ def exposure(ctx: Context) -> list[Result]:
         out.append(Result("EXP-001", "exposure", "Dangerous services reachable from the network", worst, "fail",
                           "These ports answered a TCP connection from NovaShield. If NovaShield sits outside your private network, "
                           "the internet can reach them too.",
-                          evidence=", ".join(f"{p}/tcp {name}" for p, (name, _) in risky),
-                          remediation="Close or firewall these ports; bind services to localhost/VPN.", playbook="firewall_policy"))
+                          evidence=", ".join(f"{p}/tcp {name}" for p, (name, _) in risky), items=[f"{p}/tcp {name}" for p, (name, _) in risky],
+                          remediation="Close or firewall these ports; bind services to localhost/VPN. A port that Docker publishes passes the "
+                                      "firewall: publish it on 127.0.0.1 instead.",
+                          playbook=None if fw.get("active") and fw.get("default_deny") else "firewall_policy"))
     else:
         out.append(_pass("EXP-001", "exposure", "Dangerous services reachable from the network", "high",
                          f"Reachable ports: {', '.join(map(str, open_ports)) or 'none'}"))
@@ -1506,14 +1578,14 @@ def exposure(ctx: Context) -> list[Result]:
                           remediation="Windows: Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol. Samba: "
                                       "'server min protocol = SMB2_10' in smb.conf. NAS/routers (e.g. FRITZ!Box: Home Network → "
                                       "USB/Storage → disable 'SMB1'): switch SMBv1 off in the device settings."))
-    elif ext.get("smb1") is False:
-        out.append(_pass("EXP-011", "exposure", "SMBv1 enabled", "critical", "Port 445 refuses the SMB1 dialect."))
+    elif ext.get("smb1") is False or 445 not in open_ports:
+        out.append(_pass("EXP-011", "exposure", "SMBv1 enabled", "critical", "Port 445 refuses the SMB1 dialect." if 445 in open_ports else "Port 445 does not answer."))
     expected = set(ext.get("expected_ports") or [])
     if expected:
         unexpected = sorted(set(open_ports) - expected)
         out.append(Result("EXP-007", "exposure", "Unexpected open ports", "medium", "fail" if unexpected else "pass",
                           "Ports are reachable that are not in this host's expected list." if unexpected else "Only expected ports are reachable.",
-                          evidence=", ".join(map(str, unexpected))))
+                          evidence=", ".join(map(str, unexpected)), items=[f"port {p}" for p in unexpected]))
     for t in ext.get("tls", []):
         label = f"{t['host']}:{t['port']}" + (f" {t['starttls'].upper()} STARTTLS" if t.get("starttls") else "")
         if t.get("error") and not t.get("not_after"):
@@ -1586,7 +1658,7 @@ def exposure(ctx: Context) -> list[Result]:
     if leaks:
         out.append(Result("EXP-008", "exposure", "Sensitive files publicly downloadable", "critical", "fail",
                           "Secrets, source code or backups are downloadable. Bots scan for these continuously and exploit them within minutes.",
-                          evidence=", ".join(f"{l['url']} ({l['status']}, {l['size']} bytes)" for l in leaks[:10]),
+                          evidence=", ".join(f"{l['url']} ({l['status']}, {l['size']} bytes)" for l in leaks[:10]), items=[l["url"] for l in leaks],
                           remediation="Remove the files from the web root, rotate every secret they contain, and deny dotfiles in the web server. "
                                       "The NovaShield nginx protection blocks these paths.",
                           playbook="nginx_protection"))
@@ -1646,7 +1718,7 @@ def health_results(facts: dict[str, Any], settings: dict[str, Any]) -> list[Resu
         if crit or warn:
             out.append(Result(cid, "health", title, "high" if crit else "medium", "fail",
                               "Full filesystems crash databases, block logins and stop logging.",
-                              evidence=", ".join(f"{d['mount']} {d['pct']}%" for d in crit + warn),
+                              evidence=", ".join(f"{d['mount']} {d['pct']}%" for d in crit + warn), items=[str(d["mount"]) for d in crit + warn],
                               remediation="Free space (journalctl --vacuum-size, docker system prune, old logs/backups) or grow the volume."))
         elif rows:
             out.append(_pass(cid, "health", title, "medium", ", ".join(f"{d['mount']} {d['pct']}%" for d in rows[:6])))
@@ -1670,13 +1742,13 @@ def health_results(facts: dict[str, Any], settings: dict[str, Any]) -> list[Resu
     if "failed_units" in h:
         fu = h["failed_units"]
         out.append(Result("HLT-006", "health", "Failed system services", "medium", "fail" if fu else "pass",
-                          f"{len(fu)} systemd units failed." if fu else "All services running.", evidence=", ".join(fu[:20]),
+                          f"{len(fu)} systemd units failed." if fu else "All services running.", evidence=", ".join(fu[:20]), items=fu,
                           remediation="systemctl status <unit>; journalctl -u <unit> -b"))
     loops = [r for r in facts.get("restarts", []) if (r.get("restarts") or 0) >= 5]
     if facts.get("restarts") is not None and "restarts" in facts:
         out.append(Result("HLT-007", "health", "Services in restart loops", "medium", "fail" if loops else "pass",
                           "These services crashed and were restarted repeatedly." if loops else "",
-                          evidence=", ".join(f"{r['unit']} ({r['restarts']}x)" for r in loops[:15])))
+                          evidence=", ".join(f"{r['unit']} ({r['restarts']}x)" for r in loops[:15]), items=[r["unit"] for r in loops]))
     if h.get("zombies") is not None:
         z = h["zombies"]
         out.append(Result("HLT-008", "health", "Zombie processes", "low", "warn" if z >= 5 else "pass", f"{z} zombie processes."))
@@ -1697,6 +1769,8 @@ def health_results(facts: dict[str, Any], settings: dict[str, Any]) -> list[Resu
         out.append(Result("HLT-012", "health", "Root filesystem read-only", "critical", "fail",
                           "The root filesystem is mounted read-only, usually after disk errors.",
                           remediation="Check dmesg for I/O errors, run fsck, check the disk."))
+    elif "rootfs_ro" in h:
+        out.append(_pass("HLT-012", "health", "Root filesystem read-only", "critical", "The root filesystem is writable."))
     ctrs = facts.get("containers", {}).get("containers", [])
     if ctrs:
         sick = [c for c in ctrs if c.get("health") == "unhealthy" or c.get("state") == "restarting"
@@ -1706,6 +1780,7 @@ def health_results(facts: dict[str, Any], settings: dict[str, Any]) -> list[Resu
                           "Containers are unhealthy, crash-looping or died with an error." if sick else
                           f"{sum(1 for c in ctrs if c.get('state') == 'running')} containers running, none unhealthy.",
                           evidence=", ".join(f"{c['name']} ({c.get('health') or c.get('state')}, restarts {c.get('restarts')}, exit {c.get('exit_code')})" for c in sick[:12]),
+                          items=[c["name"] for c in sick],
                           remediation="docker logs <name> --tail 100; docker inspect <name> --format '{{json .State}}'"))
     runaway = [p for p in facts.get("processes", {}).get("top_cpu", [])
                if (p.get("cpu") or 0) >= 90 and (p.get("etimes") or 0) >= 3600 and p.get("comm") not in ("ps",)]

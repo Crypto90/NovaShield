@@ -86,7 +86,7 @@ def test_bait_is_different_everywhere_and_does_not_name_novashield(host):
         everything = traps.web_files(w, DEFAULTS) + traps.host_files(f, DEFAULTS)
         for x in everything:
             assert "novashield" not in x["body"].lower() and "novashield" not in x["path"].lower(), x["path"]
-        assert all(traps.find(db, x["body"]) for x in everything if x.get("type") != "html" and "REVIEW" not in x["path"] and "/root/.aws" not in x["path"])
+        assert all(traps.find(db, x["body"]) for x in everything if x.get("type") != "html" and "REVIEW" not in x["path"] and "/.aws.old/" not in x["path"])
         # the last five digits of the second, as the web server fills them in
         assert traps.find(db, f"Invalid user {w.username}45308 from 1.2.3.4", now=1797645400) == (w, 1797645308)
         assert traps.find(db, f"Failed password for invalid user {f.username} from 1.2.3.4") == (f, 0)
@@ -570,7 +570,7 @@ def test_files_are_placed_watched_and_removed(host, tmp_path):
         (tmp_path / d).mkdir(parents=True)
     mine = Path(info["files"][3]["path"])
     mine.write_text("the administrator's own file")
-    (tmp_path / "root" / ".aws").mkdir()
+    (tmp_path / "root" / ".aws.old").mkdir()
 
     def run(action):
         s = pbs.render(pbs.get("traps_files"), {"traps": info}, {"action": action}, "t1").replace("/var/backups/novashield", f"{tmp_path}/nsb")
@@ -580,8 +580,8 @@ def test_files_are_placed_watched_and_removed(host, tmp_path):
         return r.stdout
 
     out = run("install")
-    assert re.search(r"NS_TRAPS files=3 skipped=2 alarm=[01]", out), out  # the own file and the ~/.aws in use stay
-    assert mine.read_text() == "the administrator's own file" and not list((tmp_path / "root" / ".aws").iterdir())
+    assert re.search(r"NS_TRAPS files=3 skipped=2 alarm=[01]", out), out  # the own file and the directory in use stay
+    assert mine.read_text() == "the administrator's own file" and not list((tmp_path / "root" / ".aws.old").iterdir())
     env, dump = Path(info["files"][0]["path"]), Path(info["files"][2]["path"])
     assert env.read_text() == info["files"][0]["body"] and oct(env.stat().st_mode)[-3:] == "644"
     os.utime(env, (946684800, env.stat().st_mtime))  # this check was a read too: arm the alarm again
@@ -899,7 +899,7 @@ def test_typos_show_on_the_terminal(sent, monkeypatch):
 def test_slow_website_traps_configuration(host, tmp_path):
     info = {**_info("web", host), "slow": True}
     http, server = traps.nginx_conf(info)
-    assert server.count("limit_rate 40;") == 2
+    assert "default 40;" in http and server.count("set $limit_rate $ns_trap_rate;") == 2
     conf, _ = traps.apache_conf(info, str(tmp_path))
     assert "SetEnv rate-limit 1" in conf and "AddOutputFilter RATE_LIMIT .txt .html" in conf
     assert "limit_rate" not in traps.nginx_conf({**info, "slow": False})[1]
