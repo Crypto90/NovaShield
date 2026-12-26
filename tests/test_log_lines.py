@@ -276,7 +276,7 @@ def test_waf_rule_numbers(rule, shown):
 
 def waf_nginx(fields: int, code: int = 403, last: str = "949110", **headers) -> str:
     """The fields in the order ModSecurity 3 writes them."""
-    hit = {"message": "XSS", "details": {"match": 'Matched "x" against "ARGS:a" (Value: "<script>")', "ruleId": "941100", "data": "x" * 120, "tags": ["a", "b"]}}
+    hit = {"message": "XSS", "details": {"match": 'Matched "x" against "ARGS:a" (Value: "<script>")', "ruleId": "941110", "data": "x" * 120, "tags": ["a", "b"]}}
     return json.dumps({"transaction": {
         "client_ip": "203.0.113.9", "time_stamp": "Tue Dec  8 11:58:00 2026", "server_id": "x", "client_port": 5, "unique_id": "1",
         "request": {"method": "POST", "http_version": 1.1, "uri": "/app/save", "headers": {"Host": "example.org", **headers}},
@@ -286,7 +286,7 @@ def waf_nginx(fields: int, code: int = 403, last: str = "949110", **headers) -> 
 
 def waf_apache(fields: int, last: str = "949110", **headers) -> str:
     """The same of ModSecurity 2: a rule and its number are inside the text of a message."""
-    hit = 'Warning. Pattern match "x" at ARGS:a. [file "x.conf"] [line "5"] [id "941100"] [msg "XSS"] [data "Matched Data: \\x22"] ' + "x" * 400
+    hit = 'Warning. Pattern match "x" at ARGS:a. [file "x.conf"] [line "5"] [id "941110"] [msg "XSS"] [data "Matched Data: \\x22"] ' + "x" * 400
     text = [hit] * fields + [f'Access denied with code 403. [id "{last}"] [msg "Score"]']
     return json.dumps({"transaction": {"time": "08/Dec/2026:11:58:00.123456 +0000", "transaction_id": "a@b", "remote_address": "203.0.113.9", "remote_port": 5},
                        "request": {"request_line": "POST /app/save HTTP/1.1", "headers": {"Host": "example.org", **headers}},
@@ -303,13 +303,13 @@ def test_long_waf_entries_count_like_short_ones(entry):
     for line in (entry, entry[:130_000] + entry[-1000:], entry[:100_000]):  # also when the server sent only parts of it
         ev, info = shield.parse_web_line(line, NOW)
         assert (ev.ip, ev.kind, ev.status, ev.ts) == ("203.0.113.9", "waf_block", 403, datetime(2026, 12, 8, 11, 58)) and info["waf"]
-        assert ev.sample.startswith("POST /app/save -> 403 [941100")
+        assert ev.sample.startswith("POST /app/save -> 403 [941110")
 
 
 @pytest.mark.parametrize("entry", [waf_nginx(1200, last="1", **{"X-A": "a" * 150_000}), waf_apache(400, last="1", **{"X-A": "a" * 150_000})])
 def test_waf_entries_with_a_long_request_and_many_messages(entry):
     ev, _ = shield.parse_web_line(entry, NOW)
-    assert (ev.ip, ev.kind, ev.status) == ("203.0.113.9", "waf_block", 403) and "941100" in ev.sample
+    assert (ev.ip, ev.kind, ev.status) == ("203.0.113.9", "waf_block", 403) and "941110" in ev.sample
 
 
 def test_a_long_waf_entry_of_a_request_that_was_let_through():

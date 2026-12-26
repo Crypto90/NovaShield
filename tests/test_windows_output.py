@@ -10,7 +10,7 @@ import pytest
 
 from novashield.scanner import windows
 
-NAMES = ["Büro \u201cPlan\u201d \uff02a\uff02\uff1a b", "naïve \U0001f600", "plain \"quoted\" \\ name", "日本語", "half \ud83d pair \udc4d", "\ude00\U0001f600\ud83d"]
+NAMES = ["Büro \u201cPlan\u201d \uff02a\uff02\uff1a b", "naïve \U0001f600", "plain \"quoted\" \\ name", "日本語", "ソフト 功能更新", "half \ud83d pair \udc4d", "\ude00\U0001f600\ud83d"]
 LAST = windows.SCRIPT[windows.SCRIPT.index("$json ="):]
 
 
@@ -20,7 +20,7 @@ def test_the_script_is_ascii_and_escapes_the_rest():
 
 
 @pytest.mark.skipif(not (shutil.which("pwsh") or shutil.which("powershell")), reason="needs PowerShell")
-@pytest.mark.parametrize("page", [437, 850, 1252, 65001])
+@pytest.mark.parametrize("page", [437, 850, 932, 950, 1252, 65001])
 def test_names_survive_every_code_page(page):
     data = base64.b64encode(json.dumps(NAMES).encode()).decode()
     script = (f"[Console]::OutputEncoding = [Text.Encoding]::GetEncoding({page})\n"

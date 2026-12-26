@@ -14,7 +14,9 @@ os.environ["NOVASHIELD_WATCHDOG_SECONDS"] = "0"  # tests that exercise the watch
 
 @pytest.fixture(scope="session", autouse=True)
 def database():
+    from novashield import engine
     from novashield.db import init_engine
 
     init_engine(os.environ["NOVASHIELD_DATABASE_URL"])
+    engine.REACH_AGAIN_S = 0  # nobody waits for the second attempt
     yield

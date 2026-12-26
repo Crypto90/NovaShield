@@ -93,19 +93,35 @@ def latest(os_id: str, current: str, today: date | None = None) -> str | None:
     return FALLBACK_LATEST.get(os_id)
 
 
-def eol(os_id: str, version: str) -> date | None:
-    """End of security support from endoflife.date (None if unknown there)."""
+def _eol(os_id: str, version: str) -> Any:
     for c in _cycles(os_id):
         cyc = str(c.get("cycle", ""))
         if cyc == version or cyc == version.split(".")[0] or (os_id in ("alpine", "opensuse-leap") and cyc == ".".join(version.split(".")[:2])):
-            val = c.get("eol")
-            if isinstance(val, str):
-                try:
-                    return date.fromisoformat(val)
-                except ValueError:
-                    return None
-            return None
+            return c.get("eol")
     return None
+
+
+def eol(os_id: str, version: str) -> date | None:
+    """End of security support from endoflife.date (None if unknown there)."""
+    val = _eol(os_id, version)
+    try:
+        return date.fromisoformat(val) if isinstance(val, str) else None
+    except ValueError:
+        return None
+
+
+def no_end_yet(os_id: str, version: str) -> bool:
+    """endoflife.date lists the release as supported, without a date."""
+    return _eol(os_id, version) is False
+
+
+def system(facts: dict[str, Any]) -> dict[str, Any]:
+    """What decides how long a server gets updates: usually its os-release. Proxmox VE calls itself Debian there, but its kernel,
+    QEMU, LXC and web interface come from Proxmox, for as long as Proxmox supports that version."""
+    m = re.match(r"pve-manager/((\d+)[\d.]*)", str((facts.get("proxmox") or {}).get("version", "")))
+    if m:
+        return {"id": "proxmox-ve", "version_id": m.group(2), "name": "Proxmox VE", "pretty": f"Proxmox VE {m.group(1)}"}
+    return facts.get("os") or {}
 
 
 def newer_release(os_id: str, version: str, live: str = "", today: date | None = None) -> str | None:

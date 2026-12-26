@@ -7,14 +7,15 @@ import hmac
 import secrets
 from datetime import timedelta
 
+from cryptography.exceptions import InvalidTag
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..audit import audit, audit_refused
 from ..auth import (COOKIE_NAME, Principal, address_groups, check_password, client_ip, create_session, current_principal,
-                    destroy_session, own_client, remember_device, require, revoke_access, same_client, session_principal, step_up,
-                    throttle)
+                    destroy_session, own_client, recheck_session, remember_device, require, revoke_access, same_client,
+                    session_principal, sso_days, step_up, throttle)
 from ..config import get_settings
 from ..crypto import (DUMMY_PASSWORD_HASH, get_vault, hash_password, new_token, new_totp_secret, password_problems,
                       token_hash, totp_uri, verify_totp)
@@ -64,7 +65,7 @@ def status(request: Request, db: Session = Depends(get_db)):
         return out
     from ..settings_store import get_setting
 
-    out.update(version=__version__, update={k: updates.state.get(k) for k in ("latest", "available", "url")},
+    out.update(version=__version__, update={k: updates.state.get(k) for k in ("latest", "available", "url", "error")},
                admin_networks_set=bool(get_setting(db, "admin_networks")))
     return out
 
@@ -86,7 +87,7 @@ def setup(body: SetupIn, request: Request, response: Response, db: Session = Dep
     expected = SETUP_STATE["token"] or ""
     if not expected or not hmac.compare_digest(body.token.strip(), expected):
         throttle.fail(counter)
-        raise HTTPException(403, "invalid setup token - see the NovaShield container log or data/setup-token.txt")
+        raise HTTPException(403, "invalid setup token - it is in the file setup-token.txt of the data folder (docker exec novashield cat /data/setup-token.txt)")
     problems = password_problems(body.password)
     if problems:
         raise HTTPException(400, "password needs " + ", ".join(problems))
@@ -119,17 +120,24 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
         # only names of accounts: people type their password into the wrong field
         audit_refused(user.username if user else "?", "login.failed", user.username if user else "unknown account", ip=ip)
         raise HTTPException(401, "invalid username or password")
+    seen = {"last_login": utcnow(), "last_login_ip": ip}
     if user.totp_enabled:
         if not body.totp:
             raise HTTPException(401, "totp_required")
-        secret = get_vault().decrypt(user.totp_secret_enc, "totp")
+        try:
+            secret = get_vault().decrypt(user.totp_secret_enc, "totp")
+        except (InvalidTag, ValueError) as exc:
+            raise HTTPException(503, "the 2FA code cannot be checked: NovaShield runs with another vault key than before - start it with the "
+                                     "NOVASHIELD_SECRET_KEY it had (its log says more)") from exc
         counter = verify_totp(secret, body.totp, user.totp_last_counter)
         if counter is None:
             audit_refused(user.username, "login.totp_failed", user.username, "right password, wrong 2FA code", ip=ip)
             raise HTTPException(401, "invalid 2FA code")
-        user.totp_last_counter = counter
+        seen["totp_last_counter"] = counter
     throttle.success(attempt)
-    user.last_login, user.last_login_ip = utcnow(), ip
+    # a password that was changed while it was checked opens no session (the write lock: a reset is saved before this, or ends it)
+    if not db.query(User).filter(User.id == user.id, User.password_hash == user.password_hash).update(seen):
+        raise HTTPException(401, "invalid username or password")
     _set_cookie(response, create_session(db, user, ip, request.headers.get("user-agent", "")), user)
     audit(db, user.username, "login.success", user.username, ip=ip)
     return _user_out(user)
@@ -162,8 +170,9 @@ def change_password(body: PasswordIn, request: Request, p: Principal = Depends(s
     problems = password_problems(body.new)
     if problems:
         raise HTTPException(400, "password needs " + ", ".join(problems))
-    user = db.get(User, p.user_id)
-    user.password_hash = hash_password(body.new)
+    user, new = db.get(User, p.user_id), hash_password(body.new)
+    recheck_session(db, request)
+    user.password_hash = new
     revoke_access(db, user.id, keep_session=request.cookies.get(COOKIE_NAME))
     audit(db, p.username, "user.password_changed", p.username, "other sessions and all API tokens revoked", ip=p.ip)
     return {"ok": True}
@@ -193,6 +202,7 @@ def totp_enable(body: CodeIn, request: Request, p: Principal = Depends(session_p
     counter = verify_totp(get_vault().decrypt(user.totp_secret_enc, "totp"), body.code)
     if counter is None:
         raise HTTPException(400, "invalid code - check the clock of your phone")
+    recheck_session(db, request)
     user.totp_enabled, user.totp_last_counter = True, counter
     audit(db, p.username, "user.totp_enabled", p.username, ip=p.ip)
     return {"ok": True}
@@ -253,6 +263,7 @@ def create_user(body: UserIn, request: Request, p: Principal = Depends(require("
     if problems:
         raise HTTPException(400, "password needs " + ", ".join(problems))
     u = User(username=body.username, password_hash=hash_password(body.password), role=body.role)
+    recheck_session(db, request)
     db.add(u)
     db.flush()
     audit(db, p.username, "user.created", u.username, f"role={u.role}", ip=p.ip)
@@ -290,6 +301,7 @@ def update_user(uid: int, body: UserPatch, request: Request, p: Principal = Depe
         revoke_access(db, u.id, factors=True)
         audit(db, p.username, "user.factors_reset", u.username, "2FA, passkeys, sessions and API tokens removed", ip=p.ip)
         notices.append(f"second factors of '{u.username}' removed")
+    recheck_session(db, request)
     audit(db, p.username, "user.updated", u.username, ", ".join(done) or f"role={u.role}", ip=p.ip)
     db.commit()
     for title in notices:
@@ -332,7 +344,8 @@ def list_tokens(p: Principal = Depends(session_principal), db: Session = Depends
 def create_token(body: TokenIn, request: Request, p: Principal = Depends(session_principal), db: Session = Depends(get_db)):
     step_up(db, request, p, body.password)  # API tokens cannot create tokens; a borrowed session alone cannot either
     user = db.get(User, p.user_id)
-    days = min(body.days, 30) if user.oidc_sub else body.days  # SSO accounts: the provider is asked again at least monthly
+    days = min(body.days, max(1, sso_days(db, user))) if user.oidc_sub else body.days  # the provider is asked again at least monthly
+    recheck_session(db, request)
     raw = "ns_" + new_token(30)
     db.add(ApiToken(user_id=p.user_id, name=body.name, token_hash=token_hash(raw), prefix=raw[:10],
                     expires_at=utcnow() + timedelta(days=days), read_only=body.read_only))
@@ -354,7 +367,7 @@ def delete_token(tid: int, p: Principal = Depends(session_principal), db: Sessio
 
 
 def ensure_setup_token(db: Session) -> str | None:
-    """Generate a one-time setup token when no user exists (printed to the log)."""
+    """Generate a one-time setup token when no user exists (stored in the data folder, the log only names the file)."""
     if db.query(User).count() > 0:
         return None
     path = get_settings().data_dir / "setup-token.txt"

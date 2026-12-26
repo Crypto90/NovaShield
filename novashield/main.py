@@ -42,14 +42,14 @@ async def lifespan(app: FastAPI):
 
     dog = Watchdog(limit_from_env())
     dog.start()
+    from . import backup, engine
     from .remediation import runner as job_runner
 
-    stale = job_runner.abort_stale_jobs()  # jobs of the previous process can never finish
-    if stale:
-        log.warning("%d job(s) of the previous run marked aborted", stale)
-    from . import engine
-
-    engine.abort_stale_scans()
+    for step in (backup.report_restore, backup.check_key, job_runner.abort_stale_jobs, engine.abort_stale_scans):
+        try:
+            step()
+        except Exception:  # noqa: BLE001 - never blocks the start
+            log.exception("%s failed", step.__name__)
     with session_scope() as db:
         host_routes.ensure_managed_key(db)
         token = auth_routes.ensure_setup_token(db)
@@ -78,12 +78,6 @@ async def lifespan(app: FastAPI):
         task = asyncio.get_running_loop().create_task(scheduler.loop())  # its first tick refreshes the network blocks from that data
         vital_task = asyncio.get_running_loop().create_task(vitals.loop())
     log.info("NovaShield %s started (data: %s)", __version__, settings.data_dir)
-    try:
-        from . import autoupdate
-
-        autoupdate.report(settings.data_dir)  # what deploy/novashield-autoupdate.sh did before this start
-    except Exception:  # noqa: BLE001 - never blocks the start
-        log.exception("auto-update report failed")
     yield
     if task:
         task.cancel()
@@ -154,7 +148,7 @@ class BodyLimit:
     KIB, MIB = 1024, 1024 * 1024
     SMALL = 16 * KIB
     # the restore and the agents' endpoints check first who is asking and read then
-    LIMITS = (("/api/backup/restore", 512 * MIB + 1), ("/api/agent/v1/report", 33 * MIB), ("/api/agent/v1/stream", 9 * MIB),
+    LIMITS = (("/api/backup/restore", 5120 * MIB), ("/api/agent/v1/report", 33 * MIB), ("/api/agent/v1/stream", 9 * MIB),
               ("/api/agent/v1/", MIB), ("/api/auth/", SMALL), ("/api/setup", SMALL), ("/api/act/", SMALL))
     SIGNED_IN = MIB  # everywhere else
 

@@ -17,6 +17,7 @@ CYCLES = {
     "ubuntu": [{"cycle": "26.04", "releaseDate": "2026-04-23", "eol": "2031-05-29", "lts": True, "latest": "26.04.1"},
                {"cycle": "25.10", "releaseDate": "2025-10-09", "eol": "2026-07-09", "lts": False, "latest": "25.10"},
                {"cycle": "24.04", "releaseDate": "2024-04-25", "eol": "2029-05-31", "lts": True, "latest": "24.04.3"}],
+    "proxmox-ve": [{"cycle": "9", "releaseDate": "2025-08-05", "eol": False, "latest": "9.3"}, {"cycle": "8", "releaseDate": "2023-06-22", "eol": "2026-08-31", "latest": "8.4"}],
 }
 
 
@@ -27,7 +28,7 @@ def eol_data(monkeypatch):
         return httpx.Response(200, json=CYCLES[product]) if product in CYCLES else httpx.Response(404)
     monkeypatch.setattr(releases, "TRANSPORT", httpx.MockTransport(handler))
     releases._cache.clear()
-    asyncio.run(releases.refresh(["debian", "ubuntu", "rocky"]))
+    asyncio.run(releases.refresh(["debian", "ubuntu", "rocky", "proxmox-ve"]))
     yield
     releases._cache.clear()
 
@@ -52,13 +53,37 @@ def _ctx(os_, release=None, today=date(2026, 12, 5)):
 def test_release_check(eol_data):
     r = {x.check_id: x for x in checks.run_checks(_ctx({"id": "debian", "version_id": "12", "pretty": "Debian GNU/Linux 12 (bookworm)", "name": "Debian GNU/Linux"}))}
     assert r["UPD-006"].status == "warn" and r["UPD-006"].severity == "medium" and r["UPD-006"].playbook == "release_upgrade"
-    assert "13" in r["UPD-006"].detail and "2026-06-10" in r["UPD-006"].detail
+    assert "13" in r["UPD-006"].detail and "lost security support on 2026-06-10" in r["UPD-006"].detail
     assert r["UPD-005"].status == "fail"  # end of life according to the live data
     r = {x.check_id: x for x in checks.run_checks(_ctx({"id": "ubuntu", "version_id": "24.04", "pretty": "Ubuntu 24.04.3 LTS", "name": "Ubuntu"},
                                                        {"new": "26.04.1 LTS"}))}
-    assert r["UPD-006"].severity == "low" and "26.04.1 LTS" in r["UPD-006"].detail
+    assert r["UPD-006"].severity == "low" and "26.04.1 LTS" in r["UPD-006"].detail and "loses security support on 2029-05-31" in r["UPD-006"].detail
     r = {x.check_id: x for x in checks.run_checks(_ctx({"id": "debian", "version_id": "13", "pretty": "Debian 13", "name": "Debian"}))}
     assert r["UPD-006"].status == "pass"
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_proxmox_is_supported_as_long_as_proxmox_says(live, request):
+    if live:
+        request.getfixturevalue("eol_data")
+    else:
+        releases._cache.clear()  # no internet access: the built-in table
+
+    def check(version, debian, today=date(2026, 12, 22)):
+        ctx = _ctx({"id": "debian", "version_id": debian, "pretty": f"Debian GNU/Linux {debian}", "name": "Debian GNU/Linux"}, today=today)
+        ctx.facts["proxmox"] = {"version": version}
+        r = {x.check_id: x for x in checks.run_checks(ctx)}
+        return r["UPD-005"], r["UPD-006"], engine._release_upgrade(ctx.facts)
+    support, upgrade, pill = check("pve-manager/8.4.14/b502d23c55afcba1 (running kernel: 6.8.12-15-pve)", "12")
+    assert (support.status, support.severity) == ("fail", "critical") and "Proxmox VE 8.4.14 reached end of life on 2026-08-31" in support.detail
+    assert upgrade.status == "warn" and "Proxmox 9" in upgrade.detail and upgrade.playbook is None and "pve8to9" in upgrade.remediation and pill == "9"
+    assert check("pve-manager/8.4.14/b502d23c55afcba1", "12", date(2026, 6, 1))[0].status == "warn"  # three months before
+    support, upgrade, pill = check("pve-manager/9.3.1/abc", "13")
+    assert support.status == ("pass" if live else "info") and "Proxmox VE 9.3.1" in support.detail and upgrade.status == "pass" and pill == ""
+    for version, debian, end in (("7.4-17", "11", "2024-07-31"), ("5.4-15", "9", "2020-07-31"), ("4.4-24", "8", "2018-06-30")):
+        support = check(f"pve-manager/{version}/abc", debian)[0]
+        assert (support.status, support.severity) == ("fail", "critical") and end in support.detail, version
+    assert "Debian" in check("", "12")[0].detail
 
 
 def test_release_upgrade_playbook():

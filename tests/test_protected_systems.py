@@ -41,7 +41,7 @@ def fleet(monkeypatch):
             for h in db.query(Host).all():
                 if h.name in names:
                     db.delete(h)
-            for key in ("own_addresses", "observed_sources", "shield_mode", selfaddr.ANSWERS):
+            for key in ("own_addresses", "observed_sources", "shield_mode", "shield_ipv6_prefix", selfaddr.ANSWERS):
                 row = db.get(Setting, key)
                 if row is not None:
                     db.delete(row)
@@ -70,7 +70,7 @@ def report(host_id: int, ip: str, kind: str = "ssh_failed", n: int = 40, **setti
     with session_scope() as db:
         res = shield.ingest(db, db.get(Host, host_id), [shield.LogEvent(utcnow(), ip, kind)] * n, {**SETTINGS, **settings})
         shield.evaluate(db, {**SETTINGS, **settings}, res.touched)
-        t = shield.find_threat(db, ip, SETTINGS)
+        t = shield.find_threat(db, ip)
         return t.status if t else ""
 
 
@@ -268,6 +268,37 @@ def test_an_address_that_may_be_novashields_own_is_not_blocked_by_hand(fleet, na
     finally:
         drop_user("block-admin")
         drop_user("block-operator")
+
+
+@pytest.mark.parametrize("prefix,named_by", [(56, "a server"), (64, "the DNS")])
+def test_a_network_with_an_open_question_is_not_blocked_by_hand(fleet, names, prefix, named_by):
+    """The page of an IPv6 attacker is about its network: what counts is everything a block of its entry covers."""
+    from tests.web_helpers import add_user, browser, drop_user
+
+    one, net = "2001:db8:44:18::8", "2001:db8:44::" if prefix == 56 else "2001:db8:44:18::"
+    if named_by == "a server":
+        connected(fleet("db", address="192.0.2.33"), one)
+        minutes_later()
+    else:
+        names["db.example.net"] = [one]
+        push(fleet("db", address="db.example.net", options=AGENT, host_key=None, last_seen=utcnow()), "")
+    with session_scope() as db:
+        db.add(Setting(key="shield_ipv6_prefix", value=prefix))
+        db.add(ThreatIP(ip=net, prefix_len=prefix, score=5, kinds={}, host_ids=[]))
+    oper = browser(create_app(), add_user("network-operator", "operator"))
+    try:
+        page = oper.get(f"/api/shield/ips/{net}77").json()
+        assert page["ip"]["target"] == f"{net}/{prefix}" and page["protected_reason"] == ""
+        for ip in (one, page["ip"]["ip"]):
+            r = oper.post("/api/shield/block", json={"ip": ip, "hours": 24})
+            assert r.status_code == 400 and ("answer the question" if prefix == 56 else "only an admin can block it") in r.json()["detail"]
+        assert blocklist() == []
+        with session_scope() as db:
+            for x in selfaddr.unconfirmed(db):
+                selfaddr.answer(db, x.net, False)
+        assert oper.post("/api/shield/block", json={"ip": page["ip"]["ip"], "hours": 24}).status_code == 200 and blocklist() == [f"{net}/{prefix}"]
+    finally:
+        drop_user("network-operator")
 
 
 def test_a_block_from_before_the_address_was_named_stays_until_the_admin_answers(fleet):

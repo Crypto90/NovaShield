@@ -300,6 +300,27 @@ def test_accepted_everywhere_right_after_the_update(monkeypatch, phone, lab, bos
     assert _list(boss) == [("Known malware / cryptominer processes", ["kinsing", "xmrig"], True)]
 
 
+def test_a_new_server_with_the_number_of_a_deleted_one(monkeypatch, phone, lab, boss):  # noqa: F811
+    """SQLite gives the number of the last server to the next one: what is found there has not been accepted."""
+    other = Lab(monkeypatch, phone)
+    for x in (lab, other):
+        _use(monkeypatch, x)
+        x.facts["process_names"] = ["xmrig"]
+        x.scan()
+        _older(x)
+    _accept(boss, lab, "INT-001", everywhere=True)
+    with session_scope() as db:
+        db.delete(db.get(Host, other.id))
+    with session_scope() as db:
+        h = Host(id=other.id, name="next", address="192.0.2.99", kind="linux", created_at=utcnow() + timedelta(seconds=5))
+        db.add(h)
+        db.add(Scan(host_id=other.id, status="done", facts={}))  # (the first scan sums up what it finds)
+    other.facts["process_names"] = ["xmrig", "kinsing"]
+    (n,) = other.scan()
+    assert "(kinsing, xmrig)" in n.message and not other.finding("INT-001").accepted
+    assert _list(boss) == [("Known malware / cryptominer processes", [], True)]  # (the first one has had no scan since)
+
+
 def test_what_was_gone_in_the_next_scan_covers_nothing(lab, boss):  # noqa: F811
     lab.facts["process_names"] = ["xmrig"]
     lab.scan()

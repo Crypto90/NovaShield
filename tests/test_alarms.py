@@ -1,7 +1,10 @@
 # NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Per-metric resource alarms: disks, CPU, load, memory, swap and the disk-full forecast."""
+import math
+import random
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -84,9 +87,41 @@ def test_disk_forecast(sent):
         assert alarms.disk_forecast(sorted(flat, key=lambda s: s.ts), now) is None
 
 
-def test_resources_overview_of_a_server():
-    from types import SimpleNamespace
+def _forecasts(sent, pct, days: float, history: float = 8) -> list[tuple[float, str]]:
+    """(day, message) while a disk is as full as pct(day) says, looked at every half hour. The first days are history."""
+    rng, out, start = random.Random(4), [], datetime(2026, 12, 1)
+    samples = []
+    with session_scope() as db:
+        h = _host(db, f"forecast-{id(out)}")
+        for i in range(int((history + days) * 48)):
+            at = i / 48 - history
+            now = start + timedelta(days=at)
+            samples = [x for x in samples if x.ts >= now - timedelta(days=7)]
+            samples.append(SimpleNamespace(ts=now, disk_pct=math.ceil(min(100, max(0, pct(at) + rng.gauss(0, 0.5))))))  # (df rounds up)
+            if at >= 0:
+                before = len(sent)
+                alarms.evaluate(db, h, {}, SETTINGS, now, samples, ("forecast",))
+                out += [(round(at, 1), "over" if "Recovered" in title else "fills up") for _, title in sent[before:]]
+        db.rollback()
+    return out
 
+
+# percent at the beginning, growth a day, what the logs of a day add until they are rotated at night
+@pytest.mark.parametrize("begin,growth,logs", [(80, 1.5, 0), (85, 1, 4), (85, 1, 10), (90, 0.5, 6), (92, 0.3, 4), (90, 0.3, 10), (93, 0, 6), (97, 0.3, 2)])
+@pytest.mark.parametrize("history", [8, 0])
+def test_a_disk_around_the_limit_of_the_forecast_is_told_once(sent, begin, growth, logs, history):
+    told = _forecasts(sent, lambda day: begin + growth * day + logs * ((day - 0.125) % 1 - 0.5), 8, history)
+    assert [what for _, what in told] in ([], ["fills up"], ["fills up", "over"])
+
+
+def test_a_disk_that_fills_up_is_told_in_time_and_the_end_as_well(sent):
+    assert _forecasts(sent, lambda day: 60 + 3 * day, 13) == [(pytest.approx(6.3, abs=0.5), "fills up")]  # 7 days before it is full
+    # cleaned up in the third day after the message; later it fills up again
+    told = _forecasts(sent, lambda day: 60 + 3 * day - 30 * (day > 9) + 4 * max(0, day - 18), 24)
+    assert [what for _, what in told] == ["fills up", "over", "fills up"] and 9.9 < told[1][0] < 10.6
+
+
+def test_resources_overview_of_a_server():
     from novashield.alarms import resources
 
     now = datetime(2026, 12, 18, 12, 0)

@@ -163,7 +163,7 @@ def actions(status: str = "pending", p: Principal = Depends(current_principal), 
             d["title"] = pb.title if pb else a.params.get("playbook")
         else:
             d["risk"] = "low"
-            d["title"] = f"Block {a.params.get('ip')} for {a.params.get('hours', 24):g}h"
+            d["title"] = f"Block {a.params.get('network') or a.params.get('ip')} for {a.params.get('hours', 24):g}h"
         out.append(d)
     return out
 

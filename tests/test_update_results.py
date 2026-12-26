@@ -69,9 +69,31 @@ def test_other_package_managers(tmp_path, playbook, tool, status, code):
                                          ("echo enabled 1; echo pid 0", 1), ("exit 1", 10)])
 def test_auditd_has_to_run(tmp_path, answer, code):
     lab = Lab(tmp_path)
+    lab.file("proc/self/loginuid", "0")
     for t in ("dnf", "service", "augenrules"):
         lab.tool(t)
     lab.tool("auditctl", f'case "$1" in -s) {answer} ;; -l) echo "-w /etc/passwd -p wa -k identity" ;; esac')
     r = lab.run("auditd", {})
     assert r.returncode == code and ("active with 1 rules" in r.stdout) is (code == 0), r.stdout
     assert pbs.get("auditd").auto_safe
+
+
+@pytest.mark.parametrize("ns,loginuid,cmdline,why", [
+    ("pid:[4026531836]", True, "ro quiet", ""), (None, True, "ro audit=1", ""),
+    ("pid:[4026532561]", True, "ro quiet", "this is a container"), ("pid:[4026531836]", False, "ro", "it was built without it"), ("pid:[4026531836]", True, "ro audit=0", "it was started with audit=0"),
+])
+def test_auditd_is_not_installed_where_the_kernel_does_not_audit(tmp_path, ns, loginuid, cmdline, why):
+    """The package starts its service, and that it does not run was the next message."""
+    lab = Lab(tmp_path)
+    lab.file("proc/cmdline", cmdline + "\n")
+    (tmp_path / "proc/self/ns").mkdir(parents=True)
+    if ns:
+        (tmp_path / "proc/self/ns/pid").symlink_to(ns)
+    if loginuid:
+        lab.file("proc/self/loginuid", "0")
+    lab.tool("apt-get", f'echo "$*" >> {tmp_path}/apt; ! case "$*" in *auditd*) printf "#!/bin/sh\\necho enabled 1; echo pid 5\\n" > {lab.bin}/auditctl; chmod 755 {lab.bin}/auditctl; false ;; esac')
+    for t in ("service", "augenrules"):
+        lab.tool(t)
+    r = lab.run("auditd", {})
+    assert r.returncode == (10 if why else 0) and ("auditd" in lab.file("apt")) is not bool(why) and bool(lab.file("etc/audit/rules.d/50-novashield.rules")) is not bool(why), r.stdout
+    assert not why or f"offers no auditing ({why}) - nothing was changed" in r.stdout

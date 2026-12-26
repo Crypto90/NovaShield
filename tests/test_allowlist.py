@@ -17,6 +17,7 @@ from novashield import allowsync, shield
 from novashield.db import session_scope
 from novashield.models import Host, Job
 from novashield.remediation import playbooks as pbs
+from ports import free_port
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 INFO = {"ssh_ports": [22], "ns_ip": "198.51.100.250", "facts": {}}
@@ -59,12 +60,6 @@ def test_every_rule_carries_the_allowlist():
 # --------------------------------------------------------------------------- real web servers
 
 
-def _port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def _get(port, path="/", ua="curl/8", ref=""):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
@@ -89,7 +84,7 @@ def _nginx(tmp_path, http_confs, snippets):
     nginx = shutil.which("nginx") or ("/usr/sbin/nginx" if os.path.exists("/usr/sbin/nginx") else None)
     if not nginx:
         pytest.skip("no nginx")
-    port = _port()
+    port = free_port()
     (tmp_path / "www").mkdir(exist_ok=True)
     (tmp_path / "www" / "index.html").write_text("hello")
     tmpdirs = "".join(f"{x}_temp_path {tmp_path}/{x};" for x in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
@@ -140,7 +135,7 @@ def test_real_apache_lets_allowlisted_clients_through(tmp_path, allowed):
     allow = ["127.0.0.1/32"] if allowed else []
     prot = heredocs(render("apache_protection", allow))[0]
     scr = heredocs(render("web_scraper_block", allow, user_agents=UA, server="apache"))[0]
-    port = _port()
+    port = free_port()
     (tmp_path / "www").mkdir()
     (tmp_path / "www" / "index.html").write_text("hello")
     load = "\n".join(f"LoadModule {m}_module {mods}/mod_{m}.so" for m in

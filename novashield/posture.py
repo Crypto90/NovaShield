@@ -32,6 +32,7 @@ def _item(cid: str, title: str, status: str, detail: str, fix: str = "", link: s
 
 
 def evaluate(db: Session, request_scheme: str = "https", request_ip: str = "", proxied_untrusted: bool = False) -> list[dict[str, Any]]:
+    from . import backup
     from .config import get_settings
 
     s = all_settings(db)
@@ -73,27 +74,46 @@ def evaluate(db: Session, request_scheme: str = "https", request_ip: str = "", p
                          "authentication. Never forward its port on the router or expose it in a DMZ.", "#/settings/security"))
 
     # how users sign in
-    keys = {p.user_id for p in db.query(Passkey).all()}
-    weak = [u.username for u in users if not u.totp_enabled and u.id not in keys]
-    out.append(_item("NS-02", "Every user has a second factor (TOTP or passkey)", "fail" if weak and any(
-        u.role == "admin" for u in users if u.username in weak) else "warn" if weak else "pass",
-        f"Without a second factor: {', '.join(weak[:8])}" if weak else f"All {len(users)} users use TOTP or a passkey.",
-        "Account (top right) -> Two-factor authentication / Passkeys", "#/settings/account"))
+    keys, sso = {p.user_id for p in db.query(Passkey).all()}, [u for u in users if u.oidc_sub]
+    weak = [u for u in users if not u.oidc_sub and not u.totp_enabled]  # a passkey is one more way in, the password still opens the account alone
+    out.append(_item("NS-02", "Every password has a second factor (TOTP)", "fail" if any(u.role == "admin" for u in weak) else "warn" if weak else "pass",
+        (f"The password alone is enough to sign in as: {', '.join(u.username + (' (also with a passkey)' if u.id in keys else '') for u in weak[:8])}."
+         if weak else f"All {len(users) - len(sso)} users with a password use TOTP." if len(users) > len(sso) else "No account signs in with a password.")
+        + (f" The second factor of the single sign-on accounts ({len(sso)}) is up to the provider." if sso else ""),
+        "Settings -> My account & 2FA. Signing in with a passkey never asks for the code.", "#/settings/account"))
 
-    # where the master key lives
-    if (os.environ.get("NOVASHIELD_SECRET_KEY") or os.environ.get("NOVASHIELD_SECRET_KEY_FILE")) and \
-            (cfg.data_dir / "secret.key").exists():
+    # where the master key lives, and whether it is the right one
+    volume_key = cfg.data_dir / "secret.key"
+    if trouble := backup.key_trouble(db):
+        out.append(_item("NS-03", "Master key kept apart from the data", "fail", *trouble))
+    elif not cfg.key_in_volume and volume_key.exists():
         out.append(_item("NS-03", "Master key kept apart from the data", "warn",
-                         f"The key comes from the environment, but an old {cfg.data_dir / 'secret.key'} is still in the data volume.",
-                         "Check that it is not the current key (or an older key that encrypted backups), then delete it."))
-    elif os.environ.get("NOVASHIELD_SECRET_KEY") or os.environ.get("NOVASHIELD_SECRET_KEY_FILE"):
+                         f"The key comes from the environment and opens all stored secrets, but {volume_key} is still in the data volume.",
+                         "Delete it once the key in the environment is saved somewhere else as well (older backups may need the key in the file)."))
+    elif not cfg.key_in_volume and len(cfg.secret_key) < 32:
+        out.append(_item("NS-03", "Master key kept apart from the data", "warn",
+                         f"The vault key has only {len(cfg.secret_key)} characters: whoever gets a copy of the database can try out short keys.",
+                         "To change it: download a backup that includes the vault key, set a longer NOVASHIELD_SECRET_KEY (openssl rand -base64 48), "
+                         "restart, and restore the backup in the browser that is still signed in - this encrypts everything with the new key.", "#/settings/backup"))
+    elif not cfg.key_in_volume:
         out.append(_item("NS-03", "Master key kept apart from the data", "pass", "The vault key comes from the environment / a secret file."))
     else:
         out.append(_item("NS-03", "Master key kept apart from the data", "warn",
-                         f"The vault key is stored in {cfg.data_dir / 'secret.key'} next to the database: a stolen backup of the "
+                         ("The file in NOVASHIELD_SECRET_KEY_FILE is empty. " if os.environ.get("NOVASHIELD_SECRET_KEY_FILE") else "") +
+                         f"The vault key is stored in {volume_key} next to the database: a stolen backup of the "
                          "data volume contains both the encrypted credentials and the key to decrypt them.",
-                         "Move the key to NOVASHIELD_SECRET_KEY (or a Docker secret via NOVASHIELD_SECRET_KEY_FILE) and delete "
-                         "secret.key from the volume."))
+                         "Move this key - not a new one - to NOVASHIELD_SECRET_KEY (or a Docker secret via NOVASHIELD_SECRET_KEY_FILE): "
+                         "set it to the content of the file, restart, then delete secret.key from the volume."))
+    from . import offsite
+
+    copies = offsite.get_config(db)
+    if copies["enabled"] and not copies["include_key"]:
+        lost = cfg.key_in_volume
+        out.append(_item("NS-OFFSITE", "Off-site backups can be restored on another machine", "warn" if lost else "info",
+                         "They do not contain the vault key, and " + (f"it exists only in {volume_key}: when this machine is lost, nobody can restore them." if lost
+                         else "a restore on another machine asks for it."),
+                         "Tick 'Include the vault key' (the backups are encrypted with your passphrase), or keep a copy of "
+                         f"{'that file' if lost else 'NOVASHIELD_SECRET_KEY'} somewhere else.", "#/settings/backup"))
 
     # transport
     tls = request_scheme == "https" or str(s.get("public_url") or "").startswith("https://")

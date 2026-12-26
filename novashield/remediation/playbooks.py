@@ -126,6 +126,10 @@ still_there() {  # FILE...: after an update of NovaShield (webrules.py) a script
   for _f in "$@"; do [ ! -f "$_f" ] || return 0; done
   log "this is not installed here (any more) - left as it is"; exit 10
 }
+# A scan tells when a file that decides about logins has changed. For what a playbook has done to one it says so itself: what it was and is
+# now (runner.own_changes)
+sum_of() { if [ -f "$1" ]; then sha256sum "$1" 2>/dev/null | cut -d' ' -f1; else echo -; fi; }
+changed_file() { [ "$2" = "$(sum_of "$1")" ] || echo "NS_CHANGED $1 $2 $(sum_of "$1")"; }  # FILE what sum_of said before
 by_hand() {  # the last words of a script with an armed switch that a person runs: nobody else confirms it
   [ "${NS_MANUAL:-0}" = 1 ] || return 0
   log "NOT FINISHED: open a NEW login to this server in a second terminal now (and check what else has to work)."
@@ -581,15 +585,19 @@ def _notes_firewall(info: dict[str, Any], p: dict[str, Any]) -> list[str]:
             names["rule" if not docker and _ufw_closes(info, l) else docker][f"{l['port']}/{l['proto']}" + (f" ({l['process']})" if l.get("process") else "")] = None
     lines = {k: ", ".join(list(v)[:40]) + (f" and {len(v) - 40} more" if len(v) > 40 else "") for k, v in names.items()}
     out = []
-    tools = ((info.get("facts") or {}).get("firewall") or {}).get("details")
+    facts = info.get("facts") or {}
+    tools = (facts.get("firewall") or {}).get("details")
+    # (ufw stands between a server and its containers as well, firewalld has a zone of its own for them)
+    ufw = "firewalld" not in (tools or {}) and (facts.get("updates") or {}).get("pm") not in ("dnf", "yum")
+    others = "other machines" + " and for containers on this server" * bool(ufw and (facts.get("containers") or {}).get("runtimes"))
     if _denies(info) and tools and tools.get("ufw") != "active" and tools.get("firewalld") != "running":
         return ["This server denies by default with rules of its own (iptables, nftables). NovaShield leaves them alone: this playbook changes nothing here."]
     if _denies(info):
         out.append("The firewall of this server already denies by default. Its rules stay, and what is closed today stays closed: only the ports below are opened in addition.")
         if _b(p.get("reset_existing")) and lines[False]:
-            out.append(f"Without the existing rules these services are closed for other machines: {lines[False]}")
+            out.append(f"Without the existing rules these services are closed for {others}: {lines[False]}")
     elif lines[False]:
-        out.append(f"These services listen today and will be closed for other machines (unless a rule of the firewall allows them): {lines[False]}")
+        out.append(f"These services listen today and will be closed for {others} (unless a rule of the firewall allows them): {lines[False]}")
     if lines["rule"] and not _denies(info):
         out.append(f"A rule of the firewall closes these services already, and they stay closed unless you enter them: {lines['rule']}")
     if lines[True]:
@@ -652,6 +660,11 @@ ufw_each() {  # "delete", or "limit" to rate limit them where they stand; lines 
     change ufw "$@" >/dev/null 2>&1
   done
 }
+first() {  # RULE... - in front of all others in ufw. Before version 0.36 there is no "prepend", and places count through the IPv4 rules and then the IPv6 rules
+  change ufw prepend "$@" >/dev/null 2>&1 && return; i=1
+  while [ $i -le $(($(grep -c '^### tuple' /etc/ufw/user.rules) + 1)) ]; do change ufw insert $i "$@" >/dev/null 2>&1 && return; i=$((i + 1)); done
+  add "$@"
+}
 service_ports() {  # SERVICE - "tcp 22", several ports of a protocol as a list
   firewall-cmd --permanent --service="$1" --get-ports 2>/dev/null | tr ' ' '\n' | awk -F/ 'NF == 2 { gsub(/-/, ":", $1); l[$2] = l[$2] (l[$2] == "" ? "" : ",") $1; n++ }
     END { for (p in l) print p, l[p] (n > 1 && l[p] !~ /,/ ? "," l[p] : "") }'
@@ -702,7 +715,8 @@ ssh_all() { for p in $SSH_PORTS; do port_rules "$p" < "$1"; done; }  # FILE - fo
 # What happens to everybody there: allow, limit, deny, reject, or nothing without a rule for it. NETWORK: 0.0.0.0/0 for IPv4, ::/0 for IPv6
 for_all() {  # PORT PROTOCOL NETWORK FILE ["world|part": it is blocked as well when that is so at one address or the interface to the outside; "world|part|some": at any interface]
   port_rules "$1" "$2" < "$4" | awk -v z="$3" -v c="${5:-world}" '$2 !~ "^(" c ")$" || $8 != z { next }
-    { act = $3; sub(/_.*/, "", act); place = $6 " " $9; if (first == "") first = act }
+    { act = $3; sub(/_.*/, "", act) } act ~ /^(deny|reject)$/ && $7 ~ /^[0-9]+$/ { next }  # (one source port: people come from others)
+    { place = $6 " " $9; if (first == "") first = act }
     act ~ /^(deny|reject)$/ && !(place in seen) { first = act; exit }  # (behind a rule that lets everybody in at the same place it does nothing)
     $2 == "world" { exit } $7 == "any" { seen[place] = 1 } END { if (first != "") print first }'
 }
@@ -715,7 +729,7 @@ show() {  # lines of port_rules in words
 sockets() { if has ss; then ss -tulnp; else netstat -tulnp; fi 2>/dev/null; }
 # What listens for other machines although no rule (on standard input) lets anybody in there
 closed_ports() {
-  { sed 's/^/rule /'; sockets; } | awk -v ss="$(has ss && echo 1)" -v ssh=" $SSH_PORTS " '
+  { sed 's/^/rule /'; sockets; } | awk -v ss="$(has ss && echo 1)" -v ssh=" $SSH_PORTS " -v inside="$([ "$BACKEND" = ufw ] && { has docker || has podman; } && echo " and for containers on this server")" '
     $1 == "rule" { if ($2 ~ /^(allow|limit)/) { pr[++n] = $3; po[n] = $4 } next }
     !/^(tcp|udp)/ { next }
     { l = ss ? $5 : $4; proto = substr($1, 1, 3); port = l; sub(/.*:/, "", port); name = ""
@@ -724,7 +738,7 @@ closed_ports() {
       for (i = 1; i <= n; i++) if (pr[i] == "any" || pr[i] == proto) { if (po[i] == "any") next; k = split(po[i], a, ","); for (j = 1; j <= k; j++) if (split(a[j], r, ":") == 2 ? port + 0 >= r[1] + 0 && port + 0 <= r[2] + 0 : a[j] == port) next }
       if (seen[port, proto]++) next
       d = name == "docker-proxy"; if (++c[d] <= 40) t[d] = t[d] (c[d] > 1 ? ", " : "") port "/" proto (name == "" ? "" : " (" name ")") }
-    END { if (t[0] != "") print "[novashield] listening, but closed for other machines by this firewall: " t[0] (c[0] > 40 ? " ..." : "")
+    END { if (t[0] != "") print "[novashield] listening, but closed for other machines" inside " by this firewall: " t[0] (c[0] > 40 ? " ..." : "")
       if (t[1] != "") print "[novashield] published by Docker past this firewall, still reachable: " t[1] (c[1] > 40 ? " ..." : "") }'
 }
 # Rules somebody made who uses no firewall tool: a second firewall on top would be in their way, and they in its way. Rules that only
@@ -904,11 +918,6 @@ RB
   [ "$RESET" = 1 ] && ufw_each delete < "$B/rules"
   grep -q '^DEFAULT_INPUT_POLICY="*ACCEPT' /etc/default/ufw && add default deny incoming
   case $ALL in *::*) ;; *) NS_NETS=$(for s in $NS_NETS; do case $s in *:*) ;; *) printf '%s ' "$s" ;; esac; done) ;; esac
-  first() {  # RULE... - in front of all others. Before version 0.36 there is no "prepend", and places count through the IPv4 rules and then the IPv6 rules
-    change ufw prepend "$@" >/dev/null 2>&1 && return; i=1
-    while [ $i -le $(($(grep -c '^### tuple' /etc/ufw/user.rules) + 1)) ]; do change ufw insert $i "$@" >/dev/null 2>&1 && return; i=$((i + 1)); done
-    add "$@"
-  }
   # the first rule that fits decides: the networks that may use SSH come before everything else, for IPv4 and for IPv6
   in_front() {  # PORT FILE
     port_rules "$1" < "$2" | awk -v nets="$NETS" 'BEGIN { n = split(nets, a, " "); for (i = 1; i <= n; i++) want[a[i] ~ /:/]++ }
@@ -1009,12 +1018,44 @@ if [ "$BACKEND" = ufw ]; then ufw status verbose; else firewall-cmd --zone="$Z" 
 log "rules for SSH now, the first one that fits counts:"; show < "$B/ssh"
 [ -z "$FRONT" ] || { log "rules of this server that come before those of ufw let in as well:"; echo "$FRONT" | cut -d' ' -f2-; }
 [ -z "$KEEP" ] || log "SSH stays restricted as it was: port$KEEP"
+if [ "$BACKEND" = ufw ] && [ -d /run/systemd/system ] && ! systemctl is-enabled ufw >/dev/null 2>&1; then  # ("ufw enable" does not look at that)
+  systemctl enable ufw >/dev/null 2>&1 && log "the service that loads ufw at the start was switched off - it is on again" || log "NOTE: ufw.service is switched off and cannot be switched on: this firewall is gone after the next reboot"
+fi
 [ "$BACKEND" = ufw ] || [ -z "$SSH_SOURCES" ] || zones | awk -v restricted=" $(echo $ZONES) " '
   $1 ~ /^(docker|libvirt)/ || $2 == "ACCEPT" { print "[novashield] zone " $1 " (" $3 ") is left as it is: what comes in there may still use SSH"; next }
   !index(restricted, " " $1 " ") { print "[novashield] zone " $1 " (" $3 ") is left as it is: SSH stays closed there" }'
 [ -z "$shut" ] || log "a rule of this server closes these ports, and they stay closed: ${shut#, }"
 closed_ports < "$B/now"
 by_hand
+"""
+
+
+def follow_address() -> str:
+    """After NovaShield got another address: the ufw rule that keeps its own logins out of the rate limit names the new one, the address of
+    the connection this runs over (engine._follow_address). Only where everybody else may use SSH as well: where it is restricted, what let
+    NovaShield in stays as it is. Exit 10: there is nothing to change, 75: not now."""
+    return PRELUDE + _ns_nets({}) + _FIREWALL_TOOLS + r"""
+has ufw && [ -n "$a" ] && ufw status 2>/dev/null | grep -q '^Status: active' || exit 10
+[ -z "$(find /run -maxdepth 1 -name 'novashield-rollback-*' -mmin -9 2>/dev/null)" ] || exit 75  # a playbook is at work, or its undo
+BACKEND=ufw; NETS=""; OUT_IF=""; T=$(mktemp) && ufw_rules > "$T" || exit 1
+trap 'rm -f "$T" "$T.old"' EXIT
+change() { "$@"; }
+add() { false; }
+OURS="- - - 4e6f7661536869656c64206d616e6167656d656e74"  # "NovaShield management"
+case $a in *:*) ALL=::/0; CHAIN="ip6tables -S ufw6-user-input" ;; *) ALL=0.0.0.0/0; CHAIN="iptables -S ufw-user-input" ;; esac
+RC=10
+for p in $(awk -v o="$OURS" '$1 $2 == "allowtcp" && $7 " " $8 " " $9 " " $10 == o { print $3 }' "$T" | sort -u); do
+  case $(for_all "$p" tcp $ALL "$T") in allow|limit) ;; *) log "port $p: SSH is not open to everybody here - the rules stay as they are"; continue ;; esac
+  awk -v o="$OURS" -v p="$p" -v z=$ALL -v a="$a" '$0 == "allow tcp " p " " z " any " $6 " " o && $6 != a' "$T" > "$T.old"  # (IPv4 and IPv6 apart)
+  there() { ufw_rules | grep -q "^allow tcp $p $ALL any $a - "; }
+  ! there || [ -s "$T.old" ] || continue
+  there || first allow proto tcp from "$a" to any port "$p" comment 'NovaShield management' </dev/null
+  there || { log "port $p: ufw does not take a rule for $a"; RC=1; continue; }
+  ufw_each delete < "$T.old"
+  $CHAIN 2>/dev/null | grep -q -- "--dport $p " || ufw reload </dev/null >/dev/null 2>&1  # (ufw empties its chain and fills it again)
+  log "port $p: the rule 'NovaShield management' is for $a now"; [ $RC = 1 ] || RC=0
+done
+exit $RC
 """
 
 
@@ -1119,6 +1160,7 @@ def build_ssh_hardening(info, p) -> str:
         lines.append("X11Forwarding no")
     static = "\n".join(lines)
     unticked = not disable_pw and _defaults_ssh(info)["disable_password_auth"]  # passwords are off, and somebody wants them back
+    seen_off = int(disable_pw and bool(info.get("facts")) and not _passwords_on(info))  # nobody chose that: it was so at the last scan
     keep = " ".join(["PermitRootLogin"] * (root == "keep") + ["PasswordAuthentication", "KbdInteractiveAuthentication"] * (not disable_pw and not unticked))
     strong = 1 if _b(p.get("strong_crypto", True)) else 0
     return PRELUDE + rf"""
@@ -1128,6 +1170,9 @@ DROPIN=$DROPIN_DIR/00-novashield.conf
 SSHD=$(command -v sshd || echo /usr/sbin/sshd)
 mkdir -p /run/sshd 2>/dev/null
 $SSHD -t || {{ log "the configuration sshd has now is not valid - repair it first, sshd would not start again. Nothing was changed."; exit 1; }}
+if [ {seen_off} = 1 ] && $SSHD -T 2>/dev/null | grep -qixE '(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication) yes'; then
+  log "the last scan found logins with a password switched off, but they are allowed now: this would switch them off again. Nothing was changed - scan this server, then open the dialog again."; exit 1
+fi
 wait_for_rollback
 B=/var/backups/novashield/ssh-$NS_TOKEN; mkdir -p $B
 cp -a $MAIN $B/sshd_config || {{ log "could not save the configuration - nothing was changed"; exit 1; }}
@@ -1139,6 +1184,7 @@ arm_rollback <<RB
 $BACK
 $RELOAD
 RB
+WAS_MAIN=$(sum_of $MAIN); WAS_DROPIN=$(sum_of $DROPIN)
 TMPC=$(mktemp)
 cat > "$TMPC" <<'EOF'
 {static}
@@ -1185,8 +1231,17 @@ rm -f "$TMPC"
 log "mode: $MODE"
 $SSHD -t || undo_now "sshd -t rejected the new configuration"
 eval "$RELOAD"
+changed_file $MAIN "$WAS_MAIN"; changed_file $DROPIN "$WAS_DROPIN"
 log "sshd reloaded with hardened configuration:"
-$SSHD -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|kbdinteractiveauthentication|maxauthtries|x11forwarding|kexalgorithms|ciphers|macs) '
+NOW=$($SSHD -T 2>/dev/null)
+echo "$NOW" | grep -iE '^(permitrootlogin|passwordauthentication|kbdinteractiveauthentication|maxauthtries|x11forwarding|kexalgorithms|ciphers|macs) '
+for k in PermitRootLogin PasswordAuthentication; do  # sshd takes the first value it reads: another file may come before this one
+  v=$(sed -n '/^# >>> NovaShield/,/^# <<< NovaShield/p' $DROPIN $MAIN 2>/dev/null | awk -v k=$k '$1 == k {{ print $2; exit }}'); [ -n "$v" ] || continue
+  if [ "$v" = prohibit-password ]; then v='prohibit-password|without-password'; fi  # (two names for the same)
+  echo "$NOW" | grep -qixE "$k ($v)" && continue
+  f=$(grep -liE "^[[:space:]]*$k[[:space:]=]" $DROPIN_DIR/*.conf 2>/dev/null | head -n 1); [ -n "$f" ] && [ "$f" != $DROPIN ] || f=$MAIN
+  log "NOTE: '$k ${{v%%|*}}' does not take effect, $f sets it first"
+done
 by_hand
 """
 
@@ -1300,6 +1355,13 @@ log "changed $ok settings, $fail failed; stored in $F. To take it back: this pla
 
 def build_auditd(info, p) -> str:
     return PRELUDE + r"""
+# looked at first: the package starts its service, which then fails for good. Containers (every process space but the first one, whose
+# number is fixed) get no auditing from the kernel
+none() { log "the kernel of this server offers no auditing ($1) - nothing was changed"; exit 10; }
+case $(readlink /proc/self/ns/pid 2>/dev/null) in ""|"pid:[4026531836]") ;; *) none "this is a container" ;; esac
+[ -e /proc/self/loginuid ] || none "it was built without it"
+! grep -qE '(^| )audit=(0|off)( |$)' /proc/cmdline 2>/dev/null || none "it was started with audit=0"
+HAD=$(command -v auditctl)
 case $PM in
   apt) pkg_install auditd || exit 1 ;;
   *) pkg_install audit || exit 1 ;;
@@ -1321,7 +1383,10 @@ cat > /etc/audit/rules.d/50-novashield.rules <<'EOF'
 EOF
 svc_enable auditd >/dev/null 2>&1
 augenrules --load >/dev/null 2>&1 || service auditd restart >/dev/null 2>&1
-auditctl -s >/dev/null 2>&1 || { log "the kernel of this server offers no auditing (container?)"; exit 10; }
+auditctl -s >/dev/null 2>&1 || {
+  log "the kernel of this server does not answer auditctl"
+  [ -n "$HAD" ] || { systemctl disable --now auditd; systemctl reset-failed auditd; } >/dev/null 2>&1  # nobody has to hear that it fails
+  exit 10; }
 auditctl -s | head -3
 auditctl -s | grep -qE 'pid[ =][1-9]' || { log "auditd does not run"; journalctl -u auditd -n 20 --no-pager 2>/dev/null; exit 1; }
 log "auditd active with $(auditctl -l 2>/dev/null | grep -c '^-') rules"
@@ -1350,8 +1415,16 @@ def build_reboot(info, p) -> str:
     return PRELUDE + rf"""
 need=0
 [ -f /var/run/reboot-required ] && need=1
-if has needs-restarting; then needs-restarting -r >/dev/null 2>&1 || need=1; fi
-[ "$(uname -r)" != "$(ls -1 /lib/modules 2>/dev/null | sort -V | tail -1)" ] && [ -n "$(ls /lib/modules 2>/dev/null)" ] && need=1
+if has needs-restarting; then case "$(needs-restarting -r 2>/dev/null)" in *"Reboot is required"*|*"Reboot is suggested"*) need=1 ;; esac; fi
+# (the same function as in the collector)
+new_kernels() {{
+  up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+  for d in /lib/modules/*/kernel; do
+    v=${{d%/kernel}}; v=${{v##*/}}
+    [ -n "$up" ] && [ -d "$d" ] && [ "$v" != "$(uname -r)" ] && [ "$(stat -c %Z "$d" 2>/dev/null || echo 0)" -gt $(($(date +%s) - up)) ] && echo "$v"
+  done
+}}
+[ -z "$(new_kernels)" ] || need=1
 if [ {only} = 1 ] && [ $need = 0 ]; then log "no reboot required - nothing to do"; exit 0; fi
 log "rebooting in 5 seconds"
 if has systemd-run && [ -d /run/systemd/system ]; then systemd-run --quiet --on-active=5 systemctl reboot
@@ -1499,7 +1572,7 @@ function own(f,   l, d, r) {  # does a file that a server block includes bring a
   return r
 }
 function put(at) {  # the include, on a line of its own where the layout allows it
-  if (substr(line, at + 1) ~ /^[ \t]*(#.*)?$/) after = after ind (act == "top" ? "    " : "") "include " file ";\n"
+  if (substr(line, at + 1) ~ /^[ \t\r]*(#.*)?$/) after = after ind (act == "top" ? "    " : "") "include " file ";\n"
   else out = out " include " file ";"
 }
 function done(i) {  # a directive ends at character i
@@ -1544,7 +1617,7 @@ act == "http" && /^# configuration file .*:$/ {
     if (c == "#" && tok == "") { out = out substr(line, i); break }
     if ((c == "\"" || c == "'") && tok == "") { q = c; tok = c; out = out c; continue }
     if (var || (c == "{" && tok ~ /[$]$/)) { var = c != "}"; tok = tok c; out = out c; continue }
-    if (c == " " || c == "\t") { if (tok != "") words[++w] = tok; tok = ""; out = out c; continue }
+    if (c == " " || c == "\t" || c == "\r") { if (tok != "") words[++w] = tok; tok = ""; out = out c; continue }
     if (c == ";") { out = out c; done(i); continue }
     if (c == "{") {
       if (tok != "") words[++w] = tok
@@ -1562,7 +1635,7 @@ act == "http" && /^# configuration file .*:$/ {
     if (c != "}") tok = tok c
   }
   if (q == "" && tok != "") { words[++w] = tok; tok = "" } else if (q != "") tok = tok "\n"
-  if (pass2) printf "%s%s%s", before, moved && out ~ /^[ \t]*$/ ? "" : out "\n", after
+  if (pass2) printf "%s%s%s", before, moved && out ~ /^[ \t\r]*$/ ? "" : out "\n", after
 }
 """
 
@@ -1652,7 +1725,8 @@ probe() {  # does the web server still answer (any HTTP status)?
 # Behind a reverse proxy the web server sees one address for all visitors, unless it was told about the proxy
 WEB_PROXY = r"""
 busiest() {  # of these access logs: the addresses that can be a proxy. They send most of the requests, or (other networks) many with different browsers
-  for _f in "$@"; do [ -f "$_f" ] && tail -n 2000 "$_f"; done | awk -F '"' '{
+  # (without those of NovaShield itself, its monitors and scans)
+  for _f in "$@"; do [ -f "$_f" ] && tail -n 2000 "$_f"; done | awk -F '"' '/"NovaShield-/ { next } {
       n++; split($1, w, " "); a = w[1]
       if (a !~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/ && a !~ /^[0-9a-fA-F]*:[0-9a-fA-F:.]*:[0-9a-fA-F:.]*$/) next
       c[a]++; if (!((a, $6, $8) in seen)) { seen[a, $6, $8] = 1; b[a]++ } }
@@ -1891,9 +1965,11 @@ WAF_MULTI_RULES = {
              ("urlDecodeUni", "replaceComments")),
 }
 WAF_KEPT = "NS_WAF rules=kept"  # what the action renew prints where the rules of an earlier version stay until the next roll-out ("blocks": because of the mode)
-WAF_WAITS_BLOCK = "in block mode the new ones refuse more (forms, JSON and XML from 500 KB or with 1000 and more values, and what the WAF cannot read)"
+WAF_FIRST = " version=1"  # ... and behind it where they are those of 0.6.2 and before
+WAF_WAITS_BLOCK = "in block mode new ones can refuse more"
+WAF_WAITS_MORE = " (these do: forms, JSON and XML from 500 KB or with 1000 and more values, and what the WAF cannot read)"  # than those of version 1
 WAF_WAITS_START = 'with the new ones your exclusions for "/" (rule {rules}) count for the start page alone, not for every page'
-WAF_TEMPLATE = 2  # goes into the policy's hash: raise it when _waf_base changes, then every server is due for a roll-out
+WAF_TEMPLATE = 3  # goes into the policy's hash: raise it when _waf_base changes, then every server is due for a roll-out
 
 
 def _waf_path_rx(path: str, decoded: bool = False) -> str:
@@ -1941,11 +2017,17 @@ def waf_policy_hash(policy: dict[str, Any], template: int = WAF_TEMPLATE) -> str
     return hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest()[:12]
 
 
-def waf_waits(policy: dict[str, Any], mode: str) -> str:
-    """Why new base rules wait for a roll-out on a server with this mode ("": they do not). They would refuse more requests than before
-    where the WAF blocks, and count more of them as attacks where a rule was excluded for "/": before version 2 that was every path."""
-    start = ", ".join(dict.fromkeys(str(r["id"]) for r in waf_policy_clean(policy)["rules"] if r["path"] == "/"))
-    return " and ".join(([WAF_WAITS_BLOCK] if mode.lower() == "on" else []) + ([WAF_WAITS_START.format(rules=start)] if start else []))
+def waf_rules_of(policy: dict[str, Any], have: str) -> int:
+    """The version of the base rules where the policy with this hash is the present one, but its rules are older (0: anything else)."""
+    return next((t for t in range(1, WAF_TEMPLATE) if have == waf_policy_hash(policy, t)), 0)
+
+
+def waf_waits(policy: dict[str, Any], mode: str, version: int = 1) -> str:
+    """Why new base rules wait for a roll-out on a server with this mode and rules of this version ("": they do not). They can refuse more
+    requests than before where the WAF blocks, and count more of them as attacks where a rule was excluded for "/": before version 2 that
+    was every path."""
+    start = ", ".join(dict.fromkeys(str(r["id"]) for r in waf_policy_clean(policy)["rules"] if r["path"] == "/")) if version < 2 else ""
+    return " and ".join(([WAF_WAITS_BLOCK + WAF_WAITS_MORE * (version < 2)] if mode.lower() == "on" else []) + ([WAF_WAITS_START.format(rules=start)] if start else []))
 
 
 def _waf_settings(p: dict[str, Any]) -> tuple[str, int, int, list[str]]:
@@ -1963,11 +2045,15 @@ def _waf_settings(p: dict[str, Any]) -> tuple[str, int, int, list[str]]:
 
 
 def _waf_long(nginx: bool) -> list[str]:
-    """A long text in a body of 128 KB or more is not read by the slow rules. All else of such a request is: they get the short
-    values as copies (see _waf_last). (mod_security 2 counts what it holds in memory, never more than 128 KB of JSON.)"""
+    """A long text in a body of 128 KB or more is not read by the slow rules. All else of such a request is: they get the short values as
+    copies (see _waf_last). The application exclusions of the CRS go by the names of the fields and do not cover these copies, so there are
+    none in smaller bodies, which editors send all the time. (mod_security 2 counts what it holds in memory, never more than 128 KB of JSON.)"""
     size = 20000 if nginx else 100000
     skip = ",".join(f"ctl:ruleRemoveTargetById={i};{v}" for i in _waf_slow(nginx) for v in ("ARGS", "ARGS_NAMES", "XML:/*" if nginx else "XML"))
-    return ["# A long text in a large body: without the rules that take too long for it",
+    return [*(["# A row of 200 signs without a letter behind a < is no tag: rule 941160 has nothing to find there",
+              'SecRule REQUEST_COOKIES|REQUEST_COOKIES_NAMES|REQUEST_HEADERS:User-Agent|REQUEST_HEADERS:Referer|ARGS_NAMES|ARGS|XML:/* "@rx <\\W{200}" "id:109091,phase:2,pass,nolog,'
+              't:none,t:utf8toUnicode,t:urlDecodeUni,t:htmlEntityDecode,t:jsDecode,t:cssDecode,t:removeNulls,ctl:ruleRemoveById=941160"'] if nginx else []),
+            "# A long text in a large body: without the rules that take too long for it",
             'SecRule REQUEST_BODY_LENGTH "@ge 131072" "id:109015,phase:2,pass,nolog,t:none,chain"',
             f'  SecRule ARGS|ARGS_NAMES|XML:/* "@gt {size}" "t:none,t:length,setvar:tx.ns_long=1"',
             f'SecRule TX:ns_long "@eq 1" "id:109016,phase:2,pass,nolog,t:none,{skip}"',
@@ -2011,8 +2097,8 @@ def _waf_base(mode: str, pl: int, threshold: int, excl: list[str], rules: list[d
 
     nginx = server == "nginx"
     # A body that is not to be read. libmodsecurity 3 would leave out all rules of phase 2 with it, also those for the address and
-    # the headers: there only its complaint about the body is switched off.
-    unread = "ctl:ruleRemoveById=200002-200004" if nginx else "ctl:requestBodyAccess=Off"
+    # the headers: there only its complaints about the body are switched off.
+    unread = f"ctl:ruleRemoveById=200002-200004,ctl:ruleRemoveById=1{WAF_SIZE_RULE}" if nginx else "ctl:requestBodyAccess=Off"
     setvars = [f"setvar:tx.paranoia_level={pl}", f"setvar:tx.blocking_paranoia_level={pl}",
                f"setvar:tx.inbound_anomaly_score_threshold={threshold}", "setvar:tx.outbound_anomaly_score_threshold=4"]
     setvars += [f"setvar:tx.crs_exclusions_{x}=1" for x in excl]
@@ -2040,6 +2126,8 @@ def _waf_base(mode: str, pl: int, threshold: int, excl: list[str], rules: list[d
         f"SecRequestBodyLimit {limit}",
         f"SecRequestBodyNoFilesLimit {13107200 if noted else 524288}",
         f"SecRequestBodyLimitAction {action}",
+        # the steps a rule may take for one text (mod_security 2 has such a limit by itself)
+        *(["SecPcreMatchLimit 100000"] if nginx else []),
         "SecResponseBodyAccess Off",
         *([] if nginx else ["# The hits are in audit.log, which has an upper size: no copy of each in Apache's error log", WAF_APACHE_LOG]),
         "SecAuditEngine RelevantOnly",
@@ -2055,7 +2143,7 @@ def _waf_base(mode: str, pl: int, threshold: int, excl: list[str], rules: list[d
         f'SecAction "id:109000,phase:1,nolog,pass,t:none,{",".join(setvars)}"',
         "# A file somebody uploads (WebDAV, Matrix) has the type of the file, also when that is JSON or XML: it is not read as a request",
         *(f'SecRule REQUEST_METHOD "@streq {m}" "id:{i},phase:1,pass,nolog,t:none,skipAfter:NS-NO-FORM,chain"\n'
-          f'  SecRule REQUEST_FILENAME "@rx {"|".join(paths)}" "t:none,t:urlDecodeUni,t:normalizePath"' for i, m, paths in ((109018, "PUT", UPLOADS), (109019, "POST", UPLOADS[-1:]))),
+          f'  SecRule REQUEST_FILENAME "@rx {"|".join(paths)}" "t:none,t:urlDecodeUni,t:normalizePath,{unread}"' for i, m, paths in ((109018, "PUT", UPLOADS), (109019, "POST", UPLOADS[-1:]))),
         'SecRule REQUEST_HEADERS:Content-Type "^(?:application(?:/soap\\+|/)|text/)xml" '
         '"id:109001,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=XML"',
         'SecRule REQUEST_HEADERS:Content-Type "^application/json" "id:109002,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"',
@@ -2084,6 +2172,9 @@ def _waf_base(mode: str, pl: int, threshold: int, excl: list[str], rules: list[d
         f"msg:'Request body larger than the WAF reads',{unread}\"",
         *([f'SecRule ARGS_COMBINED_SIZE "@ge 524288" "id:1{WAF_SIZE_RULE},phase:2,deny,status:413,log,auditlog,t:none,'
            "msg:'Request body larger than the WAF reads',skipAfter:END-NOVASHIELD\""] if noted else []),
+        # (nginx, a form with files that has too much text: where the WAF only detects, no other rule reads it. Each hit would repeat it in the log)
+        *([f'SecRule REQBODY_ERROR_MSG "@contains excluding files is bigger" "id:1{WAF_SIZE_RULE},phase:2,deny,status:413,log,auditlog,t:none,'
+           "msg:'Request body larger than the WAF reads',skipAfter:END-NOVASHIELD\""] if nginx else []),
         "# A body that cannot be read, or has more values than any form. (Answers with 400 count as errors of the client in the shield.)",
         f'SecRule &ARGS "@ge 1000" "id:{WAF_ARGS_RULE},phase:2,deny,status:413,log,auditlog,t:none,'
         "msg:'Request with 1000 or more values',skipAfter:END-NOVASHIELD\"",
@@ -2106,7 +2197,7 @@ def _waf_base(mode: str, pl: int, threshold: int, excl: list[str], rules: list[d
         "# their details. (Apache: with the answer instead)",
         f'SecRule TX:/^(?:inbound_)?anomaly_score_pl[1-4]$/ "@gt 1000" "id:109011,phase:5,pass,nolog,t:none,ctl:auditLogParts=-H{"" if nginx else ",ctl:auditLogParts=+F"}"',
         *(['SecRule ARGS|XML:/* "@gt 50000" "id:109013,phase:5,pass,nolog,t:none,t:length,chain"',
-           '  SecRule TX:/^(?:inbound_)?anomaly_score_pl[1-4]$/ "@gt 100" "t:none,ctl:auditLogParts=-H"'] if nginx else []),
+           '  SecRule TX:/^(?:inbound_)?anomaly_score_pl[1-4]$/ "@gt 50" "t:none,ctl:auditLogParts=-H"'] if nginx else []),
     ]) + "\n"
     head = ["# Managed by NovaShield (playbook waf_modsecurity) - re-run the playbook to change it"]
     if first:
@@ -2327,12 +2418,13 @@ renewed() {  # WHERE THE WAF IS, ITS RULES - for the action renew: one that only
   [ $RENEW = 1 ] || return 0
   [ -f "$1" ] && [ -f "$2" ] || { log "the NovaShield WAF is not installed here"; exit 10; }
   FIRST=1; BLOCKS=""; ! grep -qiE '^[[:space:]]*SecRuleEngine[[:space:]]+"?On' "$2" || BLOCKS=" blocks"
+  V1='""" + WAF_FIRST + r"""'; ! grep -q '"id:109009,' "$2" || { V1=""; WAITS=0; }
   [ "$WAITS$BLOCKS" != 0 ] || return 0
   log_ready || { log "the folder of the WAF log cannot be created"; exit 1; }
   log_limit
   [ "$2" != "$APC" ] || apache_limits
-  log "the rules here stay as they are until the policy is rolled out: the new ones would refuse more requests or count more of them. The log of the WAF has a size limit now"
-  echo """ + WAF_KEPT + r"""$BLOCKS; exit 0
+  log "the rules here stay as they are until the policy is rolled out: new ones can refuse more requests or count more of them. The log of the WAF has a size limit"
+  echo '""" + WAF_KEPT + r"""'"$BLOCKS$V1"; exit 0
 }
 # Apache, rules of version 1: hits no longer fill its error log. Where they block, mod_security handed on no more than the first 128 KB of
 # a request (of a form with files: of its text) and nothing of an upload over 13 MB. These limits change: what is larger than 128 KB and no
@@ -2375,11 +2467,17 @@ if [ $FIRST = 1 ]; then
   [ -z "$F" ] || { log "this server has its own ModSecurity configuration, NovaShield leaves it alone:" $F; log "to use the NovaShield WAF instead, remove the modsecurity lines there and run this playbook again"; exit 10; }
 fi
 renewed $NGXC $NGX/main.conf
-log "installing libnginx-mod-http-modsecurity + OWASP Core Rule Set ..."
-pkg_install libnginx-mod-http-modsecurity modsecurity-crs >/dev/null || { log "package installation failed"; exit 1; }
-SETUP=$(ls /etc/modsecurity/crs/crs-setup.conf /usr/share/modsecurity-crs/crs-setup.conf 2>/dev/null | head -1)
-RULES=$(ls -d /usr/share/modsecurity-crs/rules 2>/dev/null | head -1)
-[ -n "$SETUP" ] && [ -n "$RULES" ] || { log "OWASP CRS files not found after installation"; exit 1; }
+crs() {
+  SETUP=$(ls /etc/modsecurity/crs/crs-setup.conf /usr/share/modsecurity-crs/crs-setup.conf 2>/dev/null | head -1)
+  RULES=$(ls -d /usr/share/modsecurity-crs/rules 2>/dev/null | head -1)
+  [ -n "$SETUP" ] && [ -n "$RULES" ]
+}
+# Only new base rules for a WAF that is there (nginx takes its lines, so the module is loaded): no need for the package manager, which may be busy
+if [ $RENEW = 0 ] || ! crs || ! nginx -t >/dev/null 2>&1; then
+  log "installing libnginx-mod-http-modsecurity + OWASP Core Rule Set ..."
+  pkg_install libnginx-mod-http-modsecurity modsecurity-crs >/dev/null || { log "package installation failed"; exit 1; }
+  crs || { log "OWASP CRS files not found after installation"; exit 1; }
+fi
 keep $NGXC $NGX/main.conf $NGX/allow.conf
 mkdir -p $NGX && log_ready || { log "the folder of the WAF log cannot be created"; exit 1; }
 log_limit
@@ -2423,7 +2521,8 @@ if [ $FIRST = 1 ] && [ $HAD = 1 ] && [ ! -f $MARK ]; then  # (the mark: NovaShie
   fi
 fi
 renewed $APC $APC
-if [ $DEB = 1 ]; then
+if [ $RENEW = 1 ] && [ $HAD = 1 ] && apache_files | grep -q '/REQUEST-901-'; then :  # the module and the CRS are loaded: as for nginx
+elif [ $DEB = 1 ]; then
   log "installing libapache2-mod-security2 + OWASP Core Rule Set ..."
   pkg_install libapache2-mod-security2 modsecurity-crs >/dev/null || { log "package installation failed"; exit 1; }
 else
@@ -2516,14 +2615,36 @@ def normal_ua(today: Any = None) -> str:
 
 
 def _defaults_scraper(info: dict[str, Any]) -> dict[str, Any]:
-    """Pre-filled from the distributed-scraper alarm of the server, if one is on."""
-    s = info.get("scraper") or {}
-    if not s.get("user_agents"):
+    """Pre-filled with the rule the server has - a new one replaces it - and from its distributed-scraper alarm, if one is on."""
+    from ..botnet import MAX_UAS, rule_uas
+
+    s, rule = info.get("scraper") or {}, info.get("scraper_rule") or {}
+    uas = list(dict.fromkeys(rule_uas(rule) + (s.get("user_agents") or [])))[:MAX_UAS]
+    if not uas:
         return {}
-    return {"user_agents": "\n".join(s["user_agents"]), "cookie": s.get("cookie") or ""}
+    return {**{k: rule[k] for k in ("require_no_referer", "server") if k in rule}, "user_agents": "\n".join(uas),
+            "cookie": rule.get("cookie") or s.get("cookie") or ""}
+
+
+def _notes_scraper(info: dict[str, Any], p: dict[str, Any]) -> list[str]:
+    from datetime import date
+
+    from ..botnet import rule_uas, spared
+
+    have, listed = rule_uas(info.get("scraper_rule") or {}), rule_uas(p)
+    out = []
+    if have:
+        gone = [ua for ua in have if ua not in listed] if listed else []
+        out.append("This server has a scraper rule already. The new one replaces it" + (": these get through again: " + "; ".join(gone) if gone else
+                   ", so leave the User-Agents in the list that are still to be turned away."))
+    return out + [f"{why}. Those of them who come without a Referer get 403, too." for ua in listed if (why := spared(ua, {}, date.today()))]
 
 
 def build_scraper(info, p) -> str:
+    from datetime import date
+
+    from ..botnet import current, rule_uas
+
     server = str(p.get("server") or "auto")
     if str(p.get("action") or "install") == "remove":
         return PRELUDE + NGINX_LIB + r"""
@@ -2537,6 +2658,10 @@ if [ -n "$APCTL" ] && [ $removed = 1 ]; then $APCTL configtest && ($APCTL gracef
 log "NovaShield scraper block removed"
 """
     uas, no_ref, cookie = scraper_params(p)
+    have = rule_uas(info.get("scraper_rule") or {})  # what an earlier version has put into the rule stays there: writing it again hits nobody new
+    for ua in uas:  # the check with an ordinary browser below tries only the one version that should be current today
+        if ua not in have and (name := current(ua, date.today())):
+            raise PlaybookError(f"{name} is a current browser version - the rule would turn away real visitors who come without a Referer")
     what = "User-Agent " + ("+ no Referer " if no_ref else "") + (f"+ no cookie matching '{cookie}' " if cookie else "") + "-> 403"
     # Apache: one expression, evaluated before authorization (the application - and its session table - is never reached)
     cond = "%{HTTP_USER_AGENT} in { " + ", ".join(f"'{ua}'" for ua in uas) + " }"
@@ -2990,11 +3115,13 @@ def build_honeypot_sensor(info, p) -> str:
 B=/var/backups/novashield/sensor-$NS_TOKEN; mkdir -p $B
 [ -f $DROP ] && cp -a $DROP $B/drop
 keys_read > $B/keys 2>/dev/null
+WAS=$(sum_of $DROP)
 if grep -q ' novashield-honeypot-sensor$' $B/keys; then grep -v ' novashield-honeypot-sensor$' $B/keys | keys_write; fi
 rm -f $DROP
 close_ports
 rmdir $ST 2>/dev/null
 if $SSHD -t; then reload_sshd; else log "sshd -t fails - check the sshd configuration"; exit 1; fi
+changed_file $DROP "$WAS"
 log "honeypot sensor removed"
 """
     try:
@@ -3022,7 +3149,7 @@ restore() {{
   keys_write < $B/keys
   close_ports
 }}
-mkdir -p /etc/ssh/sshd_config.d $ST
+mkdir -p /etc/ssh/sshd_config.d $ST; WAS=$(sum_of $DROP)
 echo {q(b64(sensor_dropin(s["user"], ports)))} | base64 -d > $DROP && chmod 600 $DROP
 {{ grep -v ' novashield-honeypot-sensor$' $B/keys; echo {q(line)}; }} | keys_write
 mkdir -p /run/sshd 2>/dev/null
@@ -3042,6 +3169,7 @@ if has firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
   for p in $PORTS; do firewall-cmd --permanent --add-port="$p/tcp" >/dev/null && echo "firewalld $p" >> $ST/opened; done
   firewall-cmd --reload >/dev/null
 fi
+changed_file $DROP "$WAS"
 log "honeypot sensor ready: sshd lets NovaShield listen on $PORTS"
 echo "NS_SENSOR ports=$(echo $PORTS | tr ' ' ',')"
 """
@@ -3274,7 +3402,8 @@ PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
                            "allowlist = write only the Active Shield allowlist again, everything else stays as it is"),
                      Param("use_policy", "Use the central WAF policy (Active Shield → WAF policy)", "bool", True,
                            help="One policy for every server, including rule exclusions. Turn off to use the values below for this server only."),
-                     Param("mode", "Mode", "choice", "detect", ["detect", "block"], "detect = log only; block = return 403"),
+                     Param("mode", "Mode", "choice", "detect", ["detect", "block"], "detect = log only; block = return 403, also for PUT, PATCH, DELETE, WebDAV, git and uploads of container images: "
+                           "exclude the rules the hits show for them first (Active Shield → WAF policy)"),
                      Param("paranoia", "Paranoia level (1-4)", "int", 1, help="1 = few false positives; 2+ catches more but needs tuning"),
                      Param("threshold", "Inbound anomaly score threshold", "int", 5, help="5 = CRS default; raise if legitimate requests get blocked"),
                      Param("exclusions", "Application rule exclusions", "str", "",
@@ -3304,10 +3433,11 @@ PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
              "at the web server: exact User-Agent, no Referer and (optionally) no cookie of your application - real visitors "
              "of the site carry one. The application is never reached, so it opens no sessions. Firewall blocks cannot "
              "help here: there are too many addresses and each is used only once or twice. Validated with configtest "
-             "before a graceful reload, restored automatically on error or if the web server stops answering. The Active "
-             "Shield proposes this with the values it saw when it detects such a scraper. Behind a reverse proxy or CDN the allowlist "
+             "before a graceful reload, restored automatically on error or if the web server stops answering. A server has one such rule: "
+             "a new one replaces it, so the form starts with what is in place. The Active Shield proposes this with the values it saw when it "
+             "detects such a scraper, for outdated browser versions only: anything else is sent by real visitors as well. Behind a reverse proxy or CDN the allowlist "
              "applies only when the web server is told the visitors' addresses (real_ip, mod_remoteip).",
-             "medium", "exposure", build_scraper, defaults=_defaults_scraper,
+             "medium", "exposure", build_scraper, defaults=_defaults_scraper, notes=_notes_scraper,
              params=[Param("action", "Action", "choice", "install", ["install", "remove"]),
                      Param("user_agents", "Exact User-Agent(s), one per line", "text", "",
                            help="As the alarm shows them. Rules match the whole string, so other browser versions pass."),

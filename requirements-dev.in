@@ -1,0 +1,2 @@
+# What only the tests need, pinned in requirements-dev.txt the same way.
+pytest==9.2.0

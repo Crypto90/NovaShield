@@ -172,7 +172,6 @@ def test_the_automatic_upload_waits_for_its_turn(boss, monkeypatch):
 
     monkeypatch.setattr(offsite, "_upload", slow)
     monkeypatch.setattr(offsite, "_turn", asyncio.Lock())
-    monkeypatch.setitem(scheduler._state, "offsite_try", 0)
     monkeypatch.setattr(offsite, "due", lambda cfg: True)
     asyncio.run(asyncio.wait_for(run(), 10))
     assert done == [(True, 14), (False, 20)]

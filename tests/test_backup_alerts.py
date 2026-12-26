@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """A backup that fails is told once, whatever went wrong, and again when it works."""
 import asyncio
+import io
 
 import httpx
 import pytest
@@ -99,7 +100,7 @@ def test_an_off_site_backup_that_fails(low, monkeypatch, what):
 
     monkeypatch.setattr(offsite, "_turn", asyncio.Lock())
     monkeypatch.setattr(offsite, "_request", refused if what == "storage" else fine)
-    monkeypatch.setattr(backup, "create_backup", lambda *a: b"x")
+    monkeypatch.setattr(backup, "create_backup", lambda *a: io.BytesIO(b"x"))
     if what == "space":
         _raise(monkeypatch, FULL)
     if what == "key":
@@ -117,7 +118,7 @@ def test_an_off_site_backup_that_fails(low, monkeypatch, what):
         assert offsite.get_config(db)["last_error"] in n.message
         offsite.save_config(db, {"passphrase": "offsite-pass-123"})
     monkeypatch.setattr(offsite, "_request", fine)
-    monkeypatch.setattr(backup, "create_backup", lambda *a: b"x")
+    monkeypatch.setattr(backup, "create_backup", lambda *a: io.BytesIO(b"x"))
     assert low.do(offsite.upload)["ok"] and low.do(offsite.upload)["ok"]
     assert low.titles() == ["Off-site backup works again"]
 
@@ -181,7 +182,7 @@ def test_a_full_volume_is_told_once_too(low, boss, no_room, monkeypatch, which):
     run()
     assert low.titles() == [] and backup._unsaved == {}
     _fail(monkeypatch, "auto_backup", None)
-    monkeypatch.setattr(backup, "create_backup", lambda *a: b"x")
+    monkeypatch.setattr(backup, "create_backup", lambda *a: io.BytesIO(b"x"))
 
     async def fine(cfg, method, url, body=b""):
         return httpx.Response(200, text="<R></R>")

@@ -15,7 +15,7 @@ tools never execute on the model's word alone:
                  evidence requirements, hourly action budget). Everything is audited.
 
 Log lines, user agents, usernames, HTTP paths and much of what servers report are attacker-controlled.
-Attacker text is sealed as JSON strings in every prompt, secrets are redacted, and the guardrails limit
+Attacker text is sealed as JSON strings in every prompt, what looks like a secret is redacted (redact.py), and the guardrails limit
 what an injected instruction could do: the AI can block, never unblock; Autopilot blocks only addresses
 NovaShield saw attacking in the last 24 hours, for at most 24 hours; Autopilot playbooks run on the
 incident's own server with their default parameters only; everything else is a proposal a human approves
@@ -33,9 +33,11 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from . import redact
 from .audit import audit
 from .crypto import get_vault
 from .db import session_scope
+from .findings import just_found
 from .models import (AIConversation, AIIncident, AIPendingAction, Finding, HealthSample, Host, Job, Scan, Setting,
                      ThreatEvent, ThreatIP, utcnow)
 from .netutil import MIB, AnswerTooLarge, Client
@@ -54,7 +56,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "allowed_actions": ["block_ip", "run_safe_playbook"],  # + "isolate_host" (opt-in)
     "max_actions_per_hour": 10,
     "max_incidents_per_hour": 20,
-    "max_tokens_per_day": 2_000_000,  # input + output tokens of all AI requests per day (0 = no limit)
+    "max_tokens_per_day": 2_000_000,  # input (what comes from the cache: _input_tokens) + output tokens of all AI requests per day (0 = no limit)
     "max_incidents_per_day": 100,  # Autopilot investigations per day
     "daily_briefing": False,
 }
@@ -261,43 +263,24 @@ ACTION_TOOLS = {"block_ip", "run_playbook"}
 
 
 def _j(obj: Any, limit: int = 30000) -> str:
-    s = _redact(json.dumps(obj, default=str, separators=(",", ":")))
+    """A tool result. What looks like a secret is taken out of the values: JSON text has its own quotes and line ends."""
+    s = json.dumps(redact.values(obj), default=str, separators=(",", ":"))
     return s if len(s) <= limit else s[:limit] + '..."(truncated)"'
 
 
 def _seal(text: str, limit: int = 300) -> str:
     """Attacker text as a JSON string with < and > escaped: it can never close the fence around it."""
-    return json.dumps(_redact(str(text or "")[:limit])).replace("<", "\\u003c").replace(">", "\\u003e")
+    text = redact.text(str(text or "")[:limit + 1000])[:limit]  # cut afterwards: half a key would not be recognised
+    return json.dumps(text).replace("<", "\\u003c").replace(">", "\\u003e")
 
 
 def _untrusted(text: str, limit: int = 300) -> str:
-    return f"<untrusted_attacker_data>{_seal(text, limit)}</untrusted_attacker_data>"
-
-
-_SECRET_RE = None
-
-
-def _redact(text: str) -> str:
-    """Secret-looking values (passwords, tokens, keys) never leave for the AI provider."""
-    global _SECRET_RE
-    import re
-
-    if _SECRET_RE is None:
-        _SECRET_RE = [
-            (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S), "[private key redacted]"),
-            (re.compile(r"(?i)\b(pass(word|wd)?|secret|token|api[_-]?key|access[_-]?key|auth(orization)?)(\s*[=:]\s*|\s+)"
-                        r"(bearer\s+)?[^\s\"',;]{6,}"), r"\1\4[redacted]"),
-            (re.compile(r"\b(AKIA|ASIA)[A-Z0-9]{16}\b"), "[aws key redacted]"),
-            (re.compile(r"\b(ghp|gho|ghs|github_pat|glpat|xox[abps]|sk-[a-z]*|ns)_[A-Za-z0-9_\-]{16,}"), "[token redacted]"),
-        ]
-    for rx, repl in _SECRET_RE:
-        text = rx.sub(repl, text)
-    return text
+    return redact.Sealed(f"<untrusted_attacker_data>{_seal(text, limit)}</untrusted_attacker_data>")
 
 
 def _tool_read(name: str, a: dict[str, Any]) -> str:
     from .remediation import playbooks as pbs
-    from .shield import decayed
+    from .shield import ATTACKS, decayed, target
 
     with session_scope() as db:
         if name == "get_fleet_overview":
@@ -351,18 +334,21 @@ def _tool_read(name: str, a: dict[str, Any]) -> str:
             return _j([{"ts": r.ts, "online": r.online, "load1": r.load1, "cpu": r.cpu_pct, "mem": r.mem_pct,
                         "disk": r.disk_pct, "failed_units": r.failed_units, "attacks": r.attacks} for r in rows[::step]])
         if name == "get_ip_intel":
-            ip = str(a["ip"]).strip()
-            from .shield import find_threat
+            from .settings_store import all_settings
+            from .shield import find_threat, rows_of
 
-            t = find_threat(db, ip)  # its own entry, or the one of its IPv6 /64
+            settings = all_settings(db)
+            ip = _address(a["ip"], settings)
+            t = find_threat(db, ip)  # its own entry, or the one of its IPv6 network
+            what = target(t) if t else ip
             names = {h.id: h.name for h in db.query(Host).all()}
-            ev = db.query(ThreatEvent).filter(ThreatEvent.ip == ip).order_by(ThreatEvent.ts.desc()).limit(40).all()
+            ev = rows_of(db.query(ThreatEvent).order_by(ThreatEvent.ts.desc()), ThreatEvent.ip, what, 40)
             from . import geo
             from .models import HoneypotSession
 
             g = geo.lookup(ip) or {}
-            hp = db.query(HoneypotSession).filter(HoneypotSession.ip == ip).order_by(HoneypotSession.id.desc()).limit(5).all()
-            return _j({"ip": ip, "known": bool(t), "score": t.score if t else 0, "status": t.status if t else "unknown",
+            hp = rows_of(db.query(HoneypotSession).order_by(HoneypotSession.id.desc()), HoneypotSession.ip, what, 5)
+            return _j({"ip": ip, "counted_as": what, "known": bool(t), "score": t.score if t else 0, "status": t.status if t else "unknown",
                        "country": g.get("country", ""), "asn": g.get("asn"), "network": g.get("as_name", ""),
                        "reputation": {"verdict": t.rep_verdict, "abuseipdb": (t.rep or {}).get("abuseipdb"),
                                       "crowdsec": (t.rep or {}).get("crowdsec"), "checked": t.rep_checked} if t and t.rep else None,
@@ -370,7 +356,7 @@ def _tool_read(name: str, a: dict[str, Any]) -> str:
                                          "commands": _untrusted(" ; ".join(x.commands[:10]))} for x in hp],
                        "blocked_until": t.blocked_until if t else None, "kinds": t.kinds if t else {},
                        "hosts": [names.get(i, i) for i in (t.host_ids if t else [])], "first_seen": t.first_seen if t else None,
-                       "events": [{"ts": e.ts, "host": names.get(e.host_id, "NovaShield"), "kind": e.kind, "count": e.count,
+                       "events": [{"ts": e.ts, "ip": e.ip, "host": names.get(e.host_id, "NovaShield"), "kind": e.kind, "count": e.count,
                                    "sample": _untrusted(e.sample)} for e in ev]})
         if name == "list_attackers":
             status = a.get("status") or "any"
@@ -381,13 +367,13 @@ def _tool_read(name: str, a: dict[str, Any]) -> str:
             rows = sorted(q.order_by(ThreatIP.last_seen.desc()).limit(500).all(),
                           key=lambda t: -decayed(t.score, t.last_seen, now, 24))
             lim = max(1, min(int(a.get("limit") or 20), 100))
-            return _j([{"ip": t.ip, "score_now": round(decayed(t.score, t.last_seen, now, 24), 1), "status": t.status,
+            return _j([{"ip": target(t), "score_now": round(decayed(t.score, t.last_seen, now, 24), 1), "status": t.status,
                         "country": t.country, "network": f"AS{t.asn} {t.as_name}" if t.asn else "", "reputation": t.rep_verdict,
                         "kinds": t.kinds, "hosts": len(t.host_ids or []), "last_seen": t.last_seen,
                         "blocked_until": t.blocked_until} for t in rows[:lim]])
         if name == "get_recent_events":
             hours = max(1, min(int(a.get("hours") or 24), 24 * 7))
-            q = db.query(ThreatEvent).filter(ThreatEvent.ts >= utcnow() - timedelta(hours=hours))
+            q = db.query(ThreatEvent).filter(ThreatEvent.ts >= utcnow() - timedelta(hours=hours), ATTACKS)
             if a.get("host_id"):
                 q = q.filter(ThreatEvent.host_id == int(a["host_id"]))
             lim = max(1, min(int(a.get("limit") or 40), 200))
@@ -415,7 +401,7 @@ def _tool_read(name: str, a: dict[str, Any]) -> str:
                         "started": j.started_at, "finished": j.finished_at} for j in q.order_by(Job.id.desc()).limit(30).all()])
         if name == "get_job_output":
             j = db.get(Job, int(a["job_id"]))
-            return _j({"id": j.id, "playbook": j.playbook, "status": j.status, "output": (j.output or "")[-6000:]}) if j else "error: not found"
+            return _j({"id": j.id, "playbook": j.playbook, "status": j.status, "output": redact.text(j.output or "")[-6000:]}) if j else "error: not found"
         if name == "list_playbooks":
             return _j([{"id": pb.id, "title": pb.title, "risk": pb.risk, "fixes": pb.fixes,
                         "params": [{"name": p.name, "type": p.type, "default": p.default} for p in pb.params],
@@ -440,21 +426,34 @@ class ActionContext:
         self.proposed: list[int] = []
 
 
+def _address(value: Any, settings: dict[str, Any]) -> str:
+    """The address the model means. An IPv6 attacker may be named as the tools list it: by the network it is counted in."""
+    from .netutil import clean_ip
+    from .shield import threat_key
+
+    ip, _, p = str(value or "").strip()[:64].partition("/")
+    clean = clean_ip(ip) or ip
+    return clean if not p or ":" in clean and p == str(threat_key(clean, settings)[1]) else f"{clean}/{p}"
+
+
 def _guard_block(db, ip: str, settings: dict[str, Any]) -> str | None:
     from . import selfaddr, shield
     from .netutil import clean_ip
 
     if clean_ip(ip) is None or clean_ip(ip) != ip:
         return "not a valid IP address (canonical form, no scope ID)"
-    if shield.is_protected(ip, shield.protected_networks(db, settings)):
+    target = shield.block_target(db, ip, settings)
+    if shield.is_protected(target, shield.protected_networks(db, settings)):
         return "address is protected (allowlist, private range, managed host, admin or NovaShield address)"
-    return selfaddr.open_question(db, ip) or None
+    return selfaddr.open_question(db, target) or None
 
 
-def _seen_attacking(db, ip: str) -> str | None:
+def _seen_attacking(db, ip: str, settings: dict[str, Any]) -> str | None:
     """The AI may only block what NovaShield saw attacking in the last 24 hours (not resolvers, mirrors, partners ...)."""
-    since = utcnow() - timedelta(hours=24)
-    if db.query(ThreatEvent).filter(ThreatEvent.ip == ip, ThreatEvent.ts >= since).first() is None:
+    from .shield import ATTACKS, block_target, rows_of
+
+    day = db.query(ThreatEvent).filter(ThreatEvent.ts >= utcnow() - timedelta(hours=24), ATTACKS)
+    if not rows_of(day, ThreatEvent.ip, block_target(db, ip, settings), 1):  # IPv6: anybody in the network that will be blocked
         return "NovaShield has seen no attack from this address in the last 24 hours - the AI can only block active attackers"
     return None
 
@@ -524,7 +523,7 @@ def _compromise_evidence(db, host_id: int) -> list[str]:
     s = db.query(Scan).filter(Scan.host_id == host_id, Scan.status == "done").order_by(Scan.id.desc()).first()
     if s:
         for f in db.query(Finding).filter(Finding.scan_id == s.id, Finding.check_id.in_(["INT-001", "IPS-003", "ACC-001", "CHG-001"])).all():
-            if f.status in ("fail", "warn"):
+            if f.status in ("fail", "warn") and (f.check_id != "CHG-001" or just_found(s, f.check_id)):
                 ev.append(f"{f.check_id}: {f.evidence[:120]}")
     strong = []
     for inc in db.query(AIIncident).filter(AIIncident.host_id == host_id, AIIncident.created_at >= utcnow() - timedelta(hours=2)).all():
@@ -546,13 +545,15 @@ async def _tool_action(name: str, a: dict[str, Any], ctx: ActionContext) -> str:
     with session_scope() as db:
         settings = all_settings(db)
         if name == "block_ip":
-            from .netutil import clean_ip
+            from .shield import block_target
 
-            ip = clean_ip(a.get("ip")) or str(a.get("ip") or "")[:64]
+            ip = _address(a.get("ip"), settings)
             # an AI block lasts at most a day and only hits addresses NovaShield itself saw attacking recently
             hours = max(1.0, min(float(a.get("hours") or 24), 24.0))
-            err = _guard_block(db, ip, settings) or _seen_attacking(db, ip)
+            err = _guard_block(db, ip, settings) or _seen_attacking(db, ip, settings)
             params = {"ip": ip, "hours": hours}
+            if not err and "/" in (net := block_target(db, ip, settings)):
+                params["network"] = net  # for the person who approves it: this is what will be blocked
             allowed_policy = "block_ip" in (ctx.cfg.get("allowed_actions") or [])
         else:
             host_id, playbook = int(a.get("host_id") or 0), str(a.get("playbook") or "")
@@ -597,28 +598,27 @@ async def execute_action(name: str, params: dict[str, Any], actor: str, reason: 
     from .remediation import runner
 
     if name == "block_ip":
+        from . import shield
         from .settings_store import all_settings
 
         ip, hours = params["ip"], float(params.get("hours", 24))
         with session_scope() as db:
-            err = _guard_block(db, ip, all_settings(db))
+            settings = all_settings(db)
+            err = _guard_block(db, ip, settings)
             if err:
                 return f"refused: {err}"
-            t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
-            if t is None:
-                t = ThreatIP(ip=ip, score=0, kinds={}, host_ids=[])
-                db.add(t)
-            t.status, t.source = "blocked", "manual"
-            t.blocked_until = utcnow() + timedelta(hours=hours)
-            t.block_count = (t.block_count or 0) + 1
-            t.note = f"{actor}: {reason}"[:500]
-            audit(db, actor, "shield.block", ip, f"{hours}h {reason}")
+            what = shield.block_target(db, ip, settings)
+            longer = shield.block(db, what, hours, f"{actor}: {reason}"[:500])
+            audit(db, actor, "shield.block", what, longer or f"{hours:g}h {reason}")
+        if longer:
+            return longer
+        key = what.partition("/")[0]
         realtime.broadcast_block([ip], int(hours * 3600))
         if actor.startswith("ai-"):
-            notify("attack_blocked", "medium", f"AI Autopilot blocked {ip} for {hours:g}h", f"Reason given: {_redact(reason)[:300]}",
-                   dedup_key=f"ai-block:{ip}", link_path=f"/#/shield/ip/{ip}",
-                   actions=[{"action": "unblock_ip", "params": {"ip": ip}, "label": "Unblock (false alarm)"}])
-        return f"{ip} blocked on all protected servers for {hours:g}h"
+            notify("attack_blocked", "medium", f"AI Autopilot blocked {what} for {hours:g}h", f"Reason given: {redact.text(reason)[:300]}",
+                   dedup_key=f"ai-block:{key}", link_path=f"/#/shield/ip/{key}",
+                   actions=[{"action": "unblock_ip", "params": {"ip": key}, "label": "Unblock (false alarm)"}])
+        return f"{what} blocked on all protected servers for {hours:g}h"
     if name == "run_playbook":
         jid = runner.start_job(int(params["host_id"]), params["playbook"], params.get("params") or {}, actor)
         return f"job #{jid} started ({params['playbook']} on host {params['host_id']})"
@@ -646,6 +646,12 @@ async def _read_answer(response: Any) -> None:
             if size > ANSWER_MAX:
                 raise AnswerTooLarge(f"its answer is larger than {ANSWER_MAX // MIB} MB")
     response._content = b"".join(parts)  # what aread() returns from now on
+
+
+def _input_tokens(usage: Any) -> int:
+    """Input tokens for the daily budget. The API reports what is written to the prompt cache and read from it apart from
+    input_tokens - in an investigation with several rounds nearly everything. It counts by its price: written 1.25 times, read a tenth."""
+    return round((usage.input_tokens or 0) + 1.25 * (usage.cache_creation_input_tokens or 0) + 0.1 * (usage.cache_read_input_tokens or 0))
 
 
 async def _run_anthropic(cfg: dict[str, Any], system: str, messages: list[dict[str, Any]], tool_exec: ToolExec,
@@ -680,7 +686,7 @@ async def _run_anthropic(cfg: dict[str, Any], system: str, messages: list[dict[s
                             dropped = True
                     if not dropped:
                         raise AIError(f"request rejected: {exc.message}") from exc
-            trace.append({"type": "usage", "input": resp.usage.input_tokens, "output": resp.usage.output_tokens,
+            trace.append({"type": "usage", "input": _input_tokens(resp.usage), "output": resp.usage.output_tokens,
                           "model": resp.model})
             if resp.stop_reason == "refusal":
                 cat = getattr(resp.stop_details, "category", None) if resp.stop_details else None
@@ -958,7 +964,7 @@ async def triage(event: str, severity: str, title: str, message: str, host: str,
             if pa is None:
                 continue
             pb = _pbs.PLAYBOOKS.get(pa.params.get("playbook", "")) if pa.action == "run_playbook" else None
-            what = (f"block {pa.params.get('ip')}" if pa.action == "block_ip" else f"run {pa.params.get('playbook')}")[:40]
+            what = (f"block {pa.params.get('network') or pa.params.get('ip')}" if pa.action == "block_ip" else f"run {pa.params.get('playbook')}")[:40]
             risk = "high" if pb is not None and pb.risk == "high" else "low"
             buttons += [{"action": "ai_approve", "params": {"proposal": pid, "risk": risk}, "label": f"Approve: {what}"},
                         {"action": "ai_reject", "params": {"proposal": pid}, "label": "Reject"}]

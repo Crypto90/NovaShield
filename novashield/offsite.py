@@ -15,17 +15,19 @@ from __future__ import annotations
 import asyncio
 import calendar
 import hashlib
+import io
 import logging
 import re
 import time
 import xml.etree.ElementTree as ET
-from typing import Any
+from typing import Any, AsyncIterator, BinaryIO
 from urllib.parse import quote, urlsplit
 
 import httpx
 from cryptography.exceptions import InvalidTag
 
 from . import backup
+from .config import get_settings
 from .crypto import get_vault
 from .db import session_scope
 from .integrations.base import parse_xml
@@ -36,7 +38,7 @@ log = logging.getLogger("novashield.offsite")
 DEFAULT: dict[str, Any] = {
     "enabled": False, "endpoint": "", "region": "us-east-1", "bucket": "", "prefix": "novashield/", "addressing": "path",
     "access_key_id": "", "include_key": False, "keep": 14, "interval_hours": 24,
-    "last_upload": "", "last_key": "", "last_size": 0, "last_error": "",
+    "last_upload": "", "last_key": "", "last_size": 0, "last_error": "", "last_try": 0.0,
 }
 SECRETS = ("secret_access_key", "passphrase")
 TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests inject a mock
@@ -55,7 +57,7 @@ def public_config(cfg: dict[str, Any]) -> dict[str, Any]:
     out = {k: v for k, v in cfg.items() if not k.endswith("_enc")}
     for k in SECRETS:
         out[f"{k}_set"] = bool(cfg.get(f"{k}_enc"))
-    return out
+    return {**out, "key_in_volume": get_settings().key_in_volume}
 
 
 def target_changed(cfg: dict[str, Any], values: dict[str, Any]) -> bool:
@@ -144,19 +146,28 @@ def _url(cfg: dict[str, Any], key: str = "", query: str = "") -> str:
     return base + path + (f"?{query}" if query else "")
 
 
-async def _request(cfg: dict[str, Any], method: str, url: str, body: bytes = b"") -> httpx.Response:
+async def _pieces(f: BinaryIO) -> AsyncIterator[bytes]:
+    while piece := await asyncio.to_thread(f.read, MIB):
+        yield piece
+
+
+async def _request(cfg: dict[str, Any], method: str, url: str, body: bytes | BinaryIO = b"") -> httpx.Response:
     from .integrations.aws import sigv4_headers
     from .netutil import Client, guard_request
 
     secret = get_vault().decrypt(cfg["secret_access_key_enc"], "offsite:secret_access_key")
-    sha = hashlib.sha256(body).hexdigest()
-    headers = sigv4_headers(method, url, cfg.get("region") or "us-east-1", "s3", cfg["access_key_id"], secret, body,
+    f = io.BytesIO(body) if isinstance(body, bytes) else body
+    size = f.seek(0, io.SEEK_END)
+    f.seek(0)
+    sha = (await asyncio.to_thread(hashlib.file_digest, f, "sha256")).hexdigest()
+    f.seek(0)
+    headers = sigv4_headers(method, url, cfg.get("region") or "us-east-1", "s3", cfg["access_key_id"], secret,
                             headers={"x-amz-content-sha256": sha})
-    if body:
-        headers["content-type"] = "application/octet-stream"
+    if size:
+        headers.update({"content-type": "application/octet-stream", "content-length": str(size)})
     async with Client(limit=ANSWER_MAX, total=UPLOAD_S, timeout=300, transport=TRANSPORT, event_hooks={"request": [guard_request]},
                                  headers={"User-Agent": "NovaShield"}) as c:
-        r = await c.request(method, url, content=body, headers=headers)
+        r = await c.request(method, url, content=_pieces(f) if size else None, headers=headers)
     if r.status_code >= 300:
         code = ""
         try:
@@ -232,16 +243,27 @@ async def _upload(cfg: dict[str, Any], by_hand: bool, clean_up: bool) -> dict[st
                 if not cfg.get("enabled"):  # nothing else makes room: shown on the page until the next upload
                     backup.remember("offsite", {"last_error": full})
                 return {"ok": False, "error": full, "outdated": len(old)}
-        blob = await asyncio.to_thread(backup.create_backup, passphrase, bool(cfg.get("include_key")))
-        key = f"{cfg['prefix']}novashield-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.nsbackup"
-        await _request(cfg, "PUT", _url(cfg, key), blob)
-        removed = 0
-        for name in outdated(cfg, await _list(cfg)) if clean_up else []:
-            await _request(cfg, "DELETE", _url(cfg, name))
-            removed += 1
-        status = {"last_upload": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), "last_key": key, "last_size": len(blob),
-                  "last_error": ""}
-        result = {"ok": True, "key": key, "size": len(blob), "removed": removed}
+        with await asyncio.to_thread(backup.create_backup, passphrase, bool(cfg.get("include_key"))) as f:
+            key = f"{cfg['prefix']}novashield-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.nsbackup"
+            size = f.seek(0, io.SEEK_END)
+            await _request(cfg, "PUT", _url(cfg, key), f)
+        removed, error = 0, ""
+        try:
+            for name in outdated(cfg, await _list(cfg)) if clean_up else []:
+                await _request(cfg, "DELETE", _url(cfg, name))
+                removed += 1
+        except (OffsiteError, httpx.HTTPError, ET.ParseError) as exc:  # the backup is there all the same: shown, no failed backup
+            error = f"the last backup was uploaded, but outdated copies could not be deleted: {str(exc) or type(exc).__name__}"[:300]
+        status = {"last_upload": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), "last_key": key, "last_size": size, "last_error": error}
+        result = {"ok": True, "key": key, "size": size, "removed": removed}
+        if not cfg.get("include_key") and get_settings().key_in_volume and not cfg.get("key_told"):
+            from .notify import notify
+
+            notify("backup", "high", "Off-site backups cannot be restored without the vault key",
+                   f"They do not contain it, and it exists only in {get_settings().data_dir / 'secret.key'}: when this machine is lost, so is the key. "
+                   "Tick 'Include the vault key' (the backups are encrypted with your passphrase) or keep a copy of that file somewhere else.",
+                   dedup_key="offsite-key", link_path="/#/settings/backup")
+            status["key_told"] = True
     except Exception as exc:  # noqa: BLE001 - also what goes wrong before the upload: no space, no key, a damaged database
         error = "the stored passphrase or key cannot be read - was NOVASHIELD_SECRET_KEY changed?" if isinstance(exc, InvalidTag) else \
             str(exc)[:300] if isinstance(exc, OffsiteError) else f"{type(exc).__name__}: {exc}"[:300]
@@ -256,8 +278,8 @@ async def test(cfg: dict[str, Any]) -> dict[str, Any]:
     """Write, list and delete a small test object - checks endpoint, bucket, keys and permissions."""
     key = f"{cfg['prefix']}novashield-connection-test.txt"
     try:
-        await _request(cfg, "PUT", _url(cfg, key), b"NovaShield off-site backup test\n")
         await _list(cfg)
+        await _request(cfg, "PUT", _url(cfg, key), b"NovaShield off-site backup test\n")
         await _request(cfg, "DELETE", _url(cfg, key))
     except (OffsiteError, httpx.HTTPError, ET.ParseError) as exc:
         return {"ok": False, "error": str(exc)[:300]}
@@ -265,7 +287,7 @@ async def test(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def due(cfg: dict[str, Any]) -> bool:
-    if not cfg.get("enabled"):
+    if not cfg.get("enabled") or 0 <= time.time() - (cfg.get("last_try") or 0) < 1800:
         return False
     last = cfg.get("last_upload") or ""
     if not last:

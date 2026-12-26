@@ -11,12 +11,14 @@ from threading import Lock
 
 from cryptography.exceptions import InvalidTag
 from fastapi import Depends, HTTPException, Request, Response
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .crypto import KdfBusy, get_vault, new_token, token_hash, verify_password
 from .db import get_db, session_scope
 from .models import ApiToken, User, UserSession, utcnow
+from .oidc import get_config as sso_config
 
 COOKIE_NAME = "ns_session"
 CSRF_HEADER = "x-novashield"
@@ -64,10 +66,8 @@ def client_ip(request: Request) -> str:
     peer = peer_ip(request)
     if not peer or not _trusted(peer):
         return peer
-    fwd = request.headers.get("x-forwarded-for")
-    hops = [h.strip() for h in fwd.split(",")][-32:] if fwd else []
-    if not hops and request.headers.get("x-real-ip"):
-        hops = [request.headers["x-real-ip"].strip()]
+    fwd = ",".join(request.headers.getlist("x-forwarded-for"))  # some proxies append to the client's line, others add one of their own
+    hops = [h.strip() for h in fwd.split(",")][-32:] if fwd else [h.strip() for h in request.headers.getlist("x-real-ip")[-1:]]
     ip = peer
     for hop in reversed(hops):
         c = clean_ip(hop)
@@ -285,6 +285,8 @@ def check_password(password: str, encoded: str, attempt: tuple) -> bool:
 
 
 def create_session(db: Session, user: User, ip: str, user_agent: str) -> str:
+    if user.role not in ROLE_LEVEL:  # the single sign-on provider has taken it back
+        raise HTTPException(403, "this account has no NovaShield role any more - ask an admin")
     token = new_token()
     db.add(
         UserSession(
@@ -337,7 +339,8 @@ def _from_session(db: Session, token: str) -> User | None:
         sid = sess.id
         _short_write(lambda w: w.query(UserSession).filter(UserSession.id == sid).delete())
         return None
-    return db.get(User, sess.user_id)
+    user = db.get(User, sess.user_id)
+    return user if user is not None and user.role in ROLE_LEVEL else None
 
 
 def _from_api_token(db: Session, token: str) -> tuple[User, ApiToken] | None:
@@ -345,7 +348,7 @@ def _from_api_token(db: Session, token: str) -> tuple[User, ApiToken] | None:
     if not row or (row.expires_at is not None and row.expires_at < utcnow()):
         return None
     user = db.get(User, row.user_id)
-    if user is None:
+    if user is None or user.role not in ROLE_LEVEL:
         return None
     _touch_token(row.id, row.token_hash)
     return user, row
@@ -424,6 +427,15 @@ def step_up(db: Session, request: Request, p: Principal, password: str | None) -
     throttle.success(attempt)
 
 
+def recheck_session(db: Session, request: Request) -> None:
+    """Right before something is written that gives access (a password, account, token, passkey, second factor). Checking a password
+    takes a while, and meanwhile an admin may have reset the account: then the session is gone and nothing is written. The
+    statement takes the write lock: a reset is saved before it, or removes what is written here."""
+    mine = db.query(UserSession).filter(UserSession.token_hash == token_hash(request.cookies.get(COOKIE_NAME) or ""))
+    if not mine.update({"expires_at": UserSession.expires_at}, synchronize_session=False):
+        raise HTTPException(401, "session expired")
+
+
 def revoke_access(db: Session, user_id: int, keep_session: str | None = None, factors: bool = False) -> None:
     """Sessions (except the current one) and API tokens of a user - after a password change or reset. `factors`:
     also 2FA and passkeys (an admin resetting a lost or compromised account)."""
@@ -439,6 +451,25 @@ def revoke_access(db: Session, user_id: int, keep_session: str | None = None, fa
         if u is not None:
             u.totp_enabled, u.totp_secret_enc = False, None
         db.query(Passkey).filter(Passkey.user_id == user_id).delete()
+
+
+# --------------------------------------------------------------------------- single sign-on accounts
+
+SSO_DAYS = 30  # passkeys and API tokens of these accounts work this long without another sign-in at the provider
+
+
+def sso_days(db: Session, user: User) -> int:
+    """How many of these days are left. All of them while single sign-on is switched off: nobody can sign in that way then."""
+    return SSO_DAYS - (utcnow() - user.last_sso).days if user.last_sso and sso_config(db)["enabled"] else SSO_DAYS
+
+
+def only_admin(db: Session, user: User) -> bool:
+    """No other admin gets in, neither with a password nor through a sign-in at the provider within SSO_DAYS. Such an account keeps its role
+    and its passkeys whatever the provider says: a mistake there or in the settings must not close NovaShield for everybody. Without a date
+    of the last single sign-on (accounts from before 0.6.4) the last sign-in counts."""
+    others = db.query(User.id).filter(User.id != user.id, User.role == "admin",
+                                      or_(User.oidc_sub.is_(None), func.coalesce(User.last_sso, User.last_login) > utcnow() - timedelta(days=SSO_DAYS)))
+    return user.role == "admin" and others.first() is None
 
 
 def require(role: str):

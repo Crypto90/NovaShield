@@ -227,6 +227,18 @@ def test_ports_other_machines_can_reach_come_first(lab):
     assert _listed(lab, reach * 3000)[2]["notes"] == []
 
 
+def test_a_port_that_many_processes_hold(lab):
+    """ss names the one that has opened it last. It is never cut off, however many others there are."""
+    held = lambda *names: _ss("tcp", "0.0.0.0:25").replace('("svc",pid=7,fd=3)', ",".join(f'("{n}",pid={2000 - i},fd=6)' for i, n in enumerate(names)))  # noqa: E731
+    quiet, _, _ = _listed(lab, [held("master")])
+    busy, _, _ = _listed(lab, [held(*["smtpd"] * 40, "postscreen", *["smtpd"] * 40, "master")])
+    (port,) = busy["listening"]
+    assert port["process"] == "master" and set(port["processes"]) == {"master", "postscreen", "smtpd"}
+    assert _drift(busy, quiet) == _drift(quiet, busy) == {}
+    busy["process_names"] = ["master", "nc", "smtpd"]
+    assert _drift(_listed(lab, [held(*["nc"] * 40)])[0], busy)["CHG-003"] == "tcp/25 (nc)"
+
+
 def test_more_ports_than_the_list_holds(lab):
     """The next scan does not take what was missing for new, and new TCP ports are still found."""
     before, _, _ = _listed(lab, [_ss("tcp", "0.0.0.0:22", "sshd"), _ss("udp", "0.0.0.0:53", "named")])
@@ -339,6 +351,11 @@ def _waf(messages, value):  # (0: an entry without them, the WAF left them out)
             {"message": "Inbound Anomaly Score Exceeded", "details": {"match": "", "ruleId": "949110", "data": "", "tags": []}}]} if messages else {})}}, separators=(",", ":"))
 
 
+def _html(matched):  # HTML somebody saves, by what a rule says it matched
+    return _waf(1, VALUE).replace('"modsecurity":"x"', '"modsecurity":"x","connector":"x","components":["OWASP_CRS/3.3.5\\""]').replace(
+        '"942100","data":"', f'"941130","data":"Matched Data: {matched} found within ARGS:t: ')
+
+
 def _waf2(messages, value):  # mod_security 2 (Apache)
     return json.dumps({"transaction": {"time": "22/Dec/2026:11:00:00.123456 +0000", "transaction_id": "x", "remote_address": "203.0.113.9"}, "request": {
         "request_line": "GET /a?b=c HTTP/1.1", "headers": {"User-Agent": "agent", "Cookie": value}, "body": [value]}, "response": {"status": 403, "headers": {}},
@@ -356,6 +373,8 @@ LONG = {  # line -> kind of event
     # a WAF that only detects, and the answer is the application's
     "waf-detects": (_waf(3, VALUE).replace('"http_code":200', '"http_code":403').replace('"modsecurity":"x"', '"modsecurity":"x","secrules_engine":"DetectionOnly"'), "waf_alert"),
     "waf-many": (_waf(400, VALUE[:600]), "waf_alert"),
+    "waf-editor": (_html("g;base64"), "waf_protocol"),
+    "waf-entity": (_html("<!ENTITY a SYSTEM"), "waf_alert"),
     "waf-apache": (_waf2(40, VALUE), "waf_block"),
     "waf-none": (_waf(0, VALUE), "waf_alert"),
     "waf-apache-none": (_waf2(0, VALUE), "waf_block"),
@@ -493,6 +512,59 @@ def test_a_log_that_does_not_answer_is_named_and_the_others_are_read(lab):
     facts, raw, sections = _collect(lab, edit=lambda t: t.replace("WAIT=20", "WAIT=2"))
     assert _paths(raw) == ["/a", "/c"] and "shield" in sections
     assert sections["notes"] == [f"{lab.root}/var/log/nginx/b-access.log did not answer within 2 seconds - it was not read"]
+
+
+def _written(path, text, ago):
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(text)
+    os.utime(path, (time.time() - ago,) * 2)
+
+
+def test_a_server_with_many_sites(lab):
+    """The WAF's log is always read, then the logs somebody wrote to last. What is left out is said, when there is something new in it."""
+    line = WEB.format(ip="203.0.113.7", url="/{}", ref="-", ua="curl")
+    var = lab.root / "var/log"
+    for n in range(48):  # the first ones are the newest: 0 to 44 since the last report
+        _written(var / f"nginx/site {n:02}.access.log", line.replace("{}", f"old{n}") * 2000 + line.replace("{}", str(n)), 60 + 10 * n)
+    _written(var / "novashield-waf/audit.log", line.replace("{}", "waf"), 90000)
+    _, raw, sections = _collect(lab, since=time.time() - 60 - 445)
+    paths = _paths(raw)
+    assert paths[0] == "/waf" and {p for p in paths if "old" not in p} == {"/waf", *(f"/{n}" for n in range(40))}
+    assert sections["notes"] == ["web logs: 5 more were written to and not read - there is room for 40"]
+    assert len(paths) == 1 + 40 * (48000 // 41)  # all of them together stay below what NovaShield takes
+    assert _collect(lab, since=time.time() - 300)[2]["notes"] == []
+
+
+def test_the_stream_follows_the_log_of_the_waf_and_every_site(lab):
+    var = lab.root / "var/log"
+    logs = [var / "novashield-waf/audit.log", *(var / f"nginx/site{n:02}.access.log" for n in range(30))]
+    for f in logs:
+        _written(f, "", 5)
+    p = subprocess.Popen(lab.argv("watch"), env=lab.env(), stdout=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        while p.stdout.readline() != "READY\n":
+            pass
+        time.sleep(1)
+        for f in logs:
+            with f.open("a") as out:
+                out.write(f"{f.parent.name}/{f.name}\n")
+        got, start = set(), time.monotonic()
+        while len(got) < len(logs) and time.monotonic() - start < 30:
+            line = p.stdout.readline()
+            if line.startswith("W "):
+                got.add(line[2:].strip())
+        assert got == {f"{f.parent.name}/{f.name}" for f in logs}
+    finally:
+        _end(p)
+
+
+def test_many_logs_that_do_not_answer(lab):
+    """A network mount that is gone, with the logs of all sites: less time for each, and the rest of the report arrives."""
+    _web_logs(lab, **{f"site{n:02}": "x\n" for n in range(14)})
+    lab.tool("tail", 'case "$*" in *-access.log) exec sleep 60 ;; esac\nexec /usr/bin/tail "$@"', log=False)
+    start = time.monotonic()
+    _, _, sections = _collect(lab, edit=lambda t: t.replace("WAIT=20", "WAIT=5"))
+    assert time.monotonic() - start < 38 and "shield" in sections and len(sections["notes"]) == 14
 
 
 SLOW_AWK = 'case "$*" in *"function fit"*) exec 5<&0; {}; exec {} "$@" <&5 ;; esac\nexec {} "$@"'

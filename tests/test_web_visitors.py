@@ -96,6 +96,20 @@ def test_a_few_requests_name_no_proxy(nginx):
     assert "many requests come from" not in lab.start().run("nginx_protection")
 
 
+def test_novashields_own_requests_name_no_proxy(nginx):
+    """Its uptime monitor and its scans can be the busiest visitor of a quiet site. What a proxy hands on of them does not hide the proxy."""
+    from novashield import monitors, selfaddr
+
+    own = ["NovaShield-Monitor/1.0", f"{selfaddr.SCANNER_UA}0.1 (+security self-assessment)"]
+    assert f'"{own[0]}"' in open(monitors.__file__, encoding="utf-8").read()
+    lab = nginx()
+    lab.site("a.example")
+    access_log(lab, ["198.51.100.5"], own)
+    assert "many requests come from" not in lab.start().run("nginx_protection")
+    access_log(lab, ["198.51.100.5"], own * 2 + ["a", "b", "c", "d"])
+    assert "many requests come from 198.51.100.5." in lab.run("nginx_protection")
+
+
 def test_the_waf_exemption_needs_the_address_of_the_visitor():
     rules = pbs._waf_allow(["198.51.100.0/24", "203.0.113.7/32", "2001:db8::/32", "2001:db8:1::5/128"]).splitlines()
     i = next(i for i, x in enumerate(rules) if "@ipMatch" in x)

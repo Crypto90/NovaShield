@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from .. import allowsync, engine, gate
+from .. import allowsync, engine, gate, shield
 from ..audit import audit
 from ..auth import Principal, require
 from ..db import DbRoute, get_db
@@ -29,12 +29,11 @@ from ..settings_store import get_setting, set_settings
 from .common import iso
 
 router = APIRouter(prefix="/api/waf", route_class=DbRoute)
-SAMPLE_RE = re.compile(r"^(\S+) (\S+) -> (\d+) \[([^\]]*)\]")
 RULE_RE = re.compile(r"[0-9]{1,9}")
 
 
 def _servers(db: Session, policy: dict[str, Any]) -> list[dict[str, Any]]:
-    out, want, before = [], pbs.waf_policy_hash(policy), pbs.waf_policy_hash(policy, 1)
+    out, want = [], pbs.waf_policy_hash(policy)
     for h in db.query(Host).filter(Host.kind == "linux").order_by(Host.name).all():
         scan = db.query(Scan).filter(Scan.host_id == h.id, Scan.status == "done").order_by(Scan.id.desc()).first()
         w = ((scan.facts if scan else {}) or {}).get("websites") or {}
@@ -42,34 +41,35 @@ def _servers(db: Session, policy: dict[str, Any]) -> list[dict[str, Any]]:
         if not web:
             continue
         access, has = engine.access_of(h), w.get("waf_policy") or ""
+        old = pbs.waf_rules_of(policy, has)
         out.append({"host_id": h.id, "name": h.name, "web": web, "waf": w.get("waf") or [], "mode": w.get("waf_mode") or "",
                     "foreign": bool(w.get("waf")) and not (w.get("waf_own") or has),  # a ModSecurity somebody configured there: left alone
-                    "policy": has, "in_sync": bool(w.get("waf")) and has == want, "old_rules": has == before,
-                    "waits": pbs.waf_waits(policy, w.get("waf_mode") or "") if has == before else "",
+                    "policy": has, "in_sync": bool(w.get("waf")) and has == want, "old_rules": bool(old),
+                    "waits": pbs.waf_waits(policy, w.get("waf_mode") or "", old) if old else "",
                     "can_run": gate.allows(access, "run"), "access": access.get("mode"), "tier": access.get("tier", "")})
     return out
 
 
-def _hits(db: Session, days: int = 7) -> list[dict[str, Any]]:
-    """WAF events grouped by rule and path - the place to spot false positives."""
+def _hits(db: Session, *kinds: str, days: int = 7) -> list[dict[str, Any]]:
+    """WAF events of these kinds grouped by rule and path - the place to spot false positives."""
     since = utcnow() - timedelta(days=days)
     groups: dict[tuple[str, str], dict[str, Any]] = defaultdict(lambda: {"count": 0, "ips": set(), "hosts": set(), "blocked": 0})
     names = {h.id: h.name for h in db.query(Host).all()}
-    for ev in db.query(ThreatEvent).filter(ThreatEvent.kind.in_(["waf_block", "waf_alert", "waf_body", "waf_protocol"]), ThreatEvent.ts >= since) \
+    for ev in db.query(ThreatEvent).filter(ThreatEvent.kind.in_(kinds), ThreatEvent.ts >= since) \
             .order_by(ThreatEvent.ts.desc()).limit(5000).all():
-        m = SAMPLE_RE.match(ev.sample or "")
+        m = shield.WAF_SAMPLE.match(ev.sample or "")
         if not m:
             continue
-        path = m.group(2).split("?")[0]
+        path = shield.waf_path(ev.kind, m.group(2))
         if len(m.group(2)) >= 160 and path == m.group(2):  # the sample is cut here: an exclusion for its folder still matches
             folder = path.rpartition("/")[0] + "/"
             path = folder if folder != "/" else path + "…"
-        for rid in [r.strip() for r in m.group(4).split(",") if RULE_RE.fullmatch(r.strip())][:3] or ["0"]:  # 0: the log does not name them
+        for rid in [r.strip() for r in m.group(4).split(",") if RULE_RE.fullmatch(r.strip())] or ["0"]:  # 0: the log does not name them
             g = groups[(rid, path)]
             g["count"] += ev.count or 1
             g["ips"].add(ev.ip)
             g["hosts"].add(names.get(ev.host_id, "?"))
-            g["blocked"] += 1 if ev.kind == "waf_block" or ev.kind == "waf_body" and m.group(3) in ("400", "413", "422") else 0
+            g["blocked"] += 1 if ev.kind == "waf_block" or m.group(5) or ev.kind == "waf_body" and m.group(3) in ("400", "413", "422") else 0
             g.setdefault("last", iso(ev.ts))
             g.setdefault("sample", (ev.sample or "")[:240])
     rows = [{"rule": int(rid), "path": path, "here": bool(pbs.WAF_PATH_RE.match(path)), "count": g["count"], "ips": len(g["ips"]), "hosts": sorted(g["hosts"])[:6],
@@ -80,7 +80,8 @@ def _hits(db: Session, days: int = 7) -> list[dict[str, Any]]:
 @router.get("")
 def overview(p: Principal = Depends(require("viewer")), db: Session = Depends(get_db)):
     policy = pbs.waf_policy_clean(get_setting(db, "waf_policy") or {})
-    return {"policy": policy, "hash": pbs.waf_policy_hash(policy), "servers": _servers(db, policy), "hits": _hits(db),
+    return {"policy": policy, "hash": pbs.waf_policy_hash(policy), "servers": _servers(db, policy), "hits": _hits(db, "waf_block", "waf_alert", "waf_body"),
+            "protocol": _hits(db, "waf_protocol"),
             "known_exclusions": sorted(pbs.WAF_EXCLUSIONS), "size_rule": pbs.WAF_SIZE_RULE}
 
 

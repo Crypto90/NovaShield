@@ -174,7 +174,7 @@ const VIEWS = {
         <div class="grid g2" style="margin-top:10px"><div class="field"><label>Max actions / hour</label><input name="max_actions_per_hour" type="number" value="${c.max_actions_per_hour}"></div>
           <div class="field"><label>Max incidents / hour</label><input name="max_incidents_per_hour" type="number" value="${c.max_incidents_per_hour}"></div></div>
         <div class="grid g2"><div class="field"><label>Max tokens / day (all AI use, 0 = no limit)</label><input name="max_tokens_per_day" type="number" value="${c.max_tokens_per_day}">
-            <div class="help">Today: ${((c.usage_today || {}).tokens || 0).toLocaleString()} tokens. When reached, the AI pauses until midnight UTC - alerts and the Active Shield go on.</div></div>
+            <div class="help">Today: ${((c.usage_today || {}).tokens || 0).toLocaleString()} tokens. What the provider reads again from its cache counts a tenth, as in the price. When reached, the AI pauses until midnight UTC - alerts and the Active Shield go on.</div></div>
           <div class="field"><label>Max Autopilot investigations / day</label><input name="max_incidents_per_day" type="number" value="${c.max_incidents_per_day}">
             <div class="help">Today: ${(c.usage_today || {}).incidents || 0}. IPv6 attackers count per /64, so one rotating attacker is one incident.</div></div></div>
         <label class="check"><input type="checkbox" name="daily_briefing" ${c.daily_briefing ? "checked" : ""}> Daily AI security briefing to your phone (07:00)</label>

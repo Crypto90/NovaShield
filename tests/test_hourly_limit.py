@@ -252,6 +252,22 @@ def test_nothing_is_forgotten_when_novashield_stops(phone):
     assert sorted(phone.titles()) == ["2 more alerts, first: New user account created: u5 on web1", "Active Shield: 3 attackers blocked in the last 60 min"]
 
 
+def test_messages_from_threads_are_waited_for_when_novashield_stops(phone, monkeypatch):
+    """What the logs say - logins, accounts, blocks - is told by worker threads."""
+    send = notify.send
+
+    async def slow(*a):
+        await asyncio.sleep(0.05)
+        await send(*a)
+    monkeypatch.setattr(notify, "send", slow)
+
+    async def stopping():
+        await asyncio.to_thread(notify.notify, "login", "high", "SSH login from new address on web1")
+        await notify.stop()
+        return phone.titles()
+    assert phone.loop.run_until_complete(stopping()) == ["SSH login from new address on web1"]
+
+
 def test_the_promised_end_comes_also_when_novashield_stops_and_the_hour_is_used_up(phone):
     """Two websites keep changing, one more message about each was promised, and all websites together have had their share of the hour."""
     sites = {1: "Shop", 2: "Mail"}
@@ -409,6 +425,71 @@ def test_over_while_the_service_was_away(phone, monkeypatch, works_after, late):
         phone.later(1, step=1)
     (_, n), = phone.got
     assert n.title == "web1 is unreachable" and n.message.startswith(f"({late}")
+
+
+@pytest.fixture()
+def tries(phone, monkeypatch):
+    """The waits between two attempts: each lasts until the test ends it."""
+    waits = []
+
+    class Aio:
+        def __getattr__(self, name):
+            async def sleep(seconds):
+                if seconds:
+                    waits.append(asyncio.get_running_loop().create_future())
+                    await waits[-1]
+                await asyncio.sleep(0)
+            return sleep if name == "sleep" else getattr(asyncio, name)
+    monkeypatch.setattr(notify, "asyncio", Aio())
+    phone.wants("low")
+    return waits
+
+
+@pytest.mark.parametrize("seconds,remark", [(13 * 60, "over by now, delivered 13 min late"), (59, "over by now"), (1, "over by now")])
+def test_nobody_hears_the_end_before_the_beginning(phone, tries, seconds, remark):
+    """The line is away as well: the outage is tried again after a while, and what comes in between was told first."""
+    phone.refuse = ConnectionError("no route")
+    phone.tell("host_down", "high", "db1 is unreachable", "db1", "down:1", message="timed out")
+    phone.now, phone.refuse = phone.now + seconds, None  # ... and the line is back
+    phone.tell("host_up", "low", "web1 is reachable again", host="web1", key="up:2")
+    phone.tell("host_up", "low", "db1 is reachable again", host="db1", key="up:1")
+    assert len(tries) == 1 and phone.titles() == ["web1 is reachable again"]
+    phone.do(tries[0].set_result, None)
+    (_, n), = phone.got
+    assert (n.title, n.message) == ("db1 is unreachable", f"({remark} - the first attempt failed)\ntimed out")
+    phone.titles()
+    phone.tell("host_down", "high", "db1 is unreachable", host="db1", key="down:1")
+    phone.tell("host_up", "low", "db1 is reachable again", host="db1", key="up:1")
+    assert phone.titles() == ["db1 is unreachable", "db1 is reachable again"]
+
+
+@pytest.mark.parametrize("attempt", [1, 2])
+@pytest.mark.parametrize("arrives", [True, False])
+def test_the_end_while_the_beginning_is_being_sent(phone, tries, monkeypatch, attempt, arrives):
+    """Nobody knows yet whether it arrives, and it can no longer say that it is over: the end is a message of its own."""
+    send = notify.send
+
+    async def slow(kind, cfg, n):
+        if n.title == "site is down":
+            sent.append(asyncio.get_running_loop().create_future())
+            await sent[-1]
+        await send(kind, cfg, n)
+    sent = []
+    monkeypatch.setattr(notify, "send", slow)
+    phone.tell("monitor_down", "high", "site is down", key="mon:3:down")
+    if attempt == 2:
+        phone.do(sent[0].set_exception, ConnectionError("no route"))
+        phone.do(tries[0].set_result, None)
+    phone.tell("monitor_up", "low", "site is up", key="mon:3:up")
+    assert len(sent) == attempt and phone.titles() == ["site is up"]
+    if arrives:
+        phone.do(sent[-1].set_result, None)
+        assert [(n.title, n.message) for _, n in phone.got] == [("site is down", "")]
+    else:
+        phone.do(sent[-1].set_exception, ConnectionError("no route"))
+        phone.do(tries[-1].set_result, None)
+        phone.do(sent[-1].set_result, None)
+        assert [(n.title, n.message) for _, n in phone.got] == [("site is down", "(over by now - the first attempt failed)")]
 
 
 @pytest.mark.parametrize("answer,minutes", [(ConnectionError("no route"), 5), (TimeoutError("timed out"), 5), (httpx.ConnectTimeout("no answer"), 5), (notify.DeliveryError(503), 5), (notify.DeliveryError(503, retry_after=600), 10),

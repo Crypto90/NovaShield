@@ -265,7 +265,15 @@ async def finish(cfg: dict[str, Any], code: str, state: str, browser: str = "") 
         return verify_jwt(id_token, await jwks(meta["jwks_uri"], force=True), cfg["issuer"], cfg["client_id"], pend["nonce"])
 
 
-def map_role(cfg: dict[str, Any], claims: dict[str, Any]) -> str | None:
+def unverified(cfg: dict[str, Any], claims: dict[str, Any]) -> str:
+    """Roles go by the e-mail address, and the provider does not say that it is confirmed."""
+    if cfg.get("role_claim") != "email" or claims.get("email_verified") is True:
+        return ""
+    return " - the provider does not confirm its e-mail address (email_verified)"
+
+
+def map_role(cfg: dict[str, Any], claims: dict[str, Any], known: str | None = None) -> str | None:
+    """The role the provider gives this account (None: no access). `known`: the one it has now."""
     email = str(claims.get("email") or "")
     if cfg.get("allowed_domains"):
         allowed = {d.lower().lstrip("@") for d in cfg["allowed_domains"]}
@@ -279,10 +287,12 @@ def map_role(cfg: dict[str, Any], claims: dict[str, Any]) -> str | None:
             return None
     raw = claims.get(cfg.get("role_claim") or "groups")
     values = {str(x) for x in (raw if isinstance(raw, list) else [raw] if raw else [])}
-    if values & set(cfg.get("admin_values") or []):
-        return "admin"
-    if values & set(cfg.get("operator_values") or []):
-        return "operator"
+    role = "admin" if values & set(cfg.get("admin_values") or []) else "operator" if values & set(cfg.get("operator_values") or []) else None
+    if role and unverified(cfg, claims):
+        # such an address gives nobody more than the account has now, but it can take away
+        role = min(role, known, key=("viewer", "operator", "admin").index) if known else None
+    if role:
+        return role
     return None if cfg.get("default_role") == "none" else cfg.get("default_role", "viewer")
 
 

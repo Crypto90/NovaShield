@@ -39,7 +39,7 @@ class Lab:
         async def lookup(pkgs, eco):
             if isinstance(self.vulns, Exception):
                 raise self.vulns
-            return copy.deepcopy(self.vulns)
+            return copy.deepcopy(self.vulns), 0
 
         monkeypatch.setattr(engine, "all_settings", lambda db: {**settings(db), "osv_enabled": True, "external_scan_enabled": True})
         monkeypatch.setattr(engine, "run_collect", collect)

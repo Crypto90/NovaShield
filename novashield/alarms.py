@@ -11,7 +11,8 @@ the last minute says so too), Windows servers with every scan.
 Every change of level is notified once (escalation, de-escalation is silent) and the return to
 normal is notified too - when the value is below and was so for most of the time a warning takes: a
 short dip does not end an alarm, a short peak does not keep it. Without enough measurements to tell,
-an alarm stays what it is. A trend forecast warns days before a disk runs full.
+an alarm stays what it is. A trend forecast warns days before a disk runs full; that is over when the disk would last twice as
+long, or grows half as fast, for a whole day: logs that are rotated at night make every trend go up and down.
 
 Health problems without a level (PROBLEMS: they are there or not) are told the same way: when one begins and when it is over.
 
@@ -98,8 +99,9 @@ def _sustained_level(samples: list, get, warn: float, crit: float, minutes: floa
     return level, current
 
 
-def disk_forecast(samples: list[HealthSample], now: datetime) -> float | None:
-    """Days until the fullest disk reaches 100 %, from the linear trend of the last week (None = not filling up)."""
+def disk_forecast(samples: list[HealthSample], now: datetime, least: float = 0.3) -> float | None:
+    """Days until the fullest disk reaches 100 %, from the linear trend of the last week (None: it grows by less than ``least``
+    percentage points a day)."""
     pts = [((s.ts - now).total_seconds() / 86400.0, float(s.disk_pct)) for s in samples
            if s.disk_pct is not None and s.ts >= now - timedelta(days=7)]
     if len(pts) < 6 or pts[-1][0] - pts[0][0] < 1.0:  # need at least a day of data
@@ -110,7 +112,7 @@ def disk_forecast(samples: list[HealthSample], now: datetime) -> float | None:
     if var <= 0:
         return None
     slope = sum((p[0] - mx) * (p[1] - my) for p in pts) / var  # percentage points per day
-    if slope < 0.3:
+    if slope < least:
         return None
     return max(0.0, (100.0 - pts[-1][1]) / slope)
 
@@ -244,13 +246,19 @@ def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str,
         if key in parts and samples and now - samples[-1].ts <= gap and get(samples[-1]) is not None:
             lv, val = _sustained_level(samples, get, w, c, minutes, now, crit_minutes, gap, (before.get(key) or {}).get("level", "ok"))
             found[key] = (lv, title, round(val, 2) if isinstance(val, float) else val, "" if key == "load" else "%")
-    days = disk_forecast(samples, now) if "forecast" in parts else None
+    state = dict(before)
     horizon = float(s.get("health_disk_forecast_days", 7) or 0)
     if horizon > 0 and "forecast" in parts:
-        lv = "warn" if days is not None and days < horizon else "ok"
-        found["disk_forecast"] = (lv, "Disk filling up", round(days, 1) if days is not None else None, " days left")
+        told = state.get("disk_forecast")
+        margin = 2 if told else 1
+        days = disk_forecast(samples, now, 0.3 / margin)
+        filling = days is not None and days < horizon * margin
+        if told:
+            good = "" if filling else told.get("good") or now.isoformat()  # since when it no longer looks like it
+            state["disk_forecast"] = {**told, "good": good}
+            filling = not good or now - datetime.fromisoformat(good) < timedelta(days=1)
+        found["disk_forecast"] = ("warn" if filling else "ok", "Disk filling up", round(days, 1) if days is not None else None, " days left")
 
-    state = dict(before)
     link = f"/#/hosts/{host.id}"
     for key, (lv, title, val, unit) in found.items():
         prev = (state.get(key) or {}).get("level", "ok")

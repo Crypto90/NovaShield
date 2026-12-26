@@ -50,6 +50,15 @@ def key(db) -> tuple[str, str]:
     return get_vault().decrypt(row.value["private"], "sensor"), row.value["public"]
 
 
+def fingerprint(db) -> str:
+    """Of the key above, as ssh-keygen shows it. "" while there is none."""
+    row = db.get(Setting, KEY_SETTING)
+    try:
+        return asyncssh.import_public_key(row.value["public"]).get_fingerprint()
+    except (AttributeError, KeyError, TypeError, asyncssh.KeyImportError):
+        return ""
+
+
 def ports(params: dict[str, Any], ssh_ports: list[int] | None = None) -> tuple[int, list[int]]:
     """(SSH honeypot port or 0, decoy TCP ports), validated - raises ValueError."""
     def one(v: Any) -> int:
@@ -78,6 +87,12 @@ def ports(params: dict[str, Any], ssh_ports: list[int] | None = None) -> tuple[i
 
 def state(host: Host) -> dict[str, Any]:
     return dict((host.options or {}).get("honeypot_sensor") or {})
+
+
+def decoys(host: Host) -> set[int]:
+    """The ports its sshd opens for NovaShield. (After a broken connection sshd may keep them for a while.)"""
+    cfg = state(host)
+    return {p for p in (cfg.get("ssh"), *(cfg.get("tcp") or [])) if p}
 
 
 def job_done(db, host: Host, params: dict[str, Any], status: str, output: str) -> None:

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import base64
+import re
+from collections import Counter
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,14 +23,19 @@ def command(since: int = 0) -> str:
     return f"powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {enc}"
 
 
-# end of (home/pro) support for client releases, end of extended support for servers
+# End of support (dates of endoflife.date, December 2026, which follows Microsoft's life-cycle pages). Clients: Home and Pro; Enterprise,
+# Education and IoT Enterprise get more; the LTSC editions (EnterpriseS) have dates of their own. Servers: end of extended support.
 CLIENT_EOL = {("10", "22H2"): "2025-10-14", ("11", "21H2"): "2023-10-10", ("11", "22H2"): "2024-10-08", ("11", "23H2"): "2025-11-11",
-              ("11", "24H2"): "2026-10-13", ("11", "25H2"): "2027-10-12"}
-SERVER_EOL = {"2012": "2023-10-10", "2016": "2027-01-12", "2019": "2029-01-09", "2022": "2031-10-14", "2025": "2034-10-10"}
-ENTERPRISE_EXTRA = {("11", "24H2"): "2027-10-12", ("11", "23H2"): "2026-11-10", ("11", "22H2"): "2025-10-14"}
+              ("11", "24H2"): "2026-10-13", ("11", "25H2"): "2027-10-12", ("11", "26H1"): "2028-03-14", ("11", "26H2"): "2028-10-10"}
+SERVER_EOL = {"2012": "2023-10-10", "2016": "2027-01-12", "2019": "2029-01-09", "2022": "2031-10-14", "2025": "2034-11-14"}
+ENTERPRISE_EXTRA = {("10", "21H2"): "2024-06-11", ("11", "21H2"): "2024-10-08", ("11", "22H2"): "2025-10-14", ("11", "23H2"): "2026-11-10",
+                    ("11", "24H2"): "2027-10-12", ("11", "25H2"): "2028-10-10", ("11", "26H1"): "2029-03-13", ("11", "26H2"): "2029-10-09"}
+LTSC_EOL = {"1507": "2025-10-14", "1607": "2026-10-13", "1809": "2029-01-09", "21H2": "2027-01-12", "24H2": "2029-10-09"}
+IOT_LTSC_EOL = {**LTSC_EOL, "21H2": "2032-01-13", "24H2": "2034-10-10"}
+OLD_BUILDS = {"10240": "1507", "14393": "1607", "17763": "1809"}  # LTSC releases from before Windows wrote down a DisplayVersion
 
 
-def eol(caption: str, display: str, edition: str) -> date | None:
+def eol(caption: str, display: str, edition: str, build: str = "") -> date | None:
     cap = caption or ""
     if "Server" in cap:
         for year, d in SERVER_EOL.items():
@@ -38,10 +45,14 @@ def eol(caption: str, display: str, edition: str) -> date | None:
     major = "11" if "Windows 11" in cap else "10" if "Windows 10" in cap else ""
     if not major:
         return None
+    ed = (edition or "").lower()
+    if re.fullmatch(r"(iot)?enterprisesn?(eval)?", ed):
+        d = (IOT_LTSC_EOL if ed.startswith("iot") else LTSC_EOL).get(display or OLD_BUILDS.get(build, ""))
+        return date.fromisoformat(d) if d else None
+    if ed.startswith(("enterprise", "education", "iotenterprise", "serverrdsh")) and (major, display) in ENTERPRISE_EXTRA:
+        return date.fromisoformat(ENTERPRISE_EXTRA[(major, display)])
     if major == "10" and display != "22H2":
         return date(2023, 6, 13)  # every older Windows 10 release is out of support
-    if (edition or "").lower().startswith(("enterprise", "education")) and (major, display) in ENTERPRISE_EXTRA:
-        return date.fromisoformat(ENTERPRISE_EXTRA[(major, display)])
     d = CLIENT_EOL.get((major, display))
     return date.fromisoformat(d) if d else None
 
@@ -52,7 +63,7 @@ def items(value: Any, kind: type) -> list:
     return [str(v) if kind is str else v for v in out if isinstance(v, (str, int, float) if kind is str else kind)]
 
 
-LISTS = {"av": str, "admins": str, "pwNeverExpires": str, "stoppedAuto": str, "firewall": dict, "bitlocker": dict,
+LISTS = {"av": str, "avNotOn": str, "admins": str, "pwNeverExpires": str, "stoppedAuto": str, "firewall": dict, "bitlocker": dict,
          "pending": dict, "listening": dict, "failedLogons": dict}
 OBJECTS = ("os", "defender", "rdp", "smb", "uac", "builtinAdmin", "lastHotfix", "autoUpdate", "health")
 
@@ -68,11 +79,23 @@ def tidy(w: dict[str, Any]) -> dict[str, Any]:
                  for d in items(h.get("disks"), dict)]
         w["health"] = {**h, "disks": disks, **{k: number(h[k], 0, high, None) for k, high in
                        (("cpu", 100), ("nproc", 100_000), ("memTotalMB", 1e12), ("memFreeMB", 1e12)) if h.get(k) is not None}}
+    w.update({k: int(number(w[k], 0, 1e6)) for k in ("users", "failedNoAddress", "sshFailures", "sshOther") if w.get(k) is not None})
     if w.get("defender"):
         w["defender"] = {**w["defender"], "sigAgeDays": number(w["defender"].get("sigAgeDays"), 0, 1e6, None)}
     if w.get("listening"):
         w["listening"] = [{**l, "port": int(number(l.get("port"), 1, 65535))} for l in w["listening"] if number(l.get("port"), 1, 65535)]
     return w
+
+
+def logons(w: dict[str, Any]) -> dict[str, Any]:
+    """What the report says about logons, for the Active Shield. sshd's own lines do not stay with the scan, only which addresses failed."""
+    from ..models import utcnow
+    from ..shield import parse_ssh_line
+
+    now = utcnow()
+    ssh = [e for line in clean(items(w.pop("ssh", None), str)[:5000]) if (e := parse_ssh_line(line, "+0000", now))]
+    w["sshFailed"] = [{"ip": ip, "count": n} for ip, n in Counter(e.ip for e in ssh if e.kind != "ssh_login").most_common(50)]
+    return {"win_failed": w.get("failedLogons") or [], "win_ssh": ssh, "win_now": w.get("now")}
 
 
 def to_facts(w: dict[str, Any]) -> dict[str, Any]:
@@ -107,16 +130,20 @@ def to_facts(w: dict[str, Any]) -> dict[str, Any]:
     if facts["health"]["mem_pct"] is None:
         facts["health"].pop("mem_pct")
     pend = w.get("pending") or []
-    d = w.get("defender") or {}
+    d, rdp = w.get("defender") or {}, w.get("rdp") or {}
+
+    def shown(value: Any, on: str, off: str) -> str:
+        return "unknown" if value is None else on if value else off
     facts["inventory"] = {"sections": [
         section_kv("System", {"OS": pretty, "Build": f"{o.get('build')}.{o.get('ubr')}", "Edition": o.get("edition"), "Last boot": o.get("lastBoot"),
                               "Last update installed": f"{(w.get('lastHotfix') or {}).get('id', '')} {(w.get('lastHotfix') or {}).get('installed', '')}"}),
         section_kv("Protection", {"Defender": "on" if d.get("enabled") else "off", "Real-time": "on" if d.get("realtime") else "off",
                                   "Signature age (days)": d.get("sigAgeDays"), "Tamper protection": "on" if d.get("tamper") else "off",
                                   "Other antivirus": ", ".join(w.get("av") or []) or "-",
-                                  "Firewall": ", ".join(f"{p['name']}: {'on' if p['enabled'] else 'OFF'}" for p in w.get("firewall") or []),
-                                  "RDP": ("on" + (" (NLA)" if (w.get("rdp") or {}).get("nla") else " (no NLA!)")) if (w.get("rdp") or {}).get("enabled") else "off",
-                                  "SMBv1": "ON" if (w.get("smb") or {}).get("v1") else "off", "UAC": "on" if (w.get("uac") or {}).get("enabled") else "OFF",
+                                  "Firewall": (", ".join(f"{p['name']}: {'on' if p['enabled'] else 'OFF'}" for p in w.get("firewall") or []) or "unknown")
+                                  + f" (service: {w.get('firewallService') or 'unknown'})",
+                                  "RDP": shown(rdp.get("enabled"), "on (NLA)" if rdp.get("nla") else "on (no NLA!)", "off"),
+                                  "SMBv1": shown((w.get("smb") or {}).get("v1"), "ON", "off"), "UAC": shown((w.get("uac") or {}).get("enabled"), "on", "OFF"),
                                   "BitLocker": ", ".join(f"{b['mount']} {b['status']}" for b in w.get("bitlocker") or []) or "-"}),
         section_table("Pending Windows updates", ["Update", "Severity", "KB", "Security"],
                       [[u.get("title"), u.get("severity") or "", u.get("kb"), "yes" if u.get("security") else ""] for u in pend]),

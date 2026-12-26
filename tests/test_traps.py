@@ -4,7 +4,6 @@
 import os
 import re
 import shutil
-import socket
 import subprocess
 import time
 import urllib.request
@@ -18,6 +17,7 @@ from novashield.db import session_scope
 from novashield.models import Host, ThreatEvent, ThreatIP, TrapBait, TrapHit, utcnow
 from novashield.remediation import playbooks as pbs
 from novashield.settings_store import DEFAULTS, all_settings
+from ports import free_port
 
 SCANNER = Path(shield.__file__).parent / "scanner"
 CI = os.environ.get("GITHUB_ACTIONS") == "true"
@@ -389,12 +389,6 @@ def _info(place, hid):
         return traps.playbook_info(db, db.get(Host, hid), next(k for k, v in traps.PLAYBOOKS.items() if v == place))
 
 
-def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def _get(port, path):
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
@@ -433,7 +427,7 @@ def test_real_nginx_serves_the_traps(host, tmp_path):
         pytest.skip("no nginx")
     info = _info("web", host)
     http, server = traps.nginx_conf(info)
-    port = _free_port()
+    port = free_port()
     (tmp_path / "www").mkdir()
     (tmp_path / "www" / "index.html").write_text("hello")
     (tmp_path / "traps-http.conf").write_text(http)
@@ -489,7 +483,7 @@ def test_real_apache_serves_the_traps(host, tmp_path):
         (web / name).write_text(body)
     (tmp_path / "www").mkdir()
     (tmp_path / "www" / "index.html").write_text("hello")
-    port = _free_port()
+    port = free_port()
     load = "\n".join(f"LoadModule {m}_module {mods}/mod_{m}.so" for m in
                      ("mpm_prefork" if os.path.exists(f"{mods}/mod_mpm_prefork.so") else "mpm_event", "authz_core", "authz_host", "dir", "mime", "alias", "include", "setenvif", "log_config",
                       "rewrite", "unixd") if os.path.exists(f"{mods}/mod_{m}.so"))
@@ -823,7 +817,7 @@ def test_tarpit_keeps_bots_waiting(monkeypatch, sent):
     monkeypatch.setattr(honeypot, "note", lambda *a, **k: None)
 
     async def scenario():
-        port = _free_port()
+        port = free_port()
         honeypot.set_tarpit(True)
         try:
             await honeypot.reconfigure([port])

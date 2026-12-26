@@ -12,9 +12,10 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
+from . import findings, shield
 from .models import (AIIncident, Finding, HoneypotSession, Host, Job, Monitor, Scan, Setting, ThreatEvent, ThreatIP,
                      utcnow)
 
@@ -37,7 +38,7 @@ def build(db: Session, days: int = 7) -> dict[str, Any]:
     start = end - timedelta(days=days)
     hosts_out = []
     new_total, fixed_total = 0, 0
-    crit_open = high_open = 0
+    crit_open = high_open = open_changes = 0
     sec_updates = crit_cves = 0
     certs = []
     for h in db.query(Host).order_by(Host.name).all():
@@ -53,6 +54,8 @@ def build(db: Session, days: int = 7) -> dict[str, Any]:
         fixed = [{"check_id": k, "title": t, "severity": s} for k, (t, s) in prev.items() if k not in cur]
         new_total += len(new)
         fixed_total += len(fixed)
+        changed = findings.changes(db, h.id, start)
+        open_changes += sum(c["open"] for c in changed)
         summ = latest.summary or {}
         counts = summ.get("counts", {})
         crit_open += counts.get("critical", 0)
@@ -66,13 +69,14 @@ def build(db: Session, days: int = 7) -> dict[str, Any]:
                           "score_before": base.score if base else None,
                           "delta": (latest.score - base.score) if base and latest.score is not None and base.score is not None else None,
                           "critical": counts.get("critical", 0), "high": counts.get("high", 0),
-                          "new": new[:8], "fixed": fixed[:8], "fixed_count": len(fixed), "status": h.status})
+                          "new": new[:8], "fixed": fixed[:8], "fixed_count": len(fixed), "status": h.status,
+                          "changes": changed[:12], "changes_count": len(changed)})
     scored = [x for x in hosts_out if x["score"] is not None]
     before = [x for x in hosts_out if x["score_before"] is not None]
     fleet = round(sum(x["score"] for x in scored) / len(scored)) if scored else None
     fleet_before = round(sum(x["score_before"] for x in before) / len(before)) if before else None
 
-    recent = ThreatEvent.ts >= start  # added up by the database: there may be very many
+    recent = and_(ThreatEvent.ts >= start, shield.ATTACKS)  # added up by the database: there may be very many
     kinds = Counter(dict(db.query(ThreatEvent.kind, func.sum(ThreatEvent.count)).filter(recent).group_by(ThreatEvent.kind).all()))
     # (not as "count distinct": SQLite would go through the index of all events ever stored)
     ips = len({ip for ip, in db.query(ThreatEvent.ip).filter(recent).yield_per(10000)})
@@ -90,7 +94,7 @@ def build(db: Session, days: int = 7) -> dict[str, Any]:
         "fleet": {"score": fleet, "score_before": fleet_before, "delta": (fleet - fleet_before) if fleet is not None and fleet_before is not None else None,
                   "systems": len(hosts_out), "critical_open": crit_open, "high_open": high_open,
                   "new_findings": new_total, "fixed_findings": fixed_total,
-                  "security_updates": sec_updates, "critical_cves": crit_cves},
+                  "security_updates": sec_updates, "critical_cves": crit_cves, "open_changes": open_changes},
         "hosts": sorted(hosts_out, key=lambda x: (x["score"] if x["score"] is not None else 999)),
         "attacks": {"events": sum(kinds.values()), "ips": ips, "blocked": blocked, "by_kind": kinds.most_common(8),
                     "countries": countries.most_common(8),
@@ -111,6 +115,8 @@ def summary_line(r: dict[str, Any]) -> str:
     parts.append(f"{f['new_findings']} new / {f['fixed_findings']} fixed findings")
     if f["critical_open"] or f["high_open"]:
         parts.append(f"open: {f['critical_open']} critical, {f['high_open']} high")
+    if f["open_changes"]:
+        parts.append(f"{f['open_changes']} change(s) nobody has confirmed")
     ups = [m["uptime"] for m in r["monitors"] if m["uptime"] is not None]
     if ups:
         parts.append(f"uptime {min(ups):.2f}% (worst site)")
@@ -132,7 +138,9 @@ def render_html(r: dict[str, Any], link: str = "") -> str:
         score = f"{e(h['grade'] or '-')} {h['score'] if h['score'] is not None else ''}"
         if h["delta"]:
             score += f" ({h['delta']:+d})"
-        changes = "<br>".join(e(f"NEW {x['severity']}: {x['title']}") for x in h["new"][:3])
+        changes = "<br>".join([e(f"NEW {x['severity']}: {x['title']}") for x in h["new"][:3]]
+                              + [e(f"{'NOT CONFIRMED' if c['open'] else 'changed'}, {c['at'][:10]}: {c['title']}: {c['what'][:90]}") for c in h["changes"][:4]]
+                              + ([f"... and {h['changes_count'] - 4} more changes"] if h["changes_count"] > 4 else []))
         if h["fixed_count"]:
             changes += f'<br><span style="color:#16a34a">{h["fixed_count"]} fixed</span>'
         td = '<td style="padding:6px 8px;border-bottom:1px solid #eee'

@@ -15,6 +15,7 @@ from novashield.api import host_routes
 from novashield.connectors.ssh import RunResult, SSHError, Target
 from novashield.db import session_scope
 from novashield.models import Credential, Finding, Host, RiskAcceptance, utcnow
+from novashield.remediation import playbooks
 from novashield.scanner import checks
 
 PUB = f"ssh-ed25519 {KEY_NS} novashield"
@@ -139,6 +140,12 @@ def test_an_account_somebody_uses_stays_as_it_is(server, case):
 def test_other_keys_and_shells_belong_to_somebody(server):
     server.person("alice", f"ssh-ed25519 {KEY_ALICE} alice", files=(), groups="", password="!")
     assert "it has other SSH keys" in server.install("alice").stdout
+    # the key of NovaShield's honeypot sensors can only listen on ports: that is known by its options, not by a comment
+    sensor = f"ssh-ed25519 {KEY_ALICE} novashield-honeypot-sensor"
+    server.person("bea", sensor, files=(), groups="", password="!")
+    assert "it has other SSH keys" in server.install("bea").stdout
+    server.person("cleo", playbooks.sensor_key_line(sensor, [2222], "192.0.2.5"), files=(), groups="", password="!")
+    assert "it has other SSH keys" not in server.install("cleo").stdout
     server.user("web")
     server.passwd.write_text(server.passwd.read_text().replace("/home/web:/bin/sh", "/home/web:/usr/sbin/nologin"))
     assert "it is an account of the system" in server.install("web").stdout

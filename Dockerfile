@@ -11,7 +11,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-compile -r requirements.txt \
+RUN pip install --no-compile --require-hashes --only-binary :all: -r requirements.txt \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin novashield \
  && mkdir -p /data && chown novashield:novashield /data && chmod 700 /data
 

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from novashield.remediation import playbooks as pbs
 
-TOOLS = ("awk basename cat chmod cp cut date dirname echo env false find grep head id install ls mkdir mktemp mv nohup printf readlink sed sort stat tail "
+TOOLS = ("awk basename cat chmod cp cut date dirname echo env false find grep head id install ls mkdir mktemp mv nohup printf readlink sed sha256sum sort stat tail "
          "tee touch tr true uname uniq wc").split()
 PATHS = re.compile(r"(?<![\w/.$}])/(etc|run|var|proc|usr/lib/sysctl\.d|lib/modules)\b")
 # deletes inside the folder only

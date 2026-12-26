@@ -54,6 +54,20 @@ def test_the_same_key_without_the_gate_is_named(lab):
     assert r.returncode == 0 and len(note) == 1 and str(root) in note[0] and len(root.read_text().splitlines()) == 2
 
 
+@pytest.mark.skipif(os.geteuid() != 0, reason="files of other accounts")
+def test_accounts_that_own_their_home_are_named_as_well(lab):
+    """The key of the gate still lets NovaShield in as somebody else: that was said only about files in directories of root."""
+    own = {}
+    for name, keys in (("alice", (ALICE, f"ssh-ed25519 {KEY_NS} admin")), ("bob", (ALICE,)), ("novashield", (lab.gate_line(),))):
+        own[name] = lab.user(name, *keys)
+        for f in (own[name].parent.parent, own[name].parent, own[name]):
+            os.chown(f, 4321, 4321)
+    r = lab.ssh("uninstall")
+    note = [l for l in r.stdout.splitlines() if l.startswith("NOTE")]
+    assert r.returncode == 0 and len(note) == 1 and str(own["alice"]) in note[0] and KEY_NS in own["alice"].read_text(), r.stdout
+    assert any(c.startswith("su -s sh -c cat") and " alice sh " in c for c in lab.calls())  # read with the rights of the account
+
+
 def test_the_temporary_copy_takes_the_line_of_the_gate_only(lab):
     """What NovaShield runs on a server with an older gate: the same key on other lines may be the owner's own."""
     own = f"ssh-ed25519 {KEY_NS} admin"

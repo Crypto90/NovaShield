@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Backups and snapshots of an earlier version: their database has fewer tables and columns than this one."""
 import dataclasses
+import io
 
 import pytest
 from sqlalchemy import create_engine, inspect, text
@@ -74,7 +75,7 @@ def made_with(key: str, tmp_path, monkeypatch, include_key: bool = True) -> tupl
         own = dataclasses.replace(get_settings(), secret_key=key)
         m.setattr(backup, "get_settings", lambda: own)
         m.setattr(backup, "snapshot_db", lambda dest: dest.write_bytes(db_file.read_bytes()))
-        blob = backup.create_backup(PASSPHRASE, include_key)
+        blob = backup.create_backup(PASSPHRASE, include_key).read()
         backup.encrypt_snapshot(db_file, snap)
     return blob, snap.read_bytes()
 
@@ -101,13 +102,13 @@ def check(pending) -> None:
 @pytest.mark.parametrize("include_key", [True, False])
 def test_a_backup_of_an_earlier_version_is_restored(tmp_path, monkeypatch, pending, include_key):
     blob, _ = made_with(get_settings().secret_key, tmp_path, monkeypatch, include_key)
-    assert "rekeyed" not in backup.stage_restore(blob, PASSPHRASE)
+    assert "rekeyed" not in backup.stage_restore(io.BytesIO(blob), PASSPHRASE)
     check(pending)
 
 
 def test_a_backup_of_an_earlier_version_with_another_vault_key_is_restored(tmp_path, monkeypatch, pending):
     blob, _ = made_with(OTHER_KEY, tmp_path, monkeypatch)
-    assert backup.stage_restore(blob, PASSPHRASE)["rekeyed"] == 5
+    assert backup.stage_restore(io.BytesIO(blob), PASSPHRASE)["rekeyed"] == 5
     check(pending)
 
 
@@ -127,12 +128,14 @@ def test_a_snapshot_of_an_earlier_version_is_restored(tmp_path, monkeypatch, pen
 def test_a_backup_that_cannot_be_used_leaves_nothing_behind(tmp_path, monkeypatch, pending):
     blob, _ = made_with(OTHER_KEY, tmp_path, monkeypatch, include_key=False)
     with pytest.raises(backup.BackupError, match="different vault key"):
-        backup.stage_restore(blob, PASSPHRASE)
+        backup.stage_restore(io.BytesIO(blob), PASSPHRASE)
     assert files(pending) == []
     whole = (tmp_path / "old.db").read_bytes()
     with pytest.raises(backup.BackupError, match="cannot be read"):
-        backup._stage_db(whole[:100] + b"\0" * (len(whole) - 100), None)
+        damaged = tmp_path / "damaged.db"
+        damaged.write_bytes(whole[:100] + b"\0" * (len(whole) - 100))
+        backup._stage_db(damaged, None)
     assert files(pending) == []
     blob, _ = made_with(OTHER_KEY, tmp_path, monkeypatch)  # and the next one is taken as it is
-    backup.stage_restore(blob, PASSPHRASE)
+    backup.stage_restore(io.BytesIO(blob), PASSPHRASE)
     check(pending)

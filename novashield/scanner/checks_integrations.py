@@ -4,14 +4,21 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from ..integrations.fritzbox import RISKY_FORWARD_PORTS
-from .checks import Context, Result, check, _pass
+from .checks import Context, Result, check, unread, _pass
 
 
 def _ver(v: str) -> tuple[int, ...]:
     return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3]) or (0,)
+
+
+def _refused(cid: str, errors: dict[str, str], hint: str) -> list[Result]:
+    """One finding that names what a device did not answer: the checks that need it are n/a and easily overlooked."""
+    return [Result(cid, "access", "Some information could not be read", "low", "warn",
+                   "The device refused these questions or did not answer them. What depends on them is shown as n/a.",
+                   evidence="; ".join(f"{k}: {v}" for k, v in errors.items())[:500], remediation=hint)] if errors else []
 
 
 # =========================================================================== FRITZ!Box
@@ -71,7 +78,10 @@ def fritzbox(ctx: Context) -> list[Result]:
             out.append(Result("FRB-007", "network", f"WPS enabled ({w.get('ssid')})", "medium", "warn",
                               "WPS makes joining easier - and for attackers too.", evidence=f"WPS mode: {w.get('wps')}",
                               remediation="Wi-Fi > Security > WPS: disable."))
-    return out
+    errors = f.get("errors") or {}
+    unread(out, {**dict.fromkeys(f.get("missing") or [], "this model does not offer it"), **errors},
+           {"update state": ("FRB-001",), "remote access": ("FRB-002",), "UPnP": ("FRB-004",), "port forwardings": ("FRB-005",)})
+    return out + _refused("FRB-008", errors, "NovaShield's FRITZ!Box user needs the right 'FRITZ!Box settings' (System > FRITZ!Box Users).")
 
 
 # =========================================================================== Portainer
@@ -119,10 +129,21 @@ def portainer(ctx: Context) -> list[Result]:
         out.append(Result("PTN-004", "access", "Rights of NovaShield's Portainer token", "low", "unknown",
                           "Portainer did not say which user the token belongs to (/api/users/me failed), so its rights are unknown.",
                           remediation="Check the token's user in Portainer > Users."))
-    return out
+    errors = p.get("errors") or {}
+    unread(out, errors, {"environments": ("PTN-001",), "containers": ("PTN-002",), "container details": ("PTN-002",)})
+    return out + _refused("PTN-005", errors, "Give the token's user access to these environments (Portainer > Environments > Manage access).")
 
 
 # =========================================================================== OPNsense
+
+
+def _day(text: str | None) -> date | None:
+    """The day of a time as `date` prints it: "Tue Dec 22 09:15:03 CET 2026"."""
+    m = re.search(r"\b([A-Z][a-z]{2}) +(\d{1,2}) \d\d:\d\d:\d\d .*\b(\d{4})$", text or "")
+    try:
+        return datetime.strptime(" ".join(m.groups()), "%b %d %Y").date() if m else None
+    except ValueError:
+        return None
 
 
 @check(kind="opnsense")
@@ -131,18 +152,27 @@ def opnsense(ctx: Context) -> list[Result]:
     if not o:
         return []
     out: list[Result] = []
+    version, latest, checked = o.get("version") or "", o.get("latest") or "", _day(o.get("last_check"))
+    title, how = "OPNsense updates available", ("System > Firmware > Status > Check for updates. So that OPNsense looks every day: System > Settings > Cron, "
+                                                "command 'Firmware update check'.")
     if o.get("updates") or o.get("status") in ("update", "upgrade"):
-        out.append(Result("OPN-001", "updates", "OPNsense updates available", "high", "fail",
+        out.append(Result("OPN-001", "updates", title, "high", "fail",
                           f"{o.get('updates') or 'Some'} package updates pending. {o.get('status_msg', '')}",
-                          remediation="System > Firmware > Updates (reboot may be required)."))
+                          remediation="System > Firmware > Updates" + (" (it restarts the firewall)." if o.get("needs_reboot") else ".")))
+    elif _ver(latest) > _ver(version.split("_")[0]):  # OPNsense fetches the list of releases every day on its own (_2: a hotfix)
+        out.append(Result("OPN-001", "updates", title, "high", "fail", f"OPNsense {version} is installed, {latest} is available.",
+                          remediation="System > Firmware > Updates (a restart may be needed)."))
+    elif o.get("status") == "none" and checked and (ctx.today - checked).days <= 14:
+        out.append(_pass("OPN-001", "updates", title, "high", f"OPNsense {version} is up to date (it looked on {checked})."))
     else:
-        out.append(_pass("OPN-001", "updates", "OPNsense updates available", "high", f"OPNsense {o.get('version')} is up to date."))
-    if o.get("needs_reboot"):
-        out.append(Result("OPN-002", "updates", "Reboot required", "medium", "fail", "Installed updates need a reboot."))
+        out.append(Result("OPN-001", "updates", title, "high", "na",
+                          f"Whether OPNsense {version} is up to date is not known: " + (
+                              f"it last looked for updates on {checked}." if o.get("status") == "none" and checked else
+                              f"OPNsense says: {o.get('status_msg') or o.get('status') or 'nothing about updates'}"), remediation=how))
     stopped = [s["name"] for s in o.get("services", []) if not s.get("running")]
     out.append(Result("OPN-003", "health", "Stopped services", "low", "warn" if stopped else "pass",
                       "Configured services are not running." if stopped else "All listed services running.", evidence=", ".join(stopped[:20])))
-    return out
+    return unread(out, o.get("errors") or {}, {"services": ("OPN-003",)})
 
 
 # =========================================================================== MikroTik
@@ -159,7 +189,7 @@ def mikrotik(ctx: Context) -> list[Result]:
         out.append(Result("MKT-001", "updates", "RouterOS update available", "high", "fail", f"RouterOS {inst} installed, {latest} available.",
                           remediation="/system package update install (and upgrade the RouterBOARD firmware afterwards)."))
     else:
-        out.append(_pass("MKT-001", "updates", "RouterOS update available", "high", f"RouterOS {inst} ({m.get('update_status') or 'checked'})."))
+        out.append(_pass("MKT-001", "updates", "RouterOS update available", "high", f"RouterOS {inst} ({m.get('update_status') or 'newest version'})."))
     svcs = {s["name"]: s for s in m.get("services", []) if s.get("enabled")}
     insecure = [n for n in ("telnet", "ftp", "www", "api") if n in svcs]
     out.append(Result("MKT-002", "network", "Insecure management services", "high", "fail" if insecure else "pass",
@@ -173,7 +203,8 @@ def mikrotik(ctx: Context) -> list[Result]:
     if "admin" in m.get("users", []):
         out.append(Result("MKT-004", "accounts", "Default 'admin' user exists", "medium", "fail",
                           "Bots try 'admin' first.", remediation="Create a personal admin user and remove or rename 'admin'."))
-    if not any(r.get("action") == "drop" for r in m.get("input_rules", [])):
+    errors = m.get("errors") or {}
+    if "firewall" not in errors and not any(r.get("action") == "drop" for r in m.get("input_rules", [])):
         out.append(Result("MKT-005", "network", "No input firewall", "high", "fail",
                           "The input chain has no drop rule - the router itself is open to the WAN.",
                           remediation="Apply the default firewall: accept established/related and LAN, drop everything else on input."))
@@ -194,7 +225,10 @@ def mikrotik(ctx: Context) -> list[Result]:
     elif m.get("account_can_write") is False:
         out.append(_pass("MKT-011", "access", "NovaShield's RouterOS account can change the router", "medium",
                          f"Read-only group '{m.get('account_group')}'."))
-    return out
+    unread(out, errors, {"updates": ("MKT-001",), "services": ("MKT-002", "MKT-003"), "firewall": ("MKT-005",), "DNS": ("MKT-006",), "SOCKS": ("MKT-007",),
+                         "web proxy": ("MKT-008",), "UPnP": ("MKT-009",), "SNMP": ("MKT-010",)})
+    return out + _refused("MKT-012", errors, "RouterOS may refuse a read-only account the search for updates: look in System > Packages > Check For "
+                                             "Updates now and then. Everything else needs the policies read, api and rest-api.")
 
 
 # =========================================================================== Windows
@@ -213,21 +247,29 @@ def windows(ctx: Context) -> list[Result]:
                           "Some checks need an administrator account (updates, BitLocker, security log)."))
     d = w.get("defender") or {}
     other_av = w.get("av") or []
-    av_ok = (d.get("enabled") and d.get("realtime")) or any("defender" not in a.lower() for a in other_av)
-    out.append(Result("WIN-001", "protection", "Antivirus with real-time protection", "high", "pass" if av_ok else "fail",
-                      "Real-time protection is active." if av_ok else "No antivirus with real-time protection is active.",
+    doubt = [a for a in other_av if "defender" not in a.lower() and a in (w.get("avNotOn") or [])]
+    av_ok = (d.get("enabled") and d.get("realtime")) or any("defender" not in a.lower() and a not in doubt for a in other_av)
+    out.append(Result("WIN-001", "protection", "Antivirus with real-time protection", "medium" if doubt and not av_ok else "high",
+                      "pass" if av_ok else "warn" if doubt else "fail",
+                      "Real-time protection is active." if av_ok else
+                      f"Windows does not list {', '.join(doubt)} as switched on - it may be off or expired - and Defender's real-time protection is off."
+                      if doubt else "No antivirus with real-time protection is active.",
                       evidence=f"Defender enabled={d.get('enabled')} realtime={d.get('realtime')}; other: {', '.join(other_av) or 'none'}",
                       remediation="Enable Microsoft Defender real-time protection (and tamper protection)."))
     if d.get("enabled") and (d.get("sigAgeDays") or 0) > 3:
         out.append(Result("WIN-002", "protection", "Antivirus signatures outdated", "medium", "fail", f"Signatures are {d.get('sigAgeDays')} days old."))
-    off = [p["name"] for p in w.get("firewall") or [] if not p.get("enabled")]
-    out.append(Result("WIN-003", "network", "Windows Firewall enabled for all profiles", "high", "fail" if off else "pass",
-                      "The firewall is off for these profiles." if off else "Firewall on for all profiles.", evidence=", ".join(off),
-                      remediation="Set-NetFirewallProfile -All -Enabled True"))
+    profiles = w.get("firewall") or []
+    off, stopped = [p["name"] for p in profiles if not p.get("enabled")], w.get("firewallService") not in (None, "", "Running")
+    out.append(Result("WIN-003", "network", "Windows Firewall enabled for all profiles", "high", "fail" if off or stopped else "pass",
+                      "The Windows Defender Firewall service is not running: no rule is in force." if stopped else
+                      "The firewall is off for these profiles." if off else "Firewall on for all profiles.",
+                      evidence=f"service mpssvc: {w.get('firewallService')}" if stopped else ", ".join(off),
+                      remediation=("Set-Service mpssvc -StartupType Automatic; Start-Service mpssvc; " if stopped else "") +
+                                  "Set-NetFirewallProfile -All -Enabled True"))
     rdp = w.get("rdp") or {}
-    if rdp.get("enabled") is False:
+    if not rdp.get("enabled"):
         out.append(_pass("WIN-004", "network", "Remote Desktop without Network Level Authentication", "high", "Remote Desktop is off."))
-    elif rdp.get("enabled"):
+    else:
         out.append(Result("WIN-004", "network", "Remote Desktop without Network Level Authentication", "high", "pass" if rdp.get("nla") else "fail",
                           "RDP requires NLA." if rdp.get("nla") else "RDP accepts connections before authentication (BlueKeep-class attack surface, brute force).",
                           evidence=f"RDP on port {rdp.get('port')}", remediation="Enable NLA; expose RDP only via VPN or RD Gateway."))
@@ -240,8 +282,9 @@ def windows(ctx: Context) -> list[Result]:
                       "The SMB server settings could not be read (no data from Get-SmbServerConfiguration) - SMBv1 is not proven off.",
                       remediation="Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force; "
                                   "Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -NoRestart"))
-    out.append(Result("WIN-006", "hardening", "User Account Control", "high", "pass" if (w.get("uac") or {}).get("enabled") else "fail",
-                      "" if (w.get("uac") or {}).get("enabled") else "UAC is disabled - every program runs with full admin rights."))
+    no_uac = (w.get("uac") or {}).get("enabled") is False
+    out.append(Result("WIN-006", "hardening", "User Account Control", "high", "fail" if no_uac else "pass",
+                      "UAC is disabled - every program runs with full admin rights." if no_uac else ""))
     sysd = (w.get("systemDrive") or "C:").upper()
     bl = {(b.get("mount") or "").upper(): b for b in w.get("bitlocker") or []}
     if bl:
@@ -253,7 +296,7 @@ def windows(ctx: Context) -> list[Result]:
     out.append(Result("WIN-009", "accounts", "Built-in Administrator account enabled", "medium", "warn" if ba.get("enabled") else "pass",
                       f"'{ba.get('name')}' is a well-known target for password guessing." if ba.get("enabled") else ""))
     pend = w.get("pending") or []
-    sec = [u for u in pend if u.get("security") or (u.get("severity") or "") in ("Critical", "Important")]
+    sec = [u for u in pend if u.get("security") or (u.get("severity") or "") in ("Critical", "Important", "Moderate", "Low")]  # only security updates have one
     if w.get("pendingError"):
         out.append(Result("WIN-010", "updates", "Pending Windows updates", "high", "na", f"Windows Update query failed: {w['pendingError'][:150]}"))
     elif sec:
@@ -274,27 +317,38 @@ def windows(ctx: Context) -> list[Result]:
         except ValueError:
             pass
     o = w.get("os") or {}
-    end = eol(o.get("caption", ""), o.get("displayVersion", ""), o.get("edition", ""))
-    if end:
-        days = (ctx.today - end).days
-        if days > 0:
-            out.append(Result("WIN-013", "updates", "Operating system support status", "critical", "fail",
-                              f"{o.get('caption')} {o.get('displayVersion') or ''} is out of support since {end.isoformat()} - no more security fixes.",
-                              remediation="Upgrade to a supported Windows release (or enrol in Extended Security Updates)."))
-        else:
-            out.append(_pass("WIN-013", "updates", "Operating system support status", "critical", f"Supported until {end.isoformat()}."))
+    end = eol(o.get("caption", ""), o.get("displayVersion", ""), o.get("edition", ""), str(o.get("build") or ""))
+    name, title = f"{o.get('caption') or 'Windows'} {o.get('displayVersion') or ''}".strip(), "Operating system support status"
+    days = (end - ctx.today).days if end else 0
+    if end is None:
+        out.append(Result("WIN-013", "updates", title, "high", "info", f"{name}: support end date unknown."))
+    elif days < 0:
+        out.append(Result("WIN-013", "updates", title, "critical", "fail",
+                          f"{name} is out of support since {end.isoformat()} - no more security fixes.",
+                          remediation="Upgrade to a supported Windows release (or enrol in Extended Security Updates)."))
+    elif days < 120:
+        out.append(Result("WIN-013", "updates", title, "medium", "warn", f"{name} reaches its end of support on {end.isoformat()} ({days} days). Plan the upgrade."))
+    else:
+        out.append(_pass("WIN-013", "updates", title, "critical", f"Supported until {end.isoformat()}."))
     au = w.get("autoUpdate") or {}
     if str(au.get("noAutoUpdate")) == "1":
         out.append(Result("WIN-014", "updates", "Automatic updates disabled by policy", "medium", "fail", "Group policy disables automatic updates."))
-    fl = w.get("failedLogons") or []
-    total = sum(int(x.get("count") or 0) for x in fl)
-    if total:
+    fl, ssh, other = w.get("failedLogons") or [], w.get("sshFailures") or 0, w.get("sshOther") or 0
+    local = max(0, (w.get("failedNoAddress") or 0) - ssh)  # Windows notes the failures over SSH as well, but without their address
+    total = sum(int(x.get("count") or 0) for x in fl) + ssh + local
+    if total or other:
         out.append(Result("WIN-015", "protection", "Failed logons (RDP/SMB/local)", "medium" if total > 50 else "low", "warn" if total > 20 else "info",
-                          f"{total} failed logons since the last scan.", evidence=", ".join(f"{x['ip']} ({x['count']})" for x in fl[:10])))
+                          f"{total} failed logons since the last scan" + (f", {ssh} of them over SSH" if ssh else "") + (
+                              f", {local} without an address (on the machine itself, or by a service that does not name it)" if local else "") + "." + (
+                              f" {other} entries in OpenSSH's log do not count: they were not written by the system account." if other else ""),
+                          evidence=", ".join([f"{x['ip']} ({x['count']})" for x in fl[:10]] + [f"{x['ip']} (SSH, {x['count']})" for x in (w.get("sshFailed") or [])[:10]])))
     pw = w.get("pwNeverExpires") or []
     if pw:
         out.append(Result("WIN-016", "accounts", "Accounts whose password never expires", "low", "info", evidence=", ".join(pw[:15])))
-    return out
+    lost = {"firewall": len(profiles) < 3 and f"Get-NetFirewallProfile named {len(profiles)} of 3 profiles.", "rdp": rdp.get("enabled") is None,
+            "uac": (w.get("uac") or {}).get("enabled") is None, "users": not w.get("users"), "reboot": w.get("rebootPending") is None}
+    return unread(out, {k: v if isinstance(v, str) else "Windows gave no answer." for k, v in lost.items() if v},
+                  {"firewall": ("WIN-003",), "rdp": ("WIN-004",), "uac": ("WIN-006",), "users": ("WIN-008", "WIN-009"), "reboot": ("WIN-011",)})
 
 
 # =========================================================================== Proxmox VE (Linux add-on)
@@ -375,13 +429,13 @@ def aws(ctx: Context) -> list[Result]:
                           evidence=", ".join(a["public_snapshots"][:15]), items=a["public_snapshots"],
                           remediation="Remove the 'all' create-volume permission (EC2 > Snapshots > Modify permissions > Private) and enable "
                                       "'Block public access for EBS snapshots' for the region."))
-    elif "snapshots" not in a.get("errors", {}):
+    else:
         out.append(_pass("AWS-003", "exposure", "EBS snapshots shared publicly", "critical", "No public snapshots."))
     if a.get("public_images"):
         out.append(Result("AWS-004", "exposure", "Machine images (AMIs) shared publicly", "high", "fail",
                           "Your own AMIs are public - they often contain configuration, keys or application code.",
                           evidence=", ".join(a["public_images"][:15]), items=a["public_images"], remediation="Make the AMIs private and enable 'Block public access for AMIs'."))
-    elif "images" not in a.get("errors", {}):
+    else:
         out.append(_pass("AWS-004", "exposure", "Machine images (AMIs) shared publicly", "high", "No public AMIs."))
     unenc = a.get("unencrypted_volumes") or []
     out.append(Result("AWS-005", "hardening", "Unencrypted EBS volumes", "medium", "warn" if unenc else "pass",
@@ -391,6 +445,7 @@ def aws(ctx: Context) -> list[Result]:
     if a.get("idle_eips"):
         out.append(Result("AWS-006", "network", "Unused Elastic IP addresses", "low", "info",
                           "Elastic IPs that are not attached cost money and can be re-pointed by mistake.", evidence=", ".join(a["idle_eips"][:10])))
+    unread(out, a.get("errors") or {}, {"volumes": ("AWS-005",), "snapshots": ("AWS-003",), "images": ("AWS-004",)})
     if a.get("errors"):
         out.append(Result("AWS-007", "network", "AWS API permissions", "low", "warn",
                           "Some information could not be read - grant the read-only policies so every check can run.",

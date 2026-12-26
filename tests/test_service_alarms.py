@@ -40,13 +40,13 @@ def told(sent: list) -> list[str]:
     return out
 
 
-def look(hid: int, clock, minutes: float = 5, failed=(), restarts=None, containers=None, state=None, tell=True) -> dict:
+def look(hid: int, clock, minutes: float = 5, failed=(), restarts=None, containers=None, state=None, tell=True, unread=()) -> dict:
     """The next report, so many minutes later."""
     clock.now += minutes * 60
     facts = {"health": {"failed_units": list(failed), "system_state": ("degraded" if failed else "running") if state is None else state},
              "restarts": [{"unit": u, "restarts": n, "state": s} for u, n, s in restarts or [("cron.service", 0, "active")]]}
     if containers is not None:
-        facts["containers"] = {"runtimes": {"docker": "27"}, "containers": containers}
+        facts["containers"] = {"runtimes": {"docker": "27"}, "containers": containers, "unread": list(unread)}
     with session_scope() as db:
         service_alarms.evaluate(db, db.get(Host, hid), facts, DEFAULTS, tell=tell)
     return host(hid).alarm_state.get("services") or {}
@@ -261,6 +261,16 @@ def test_a_container_that_is_not_seen_running_does_not_work_again(clock, sent):
     look(hid, clock, 360, containers=[])
     look(hid, clock, 360, containers=[ctr("web", restarts=9)])  # nine more than when the list was complete
     assert told(sent) == ["!web"]
+
+
+def test_containers_of_a_list_that_is_never_complete(clock, sent):
+    hid = add_host("incomplete-list")
+    for _ in range(3):
+        look(hid, clock, 360, containers=[ctr("db", state="restarting"), ctr("web", health="unhealthy")], unread=["docker"])
+    assert told(sent) == ["!db, web"]
+    for _ in range(8):
+        s = look(hid, clock, 360, containers=[ctr("db")], unread=["docker"])
+    assert told(sent) == ["db"] and s["title"] == "Not working: web"  # nobody has seen web work, or knows that it is gone
 
 
 def test_containers(clock, sent):

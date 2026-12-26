@@ -152,6 +152,7 @@ _summary: dict[str, Waiting] = {}
 _summary_since: dict[str, float] = {}
 _sent: dict[int, list[tuple[float, int, str]]] = {}  # channel -> (time, severity, source) of the messages of the last hour
 _held: dict[int, Waiting] = {}  # channel -> what the limit held back or the service did not take
+_trying: list[tuple[int, str | None]] = []  # (channel, what it is about) of the messages that wait for their next attempt
 _held_next: dict[int, float] = {}  # channel -> not before this time the next collected message
 _held_unsure: dict[int, int] = {}  # channel -> how often in a row nobody can say whether the service has the collected message
 HELD_WAIT_S = (3600, 300)  # how long something waits for it: medium and below, high and critical
@@ -220,7 +221,7 @@ def _start(coro: Coroutine) -> None:
         _tasks.add(t)
         t.add_done_callback(_tasks.discard)
     else:
-        asyncio.run_coroutine_threadsafe(coro, _loop)
+        _loop.call_soon_threadsafe(_start, coro)  # stop() waits for it as well
 
 
 def _level(n: Notification) -> int:
@@ -627,8 +628,8 @@ async def _deliver(n: Notification, dedup_key: str | None, link_path: str, again
             if not first:
                 items.put(n)
                 return  # goes out with the next summary
-        if about and not about[1]:  # nobody hears "is back" before "is gone": the collected message says both
-            channels = [ch for ch in channels if not any(h.n.extra.get("begins") == about[0] for h in _held.get(ch[0], ()))]
+        if about and not about[1]:  # nobody hears "is back" before "is gone": the message that comes late says both
+            channels = [ch for ch in channels if (ch[0], about[0]) not in _trying and not any(h.n.extra.get("begins") == about[0] for h in _held.get(ch[0], ()))]
         allowed = []
         n.extra["path"] = link_path
         for ch in channels:
@@ -707,10 +708,10 @@ async def _deliver_channel(cid: int, kind: str, name: str, cfg: dict, n: Notific
         attempt += 1
         late = time.monotonic() - started
         msg = n
-        if late >= LATE_S:
+        remarks = [x for x in (_over(n), f"delivered {round(late / 60)} min late" if late >= LATE_S else "") if x] if attempt > 1 else []
+        if remarks:
             msg = copy.copy(n)
-            msg.message = f"({', '.join(filter(None, (_over(n), f'delivered {round(late / 60)} min late')))} - the first attempt failed)" + \
-                ("\n" + n.message if n.message else "")
+            msg.message = f"({', '.join(remarks)} - the first attempt failed)" + ("\n" + n.message if n.message else "")
         try:
             await send(kind, cfg, msg)
         except Exception as exc:  # noqa: BLE001
@@ -730,11 +731,15 @@ async def _deliver_channel(cid: int, kind: str, name: str, cfg: dict, n: Notific
         wait = max(wait, RETRY_DELAYS_S[attempt - 1]) * random.uniform(1, 1.25)
         _set_status(cid, f"error: {error} - trying again")
         log.info("notification channel %s: %s - trying again in %.0f s: %r", name, error, wait, n.title)
+        waiting = cid, n.extra.get("begins")
+        _trying.append(waiting)  # only while it waits: what is on its way cannot say any more that it is over
         try:
             await asyncio.sleep(wait)
         except asyncio.CancelledError:
             log.warning("notification channel %s: NovaShield stopped before this was delivered: %r", name, n.title)
             raise
+        finally:
+            _trying.remove(waiting)
         with session_scope() as db:  # changed, switched off or deleted in the meantime?
             ch = db.get(NotificationChannel, cid)
             current = _decrypt_config(ch) if ch is not None and ch.enabled and ch.kind == kind else None

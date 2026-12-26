@@ -11,7 +11,7 @@ from datetime import datetime
 from typing import Any, Iterable, NamedTuple, Optional
 
 from sqlalchemy import func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from .models import Finding, Host, RiskAcceptance, Scan, Vulnerability, utcnow
 from .notify import SEVERITY_LEVEL
@@ -31,8 +31,13 @@ BY_ATTACKS = ("SSH-002", "IPS-001")
 UP_AND_DOWN = (*BY_ATTACKS, "VUL-001")  # a severity that rises is no news; new critical vulnerabilities have a message of their own (new_vulns)
 
 
+def _cut(names: Iterable[str]) -> set[str]:
+    """As they are stored."""
+    return {str(x)[:200] for x in names}
+
+
 def items_of(found: list[str] | None) -> list[str]:
-    return [WHOLE] if found is None else sorted({str(x)[:200] for x in found})[:MAX_ITEMS]
+    return [WHOLE] if found is None else sorted(_cut(found))[:MAX_ITEMS]
 
 
 def _scans(db: Session, host_id: int, before: int, *what: Any) -> list[Any]:
@@ -126,6 +131,73 @@ def new_vulns(db: Session, host_id: int, scan_id: int, vulns: list[dict[str, Any
     return [v for v in crit if _times([v["vuln_id"] in ids for ids in had.values()])]
 
 
+# --------------------------------------------------------------------------- changes nobody has confirmed
+
+CHANGES = "CHG-"  # these checks compare a scan with the one before: what they find is new only once
+
+
+def _called(item: str) -> str:
+    return item.partition("|")[0]
+
+
+def keep_changes(db: Session, host_id: int, scan_id: int, found: list[dict[str, Any]], there: dict[str, set[str]], now: datetime) -> dict[str, dict[str, str]]:
+    """A change stays in the finding of the scans after it until somebody confirms it (or accepts it as a risk), or until it is gone:
+    ``there`` is what the server has now, by check - a check that is not in it is about files that changed, which are never gone.
+    Returns since when each change is there, by check, for the summary of this scan."""
+    last = db.query(Scan.id, Scan.finished_at, Scan.summary).filter(Scan.host_id == host_id, Scan.status == "done", Scan.id < scan_id).order_by(Scan.id.desc()).first()
+    rows = db.query(Finding).filter(Finding.scan_id == last.id, Finding.check_id.startswith(CHANGES), Finding.status == "warn",
+                                    Finding.accepted.is_(False)).all() if last else []
+    for r in rows:
+        f = next((f for f in found if f["check_id"] == r.check_id), None)
+        still = _cut(there.get(r.check_id, r.items or [])) - accepted_items(db, host_id, (r.check_id,), now)
+        kept = [i for i in r.items or [] if i in still and not (f and i in f["items"])]
+        if not kept:
+            continue
+        if f is None or f["status"] != "warn" or f["accepted"]:  # nothing new
+            old = {k: getattr(r, k) for k in ("check_id", "category", "title", "severity", "status", "detail", "remediation", "playbook")}
+            if f is None:
+                found.append(f := {})
+            f.update(old, evidence="", items=[], accepted=False)
+        since = ((last.summary or {}).get("changes") or {}).get(r.check_id) or {}
+        f["since"] = {i: since.get(i) or _stamp(last.finished_at) for i in kept}
+        if SEVERITY_LEVEL.get(r.severity, 0) > SEVERITY_LEVEL.get(f["severity"], 0):
+            f["severity"] = r.severity
+        told = "Not confirmed yet: " + ", ".join(f"{_called(i)} (since {t[:16].replace('T', ' ')} UTC)" for i, t in f["since"].items()) \
+            + (f" (no more than {MAX_ITEMS} are listed)" if len(r.items) >= MAX_ITEMS else "")
+        f.update(evidence=f"{f['evidence']}. {told}" if f["evidence"] else told, items=[*f["items"], *kept][:MAX_ITEMS], accepted=False)
+    return {f["check_id"]: {**{i: _stamp(now) for i in f["items"]}, **f.pop("since", {})} for f in found
+            if f["check_id"].startswith(CHANGES) and f["status"] == "warn"}
+
+
+def just_found(s: Scan, check_id: str) -> bool:
+    """Did this scan find the change? Otherwise it is only one that nobody has confirmed yet."""
+    since = ((s.summary or {}).get("changes") or {}).get(check_id)
+    return not since or any(at >= _stamp(s.started_at) for at in since.values())
+
+
+def confirm(db: Session, f: Finding) -> bool:
+    """Somebody knows these changes: from the next scan on they are not listed any more. Only in the last scan (else False): it may
+    have found something else that was changed in the meantime."""
+    if f.scan_id != db.query(Scan.id).filter(Scan.host_id == f.host_id, Scan.status == "done").order_by(Scan.id.desc()).limit(1).scalar():
+        return False
+    f.accepted = True
+    return True
+
+
+def changes(db: Session, host_id: int, start: datetime) -> list[dict[str, Any]]:
+    """What has changed on a server since ``start``, and what is older and not confirmed: the newest first."""
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    done = db.query(func.max(Scan.id)).filter(Scan.host_id == host_id, Scan.status == "done").scalar()
+    for f, s in db.query(Finding, Scan).options(load_only(Scan.finished_at, Scan.summary)).join(Scan, Finding.scan_id == Scan.id).filter(
+            Finding.host_id == host_id, Finding.check_id.startswith(CHANGES), Finding.status == "warn", Scan.status == "done",
+            or_(Scan.id == done, Scan.started_at >= start)).order_by(Scan.id):
+        since = ((s.summary or {}).get("changes") or {}).get(f.check_id) or {}
+        for i in f.items or []:
+            out[f.check_id, i] = {"title": f.title.replace(" since last scan", ""), "what": _called(i), "severity": f.severity,
+                                  "at": since.get(i) or _stamp(s.finished_at), "open": s.id == done and not f.accepted}
+    return sorted(out.values(), key=lambda c: (c["open"], c["at"]), reverse=True)
+
+
 # --------------------------------------------------------------------------- accepted risks
 
 
@@ -170,6 +242,7 @@ def _looked(check_id: str, mine: list[dict[str, Any]], scan: bool) -> bool:
 def mark_accepted(db: Session, host_id: int, findings: list[dict[str, Any]], now: datetime, scan: bool = True) -> None:
     """Set ``accepted`` of the findings of a scan. ``scan``: False for a report between two scans."""
     rows = _valid(db, host_id, now)
+    added = _stamp(db.query(Host.created_at).filter(Host.id == host_id).scalar()) or ""
     for a in rows:
         mine = [f for f in findings if f["check_id"] == a.check_id]
         if a.covers is None:  # of a version that accepted the check as a whole
@@ -180,7 +253,8 @@ def mark_accepted(db: Session, host_id: int, findings: list[dict[str, Any]], now
         for title, c in a.covers.items():
             here = [f for f in mine if f["title"] == title]
             if host_id in c.get("next", ()) and _looked(a.check_id, here, scan):
-                names = {i for f in here if f["status"] in OPEN for i in f["items"]}
+                # (a server that was added since has the number of one that was deleted: nothing was accepted there)
+                names = {i for f in here if f["status"] in OPEN for i in f["items"]} if added <= (c.get("at") or "") else set()
                 a.covers = {**a.covers, title: {**c, "items": sorted({*c["items"], *names}), "next": [h for h in c["next"] if h != host_id]}}
     for f in findings:
         f["accepted"] = f["status"] in OPEN and any(covered(a, f, now) for a in rows)

@@ -201,7 +201,7 @@ export const KIND_LABEL = {
   honeypot: "Honeypot hits", win_logon_failed: "Windows logon failures", ssh_honeypot: "SSH honeypot logins",
   bad_reputation: "Known malicious (reputation)", web_probe: "Protocol / proxy probing", web_auth_fail: "Web login failures",
   web_errors: "Error bursts (400/403/405)", waf_block: "Blocked by the WAF", waf_alert: "WAF alerts (detection mode)", waf_body: "Request bodies the WAF cannot read",
-  waf_protocol: "Methods and protocol details (WAF, detection mode)",
+  waf_protocol: "Methods, protocol details and plain HTML (WAF)",
   mail_auth: "Mail login failures", proxmox_auth: "Proxmox login failures", nextcloud_auth: "Nextcloud login failures",
   vaultwarden_auth: "Vaultwarden login failures", homeassistant_auth: "Home Assistant login failures",
   ssh_own: "Refused passwords for NovaShield's own account",

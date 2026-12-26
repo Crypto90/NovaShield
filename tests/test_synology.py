@@ -391,7 +391,7 @@ def test_dsm_checks_with_advisories_and_pending_update():
     assert r["UPD-004"].status == "pass"  # no false "reboot required" from /lib/modules/zram.ko
     # DSM 7.2 is past its maintenance phase (Dec 2025) but Synology published a fix on 2026-11-25: warn, not fail
     assert (r["UPD-005"].status, r["UPD-005"].severity) == ("warn", "medium")
-    assert r["UPD-006"].status == "warn" and "7.4.1-90080 Update 2" in r["UPD-006"].detail
+    assert r["UPD-006"].status == "warn" and "7.4.1-90080 Update 2" in r["UPD-006"].detail and "DSM 7.2 lost support around Dec 2025" in r["UPD-006"].detail
 
 
 def test_dsm_checks_up_to_date_and_auto_updates_on():

@@ -6,16 +6,20 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import sqlite3
+import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import PlainTextResponse, FileResponse, Response
+from fastapi.responses import PlainTextResponse, FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func
+from sqlalchemy import and_, func
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 
 from ..audit import REFUSED, audit
 from ..auth import Principal, current_principal, require, step_up
@@ -23,7 +27,9 @@ from ..db import DbRoute, get_db
 from ..models import (AuditLog, BlockFeed, DiscoveredDevice, Finding, HoneypotSession, Host, Job, NotificationChannel, Scan,
                       Setting, ThreatEvent, ThreatIP, utcnow)
 from ..notify import CHANNEL_KINDS, EVENTS, SECRET_FIELDS, deliver_test, encrypt_config, _decrypt_config
+from ..scheduler import window_opens
 from ..settings_store import DEFAULTS, all_settings, set_settings
+from ..netutil import clean_ip, net_obj
 from .. import alarms, discovery, geo, honeypot, honeyworld, intel, realtime, selfaddr, service_alarms, shield, ssh_honeypot, vitals
 from .common import iso, model_dict
 from .host_routes import spawn
@@ -64,7 +70,7 @@ def build_dashboard(db: Session) -> dict[str, Any]:
             failing[f.check_id] += 1
             titles[f.check_id] = (f.title, f.severity)
             sev_counts[f.severity] += 1
-    last_day = ThreatEvent.ts >= now - timedelta(hours=24)
+    last_day = and_(ThreatEvent.ts >= now - timedelta(hours=24), shield.ATTACKS)
     by_kind = Counter(dict(db.query(ThreatEvent.kind, func.sum(ThreatEvent.count)).filter(last_day).group_by(ThreatEvent.kind).all()))
     timeline: dict[int, int] = defaultdict(int)
     sources = set()  # counted here: for a count of different addresses SQLite goes through the index of all events ever stored
@@ -126,7 +132,7 @@ def build_dashboard(db: Session) -> dict[str, Any]:
                    for a in db.query(AuditLog).filter(AuditLog.action.notin_(REFUSED)).order_by(AuditLog.id.desc()).limit(12).all()],
         "recent_attacks": [{"ts": iso(e.ts), "ip": e.ip, "kind": e.kind, "count": e.count,
                             "host": name.get(e.host_id, "NovaShield"), "sample": e.sample[:160]}
-                           for e in db.query(ThreatEvent).order_by(ThreatEvent.id.desc()).limit(12).all()],
+                           for e in db.query(ThreatEvent).filter(shield.ATTACKS).order_by(ThreatEvent.id.desc()).limit(12).all()],
         "new_devices": db.query(DiscoveredDevice).filter(DiscoveredDevice.status == "new").count(),
     }
 
@@ -145,7 +151,7 @@ def shield_overview(p: Principal = Depends(current_principal), db: Session = Dep
     hosts = db.query(Host).filter(Host.kind == "linux").all()
     rt = realtime.status()
     kinds = Counter(dict(db.query(ThreatEvent.kind, func.sum(ThreatEvent.count)).filter(
-        ThreatEvent.ts >= now - timedelta(hours=24)).group_by(ThreatEvent.kind).all()))
+        ThreatEvent.ts >= now - timedelta(hours=24), shield.ATTACKS).group_by(ThreatEvent.kind).all()))
     prot = shield.protected_entries(db, settings)
     never = shield.NetSet(n for n, _ in prot)
     asked = [x for x in selfaddr.unconfirmed(db) if x.ask and not never.touches(x.net)]
@@ -154,7 +160,10 @@ def shield_overview(p: Principal = Depends(current_principal), db: Session = Dep
     if any(x.system for x in asked):  # what the DNS names for a system: only asked when it would be blocked
         held = shield.NetSet(shield._nets(shield.target(t) for t in db.query(ThreatIP.ip, ThreatIP.prefix_len).filter(ThreatIP.note == shield.OWN_NOTE)))
         asked = [x for x in asked if not x.system or on_list.touches(x.net) or held.touches(x.net)]
-    top = db.query(ThreatIP).order_by(ThreatIP.last_seen.desc()).limit(500).all()
+    # what somebody blocked by hand has no score: it is listed first, not behind hundreds of attackers
+    by_hand = db.query(ThreatIP).filter(ThreatIP.status == "blocked", ThreatIP.source == "manual").order_by(ThreatIP.blocked_until.desc()).limit(200).all()
+    top = [t for t in db.query(ThreatIP).filter(ThreatIP.id.notin_([t.id for t in by_hand])).order_by(ThreatIP.last_seen.desc()).limit(500).all()
+           if not shield.no_attacker(t)]
     half = float(settings.get("shield_score_decay_hours", 24))
     left_out = shield.left_out(db, never)
     return {
@@ -173,26 +182,31 @@ def shield_overview(p: Principal = Depends(current_principal), db: Session = Dep
                    "last_fetch": iso(f.last_fetch), "last_error": f.last_error} for f in db.query(BlockFeed).all()],
         "top": [{**model_dict(t, THREAT_FIELDS), "current_score": round(shield.decayed(t.score, t.last_seen, now, half), 1),
                  "protected": bool(why), "protected_reason": why, "target": shield.target(t), "prefix_len": t.prefix_len or 0}
-                for t in sorted(top, key=lambda t: -shield.decayed(t.score, t.last_seen, now, half))[:200]
+                for t in by_hand + sorted(top, key=lambda t: -shield.decayed(t.score, t.last_seen, now, half))[:200]
                 for why in [shield.protected_reason(shield.target(t), prot)]],
     }
 
 
 @router.get("/shield/ips/{ip}")
 def shield_ip(ip: str, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
-    t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
+    """An address, or the IPv6 network it is counted with: events and honeypot sessions keep the full address."""
+    ip = clean_ip(ip) or ip
+    settings = all_settings(db)
+    t = shield.find_threat(db, ip)
+    what = shield.target(t) if t else ip
     names = {h.id: h.name for h in db.query(Host).all()}
-    ev = db.query(ThreatEvent).filter(ThreatEvent.ip == ip).order_by(ThreatEvent.ts.desc()).limit(200).all()
-    info = model_dict(t, THREAT_FIELDS + ["rep"]) if t else None
+    ev = shield.rows_of(db.query(ThreatEvent).order_by(ThreatEvent.ts.desc()), ThreatEvent.ip, what, 200)
+    hp = shield.rows_of(db.query(HoneypotSession).order_by(HoneypotSession.id.desc()), HoneypotSession.ip, what, 20)
+    info = {**model_dict(t, THREAT_FIELDS + ["rep"]), "target": what, "prefix_len": t.prefix_len or 0} if t else None
     if info is not None and info.get("asn") is None:
         g = geo.lookup(ip) or {}
         info.update(asn=g.get("asn"), as_name=g.get("as_name", ""), country=g.get("country", ""))
     cfg = intel.get_config(db)
-    why = shield.protected_reason(shield.target(t) if t else ip, shield.protected_entries(db, all_settings(db)))
+    why = shield.protected_reason(what, shield.protected_entries(db, settings))
     return {"ip": info, "geo": geo.lookup(ip), "reputation_configured": intel.configured(cfg), "protected_reason": why,
-            "honeypot": [model_dict(x, ["started_at", "attempts", "logged_in", "commands", "urls", "client"])
-                         for x in db.query(HoneypotSession).filter(HoneypotSession.ip == ip).order_by(HoneypotSession.id.desc()).limit(20)],
-            "events": [{**model_dict(e, ["ts", "kind", "count", "sample"]), "host": names.get(e.host_id, "NovaShield")} for e in ev]}
+            "honeypot": [model_dict(x, ["ip", "started_at", "attempts", "logged_in", "commands", "urls", "client"])
+                         for x in hp],
+            "events": [{**model_dict(e, ["ip", "ts", "kind", "count", "sample"]), "host": names.get(e.host_id, "NovaShield")} for e in ev]}
 
 
 class BlockIn(BaseModel):
@@ -202,8 +216,6 @@ class BlockIn(BaseModel):
 
 
 def _valid_ip(v: str) -> str:
-    from ..netutil import clean_ip
-
     ip = clean_ip(v)
     if ip is None:
         raise HTTPException(400, "invalid IP address")
@@ -228,23 +240,18 @@ def _clean_nets(values, what: str, min4: int = 0, min6: int = 0) -> list[str]:
 async def manual_block(body: BlockIn, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
     ip = _valid_ip(body.ip)
     settings = all_settings(db)
-    why = shield.protected_reason(ip, shield.protected_entries(db, settings))
+    what = shield.block_target(db, ip, settings)
+    why = shield.protected_reason(what, shield.protected_entries(db, settings))
     if why:
         raise HTTPException(400, f"this address is protected: {why}")
-    why = selfaddr.open_question(db, ip, p.has("admin"))
+    why = selfaddr.open_question(db, what, p.has("admin"))
     if why:
         raise HTTPException(400, why)
-    t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
-    if t is None:
-        t = ThreatIP(ip=ip, score=0, kinds={}, host_ids=[])
-        db.add(t)
-    t.status, t.source, t.note = "blocked", "manual", body.note or f"blocked by {p.username}"
-    t.blocked_until = utcnow() + timedelta(hours=body.hours)
-    t.block_count = (t.block_count or 0) + 1
-    audit(db, p.username, "shield.block", ip, f"{body.hours}h {body.note}", ip=p.ip)
+    longer = shield.block(db, what, body.hours, body.note or f"blocked by {p.username}")
+    audit(db, p.username, "shield.block", what, longer or f"{body.hours:g}h {body.note}", ip=p.ip)
     db.commit()
-    realtime.broadcast_block([ip], int(body.hours * 3600))
-    return {"ok": True}
+    realtime.broadcast_block([] if longer else [ip], int(body.hours * 3600))
+    return {"ok": True, "blocked": what, "longer": longer}
 
 
 class IpIn(BaseModel):
@@ -253,13 +260,14 @@ class IpIn(BaseModel):
 
 @router.post("/shield/unblock")
 def unblock(body: IpIn, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
-    t = db.query(ThreatIP).filter(ThreatIP.ip == body.ip.strip()).first()
-    if not t:
-        raise HTTPException(404, "not found")
-    t.status, t.score, t.blocked_until, t.note = "observed", 0.0, None, f"unblocked by {p.username}"
-    audit(db, p.username, "shield.unblock", t.ip, ip=p.ip)
+    """Afterwards nothing blocks this address any more: neither its own entry nor one of its IPv6 networks."""
+    lifted = shield.unblock(db, body.ip, p.username)
+    if not lifted:
+        raise HTTPException(404, "this address is not blocked")
+    for what in lifted:
+        audit(db, p.username, "shield.unblock", what, ip=p.ip)
     realtime.broadcast_block([])
-    return {"ok": True}
+    return {"ok": True, "unblocked": lifted}
 
 
 class OwnAddressIn(BaseModel):
@@ -361,16 +369,16 @@ async def shield_reputation(ip: str, p: Principal = Depends(require("operator"))
     if not intel.is_public(ip):
         raise HTTPException(400, "reputation services only know public IP addresses")
     rep = await intel.lookup(ip, cfg)
-    t = db.query(ThreatIP).filter(ThreatIP.ip == ip).first()
+    t = shield.find_threat(db, ip)
     newly = []
     if t is not None:
         settings = all_settings(db)
         if intel.apply(db, t, rep, settings, cfg):
             db.flush()
-            newly = shield.evaluate(db, settings, [ip])
+            newly = [x.ip for x in shield.evaluate(db, settings, [t.ip])]
         db.commit()
     if newly:
-        realtime.broadcast_block([ip])
+        realtime.broadcast_block(newly)
     return {"rep": rep, "blocked": bool(newly)}
 
 
@@ -378,10 +386,14 @@ async def shield_reputation(ip: str, p: Principal = Depends(require("operator"))
 def shield_geo(hours: int = 24, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     hours = max(1, min(hours, 24 * 30))
     since = utcnow() - timedelta(hours=hours)
-    threats = {t.ip: t for t in db.query(ThreatIP).filter(ThreatIP.last_seen >= since).all()}
-    per_ip: Counter = Counter()
-    for ip, cnt in db.query(ThreatEvent.ip, ThreatEvent.count).filter(ThreatEvent.ts >= since).all():
-        per_ip[ip] += cnt or 1
+    threats = {t.ip: t for t in db.query(ThreatIP).filter(ThreatIP.last_seen >= since).all() if not shield.no_attacker(t)}
+    seen: Counter = Counter()
+    for ip, cnt in db.query(ThreatEvent.ip, ThreatEvent.count).filter(ThreatEvent.ts >= since, shield.ATTACKS).all():
+        seen[ip] += cnt or 1
+    settings = all_settings(db)
+    per_ip: Counter = Counter()  # IPv6 counts per network, like the threat entries
+    for ip, cnt in seen.items():
+        per_ip[shield.threat_key(ip, settings)[0]] += cnt
     countries: dict[str, dict[str, Any]] = defaultdict(lambda: {"ips": 0, "events": 0, "blocked": 0, "top": []})
     asns: dict[int, dict[str, Any]] = {}
     for ip in set(per_ip) | set(threats):
@@ -397,7 +409,7 @@ def shield_geo(hours: int = 24, p: Principal = Depends(current_principal), db: S
         c["events"] += per_ip.get(ip, 0)
         blocked = bool(t is not None and t.status == "blocked")
         c["blocked"] += blocked
-        c["top"].append([ip, per_ip.get(ip, 0), "blocked" if blocked else (t.rep_verdict if t is not None else "")])
+        c["top"].append([ip, per_ip.get(ip, 0), "blocked" if blocked else (t.rep_verdict if t is not None else ""), shield.target(t) if t is not None else ip])
         if asn:
             a = asns.setdefault(asn, {"asn": asn, "name": name, "country": cc, "ips": 0, "events": 0, "blocked": 0})
             a["ips"] += 1
@@ -564,8 +576,6 @@ class DiscoverIn(BaseModel):
 @router.post("/discovery/scan")
 async def discovery_scan(body: DiscoverIn, p: Principal = Depends(require("operator"))):
     nets = []
-    from ..netutil import net_obj
-
     for n in body.networks:
         net = net_obj(n)
         if net is None:
@@ -742,7 +752,8 @@ async def test_channel(cid: int, p: Principal = Depends(require("operator")), db
 
 @router.get("/settings")
 def get_settings_api(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
-    return {"values": all_settings(db), "defaults": DEFAULTS, "realtime": realtime.status(),
+    values = all_settings(db)
+    return {"values": values, "defaults": DEFAULTS, "realtime": realtime.status(), "window_opens": window_opens(values["maintenance_window"]),
             "honeypot_ports": honeypot.status(), "ssh_honeypot": ssh_honeypot.status()}
 
 
@@ -784,8 +795,6 @@ async def put_settings(values: dict[str, Any], request: Request, p: Principal = 
     if "admin_networks" in values:
         from ..main import admin_nets, ip_allowed
 
-        from ..netutil import net_obj
-
         nets = [net_obj(n) for n in _clean_nets(values["admin_networks"], "admin network", 8, 16)]
         from ..auth import is_local, proxied_untrusted
 
@@ -820,9 +829,7 @@ async def put_settings(values: dict[str, Any], request: Request, p: Principal = 
             raise HTTPException(400, "honeypot ports must be numbers") from exc
     # the page sends all its fields: what an older version stored stays valid until it is changed
     if "maintenance_window" in values and values["maintenance_window"] != all_settings(db)["maintenance_window"]:
-        from ..scheduler import in_window
-
-        if not any(in_window(values["maintenance_window"], datetime(2000, 1, 1, m // 60, m % 60)) for m in range(24 * 60)):
+        if not window_opens(values["maintenance_window"]):
             raise HTTPException(400, "the maintenance window must be two different times like 02:00-05:00")
     password = values.pop("confirm_password", None)
     if "backup_keep" in values or "backup_auto" in values:
@@ -852,6 +859,12 @@ async def put_settings(values: dict[str, Any], request: Request, p: Principal = 
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     changed = {k: v for k, v in values.items() if before.get(k) != out.get(k)}
+    for what, name in (("disk", "disk"), ("cpu", "CPU"), ("mem", "memory"), ("swap", "swap"), ("load", "load")):
+        pair = f"health_{what}_warn", f"health_{what}_crit"
+        if changed.keys() & set(pair) and out[pair[1]] < out[pair[0]]:
+            raise HTTPException(400, f"the critical level for {name} must not be below the warning level")
+    if changed.get("public_url") and not out["public_url"].startswith(("https://", "http://")):
+        raise HTTPException(400, "the public URL must begin with https:// or http://")
     audit(db, p.username, "settings.updated", ", ".join(changed), json.dumps(changed)[:2000], ip=p.ip)
     db.commit()
     if "honeypot_ports" in changed:
@@ -908,12 +921,18 @@ def backup_create(body: BackupIn, request: Request, p: Principal = Depends(requi
         step_up(db, request, p, body.password)
 
     try:
-        blob = bk.create_backup(body.passphrase, body.include_key)
+        f = bk.create_backup(body.passphrase, body.include_key)
     except bk.BackupError as exc:
         raise HTTPException(400, str(exc)) from exc
-    audit(db, p.username, "backup.created", f"{len(blob)} bytes", f"include_key={body.include_key}", ip=p.ip)
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(507, f"the backup could not be made ({getattr(exc, 'strerror', None) or exc}). It needs free space in the data directory "
+                                 "for a copy of the database and for the backup itself.") from exc
+    size = f.seek(0, 2)
+    f.seek(0)
+    audit(db, p.username, "backup.created", f"{size} bytes", f"include_key={body.include_key}", ip=p.ip)
     name = f"novashield-{_t.strftime('%Y%m%d-%H%M%S')}.nsbackup"
-    return Response(blob, media_type="application/octet-stream", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+    return StreamingResponse(iter(lambda: f.read(bk.PIECE), b""), media_type="application/octet-stream", background=BackgroundTask(f.close),
+                             headers={"Content-Disposition": f'attachment; filename="{name}"', "Content-Length": str(size)})
 
 
 @router.get("/backup/snapshots/{name}")
@@ -943,7 +962,7 @@ async def backup_snapshot_restore(name: str, body: SnapshotRestoreIn, request: R
 
     await run_in_threadpool(step_up, db, request, p, body.password)
     try:
-        info = bk.stage_snapshot(name)
+        info = await run_in_threadpool(bk.stage_snapshot, name, p.username, p.ip or "")
     except bk.BackupError as exc:
         raise HTTPException(400, str(exc)) from exc
     audit(db, p.username, "backup.restore_staged", name, "local snapshot", ip=p.ip)
@@ -952,7 +971,7 @@ async def backup_snapshot_restore(name: str, body: SnapshotRestoreIn, request: R
     import os as _os
 
     _a.get_running_loop().call_later(1.5, _os._exit, 3)  # the container restart policy brings NovaShield back
-    return {"ok": True, **info, "note": "Restore staged - NovaShield restarts now and comes back with the snapshot's data."}
+    return {"ok": True, **info, "note": "Restore staged - NovaShield restarts now and comes back with the snapshot's data. Then everybody signs in again, with the password of that time."}
 
 
 @router.get("/backup/offsite")
@@ -1027,26 +1046,38 @@ async def offsite_run(request: Request, body: OffsiteRunIn | None = None, p: Pri
         raise HTTPException(400, str(exc)) from exc
 
 
+def _header(request: Request, name: str) -> str:
+    """What somebody typed: a header holds only some characters, so the interface sends it percent-encoded as <name>-Enc."""
+    return unquote(request.headers.get(f"{name}-enc", "")) or request.headers.get(name, "")
+
+
 @router.post("/backup/restore")
 async def backup_restore(request: Request, p: Principal = Depends(require("admin")), db: Session = Depends(get_db)):
     from .. import backup as bk
+    from ..config import get_settings as _gs
 
-    await run_in_threadpool(step_up, db, request, p, request.headers.get("x-novashield-password") or None)  # replaces everything
-    passphrase = request.headers.get("x-backup-passphrase", "")
-    blob = await request.body()
-    if len(blob) > 512 * 1024 * 1024:
-        raise HTTPException(413, "backup too large")
+    await run_in_threadpool(step_up, db, request, p, _header(request, "x-novashield-password") or None)  # replaces everything
     try:
-        manifest = bk.stage_restore(blob, passphrase)
+        with tempfile.TemporaryFile(dir=_gs().data_dir) as f:
+            async for piece in request.stream():  # (its size: main.BodyLimit)
+                await run_in_threadpool(f.write, piece)
+            f.seek(0)
+            manifest = await run_in_threadpool(bk.stage_restore, f, _header(request, "x-backup-passphrase"), _header(request, "x-backup-vault-key"),
+                                               p.username, p.ip or "")
     except bk.BackupError as exc:
         raise HTTPException(400, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(507, f"the backup could not be stored ({exc.strerror or exc}) - nothing was changed") from exc
     audit(db, p.username, "backup.restore_staged", manifest.get("created", ""), str(manifest), ip=p.ip)
     db.commit()
     import asyncio as _a
     import os as _os
 
     _a.get_running_loop().call_later(1.5, _os._exit, 3)  # the container restart policy brings NovaShield back
-    return {"ok": True, "manifest": manifest, "note": "Restore staged - NovaShield restarts now and comes back with the restored data."}
+    note = "Restore staged - NovaShield restarts now and comes back with the restored data. Then everybody signs in again, with the password of that time."
+    if manifest.get("new_certificate"):
+        note += " From then on NovaShield uses the certificate of the backup: reload this page in a minute and accept that certificate in your browser."
+    return {"ok": True, "manifest": manifest, "note": note}
 
 
 @router.post("/updates/check")

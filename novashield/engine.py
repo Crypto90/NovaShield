@@ -12,6 +12,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 from cryptography.exceptions import InvalidTag
 
@@ -20,9 +21,10 @@ from .connectors.ssh import (MAX_REPORT, Connection, ConnectionLost, HostKeyMism
                              Target, connect, fingerprint)
 from .crypto import get_vault
 from .db import session_scope
-from .models import Finding, HealthSample, Host, Scan, Vulnerability, utcnow
+from .models import Finding, HealthSample, Host, Job, Scan, Vulnerability, utcnow
 from .netutil import MIB, TooMuchData, value_count
 from .notify import notify
+from .remediation import playbooks, runner
 from .scanner import checks as checks_mod
 from .scanner import internetdb
 from .scanner.external import external_scan, user_agent
@@ -33,7 +35,7 @@ from .scanner.vulns import ecosystem_for, lookup
 from .scanner import windows as win
 from .settings_store import all_settings
 from .values import clean, number
-from . import alarms, botnet, gate, integrations, monitors, selfaddr, service_alarms, shield, traps
+from . import alarms, botnet, gate, integrations, monitors, selfaddr, sensors, service_alarms, shield, traps
 from . import findings as findings_mod
 
 ALARM_CHECKS = {*alarms.METRICS, *alarms.PROBLEMS}  # told by alarms.py and service_alarms.py
@@ -626,6 +628,8 @@ def _mark_offline(host_id: int, error: str) -> None:
         if was in ("online", "error") and not rebooting:
             notify("host_down", "high", f"{host.name} is unreachable", error[:300], host=host.name,
                    dedup_key=f"down:{host_id}", link_path=f"/#/hosts/{host_id}")
+        # a login with NovaShield's own key may still wait for a report of this server
+        shield._handle_logins(db, host, shield.IngestResult(), all_settings(db), utcnow())
 
 
 def _note_view(db, host: Host, facts: dict[str, Any]) -> None:
@@ -667,7 +671,7 @@ def _release_upgrade(facts: dict[str, Any]) -> str:
     """Newer OS release this system can move to ('' if none or unknown)."""
     from . import releases
 
-    os_ = facts.get("os") or {}
+    os_ = releases.system(facts)
     if not os_.get("id"):
         return ""
     return releases.newer_release(os_["id"], os_.get("version_id", ""), (facts.get("release") or {}).get("new", "")) or ""
@@ -747,6 +751,7 @@ def _read_logs(host_id: int, kind: str, facts: dict[str, Any], raw: dict[str, An
         return ires, newly, shield.host_threat_stats(db, host_id) if stats else {}
 
 
+MAX_VULNS = 1500  # stored of a scan, the most important ones; a kernel can have thousands without a fix
 MAX_FACTS = 2_000_000  # characters stored of a report, without its logs and packages (usually some hundred thousand)
 MAX_VALUE = 20_000  # characters of a single value
 
@@ -822,8 +827,8 @@ def _ssh_failed(host_id: int, scan_id: int, exc: Exception, final: bool, reached
 
 
 def _scan_failed(host_id: int, scan_id: int, error: str, reached: bool = False, again: bool = False) -> int:
-    """``reached``: not a connection that failed, only the scan. Whether a Linux server is online is then up to the
-    probe, which follows right away (or to its agent); other systems have no probe and show the status "error". Either
+    """``reached``: not a connection that failed, only the scan. Whether a Linux server is online is up to the probe, which
+    follows right away (or to its agent); other systems have no probe: one that answers shows the status "error". Either
     way it is told once. ``again``: another attempt follows at once, this one does not count."""
     with session_scope() as db:
         s, host = db.get(Scan, scan_id), db.get(Host, host_id)
@@ -835,11 +840,13 @@ def _scan_failed(host_id: int, scan_id: int, error: str, reached: bool = False, 
             host.scan_fails = max(0, (host.scan_fails or 0) - 1)  # known to be down: says nothing about its scans
         if again:
             return scan_id
-        if reached and host.kind == "linux":
-            tell_unscanned(host, error)
+        if host.kind == "linux" and (reached or host.status == "online"):
+            if reached:
+                tell_unscanned(host, error)
             if access_of(host).get("mode") != "agent":
                 host.last_probe_at = None
-        elif reached:
+            return scan_id
+        if reached:
             if host.status != "error":
                 _notify_unscanned(host, error)
             host.status, host.status_detail = "error", error[:1000]
@@ -892,7 +899,7 @@ def _notify_unscanned(host: Host, error: str) -> None:
 
 def _ingest_windows(db, host: Host, raw: dict[str, Any], settings: dict[str, Any]) -> shield.IngestResult:
     now = utcnow()
-    events = []
+    events = list(raw.get("win_ssh") or [])
     for item in win.items(raw.get("win_failed"), dict):
         ip, count = shield.valid_ip(str(item.get("ip", ""))), int(number(item.get("count"), 0, 100_000))
         if ip and count > 0:
@@ -926,6 +933,15 @@ def shield_denied(access: dict[str, Any]) -> str:
 STILL_LOADED = "error: the rules NovaShield loaded before are still on the server"
 
 
+_shield_turns: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()  # (a lock exists as long as somebody uses it)
+
+
+def _shield_turn(host_id: int) -> asyncio.Lock:
+    """Held while the rules of a server are loaded and confirmed, or removed: other ones that are loaded in between would take the place
+    of the token the first ones are confirmed with. No database session is open while somebody waits for it."""
+    return _shield_turns.setdefault(host_id, asyncio.Lock())
+
+
 async def sync_shield(conn: Connection, host_id: int, force: bool = False, table_present: bool | None = None) -> str:
     """Bring the server's Active Shield in line with NovaShield's blocklist.
 
@@ -935,7 +951,17 @@ async def sync_shield(conn: Connection, host_id: int, force: bool = False, table
     The server receives data, not rules: the gate validates it, renders the nftables table, loads it and
     starts a dead-man timer. NovaShield then confirms over a NEW connection - if the new rules had locked
     NovaShield out, the server restores the previous rules by itself.
+
+    A scan or probe that meets another change of the rules leaves it at that, the next probe looks again. ``force`` waits for its turn.
     """
+    turn = _shield_turn(host_id)
+    if turn.locked() and not force:
+        return "unchanged"
+    async with turn:
+        return await _sync_shield(conn, host_id, force, table_present)
+
+
+async def _sync_shield(conn: Connection, host_id: int, force: bool, table_present: bool | None) -> str:
     with session_scope() as db:
         host = db.get(Host, host_id)
         settings = all_settings(db)
@@ -991,9 +1017,32 @@ async def _keep_shield(conn: Connection, host_id: int, facts: dict[str, Any]) ->
     try:
         with session_scope() as db:
             _note_view(db, db.get(Host, host_id), facts)
+        await _follow_address(conn, host_id)  # first: what follows needs new connections
         await sync_shield(conn, host_id, table_present=table if facts.get("shield", {}).get("nft") else None)
     except Exception as exc:  # noqa: BLE001
         _shield_error(host_id, exc)
+
+
+async def _follow_address(conn: Connection, host_id: int) -> None:
+    """The firewall playbook lets NovaShield's address past ufw's rate limit for SSH. When the server sees NovaShield at another one, that
+    rule moves along - once per address, over the connection that is open, and only where NovaShield may run playbooks."""
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        net, access, name = str(selfaddr.view_of(host) or ""), access_of(host), host.name
+        if not net or (host.log_cursors or {}).get("rule_for") == net or not gate.allows(access, "run") or db.query(Job.id).filter(
+                Job.host_id == host_id, Job.playbook == "firewall_policy", Job.status == "success").first() is None:
+            return
+    try:
+        r = await run_root(conn, access, playbooks.follow_address(), timeout=60)
+    except SSHError as exc:  # the next probe tries again
+        log.debug("firewall rule for NovaShield's address on %s: %s", name, exc)
+        return
+    if r.exit_status == 75:
+        return
+    with session_scope() as db:
+        shield.set_marks(db, db.get(Host, host_id), {"rule_for": net})
+        if r.exit_status != 10:
+            audit(db, "system", "firewall.address", name, r.stdout.strip()[-300:])
 
 
 async def _remove_shield(conn: Connection, host_id: int, access: dict[str, Any], why: str = "", result: str = "disabled") -> str:
@@ -1100,6 +1149,7 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
                 .order_by(Scan.id.desc()).first())
         prev_facts = prev.facts if prev else None
         prev_score = prev.score if prev else None
+        prev_at = prev.started_at if prev else None
         kind, address, name = host.kind, host.address, host.name
         expected, web_urls = list(host.expected_ports or []), list(host.web_urls or [])
         shield_enabled, username = host.shield_enabled, host.username
@@ -1149,7 +1199,7 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
             if await asyncio.to_thread(value_count, text.encode()) > MAX_WINDOWS_VALUES:
                 raise OutputTooLarge(f"{MAX_WINDOWS_VALUES:,} values")
             data = await asyncio.to_thread(json.loads, text)
-            raw = {"win_failed": data.get("failedLogons") or [], "win_now": data.get("now")}
+            raw = await asyncio.to_thread(win.logons, data)
             facts = await asyncio.to_thread(win.to_facts, data)
             with session_scope() as db:
                 h = db.get(Host, host_id)
@@ -1194,6 +1244,7 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
                 h.status_detail = note
 
     vulns: list[dict[str, Any]] = []
+    vulns_unread = 0
     osv_status = "disabled"
     pkgs = raw.get("packages", {}).get("packages", {})
     if kind == "linux" and settings.get("osv_enabled", True) and facts.get("os", {}).get("id") == synology.OS_ID:
@@ -1212,7 +1263,7 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
             osv_status = "unsupported"
         else:
             try:
-                vulns = await lookup(pkgs, eco)
+                vulns, vulns_unread = await lookup(pkgs, eco)
                 osv_status = "ok"
             except Exception as exc:  # noqa: BLE001
                 osv_status = f"error ({type(exc).__name__}: {str(exc)[:120]})"
@@ -1226,8 +1277,8 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
             external = await _external(host_id, address, facts, expected, web_urls, paced, (prev_facts or {}).get("external"))
         except Exception as exc:  # noqa: BLE001
             log.warning("external scan failed for %s: %s", name, exc)
-            external = None
-        if kind == "endpoint":
+            external = {"failed": f"{type(exc).__name__}: {exc}"[:200]}
+        if kind == "endpoint" and not (external or {}).get("failed"):  # (an error here says nothing about the device)
             with session_scope() as db:
                 host = db.get(Host, host_id)
                 was = host.status
@@ -1251,20 +1302,22 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
 
     with session_scope() as db:
         hrow = db.get(Host, host_id)
-        settings = {**settings, "_port_guard": list(hrow.port_guard or []), "_disk_alarms": dict((hrow.options or {}).get("disk_alarms") or {})}
+        files = [(f.get("integrity") or {}).get("files") or {} for f in (prev_facts or {}, facts)]
+        settings = {**settings, "_port_guard": list(hrow.port_guard or []), "_disk_alarms": dict((hrow.options or {}).get("disk_alarms") or {}),
+                    "_own_changes": runner.own_changes(db, host_id, prev_at, *files) if all(files) else set()}
+        sensor_key, sensor_ports = sensors.fingerprint(db), sensors.decoys(hrow)
     ctx = checks_mod.Context(kind=kind, facts=facts, settings=settings, threat_stats=stats, vulns=vulns,
-                             osv_status=osv_status, external=external, shield_enabled=shield_enabled,
-                             connect_user=username, previous=prev_facts)
+                             vulns_unread=vulns_unread, osv_status=osv_status, external=external, shield_enabled=shield_enabled,
+                             connect_user=username, sensor_key=sensor_key, sensor_ports=sensor_ports, previous=prev_facts)
     results = await asyncio.to_thread(checks_mod.run_checks, ctx)
     now = utcnow()
     findings = [{**r.dict(), "items": findings_mod.items_of(r.items)} for r in results]
     with session_scope() as db:
         findings_mod.mark_accepted(db, host_id, findings, now)
-        known = findings_mod.known(db, host_id, scan_id, findings)
         fresh_vulns = findings_mod.new_vulns(db, host_id, scan_id, vulns)
     sec = [f for f in findings if f["category"] != "health"]
     hlt = [f for f in findings if f["category"] == "health"]
-    s = score(sec) if sec else None
+    s = score(sec) if any(f["status"] != "na" for f in sec) else None  # (nothing could be checked: that is no A+)
     g = grade(s)
     hs = score(hlt) if hlt else None
     hstat = health_status(hs, hlt)
@@ -1284,6 +1337,12 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
         "duration_s": round(time.monotonic() - started, 1),
         "warning": facts.get("meta", {}).get("_warning", ""),
     }
+    changes = [dict(f) for f in sec if f["check_id"].startswith(findings_mod.CHANGES) and f["status"] == "warn" and not f["accepted"]]
+    with session_scope() as db:  # (the score counts a change once, in the scan that finds it)
+        summary["changes"] = findings_mod.keep_changes(db, host_id, scan_id, findings, checks_mod.there(facts), now)
+        known = findings_mod.known(db, host_id, scan_id, findings)
+    if "integrity" in summary["categories"]:
+        summary["categories"]["integrity"]["warn"] = sum(f["category"] == "integrity" and f["status"] == "warn" and not f["accepted"] for f in findings)
     stored_facts = {k: v for k, v in facts.items()}
     if external:
         stored_facts["external"] = clean(external)
@@ -1293,7 +1352,7 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
         sc.score, sc.grade, sc.health_score, sc.summary, sc.facts = s, g, hs, summary, stored_facts
         for f in findings:
             db.add(Finding(scan_id=scan_id, host_id=host_id, **f))
-        for v in vulns:
+        for v in vulns[:MAX_VULNS]:
             db.add(Vulnerability(scan_id=scan_id, host_id=host_id, **{"source": "osv", **v}))
         for p in up.get("pending", [])[:2000]:
             db.add(Vulnerability(scan_id=scan_id, host_id=host_id, source="pkgmgr", package=p["name"][:255],
@@ -1317,7 +1376,7 @@ async def _scan(host_id: int, trigger: str, pushed: str | None = None, final: bo
             service_alarms.evaluate(db, host, facts, settings, tell=prev_facts is not None)
             host.last_report_at = utcnow()
         alarms.problems(db, host, hlt, tell=prev_facts is not None)
-    _scan_notifications(host_id, name, findings, known, s, prev_score, fresh_vulns, prev_facts is not None)
+    _scan_notifications(host_id, name, findings, known, s, prev_score, fresh_vulns, prev_facts is not None, changes, trigger)
     log.info("scan %s of %s finished: score=%s grade=%s health=%s (%.1fs)", scan_id, name, s, g, hs, time.monotonic() - started)
     if kind == "linux":
         await _maybe_auto_gate(host_id)
@@ -1400,8 +1459,8 @@ def _often(fresh: findings_mod.News) -> str:
 
 
 def _scan_notifications(host_id: int, name: str, findings: list[dict], known: dict, s: int | None,
-                        prev_score: int | None, vulns: list[dict], had_previous: bool) -> None:
-    """``known``: what the scans before have found (findings.known); ``vulns``: those they did not have. A state that
+                        prev_score: int | None, vulns: list[dict], had_previous: bool, changes: list[dict] | None = None, trigger: str = "") -> None:
+    """``known``: what the scans before have found (findings.known); ``vulns`` and ``changes``: what they did not have. A state that
     is known and has not changed is no message."""
     if not had_previous:
         return _first_scan_note(host_id, name, findings, grade(s))
@@ -1424,11 +1483,12 @@ def _scan_notifications(host_id: int, name: str, findings: list[dict], known: di
         notify("score_drop", "medium", f"Security score of {name} dropped {prev_score} -> {s}",
                "\n".join(f"- [{f['severity']}] {f['title']}" for f in since[:8]) + (f"\n... and {len(since) - 8} more" if len(since) > 8 else ""), host=name,
                dedup_key=f"drop:{once}", link_path=link)
-    changes = [f for f in findings if f["check_id"].startswith("CHG-") and f["status"] == "warn"]
     if changes:
         sev = "high" if any(f["severity"] == "high" for f in changes) else "medium"
         notify("change", sev, f"Changes detected on {name}",
-               "\n".join(f"- {f['title']}: {f['evidence'][:200]}" for f in changes), host=name,
+               "\n".join(f"- {f['title']}: {f['evidence'][:200]}" + (f" ... ({len(f['items'])} in all)" if len(f["evidence"]) > 200 else "") for f in changes)
+               + (f"\nThis scan followed NovaShield's playbook {trigger[6:]}, which may have made changes." if trigger.startswith("after:") else "")
+               + "\nThey stay on the server's page until somebody confirms them there.", host=name,
                dedup_key=f"chg:{host_id}:{hash(tuple(f['evidence'] for f in changes))}", link_path=link)
     hb = [(f, fresh) for f, fresh in news if f["category"] == "health" and f["check_id"] not in ALARM_CHECKS]
     if hb:
@@ -1454,16 +1514,23 @@ def _scan_notifications(host_id: int, name: str, findings: list[dict], known: di
 # --------------------------------------------------------------------------- probe (health + attacks, every few minutes)
 
 
+# A system that does not answer gets a second chance after this time. A firewall that limits new connections (ufw: 6 of one address
+# within 30 seconds) takes new ones again by then
+REACH_AGAIN_S = 35
+
+
 async def probe_host(host_id: int, pushed: str | None = None) -> None:
     if host_id in _running_probes or host_id in _running_scans or _demo():
         return
     _running_probes.add(host_id)
     try:
+        try:
+            async with semaphore():
+                return await _probe(host_id, pushed)
+        except (SSHError, OSError, asyncio.TimeoutError):  # one connection that is refused or breaks is no outage: a new one decides
+            await asyncio.sleep(REACH_AGAIN_S)
         async with semaphore():
-            try:
-                await _probe(host_id, pushed)
-            except ConnectionLost:  # one broken connection is no outage: a new one decides
-                await _probe(host_id, pushed, final=True)
+            await _probe(host_id, pushed, final=True)
     except Exception as exc:  # noqa: BLE001 - recorded like any other attempt: the next one follows at its normal time
         log.exception("probe of host %s failed", host_id)
         with session_scope() as db:
@@ -1475,26 +1542,26 @@ async def probe_host(host_id: int, pushed: str | None = None) -> None:
         _running_probes.discard(host_id)
 
 
-async def probe_first(host_id: int, limit_s: float = 60) -> str:
+async def probe_first(host_id: int, conn: Connection, limit_s: float = 60) -> str:
     """Before the first lines of a live stream are judged: a report has what was logged while nobody followed the log, and says where
-    the server sees NovaShield now - its address may be another one since the last connection. It is asked for whatever scan or probe
-    is under way: that one may have read the logs before the stream began, and can take minutes. What takes longer than the limit
-    goes on beside the stream. A complete probe follows, so the firewall rules go by that address too. Returns what the report was
-    too long for ("" = everything was read)."""
+    the server sees NovaShield now - its address may be another one since the last connection. It comes over the connection of the
+    stream (``conn``), and whatever scan or probe is under way: that one may have read the logs before the stream began, and can take
+    minutes. What takes longer than the limit goes on beside the stream. A complete probe follows, so the firewall rules go by that
+    address too. Returns what the report was too long for ("" = everything was read)."""
     def start(work: Any) -> asyncio.Task:
         t = asyncio.get_running_loop().create_task(work)
         _bg.add(t)
         t.add_done_callback(_bg.discard)
         return t
-    first = start(_first_report(host_id))
+    first = start(_first_report(host_id, conn))
     await asyncio.wait({first}, timeout=limit_s)
     start(probe_host(host_id))
     return first.result() if first.done() else ""
 
 
-async def _first_report(host_id: int) -> str:
+async def _first_report(host_id: int, conn: Connection) -> str:
     try:
-        async with _first_reports, await open_host(host_id, "probe") as conn:
+        async with _first_reports:
             with session_scope() as db:
                 host = db.get(Host, host_id)
                 settings, cursors, access = all_settings(db), dict(host.log_cursors or {}), access_of(host)
@@ -1510,6 +1577,9 @@ async def _first_report(host_id: int) -> str:
 
 
 async def _probe(host_id: int, pushed: str | None = None, final: bool = False) -> None:
+    """``final``: no other attempt follows when there is no connection, or when it breaks."""
+    from . import realtime
+
     with session_scope() as db:
         host = db.get(Host, host_id)
         if host is None or host.kind != "linux" or host.status == "hostkey_mismatch":
@@ -1519,6 +1589,7 @@ async def _probe(host_id: int, pushed: str | None = None, final: bool = False) -
         agent = access_of(host).get("mode") == "agent"
         if not agent:
             host.last_probe_at = utcnow()  # already now: if NovaShield stops during a probe, it does not start with the same one again
+        final = final or pushed is not None or host.status != "online"
     t0 = time.monotonic()
     latency = None
     if agent and pushed is None:
@@ -1557,13 +1628,16 @@ async def _probe(host_id: int, pushed: str | None = None, final: bool = False) -
             db.get(Host, host_id).status_detail = f"The last health report was not used: {exc}."
         return
     except (SSHError, OSError, asyncio.TimeoutError) as exc:
-        if isinstance(exc, ConnectionLost) and not final:
+        if not final and (latency is None or isinstance(exc, ConnectionLost)):
             raise
         with session_scope() as db:
             h = db.get(Host, host_id)
             h.last_probe_at = utcnow()
             if isinstance(exc, OutputTooLarge):  # it answers: only its report is of no use
                 _mark_online(db, h, {"meta": {"_warning": str(exc)}}, pushed is not None)
+                return
+            if realtime.live_fresh(host_id, 30):  # the live stream delivers: the server is there (when this goes on: tell_silent)
+                h.status_detail = f"The last health check failed: {str(exc)[:900] or type(exc).__name__}"
                 return
         _mark_offline(host_id, str(exc) or type(exc).__name__)
         return
@@ -1612,7 +1686,6 @@ async def _probe(host_id: int, pushed: str | None = None, final: bool = False) -
             alarms.problems(db, host, hd, add_up=True)
 
 
-REACH_AGAIN_S = 30  # a system that does not answer gets a second chance after this time
 _reaching = asyncio.Semaphore(20)
 
 
@@ -1860,15 +1933,16 @@ async def restrict_access(host_id: int, tier: str, from_: str = "", actor: str =
                 raise gate.Restricted(f"NovaShield cannot raise its own access. On the server, as root: novashield-gate set-tier {tier}")
             if tier == cur:
                 return {"ok": True, "tier": tier, "user": old_user, "output": "nothing to change"}
-            if tier == "monitor" and not access.get("removes") and gate.allows(access, "cleanup"):
-                # the firewall rules go first: at this tier an older gate would not let NovaShield take them back
-                if await _remove_shield(conn, host_id, access) == "error":
-                    raise SSHError("the Active Shield rules could not be removed from the server, so the tier was not lowered - its page shows why")
-            r = await gate_call(conn, access, "lower", tier, timeout=60)  # allowed at every tier, can only go down
-            out = (r.stdout + r.stderr).strip()
-            if r.exit_status != 0:
-                raise SSHError(f"lowering the tier failed: {out[-300:]}")
-            access = await detect_access(conn, host_id)
+            async with _shield_turn(host_id):
+                if tier == "monitor" and not access.get("removes") and gate.allows(access, "cleanup"):
+                    # the firewall rules go first: at this tier an older gate would not let NovaShield take them back
+                    if await _remove_shield(conn, host_id, access) == "error":
+                        raise SSHError("the Active Shield rules could not be removed from the server, so the tier was not lowered - its page shows why")
+                r = await gate_call(conn, access, "lower", tier, timeout=60)  # allowed at every tier, can only go down
+                out = (r.stdout + r.stderr).strip()
+                if r.exit_status != 0:
+                    raise SSHError(f"lowering the tier failed: {out[-300:]}")
+                access = await detect_access(conn, host_id)
             with session_scope() as db:
                 audit(db, actor, "access.lowered", name, f"{cur} -> {tier}")
             if tier == "monitor":  # no rules are left, and the status says so

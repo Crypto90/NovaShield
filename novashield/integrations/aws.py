@@ -14,7 +14,7 @@ import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 import httpx
 
@@ -44,7 +44,8 @@ def _hmac(key: bytes, msg: str) -> bytes:
 
 def sigv4_headers(method: str, url: str, region: str, service: str, key_id: str, secret: str, body: bytes = b"",
                   headers: dict[str, str] | None = None, amz_date: str | None = None, session_token: str = "") -> dict[str, str]:
-    """Return the request headers including Authorization (AWS Signature Version 4)."""
+    """Return the request headers including Authorization (AWS Signature Version 4). `url` is percent-encoded already: what is
+    signed is encoded once, as S3 expects it. A body that is sent in pieces is not passed; its hash is in x-amz-content-sha256."""
     u = urlsplit(url)
     amz_date = amz_date or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     date = amz_date[:8]
@@ -55,9 +56,9 @@ def sigv4_headers(method: str, url: str, region: str, service: str, key_id: str,
         hdrs["x-amz-security-token"] = session_token
     signed = ";".join(sorted(hdrs))
     canon_headers = "".join(f"{k}:{' '.join(hdrs[k].split())}\n" for k in sorted(hdrs))
-    query = "&".join(f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}" for k, v in
-                     sorted((p.partition("=")[0], p.partition("=")[2]) for p in u.query.split("&") if p)) if u.query else ""
-    canonical = "\n".join([method, quote(u.path or "/", safe="/-_.~"), query, canon_headers, signed, hashlib.sha256(body).hexdigest()])
+    query = "&".join("=".join(p) for p in sorted([quote(unquote(x), safe="-_.~") for x in p.partition("=")[::2]] for p in u.query.split("&") if p))
+    canonical = "\n".join([method, quote(unquote(u.path) or "/", safe="/-_.~"), query, canon_headers, signed,
+                           hdrs.get("x-amz-content-sha256") or hashlib.sha256(body).hexdigest()])
     scope = f"{date}/{region}/{service}/aws4_request"
     to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
     k = _hmac(_hmac(_hmac(_hmac(("AWS4" + secret).encode(), date), region), service), "aws4_request")

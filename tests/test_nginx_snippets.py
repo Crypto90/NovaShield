@@ -1,6 +1,7 @@
 # NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """What NovaShield writes into the configuration of a real nginx: headers, includes, upgrades and the way back."""
+import re
 import subprocess
 
 import pytest
@@ -126,6 +127,10 @@ upstream u { server 192.0.2.1; }
     assert awk("top") == text.replace("server {\n", "server {\n    include /s/t.conf;\n").replace("server { server_name b", "server { include /s/t.conf; server_name b")
     assert awk("add") == text.replace("server_name a.example;\n", "server_name a.example;\n\tinclude /s/t.conf;\n").replace("b.example;", "b.example; include /s/t.conf;")
     assert awk("head") == text
+    top, add = awk("top"), awk("add")
+    (tmp_path / "x.conf").write_bytes(text.replace("\n", "\r\n").encode())
+    assert awk("top") == top and awk("add") == add  # (Windows line ends: read as text here)
+    (tmp_path / "x.conf").write_text(text)
     # where a block has it already it moves up, also without a server_name; other blocks and lines stay
     (tmp_path / "x.conf").write_text("""server {
   listen 80 default_server;
@@ -149,6 +154,21 @@ server { listen 82; }
     for broken in ("server {\n server_name a;\n", "server { server_name 'a; }\n"):  # not understood: not changed
         (tmp_path / "x.conf").write_text(broken)
         assert awk("top") == awk("add") == broken
+
+
+@pytest.mark.parametrize("playbook,params,name", [("nginx_protection", {}, "protect"), ("web_scraper_block", {"user_agents": UA, "server": "nginx"}, "scraper")])
+def test_a_site_with_windows_line_ends_gets_its_include(nginx, playbook, params, name):
+    lab = nginx()
+    site = lab.root / "etc/nginx/sites-available/a.example"
+    lab.site("a.example", 'add_header X-Own "1"; # own')
+    before = site.read_bytes().replace(b"\n", b"\r\n")
+    site.write_bytes(before)
+    out = lab.start().run(playbook, **params)
+    assert re.search(r"added to 1 (of them|config file)", out) and site.read_bytes().count(f"/novashield-{name}.conf".encode()) == 1
+    assert lab.get("/", headers={"User-Agent": "sqlmap/1.8" if name == "protect" else UA})[0] in (444, 403)
+    assert name != "protect" or lab.get("/")[1]["x-content-type-options"] == "nosniff"  # this one stands at the end of the block
+    lab.run(playbook, action="remove", **params)
+    assert site.read_bytes() == before
 
 
 OLD_CONF = """map $http_user_agent $ns_bad_ua { default 0; "~*sqlmap" 1; }

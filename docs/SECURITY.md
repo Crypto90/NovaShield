@@ -10,7 +10,7 @@ review of 0.3.0, whose findings are fixed in 0.4.0 (summary below).
 
 | Asset | Threat | Main controls |
 |---|---|---|
-| NovaShield itself (UI, API, database) | takeover from the network, stolen sessions, stolen backups | admin networks, second factor (TOTP/passkeys), HTTPS, master key outside the data volume, audit log |
+| NovaShield itself (UI, API, database) | takeover from the network, stolen sessions, stolen backups | admin networks, second factor (TOTP), passkeys, HTTPS, master key outside the data volume, audit log |
 | Access to the servers | a compromised NovaShield misused as a "master key" | gate with server-side tiers, push agent (no inbound access), `from=` restriction, per-server agent tokens |
 | Firewalls of the servers | a bad rule set locks everyone out or opens everything | data instead of rules, server-side validation, own table with `policy accept`, dead-man rollback, kill switch |
 | Containers | poisoned images deployed automatically, evidence destroyed | no auto-updates, drift detection, fail-closed redeploy guard, pinned images with a signed build attestation |
@@ -88,8 +88,8 @@ with `sudo` for everything, so NovaShield was a single key to the whole fleet.
 arrives only as `SSH_ORIGINAL_COMMAND`, which the gate splits into words **without a shell** and
 validates word by word (fixed verbs, numbers, IP addresses, tokens). Code is never accepted from
 NovaShield below the `manage` tier: the collector, the log stream and the firewall renderer are
-installed files. Updating them needs root on the server (checksum-verified installer) or the
-`manage` tier.
+installed files. Updating them takes a release signed with the key the server has pinned, root on the
+server (checksum-verified installer) or the `manage` tier.
 
 Verified against a real sshd: shell commands, injected `;`, pty requests, port forwarding, sftp and
 `run` below `manage` are all refused (`tests/test_gate.py` covers the validation).
@@ -115,7 +115,8 @@ Verified against a real sshd: shell commands, injected `;`, pty requests, port f
   always in the allow set, evaluated before any drop.
 * `nft -c` validates, the load is atomic, and a **dead-man timer** restores the last confirmed
   ruleset after 90 s unless NovaShield confirms over a **new** connection. Only confirmed rulesets
-  are persisted for the next boot, in a file only root can read.
+  are persisted for the next boot, in a file only root can read. NovaShield changes the rules of a server
+  one after the other, so each change is confirmed before the next one is loaded.
 * **Observe mode** per server: the rules count what they would drop, nothing is dropped.
 * **Kill switch** on the server: `novashield-gate shield-off` removes the table and blocks NovaShield
   from loading it again until `shield-on`. It counts for sessions that are open already, like `set-tier`
@@ -133,10 +134,18 @@ Verified against a real sshd: shell commands, injected `;`, pty requests, port f
 * False positives are handled once: WAF hits are grouped by rule and path, and one click turns a
   hit into an exclusion for that path and what is below it (or everywhere) on every server. An
   exclusion for `/` counts for the start page alone.
-* While the WAF only detects, the shield counts a request when a rule against attacks took part. The method or a detail of the
-  protocol alone (rules 911xxx and 920xxx: PUT, DELETE, WebDAV, unusual headers) shows in the hits and counts nothing. Block mode
-  refuses PUT, PATCH, DELETE, WebDAV, git and uploads of container images with 403, and a few refusals block the visitor on every
-  server: where applications need them, exclude the rules the hits show for them first (911100, 920420, 920450).
+* The shield counts a request when a rule against attacks took part, whether the WAF blocks or only detects. The method or a detail
+  of the protocol alone (rules 911xxx and 920xxx: PUT, DELETE, WebDAV, unusual headers) shows in a list of its own below the hits and
+  counts nothing, neither for the visitor nor in the numbers of attacks. So does plain HTML that somebody saves: the tags, comments and
+  pasted pictures of an editor (941100, 941130, 941160, 941170, 941180). It counts when the entry in the log says that one of these rules
+  matched something else (an entity declaration, `data:text/html`, `data:text/plain`, `data:;`, `data://`, `formaction`,
+  `document.cookie`), and scripts and event handlers hit other rules as well. That goes for CRS 3; with CRS 4 such HTML counts, because
+  its rules for event handlers belong to a higher paranoia level.
+  Block mode refuses PUT, PATCH, DELETE, WebDAV, git and uploads of container images with 403, and such HTML too: where
+  applications need them, exclude the rules the hits show for them first (911100, 920420, 920450), or name the application in the
+  policy (`wordpress`, `nextcloud` ...) - a program whose POST requests are refused again and again (git, saved HTML) still counts as
+  an error burst, by the 403 in the access log. Name it already while the WAF only detects: some blocks of a WordPress page look like
+  commands to other rules, and saving them counts.
 * The WAF reads forms, JSON and XML up to 500 KB with fewer than 1000 values, and forms with files up to 13 MB (Apache: 130
   MB) with up to 500 KB of text. In block mode larger ones and those it cannot parse are refused (413 or 422), never cut; in
   detection mode they show in the hits. On Apache some exceptions apply to detection mode: XML that does not say its length is
@@ -146,9 +155,13 @@ Verified against a real sshd: shell commands, injected `;`, pty requests, port f
   container images). A file that is sent to a WebDAV share or to Matrix is a file, also when it is JSON or XML. Apache's
   module cannot read a form in which a file has its name a second time as `filename*=` (browsers do not send that): exclude
   rule 200002 for the path if a program does. A very long text in a large form is not read by the few CRS rules that would
-  need seconds for it. They read everything else of such a request, and all other rules read that text, too.
+  need seconds for it. They read everything else of such a request, also what an application exclusion names, and all other rules read
+  that text, too. JSON that begins with a byte order mark counts as unreadable (RFC 8259 forbids sending it): the WAF cannot see what an
+  application that takes it would read.
 * nginx: a request with many hits is refused with one short entry in the log, before the CRS rules
-  run that would take long for it.
+  run that would take long for it. The work of a rule on one text has an upper limit, as in Apache's module; older versions of
+  libmodsecurity ignore it. In detection mode a form with files that has more than 500 KB of text is named in the log without the hits
+  in it.
 * The WAF's log belongs to root, the web server's account cannot replace it. A small service (cron
   where there is no systemd) looks at its size every two seconds: when it has more than 50 MB, its
   last 10 MB are kept once and it starts again. In a flood it can grow past that for a moment. Apache's module would write
@@ -167,10 +180,15 @@ is a button an operator presses), and it does not update itself
 unless the admin opts in.
 * **NovaShield's own updates are opt-in and host-side**: `deploy/novashield-autoupdate.sh` (cron or systemd
   timer, outside the container - NovaShield never gets the Docker socket) follows the image CI publishes for
-  the default branch after the full test suite passed. Every update starts with a backup of the data volume;
-  an image that does not become healthy is rolled back and never retried; each update and rollback is
-  notified and audit-logged. The trade-off is explicit in the README: a change that passes CI arrives
-  without anyone reading it first. Without the script, deployments pin a version and update deliberately.
+  the default branch after the full test suite passed. It installs only an image whose signed build attestation
+  names NovaShield's release workflow on the default branch (checked with cosign, pinned by digest; for an image of
+  your own it checks the repository you name), and none that is older than the running one. Every update starts with
+  a backup of the data volume, readable by its owner only; an image that does not become healthy is rolled back and
+  never retried; each update, each rollback and what keeps it from updating is notified and audit-logged. The
+  trade-off is explicit in the README: a change that passes CI arrives without anyone reading it first. Without the
+  script, deployments pin a version and update deliberately.
+  NovaShield only says that there is a newer version: twice a day it reads the version number in its public repository
+  (raw.githubusercontent.com, no token, nothing about the installation; `NOVASHIELD_UPDATE_CHECK=false`: never).
 * **Runtime drift** (`docker diff` / Portainer changes API): new or changed binaries, libraries,
   account files, root's SSH keys, cron entries or hidden files in /tmp inside a running container are
   reported as a compromise indicator (CTR-015) with instructions to preserve evidence first.
@@ -179,7 +197,9 @@ unless the admin opts in.
 * Portainer "pull & redeploy" **refuses** while a container of the stack shows drift.
 * NovaShield's own image is built only after the test suite passed and published with an SBOM,
   BuildKit provenance and a **signed GitHub build attestation**
-  (`gh attestation verify oci://ghcr.io/crypto90/novashield:<version> --owner Crypto90`). A version tag
+  (`gh attestation verify oci://ghcr.io/crypto90/novashield:<version> --repo Crypto90/NovaShield
+  --signer-workflow Crypto90/NovaShield/.github/workflows/docker.yml --source-ref refs/heads/<default branch>`).
+  Only the default branch publishes; other branches and pull requests are tested and built, nothing more. A version tag
   is published once and never overwritten; the Portainer stack pins a version instead of `:latest`
   (pin the digest for full immutability).
 
@@ -188,7 +208,8 @@ unless the admin opts in.
 *Assessment: valid.*
 * Every server with the realtime stream (gate or legacy) or the push agent now sends CPU, memory,
   swap, load and disk usage **every 10 seconds**; alarms are evaluated as samples arrive. Critical
-  levels alarm after 2 minutes (configurable), warnings after the sustain window (default 10).
+  levels alarm after 2 minutes (configurable), warnings after the sustain window (default 10). The forecast
+  that a disk will be full warns once; it is over when the trend has clearly turned for a whole day.
 * With the push agent the data originates on the device; NovaShield never polls it.
 * Kernel events (OOM kills, disk/filesystem errors, hardware errors, hung tasks, SYN floods) were
   already streamed in realtime.
@@ -202,6 +223,10 @@ AWS policy cannot be read back. The self-audit (NS-07) lists these instead of ca
 * Integration forms explain the account to create; MikroTik accounts with write policies (MKT-011),
   Portainer admin tokens and CE standard users with environment access (PTN-004), and tokens whose
   rights cannot be determined are reported. OPNsense's update refresh (a POST) is opt-in.
+* A question a device refuses or does not answer is never taken for a good answer: the checks that depend on it are
+  shown as n/a, and one finding (FRB-008, MKT-012, PTN-005, AWS-007) names what could not be read. OPNsense counts as up to
+  date only when it has looked for updates itself within the last 14 days. RouterOS may refuse the search for updates to a
+  read-only account; NovaShield then does not know whether it is up to date, and more rights are not worth it.
 * Devices with their own certificate are pinned on first contact (like SSH host keys); any other
   certificate is refused until an admin confirms the new one.
 * **Admin networks**: once set (they are empty by default, and admins see a hint until they set them)
@@ -235,7 +260,8 @@ stays and the output names it. A legacy full-sudo rule is removed only if the ac
 personal admin accounts keep their sudo rights. A key that was imported into NovaShield may be your own (the one of a cloud image,
 for example): only its line that is bound to the gate goes, any other stays, and the result says so. Accounts are never deleted. For every person's account that an earlier version
 has locked for the gate, the output says how to give it back. Gates installed before 0.3.2 cannot remove themselves remotely:
-NovaShield removes the firewall rules and shows the command to finish on the server.
+NovaShield removes the firewall rules and shows the command to finish on the server. The same command is shown when a server with
+the gate does not answer. The result for each server is shown after deleting, also of several at once, and is kept in the audit log.
 
 ## External security review of 0.3.0 (fixed in 0.4.0)
 
@@ -246,7 +272,10 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
 * **Input handling** - every address from logs, servers, feeds, users or the AI is canonicalised
   (`netutil`); instant blocks on servers without the gate are data for a temporary gate copy, never a
   command line; SSH events take the address sshd wrote; collector output sections carry a random tag
-  per run; alerts and SSH events come only from journal entries written by root programs or the kernel.
+  per run; SSH events and alerts come only from journal entries written by root programs or the kernel. (One exception:
+  `sudo`, `su` and `passwd` log under the account that starts them, and any account can write such a line. They are read
+  apart from the others, only for "failed" and "password changed" - at worst somebody on the server causes a false alert of
+  medium severity.)
 * **What servers report stays on that server** - no fleet-wide allow entries from host data, only
   admin sign-in addresses are protected, one server's logs may justify only a limited number of blocks
   per hour, block feeds are bounded in prefix, size and growth. (What servers say about NovaShield's own
@@ -265,8 +294,8 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   scoring rules not excludable, content-hashed WAF config, fail-closed redeploy guard, web-shell drift.
 * **AI and notifications** - action links that weaken protection need a sign-in and show the whole
   proposal they are bound to; Autopilot blocks only recently seen attackers for at most 24 h and runs
-  playbooks only on the incident's server with default parameters; attacker text is sealed and secrets
-  are redacted; notification channels cannot ping or disguise links; masked channel identifiers.
+  playbooks only on the incident's server with default parameters; attacker text is sealed and what
+  looks like a secret is redacted; notification channels cannot ping or disguise links; masked channel identifiers.
 * **Robustness** - linear-time log patterns, bounded per-address state, parsing off the event loop,
   restore that checks every secret, egress guard against cloud metadata addresses.
 
@@ -278,7 +307,8 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
 * **Playbooks that change the firewall, SSH or kernel settings** save the earlier state and undo themselves when
   NovaShield cannot sign in afterwards - and only then: whether other people or services lose access is not tested.
   Before the run the dialog names the services that will be closed, the SSH keys of each account and the accounts without one,
-  as far as the last scan knows them; the job names what is closed from the server itself. The dialog never proposes to
+  as far as the last scan knows them; the job names what is closed from the server itself. A run that would switch passwords off only
+  because they were off at the last scan stops when somebody has allowed them since. The dialog never proposes to
   switch passwords off or to change the root login: a key looks the same whether a person holds it, a backup, or the server
   itself (Proxmox VE makes one for root). A root login that was changed there comes back with the choice *server*: what the
   server's own configuration says counts again. NovaShield's keys do not count, nor do keys that only start one
@@ -298,26 +328,50 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   (`NOVASHIELD_SECRET_KEY`): they protect against a copied data volume only if that key is kept outside it
   (environment variable or Docker secret, not the generated `secret.key` in the data directory).
 * The Content-Security-Policy still allows inline styles (no inline scripts).
-* With the AI enabled, host facts, findings and job output (with secret-looking values redacted) go
-  to the configured AI provider.
+* With the AI enabled, host facts, findings, log samples and job output go to the configured AI provider.
+  Passwords, tokens and keys are taken out before, as far as NovaShield recognises them: by the name in
+  front (`DB_PASSWORD=`, `"client_secret":`, `Authorization:`), by their place (`scheme://user:password@host`,
+  `mysql -p...`) or by the documented form of the key. A secret that looks like an ordinary word is not
+  recognised. What you type into the chat yourself is sent as it is.
 * **Windows** systems are still managed over OpenSSH with an administrator account; the gate is a
   POSIX design. Use a dedicated local administrator for NovaShield and restrict its key with `from=`.
 * The **collector runs as root** in every tier (it must read logs and system configuration). It is
   read-only by design and installed on the server, but a bug in it would run as root.
-* **Gate updates** at `monitor`/`protect` need an administrator on the server - deliberate, but it
-  means new checks arrive later on those servers (finding NSA-004 reports outdated gates).
+* **Gate updates** wait for somebody who starts them in NovaShield (finding NSA-004 reports outdated gates); only push
+  agents install signed ones by themselves. A server that has not pinned the release key needs the `manage` tier or an
+  administrator on the server for them.
 * NovaShield's own host remains critical: if an attacker controls it they see all findings, logs and
   integration secrets (encrypted with the master key, which the running process holds).
 
 ## Off-site backups, metrics, signing key
 
 * **Off-site backups** upload the same encrypted file as a manual backup (scrypt + AES-256-GCM with the off-site
-  passphrase); the vault key is included only if you choose so. Changing the target, its keys, the interval or the
+  passphrase); the vault key is included only if you choose so. Without it a restore on another machine asks for that key. If it
+  exists only as `secret.key` in the data volume, it is lost together with the machine: you are told once, and the page and
+  *NovaShield security* go on saying so until the key is included. Changing the target, its keys, the interval or the
   number of copies and switching the upload off need the admin's password and are notified - an attacker with a stolen
   session cannot redirect or thin out your backups. The automatic upload deletes copies older than `keep` x interval,
   but never the newest `keep` (copies made within one interval count as one). "Back up now" deletes nothing and stops
   at twice as many copies as are kept (at least 10 more); then it offers to delete the outdated ones, with the
-  password. The storage key itself can still delete: versioning or object lock in the bucket protects against that.
+  password. The storage key itself can still delete: versioning or object lock in the bucket protects against that. When
+  outdated copies cannot be deleted, the page says so; the backup counts all the same.
+* **Backup files** also hold NovaShield's own certificate, because push agents check its key: after a restore on a new machine
+  they go on reporting to the same address, and your browser asks once more about the certificate. The key of the certificate
+  is encrypted with the vault key. An installation that has push agents already keeps the certificate it has. Local snapshots do
+  not contain it, nor do backups of earlier versions: for these keep a copy of `tls.key` and `tls.crt` from the data directory.
+  Making a backup needs free space in the data directory for a copy of the database and for the backup itself.
+* **A restore** is prepared next to the running database and checked (complete, every secret opens) before it counts; if that
+  fails or is cut off, NovaShield goes on with the data it had. The database it replaces is kept as `pre-restore-...`.
+  A defect in the restored database that keeps nobody from signing in is no reason to refuse it; the message names it.
+  Users, passwords, authenticators and passkeys are those of the backup, also of accounts deleted since. Sessions and
+  links in messages do not come back, and neither do API tokens that were revoked in the same installation. A message and the
+  audit log (`backup.restored`) name the accounts that differ from before - check them after an incident.
+* **The vault key**: an empty key file counts as no key; backups and snapshots made with an empty key can still be restored. At
+  every start NovaShield tries whether the stored secrets open; if they do not (another `NOVASHIELD_SECRET_KEY` than before),
+  the log and *NovaShield security* say which ones and which key is needed. To change the key: download a backup that includes
+  the vault key, start with the new key and restore the backup in the browser that is still signed in (codes of an
+  authenticator cannot be checked before that) - this encrypts everything with the new one. Local snapshots from before then
+  need the old key.
 * **Local snapshots**: keeping fewer and switching them off need the password as well; after two days without a snapshot
   the next one does not wait for the maintenance window.
 * **`/api/metrics`** is behind the admin networks like the rest of the API; use a read-only token. Read-only tokens
@@ -328,10 +382,29 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   A browser that signed in before has a counter of its own, whatever its address is today: it keeps an encrypted cookie
   (`ns_device_...`, one year) that opens nothing. So have an open session and a registered passkey - other devices in
   your network cannot use up your tries.
+* **Behind a reverse proxy** the client is the last address in `X-Forwarded-For` that is not one of
+  `NOVASHIELD_TRUSTED_PROXIES`, whether the proxy appends to the client's header or adds one of its own (HAProxy).
+* **Resetting an account** (new password, second factors) also stops what is just being checked with the old password: no
+  session, API token, passkey or account comes out of a request that began before.
+* **Single sign-on**: the provider names the role at every single sign-on. When it names none and "everyone else" has no
+  access, the account is closed until it does: its sessions, API tokens and passkeys stop working. NovaShield does not
+  learn of a person who is blocked at the provider and does not come back: an open session lasts up to
+  `NOVASHIELD_SESSION_HOURS` (12), passkeys and API tokens end 30 days after the last single sign-on. *Reset 2FA* or
+  *Delete* under *Settings → Users* ends all of it at once. An admin keeps the role and the passkeys while no other admin
+  could sign in (with a password, or through the provider within 30 days). An admin with a password counts even when
+  nobody knows it any more, so keep it.
+  While single sign-on is switched off, its accounts can sign in only with a passkey, without the 30 days, and the
+  provider is not asked any more: delete the accounts that should not get in.
+* **The claim that gives the role** should be one only the provider's administrators can change (groups). An e-mail address
+  counts only with `email_verified`. Without it an account keeps the role it has as long as every single sign-on names
+  it. After one that names a lower role or none (the claim is missing, a typo in the lists) the old role does not come
+  back by itself: that takes `email_verified` or a claim like groups.
 * **Release key**: maintainers create it once (`openssl genpkey -algorithm ed25519 -out release.pem`), store it as
-  the repository secret `NOVASHIELD_RELEASE_KEY` and publish its fingerprint (`python -m novashield.release show`
-  in a signed image). Builds without the secret carry no signed release; servers then keep updating with the
-  installer as before.
+  the secret `NOVASHIELD_RELEASE_KEY` of the GitHub environment `release` - to be limited to the default branch, and
+  that branch to be protected - and publish its fingerprint (`python -m novashield.release show` in a signed image).
+  The workflow signs in a job of its own, which installs nothing and can publish nothing; only OpenSSL gets the key.
+  Without the secret NovaShield's own repository publishes no image. The builds of a fork carry no signed release then;
+  servers keep updating with the installer as before.
 * **Checking the signature on the server**: the gate checks the Ed25519 signature with OpenSSL 3. OpenSSL 1.1.1
   (Ubuntu 20.04, Debian 11, RHEL 8, Synology DSM 7) has no command for it; there the gate checks it with python3
   (RFC 8032 verification built into the gate, no modules). A server with neither reports `updates=nocheck`, installs
@@ -342,7 +415,8 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
 
 * **Supply chain**: every GitHub Action is pinned by commit SHA (on current Node 24 releases) and the base image
   by digest; Dependabot proposes updates for actions, the base image and the Python dependencies as pull requests -
-  nothing is updated automatically.
+  nothing is updated automatically. The Python packages, those the direct dependencies bring included, are pinned with
+  hashes in `requirements.txt`, which the image and the tests install from.
 * **Local snapshots** (daily, and the copy kept before a restore) are encrypted (AES-256-GCM, key derived from the
   vault key); plain snapshots of older versions are encrypted at the next start. Settings -> Backups restores a
   snapshot (password required); `python -m novashield.backup decrypt-snapshot FILE OUT.db` decrypts one by hand
@@ -364,6 +438,10 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
 * A format that begins with the `X-Forwarded-For` header is not suitable: what stands first is then what the client
   sent. Behind a proxy let the web server find the client's address (`real_ip` module in nginx, `mod_remoteip` in
   Apache) and log that (`$remote_addr`, `%a`).
+* The log of NovaShield's WAF is always read. Of the access logs in `/var/log/nginx`, `apache2`, `httpd` and `caddy` a report has the
+  40 that were written to last - when there is something new in others, it says so - and the live connection follows the 200 that were
+  written to last when it started.
+* 404, 400, 403 and 405 count for no limit when a program gets them for PUT, PATCH, DELETE or a method of WebDAV.
 * The limits for five minutes (floods, 404, 400/403/405, rejected logins) go by the time in the log line, also when the
   lines of hours arrive at once after an outage. Requests whose time NovaShield cannot read count in the live stream
   only, by the time they arrive, not at the probe.
@@ -376,7 +454,8 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   because the address is the proxy's. nginx sets no limit per address for private networks, Cloudflare and allowlisted
   addresses: many visitors can stand behind one of them. Visitors behind any other proxy or CDN share one limit until the web
   server knows it: from outside it looks like a single client that asks for a lot. The output of the job names the addresses in the
-  access log that can be a proxy (most of the requests, or a tenth of them with three or more browsers). A proxy has to send
+  access log that can be a proxy (most of the requests, or a tenth of them with three or more browsers; NovaShield's own monitors and
+  scans do not count). A proxy has to send
   `X-Forwarded-For`; one that does not looks like an ordinary client from its address. The WAF takes the address for the
   visitor's if it is the last one in `X-Forwarded-For` or there is none: on nginx behind two proxies in a row it filters allowlisted
   visitors like everybody else.
@@ -401,12 +480,12 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   server that went back to an older state gets the present files again. Where nginx does not run, they apply at its next start.
   Where NovaShield may not run playbooks, one message asks for the website traps on Apache.
 * **The WAF** gets the base rules of the new version in the same way where it follows the central policy, nobody edited its
-  file and it only detects - it goes on doing so. A WAF that blocks keeps its rules, because the new ones refuse more than
-  those of 0.6.2 (see the limits above). So does one with an exclusion for `/`, which counted for every path before. Only the
+  file and it only detects - it goes on doing so. A WAF that blocks keeps its rules, because new ones can refuse more (those since 0.6.3
+  do, see the limits above). So does one with rules of 0.6.2 or before and an exclusion for `/`, which counted for every path then. Only the
   folder of its log is put right there and the log gets its size limit (on Apache the hits also stay out of the error log);
   one message says that the rules wait for *Roll out*, and why. On Apache in detection mode nothing over 128 KB and nothing
-  without a length is read until then, because newer versions of its module would refuse it. On Apache in block mode the old
-  rules handed on only the first 128 KB of a request and no upload over 13 MB. These limits change at once: until the roll-out
+  without a length is read until then, because newer versions of its module would refuse it. On Apache in block mode the rules of 0.6.2
+  handed on only the first 128 KB of a request and no upload over 13 MB. These limits change at once: until the roll-out
   anything larger than 128 KB reaches the application whole, without being read, except for forms with files, which are read
   up to 130 MB. What the module cannot hand on whole is refused (413): more than 128 KB of text in a form with files, or in a
   request that does not say its length.
@@ -468,23 +547,82 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   report that gets through is still read from where the log was read last - without the lines the live connection has delivered.
   Changes of accounts and kernel messages come with the live connection only: what happens while there is none is not in a report.
 
+## When a check says "unknown"
+
+A question the server could not answer is shown as "unknown" (n/a). It counts neither as passed nor as failed and sends no message.
+A system of which nothing could be checked - a device whose scan from outside ended with an error - has no score and no grade.
+
+* **Pending updates:** when the package lists could not be refreshed or read - a repository does not answer, none is enabled, a
+  subscription has ended - nothing is said about missing updates, unless the lists from the last time show some.
+* **Containers:** when Docker or Podman does not answer or ends with an error, "nothing found" says nothing. What was found stays, and
+  the containers that could be read go on raising alarms.
+* **Known vulnerabilities:** a scan asks OSV.dev for up to 1,500 records it does not have yet, the newest of every package first. As long
+  as some are missing the finding says how many, and the next scans go on with them. Of a package that is installed in several versions
+  (kernels) the newest counts.
+* **Reboot required:** when something was installed since the server started - a kernel, or what the distribution or its package manager
+  names. A second kind of kernel, or one the boot loader is set to pass over, asks for no reboot: the finding only says that it is there.
+  The gate has to be updated for that; the collector of an older one compares the names of the kernels.
+* **Automatic reboot:** when the server has started again and still says that a reboot is required, NovaShield tells it once and does not
+  restart it for that any more, until a scan has found none pending.
+* **Firewall:** IPv4 and IPv6 have rules of their own. With "deny" for IPv4 only, a server with a public IPv6 address gets a finding.
+  A chain of your own nftables rules for IPv6 with the policy "accept" may still end with a rule that drops everything: NovaShield does
+  not see that and says nothing about IPv6 then.
+
+## Changes on a server
+
+* **What is compared from scan to scan:** SSH keys, login accounts, open ports, SUID programs, the settings of accounts, sudo
+  and SSH, core programs, containers, and these files that start programs: cron (`/etc/cron.*`, crontabs, jobs of `at`),
+  services (their content, drop-ins, generators, those of accounts), init scripts, login scripts (`profile.d`, `.bashrc` and
+  the like of every account that can sign in, `.ssh/rc`), PAM, udev rules, hooks of apt, kernel modules, library paths and
+  `update-motd.d`.
+* **Packages:** of what starts programs a server lists only files that no package vouches for: own ones, and files of a package
+  with another content. It compares checksums with the database of dpkg, rpm or apk. An update is no news. A new package is
+  told once when it brings a service that starts by itself, a SUID program or an account.
+  Where there is no such database (Synology DSM) all of these files in `/etc` are in the list, and an update of the system may
+  show up as one message.
+* **Open ports:** a port is new when none of the programs that hold it now held it at the last scan. A mail server's `smtpd` that
+  comes and goes next to its `master` is no news, another program on the port is.
+* A **replaced core program** (`sudo`, `ssh`, `ps`, `sh` ...) is explained by an update only when its package was verified and
+  has another version than at the last scan. A program without a package is never explained - also when a link leads to it now,
+  or when it comes first in the `PATH`. Without the database of dpkg, rpm or apk (Synology DSM, Arch Linux)
+  NovaShield cannot say it: the finding then names an update of the system as the usual cause.
+* **What is known:** the first scan that could read the list of files that start programs completely takes everything in it as
+  known. The check CHG-004 says so in that scan and names the files. Until then it says that these files are not compared, and
+  compares crontabs, `/etc/cron.d` and the names of services.
+* **A change is told once.** It stays in its finding, and in the weekly report, until somebody confirms it (*Confirm: this was
+  me*, at least the role operator, in the audit log) or it is gone again. The finding names all of what is confirmed (it
+  stores up to 500 names). The score counts it only in the scan that found it. "Accept risk" is something else: whatever is
+  named there may change again without a message.
+* NovaShield knows its own things: the key of its honeypot sensors by its fingerprint and account, the ports of a sensor as long
+  as sshd holds them, its services by their content, and what its SSH playbooks wrote by the checksums before and after in the
+  output of the job. Whatever somebody changes afterwards is reported. The ports of a sensor are not named as dangerous services
+  either; the findings say that they are NovaShield's decoys.
+* **Limits:** other places than these are not read, for example the scripts for network interfaces, logrotate or new kernels.
+  The programs that such files start are not compared (a script of your own behind a cron job, a program in `/opt`), nor are the
+  times in the timers of snaps: snapd draws them anew at every start. Who is root on the server can also change the package
+  database or the collector, see "What a server reports about itself".
+
 ## What "online" means
 
 * **Servers:** a server that answers but sends no complete health report for an hour (four probe intervals, if that is longer), or that
   has had no complete scan for three scan intervals, is told once. Missing health reports are an active alarm until they arrive again,
   and no health status is shown meanwhile. A report of a push agent that ends in the middle is not evaluated: findings, alarms and the
   comparison with the last scan stay as they are. Shorter intervals in the settings count from the moment they are saved, and the time
-  in which NovaShield did not run, was paused or could not write to its own database does not count.
+  in which NovaShield did not run, was paused or could not write to its own database does not count. A server NovaShield cannot log in
+  to is reported as unreachable after a second attempt, about half a minute after the first one, and not while its live stream delivers.
 * **Windows servers, routers and other devices:** between two full scans NovaShield only opens a TCP connection to a port that it knows
   to be open, at the interval of the probes. It sends nothing and does not sign in. After two attempts without an answer (half a minute
-  apart) the system is reported as unreachable. A service behind the port that no longer works, a full disk or failed Windows logons are
-  noticed at the next full scan. A system whose last scan failed - a password that is no longer right - is scanned as soon as it answers
+  apart) the system is reported as unreachable. A service behind the port that no longer works, a full disk, failed Windows logons or a
+  login over SSH to a Windows server are noticed at the next full scan. Windows' security log has no address for logons over SSH; these
+  come from the log of OpenSSH (`OpenSSH/Operational`), of which only entries of the system account count, because every account of
+  the server may write there. A system whose last scan failed - a password that is no longer right - is scanned as soon as it answers
   again after an outage, and counts as online when that scan gets through. AWS accounts are only looked at by the scans.
 * **NovaShield itself:** background work reports whether it gets done, and once a minute NovaShield writes to its database. When that
   has not worked for ten minutes (an hour for less important parts), the dashboard and one message say so. `/healthz` answers 503 after
   15 minutes in which the scheduler could not go through the systems or nothing could be written; it says no more, because it needs no sign-in. Docker shows
   such a container as unhealthy, it does not restart it. If the machine or the container stops, nothing is left that could send a
-  message: watch `/healthz` from another machine if that matters.
+  message: watch `/healthz` from another machine if that matters. When NovaShield is told to stop, open requests get three seconds and
+  messages that wait up to five to go out: Docker ends the process after ten.
 
 ## NovaShield's own traffic
 
@@ -523,7 +661,12 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   with a report, so each server says where it sees NovaShield now before NovaShield judges a line of its live log or loads its
   next blocklist. Until the old connections have been given up (a minute or two) nobody knows the new address; if a push agent reports
   attacks from it in that time, the block is lifted as soon as two servers name the address. Logins with NovaShield's
-  account are not reported as logins from a new address when they come from its own addresses (IPv6: the same /64).
+  account are not reported as logins from a new address when they come from its own addresses (IPv6: the same /64). One with
+  NovaShield's own key (sshd logs its fingerprint) from any other address waits for further reports of that server: either they name
+  this address as NovaShield's new one, or - after 15 minutes, and more than one probe - one message of high severity says that the key
+  was used from somewhere else. When that server sends no more reports, the message comes after an hour, unless two others have named
+  the address by then. The address does not count as known until then. Password logins and servers with the push agent have no such
+  key: a login from a new address is reported at once.
 * **Managed systems** are never blocked at the address they were added with. A server added by DNS name is protected where
   NovaShield logged in to it with the verified host key. What else its name stands for, and for a push agent everything the
   DNS says, is only **not blocked automatically** (up to 4 addresses; by hand only an admin can do it): it lifts no block, takes
@@ -535,6 +678,9 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   attempts from there, NovaShield reports it like from anywhere else. NovaShield's own logins (its account, the way it logs in)
   and its own refused ones do not count. Where it logs in with a password, refused passwords for its account are listed as a kind of
   their own: nobody can tell there whether it was NovaShield or its neighbour.
+* **A block by hand**, with a button in a message or by the AI covers the network an IPv6 attacker is counted in, or the address
+  alone when something that is never blocked lies in that network. One that lasts longer already stays as it is. *Unblock*
+  lifts the block of the address and those of its IPv6 networks; blocklists and blocked countries stay.
 * **A protected address inside a blocked network** (an admin's sign-in in a blocked country, for example) takes only itself out
   of it: the network is split around it. The exception is NovaShield's own address, as long as it is not known to be fixed (see the
   next point): its next one may be any other address of the same network, so that network is not blocked at all. The list of feeds
@@ -545,6 +691,11 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   empty (the key would lock NovaShield out after the next change), and the dialog says why. The same goes for permanent rules
   of playbooks: SSH is restricted to given sources only if they contain an address that may change, the honeypot sensor's key
   is then not bound to it, and isolating a server says what happens after a change.
+* **ufw and a new address:** the firewall playbook limits new connections to SSH (6 of one address within 30 seconds) and lets
+  NovaShield's address past that limit. When a server sees NovaShield at another address, NovaShield moves this one rule along and writes
+  it to the audit log (`firewall.address`) - where that playbook has run, NovaShield may run playbooks (`manage` or full sudo) and
+  everybody else may use SSH there as well. Where SSH is restricted to given networks nothing is changed: the address NovaShield came
+  from is let in already, and it may be back at the old one.
 
 ## Recommended deployment
 
@@ -554,7 +705,8 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
    HTTPS - not the whole UI.
 2. Master key in `NOVASHIELD_SECRET_KEY` (or a Docker secret), not on the data volume; encrypted
    backups.
-3. Passkeys or TOTP for every user; personal accounts, no shared admin.
+3. TOTP for every user with a password, also next to a passkey (the password still opens the account); personal
+   accounts, no shared admin.
 4. Servers: push agent where NovaShield needs no access; otherwise the gate with `monitor` or
    `protect` and `from=`; `manage` only where playbooks are used.
 5. Read-only accounts for routers, firewalls, Portainer and AWS.

@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Decoy ports (honeypot.py): what a connection counts, limits, and how touches reach the database."""
 import asyncio
-import socket
 import threading
 import time
 from collections import Counter
@@ -14,6 +13,7 @@ from novashield import actions, honeypot, realtime, selfaddr, sensors, shield
 from novashield.db import session_scope
 from novashield.models import Host, ThreatEvent, ThreatIP, utcnow
 from novashield.settings_store import set_settings
+from ports import free_port
 
 HTTP = b"GET /x HTTP/1.1\r\nHost: decoy.example:5900\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0\r\nReferer: http://forum.example/\r\n\r\n"
 STUN = b"\x00\x01\x00\x50\x21\x12\xa4\x42" + bytes(92)
@@ -421,12 +421,6 @@ def test_nothing_is_lost_when_there_is_no_place_to_collect(protect, monkeypatch)
     assert all(entry(f"203.0.113.{160 + n}")[0] == "blocked" and sum(c for c, _, _ in events(f"203.0.113.{160 + n}")) == 3 for n in range(30))
 
 
-def _port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 async def _open(port, n):
     got = []
     for _ in range(n):
@@ -447,7 +441,7 @@ def test_places_are_limited_and_given_back(monkeypatch):
     assert p.take("198.51.100.2")
 
     async def go():
-        port = _port()
+        port = free_port()
         await honeypot.reconfigure([port])
         try:
             conns = await _open(port, 20)
@@ -503,7 +497,7 @@ def test_the_tarpit_reserves_its_places_at_once(monkeypatch):
     monkeypatch.setattr(honeypot, "_held", honeypot.Places(3, 2, 3))
 
     async def go():
-        port = _port()
+        port = free_port()
         honeypot.set_tarpit(True)
         try:
             await honeypot.reconfigure([port])

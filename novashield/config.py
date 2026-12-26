@@ -31,24 +31,36 @@ def _int(name: str, default: int) -> int:
         return default
 
 
-def _load_secret_key(data_dir: Path) -> str:
-    """Master key for the credential vault.
+def write_private(path: Path, data: bytes) -> None:
+    """A file only NovaShield can read. It is there completely or not at all, whatever interrupts this."""
+    tmp = path.with_name(f".{path.name}.tmp")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
-    Order: NOVASHIELD_SECRET_KEY, NOVASHIELD_SECRET_KEY_FILE (docker secrets),
-    otherwise a key generated once and stored in the data directory.
-    """
+
+def given_key() -> str:
+    """The vault key that comes from outside the data directory: NOVASHIELD_SECRET_KEY, or the file in
+    NOVASHIELD_SECRET_KEY_FILE (docker secrets). "": none is set, or the file is empty."""
     key = os.environ.get("NOVASHIELD_SECRET_KEY", "").strip()
-    if key:
-        return key
     key_file = os.environ.get("NOVASHIELD_SECRET_KEY_FILE", "").strip()
-    if key_file:
-        return Path(key_file).read_text().strip()
+    return key or (Path(key_file).read_text().strip() if key_file else "")
+
+
+def _load_secret_key(data_dir: Path) -> str:
+    """Master key for the credential vault: the one that is given, otherwise a key generated once and stored in the
+    data directory. An empty file holds no key."""
+    if key := given_key():
+        return key
+    if os.environ.get("NOVASHIELD_SECRET_KEY_FILE", "").strip():
+        log.warning("the file in NOVASHIELD_SECRET_KEY_FILE is empty: using the key in the data directory")
     path = data_dir / "secret.key"
-    if path.exists():
-        return path.read_text().strip()
+    if path.exists() and (key := path.read_text().strip()):
+        return key
     key = secrets.token_urlsafe(48)
-    path.touch(mode=0o600)
-    path.write_text(key)
+    write_private(path, key.encode())
     log.warning(
         "No NOVASHIELD_SECRET_KEY set: generated a vault key at %s. Back it up - "
         "without it stored credentials cannot be decrypted. For better protection "
@@ -72,6 +84,7 @@ class Settings:
     log_level: str
     demo_mode: bool
     source_url: str
+    key_in_volume: bool  # the vault key exists only in the data directory: it is lost together with the database
 
 
 def load_settings() -> Settings:
@@ -98,6 +111,7 @@ def load_settings() -> Settings:
         # AGPL-3.0 section 13: users interacting over the network must be offered the source.
         # Point this at your fork if you run a modified version.
         source_url=os.environ.get("NOVASHIELD_SOURCE_URL", "https://github.com/Crypto90/NovaShield"),
+        key_in_volume=not given_key(),
     )
 
 

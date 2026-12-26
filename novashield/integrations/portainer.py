@@ -27,6 +27,10 @@ MAX_DRIFT_CHECKS = 40
 BUDGET = 64 * MIB  # of all answers of one scan: every running container is asked for its details (about 10 KB)
 
 
+class NotFound(ApiError):
+    pass
+
+
 def drift_of(changes: list[dict] | None) -> dict:
     """Docker's /changes list (Kind 0 = modified, 1 = added, 2 = deleted) -> drift summary like the collector's."""
     sus = [f"{'C' if ch.get('Kind') == 0 else 'A'} {ch.get('Path', '')}" for ch in changes or []
@@ -42,10 +46,12 @@ def _h(api: ApiTarget) -> dict[str, str]:
 
 async def _get(c: httpx.AsyncClient, api: ApiTarget, path: str, **params: Any) -> Any:
     r = await c.get(path, headers=_h(api), params=params or None)
-    if r.status_code in (401, 403):
+    if r.status_code == 401:
         raise ApiError("Portainer rejected the access token")
+    if r.status_code == 403:
+        raise ApiError("Portainer does not allow this with NovaShield's token (HTTP 403)")
     if r.status_code >= 400:
-        raise ApiError(f"GET {path} -> HTTP {r.status_code}")
+        raise (NotFound if r.status_code == 404 else ApiError)(f"GET {path} -> HTTP {r.status_code}")
     return r.json()
 
 
@@ -60,6 +66,11 @@ async def collect(api: ApiTarget) -> dict:
     containers: list[dict] = []
     envs_out: list[dict] = []
     drift_budget = MAX_DRIFT_CHECKS
+    errors: dict[str, str] = {}  # what Portainer refused or did not answer, and why
+    undetailed = 0
+
+    def note(what: str, env: str, exc: Exception) -> None:
+        errors[what] = "; ".join(filter(None, (errors.get(what), f"{env}: {str(exc) or type(exc).__name__}")))
     async with api.client(timeout=30, budget=BUDGET) as c:
         status = await _get(c, api, "/api/status")
         try:
@@ -69,6 +80,8 @@ async def collect(api: ApiTarget) -> dict:
         envs = api.first(await _get(c, api, "/api/endpoints"))
         stacks = api.first(await _get(c, api, "/api/stacks"))
         env_names = {e.get("Id"): e.get("Name", "") for e in envs}
+        if not envs:
+            errors["environments"] = errors["containers"] = "Portainer shows NovaShield's token no environment"
         for e in envs:
             snap = (e.get("Snapshots") or [{}])[0] if e.get("Snapshots") else {}
             up = e.get("Status") == 1
@@ -80,9 +93,14 @@ async def collect(api: ApiTarget) -> dict:
             eid = e["Id"]
             try:
                 listing = await _get(c, api, f"/api/endpoints/{eid}/docker/containers/json", all=1)
-                images = {i.get("Id"): i for i in await _get(c, api, f"/api/endpoints/{eid}/docker/images/json")}
-            except (ApiError, httpx.HTTPError):
+            except (ApiError, httpx.HTTPError) as exc:
+                note("containers", e.get("Name", eid), exc)
                 continue
+            try:
+                images = {i.get("Id"): i for i in await _get(c, api, f"/api/endpoints/{eid}/docker/images/json")}
+            except (ApiError, httpx.HTTPError) as exc:
+                images = {}
+                note("images", e.get("Name", eid), exc)
             for ct in listing[:300]:
                 if len(containers) >= MAX_ITEMS:
                     api.cut = True
@@ -93,8 +111,11 @@ async def collect(api: ApiTarget) -> dict:
                 if ct.get("State") == "running":
                     try:
                         detail = await _get(c, api, f"/api/endpoints/{eid}/docker/containers/{ct['Id']}/json")
-                    except (ApiError, httpx.HTTPError):
-                        detail = {}
+                    except (ApiError, httpx.HTTPError) as exc:
+                        if isinstance(exc, NotFound) and not (ct.get("Portainer") or {}).get("Agent"):
+                            continue  # it ended after the list was made. With "Agent" it may run on another node of a swarm, which was not asked
+                        undetailed += 1
+                        errors["container details"] = f"{undetailed} containers did not show their settings"
                     if drift_budget > 0:
                         drift_budget -= 1
                         try:
@@ -145,11 +166,12 @@ async def collect(api: ApiTarget) -> dict:
                       "token_admin": (me or {}).get("Role") == 1 if isinstance(me, dict) and me.get("Role") else None,
                       # Portainer CE: a standard user with access to a Docker environment may create containers there
                       "token_can_deploy": len([e for e in envs_out if e.get("type") in DOCKER_TYPES])
-                      if isinstance(me, dict) and me.get("Role") == 2 else 0},
+                      if isinstance(me, dict) and me.get("Role") == 2 else 0, "errors": errors},
         "containers": {"runtimes": {"portainer": version}, "containers": containers, "sock": "", "daemon": {}, "trivy": {}, "kubernetes": []},
     }
     facts["inventory"] = {"sections": [
-        section_kv("Portainer", {"Version": version, "Environments": len(envs_out), "Stacks": len(stacks_out), "Containers": len(containers)}),
+        section_kv("Portainer", {"Version": version, "Environments": len(envs_out), "Stacks": len(stacks_out),
+                                 "Containers": f"{len(containers)}, not all could be read" if "containers" in errors else len(containers)}),
         section_table("Environments", ["Name", "Status", "Docker", "Running", "Stopped", "URL"],
                       [[e["name"], "up" if e["up"] else "DOWN", e["docker"], e["running"], e["stopped"], e["url"]] for e in envs_out]),
         section_table("Stacks", ["Name", "Environment", "Type", "Source", "Status", "Updated"],

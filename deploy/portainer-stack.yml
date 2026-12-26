@@ -3,6 +3,7 @@
 #   NOVASHIELD_SECRET_KEY  (generate once: openssl rand -base64 48 - and back it up!)
 #   TZ                     e.g. Europe/Berlin
 #   NOVASHIELD_TLS_HOSTNAMES  e.g. 192.168.178.177,novashield.home.lan
+#   and any option of .env.example
 #
 # Home / LAN mode (host networking: discovery, honeypot ports, local servers). For a VPS replace
 # "network_mode: host" with:   ports: ["8443:8443"]
@@ -12,7 +13,7 @@
 # Watchtower at security tooling - a poisoned upstream image would be deployed without review.
 services:
   novashield:
-    image: ghcr.io/crypto90/novashield:${NOVASHIELD_VERSION:-0.6.3}
+    image: ghcr.io/crypto90/novashield:${NOVASHIELD_VERSION:-0.6.4}
     container_name: novashield
     restart: unless-stopped
     network_mode: host
@@ -23,6 +24,20 @@ services:
       NOVASHIELD_PORT: ${NOVASHIELD_PORT:-8443}
       NOVASHIELD_SECRET_KEY: ${NOVASHIELD_SECRET_KEY}
       NOVASHIELD_TLS_HOSTNAMES: ${NOVASHIELD_TLS_HOSTNAMES:-}
+      # the options of .env.example (empty: the default)
+      NOVASHIELD_ALLOW_CUSTOM_COMMANDS: ${NOVASHIELD_ALLOW_CUSTOM_COMMANDS:-false}
+      NOVASHIELD_TLS: ${NOVASHIELD_TLS:-}
+      NOVASHIELD_TLS_CERT: ${NOVASHIELD_TLS_CERT:-}
+      NOVASHIELD_TLS_KEY: ${NOVASHIELD_TLS_KEY:-}
+      NOVASHIELD_TRUSTED_PROXIES: ${NOVASHIELD_TRUSTED_PROXIES:-}
+      NOVASHIELD_TRUST_PROXY_HEADERS: ${NOVASHIELD_TRUST_PROXY_HEADERS:-}
+      NOVASHIELD_COOKIE_SECURE: ${NOVASHIELD_COOKIE_SECURE:-}
+      NOVASHIELD_ADMIN_NETWORKS_DISABLE: ${NOVASHIELD_ADMIN_NETWORKS_DISABLE:-}
+      NOVASHIELD_WATCHDOG_SECONDS: ${NOVASHIELD_WATCHDOG_SECONDS:-}
+      NOVASHIELD_SESSION_HOURS: ${NOVASHIELD_SESSION_HOURS:-}
+      NOVASHIELD_UPDATE_CHECK: ${NOVASHIELD_UPDATE_CHECK:-}
+      NOVASHIELD_MAX_PARALLEL_SCANS: ${NOVASHIELD_MAX_PARALLEL_SCANS:-}
+      NOVASHIELD_DATABASE_URL: ${NOVASHIELD_DATABASE_URL:-}
     read_only: true
     mem_limit: ${NOVASHIELD_MEM_LIMIT:-2g}  # a flood of events cannot take the whole machine down with it
     tmpfs:

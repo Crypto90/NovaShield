@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 from sqlalchemy import func, inspect, select
 
+from .config import get_settings
 from .db import session_scope
 from .models import (AIIncident, AIPendingAction, AuditLog, BlockFeed, Finding, HealthSample, HoneypotSession, Host, Job, Scan,
                      ThreatEvent, ThreatIP, UserSession, VulnCache, utcnow)
@@ -22,7 +23,7 @@ log = logging.getLogger("novashield.scheduler")
 
 _tasks: set[asyncio.Task] = set()
 _state: dict[str, float] = {"feeds": 0.0, "retention": 0.0, "discovery": 0.0, "realtime": 0.0, "updates": 0.0, "backup": 0.0,
-                           "geo": 0.0, "intel": 0.0, "releases": 0.0, "tokens": 0.0, "tidy": 0.0,
+                           "geo": 0.0, "intel": 0.0, "releases": 0.0, "tokens": 0.0, "tidy": 0.0, "autoupdate": 0.0,
                            "webrules": time.time()}  # (not among the many connections of the start)
 _briefing_day = ""
 _started = 0.0  # since when the loop runs without a break
@@ -81,6 +82,11 @@ def in_window(window: str, now: datetime | None = None) -> bool:
     return a <= cur < b if a <= b else (cur >= a or cur < b)
 
 
+def window_opens(window: str) -> bool:
+    """Is there a minute of the day inside this window?"""
+    return any(in_window(window, datetime(2000, 1, 1, m // 60, m % 60)) for m in range(24 * 60))
+
+
 async def loop() -> None:
     global _started
     _started = last = time.time()
@@ -98,15 +104,16 @@ async def loop() -> None:
 
 def _offsite_tick() -> None:
     """Encrypted off-site backup when it is due (its own interval, not bound to the maintenance window)."""
-    from . import offsite
+    from . import backup, offsite
 
     if _state.get("offsite_running"):
         return
     with session_scope() as db:
         cfg = offsite.get_config(db)
-    if not offsite.due(cfg) or time.time() - _state.get("offsite_try", 0) < 1800:
+    if not offsite.due(cfg):
         return
-    _state["offsite_running"], _state["offsite_try"] = True, time.time()
+    _state["offsite_running"] = True
+    backup.remember("offsite", {"last_try": time.time()})  # stored: when it ends NovaShield, the next start does not begin with it
 
     async def run() -> None:
         try:
@@ -200,7 +207,7 @@ async def tick() -> None:
     global _briefing_day
     with session_scope() as db:
         settings = all_settings(db)
-    from . import ai, backup, notify, releases, updates, webrules
+    from . import ai, autoupdate, backup, notify, releases, updates, webrules
 
     _step(_watch_hosts, settings)
     spawn(_decide())
@@ -218,6 +225,8 @@ async def tick() -> None:
     window = in_window(settings.get("maintenance_window", ""))
     if window:
         _step(automation, settings)
+    if not _state["backup"]:
+        _state["backup"] = backup.last_try()
     if settings.get("backup_auto", True) and time.time() - _state["backup"] > 20 * 3600 and (window or backup.snapshot_overdue()):
         _state["backup"] = time.time()
         spawn(_backup(settings))
@@ -225,6 +234,8 @@ async def tick() -> None:
         spawn(releases.refresh())
     if _due("updates", 12 * 3600):
         spawn(updates.check())
+    if _due("autoupdate", 3600):  # what the updater on the host did before this start, or why it did not update
+        _step(autoupdate.report, get_settings().data_dir)
     interval = int(settings.get("discovery_interval_minutes") or 0)
     if interval > 0 and not discovery.is_running() and _due("discovery", interval * 60):
         spawn(discovery.run_discovery(settings.get("discovery_networks") or None, settings.get("discovery_notify_new", True)))
@@ -259,6 +270,8 @@ def _weekly_report(settings: dict[str, Any]) -> None:
 async def _backup(settings: dict[str, Any]) -> None:
     from . import backup
 
+    again = time.time() - 19 * 3600  # in an hour
+    backup.remember("backup_state", {"last_try": again})  # stored: when it ends NovaShield, the next start does not begin with it
     try:
         path = await asyncio.to_thread(backup.auto_backup, int(settings.get("backup_keep", 7) or 7))
         log.info("automatic backup written: %s", path.name)
@@ -266,19 +279,33 @@ async def _backup(settings: dict[str, Any]) -> None:
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {exc}"[:300]
         log.warning("automatic backup failed: %s", error)
-        _state["backup"] = time.time() - 19 * 3600  # again in an hour
+        _state["backup"] = again
     with session_scope() as db:
         before = backup.state(db, "backup_state")
-    backup.remember("backup_state", {"error": error, **backup.outcome(before, "Daily database snapshot", "snapshot", error)})
+    backup.remember("backup_state", {"error": error, "last_try": _state["backup"], **backup.outcome(before, "Daily database snapshot", "snapshot", error)})
+
+
+def _helps(db, scan: Scan, last: float) -> bool | None:
+    """Would another reboot change what this scan says? False: the server has started again since its last automatic one, and no scan
+    since then found that none is pending any more - it would come again every night. None: there was no scan since then."""
+    then = datetime(1970, 1, 1) + timedelta(seconds=last)
+    if scan.started_at < then:
+        return None
+    if (scan.finished_at or scan.started_at) - timedelta(seconds=engine._uptime(scan.facts or {})) < then:
+        return True  # it did not take place
+    return db.query(Finding.id).join(Scan, Finding.scan_id == Scan.id).filter(
+        Scan.host_id == scan.host_id, Scan.started_at > then, Finding.check_id == "UPD-004", Finding.status == "pass").first() is not None
 
 
 def automation(settings: dict[str, Any]) -> None:
     """Unattended patching / hardening / reboots, at most once per day per action and host."""
+    from .notify import notify
     from .remediation import playbooks as pbs
     from .remediation.runner import start_job
 
     day = 20 * 3600
     jobs: list[tuple[int, str]] = []
+    vain: list[tuple[int, str]] = []
     from .remediation import runner as job_runner
 
     job_runner.abort_stale_jobs(older_than_hours=6)  # a hung job must not stop the automation on its server for good
@@ -308,10 +335,20 @@ def automation(settings: dict[str, Any]) -> None:
                 fixes = (pbs.PLAYBOOKS.get(f.playbook or "") for f in failing.values())
                 job = next((pb.id for pb in fixes if pb and pb.auto_safe and due(pb.id)), None)
             if job is None and h.auto_reboot and "UPD-004" in failing and due("reboot"):
-                job = "reboot"
+                last = float(done.get("reboot", 0))
+                helps = not last or _helps(db, scan, last)
+                if helps:
+                    job = "reboot"
+                elif helps is False and done.get("in_vain") != last:
+                    shield.set_marks(db, h, {"auto": {**done, "in_vain": last}})
+                    vain.append((h.id, h.name))
             if job:
                 jobs.append((h.id, job))
                 shield.set_marks(db, h, {"auto": {**done, job: time.time()}})
+    for hid, name in vain:
+        notify("job", "medium", f"{name}: the automatic reboot did not help", "The server has started again and still says that a reboot is required "
+               "(finding UPD-004). NovaShield does not restart it once more for that. The automatic reboot is back when a scan has found none pending.",
+               host=name, dedup_key=f"reboot-in-vain:{hid}", link_path=f"/#/hosts/{hid}")
     for hid, pb in jobs:
         try:
             start_job(hid, pb, {}, "automation")

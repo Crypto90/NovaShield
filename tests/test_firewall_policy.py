@@ -116,6 +116,15 @@ def test_a_kernel_service_on_a_high_port_and_docker():
     assert pbs._defaults_firewall(info)["allow_udp"] == ""
 
 
+def test_containers_are_other_machines_for_ufw():
+    """What only containers use (a database at the address of the Docker bridge) is closed for them as well."""
+    facts = {"listening": listening("5432/tcp"), "containers": {"runtimes": {"docker": "27.1"}}}
+    notes = lambda **kw: " ".join(pbs.get("firewall_policy").meta({"ssh_ports": [22], "facts": {**facts, **kw}})["notes"])  # noqa: E731
+    assert "will be closed for other machines and for containers on this server (unless" in notes()
+    for other in ({"containers": {"runtimes": {}}}, {"updates": {"pm": "dnf"}}, {"firewall": {"details": {"firewalld": "running"}}}):
+        assert "will be closed for other machines (unless" in notes(**other)
+
+
 def test_a_firewall_that_denies_already_gets_no_proposals():
     info = {"ssh_ports": [22], "ns_ip": NS, "facts": {**DENIES["facts"], "listening": listening("8006/tcp", "9443/tcp", "53/udp")}}
     assert pbs._defaults_firewall(info) == {"allow_tcp": "", "allow_udp": ""}
@@ -202,6 +211,51 @@ def test_the_family_of_an_nftables_chain_is_reported(tmp_path, family, denies):
     lab = Lab(tmp_path)
     lab.tool("nft", "cat <<'E'\n" + CHAIN % (f"{family} filter", "INPUT", "drop", "") + CHAIN % ("ip other", "INPUT", "accept", "") + "E")
     assert parse_firewall(collected(lab))["default_deny"] is denies
+
+
+GLOBAL6 = "20010db8000000000000000000000001 02 40 00 80     eth0\n"
+LOCAL6 = "fe800000000000000000000000000001 02 40 20 80     eth0\nfd000000000000000000000000000001 02 40 00 80     eth0\n00000000000000000000000000000001 01 80 10 80       lo\n"
+OPEN = "-P INPUT ACCEPT"
+
+
+@pytest.mark.parametrize("addresses,tools,is_open", [
+    (GLOBAL6 + LOCAL6, {"iptables": "-P INPUT DROP", "ip6tables": OPEN}, True), (LOCAL6, {"iptables": "-P INPUT DROP", "ip6tables": OPEN}, False),
+    ("", {"iptables": "-P INPUT DROP", "ip6tables": OPEN}, False), (GLOBAL6, {"iptables": "-P INPUT DROP", "ip6tables": "-P INPUT DROP"}, False),
+    (GLOBAL6, {"iptables": "-P INPUT DROP", "ip6tables": OPEN + "\n-A INPUT -p tcp --dport 22 -j ACCEPT" * 80 + "\n-A INPUT -j DROP"}, False),
+    (GLOBAL6, {"iptables": OPEN + "\n-A INPUT -j DROP", "ip6tables": OPEN + "\n-A INPUT -p tcp --dport 25 -j DROP"}, True),
+    (GLOBAL6, {"nft": CHAIN % ("ip filter", "INPUT", "drop", "") + CHAIN % ("inet novashield", "input", "accept", "")}, True),
+    (GLOBAL6, {"nft": CHAIN % ("ip filter", "INPUT", "drop", "") + CHAIN % ("inet x", "input", "accept", "")}, False),  # nobody knows how it ends
+    (GLOBAL6, {"nft": CHAIN % ("ip fw", "input", "drop", "") + CHAIN % ("ip6 fw", "input", "accept", ""), "iptables": OPEN, "ip6tables": OPEN}, False),
+    (GLOBAL6, {"nft": CHAIN % ("ip filter", "INPUT", "drop", "") + CHAIN % ("ip6 filter", "INPUT", "accept", ""), "iptables": "-P INPUT DROP", "ip6tables": OPEN}, True),
+    (GLOBAL6, {"nft": CHAIN % ("ip filter", "INPUT", "drop", "") + CHAIN % ("ip6 filter", "INPUT", "accept", ""), "iptables": "-P INPUT DROP", "ip6tables": ""}, False),
+    (GLOBAL6, {"nft": CHAIN % ("ip filter", "INPUT", "drop", "") + CHAIN % ("inet f2b-table", "f2b-chain", "accept", ""), "iptables": "-P INPUT DROP", "ip6tables": OPEN}, True),
+    (GLOBAL6, {"nft": CHAIN % ("inet filter", "INPUT", "drop", ""), "iptables": OPEN, "ip6tables": OPEN}, False),
+    (GLOBAL6, {"ufw": "Status: active\nDefault: deny (incoming), allow (outgoing)", "iptables": "-P INPUT DROP", "ip6tables": OPEN}, False),
+    (GLOBAL6, {"iptables": OPEN, "ip6tables": OPEN}, False),
+])
+def test_ipv6_without_rules_of_its_own(tmp_path, addresses, tools, is_open):
+    lab = Lab(tmp_path)
+    lab.file("proc/net/if_inet6", addresses)
+    for tool, text in tools.items():
+        lab.tool(tool, f"cat <<'E'\n{text}\nE")
+    fw = parse_firewall(collected(lab))
+    assert fw.get("ipv6_open", False) is is_open and pbs._denies({"facts": {"firewall": fw}}) is (tools.get("iptables") != OPEN or "policy drop" in tools.get("nft", ""))
+    listening = [{"addr": a, "port": p, "proto": "tcp", "process": "", "exposed": True} for a, p in (("*", 6379), ("0.0.0.0", 3306), ("::", 27017))]
+    ctx = checks.Context(kind="linux", facts={"firewall": fw, "listening": listening})
+    default, exposed = checks.firewall(ctx)[-1], next(r for r in checks.exposed_services(ctx) if r.check_id == "NET-003")
+    if is_open:
+        assert default.status == "fail" and "IPv4 only" in default.detail and default.playbook is None
+        assert (exposed.status, exposed.severity, exposed.items) == ("fail", "high", ["Redis tcp/6379", "MongoDB tcp/27017"]) and exposed.playbook is None
+        listening[:] = listening[1:2]
+        assert next(r for r in checks.exposed_services(ctx) if r.check_id == "NET-003").severity == "low"  # it listens on an IPv4 address only
+    elif fw["default_deny"]:
+        assert default.status == "pass" and (exposed.status, exposed.severity) == ("warn", "low")
+
+
+def test_a_report_without_the_addresses_of_the_server():
+    """Collectors before 0.6.4: IPv4 decides, as before."""
+    fw = parse_firewall(["#iptables", "-P INPUT DROP", "#ip6tables", OPEN])
+    assert fw["default_deny"] and "ipv6_open" not in fw
 
 
 # --------------------------------------------------------------------------------------------- ufw
@@ -577,6 +631,33 @@ def test_ssh_that_rules_before_ufw_let_in(tmp_path, line, kind, on):
         assert r.returncode == 0 and ("come before those of ufw" in r.stdout and line in r.stdout) == (kind == "some"), r.stdout
 
 
+@pytest.mark.parametrize("rule,ends", [("deny from any port 68", 0), ("deny proto udp from any port 53", 0), ("deny proto tcp from any port 1024:65535 to any port 22", 1),
+                                       ("deny in on wg0 to any port 443", 1)])
+def test_a_rule_from_before_for_one_source_port_closes_nothing(tmp_path, rule, ends):
+    """People come from ports nobody can name in advance."""
+    lab = server(tmp_path)
+    ufw(lab, rule)
+    r = lab.run("firewall_policy", {"ns_ip": NS, "facts": {"listening": listening("443/tcp", "53/udp")}})
+    assert r.returncode == ends and bool(in_force(lab)) is not bool(ends) and ("rules from before would close" in r.stdout or "a rule from before would block SSH" in r.stdout) is bool(ends), r.stdout
+
+
+@pytest.mark.parametrize("enabled,enable,said", [(1, 0, "it is on again"), (1, 1, "NOTE: ufw.service is switched off"), (0, 0, "")])
+def test_the_service_that_loads_ufw_at_the_start(tmp_path, enabled, enable, said):
+    lab = server(tmp_path)
+    (tmp_path / "run/systemd/system").mkdir(parents=True)
+    lab.tool("systemctl", f'echo "$*" >> {tmp_path}/systemctl\ncase $1 in is-enabled) exit {enabled} ;; enable) exit {enable} ;; esac')
+    r = lab.run("firewall_policy", {"ns_ip": NS})
+    assert r.returncode == 0 and in_force(lab), r.stdout
+    assert ("enable ufw" in lab.file("systemctl").splitlines()) is bool(said) and said in r.stdout and ("start" in r.stdout or "reboot" in r.stdout) is bool(said)
+
+
+def test_the_run_names_containers_as_well(tmp_path):
+    lab = server(tmp_path)
+    lab.tool("docker")
+    r = lab.run("firewall_policy", {"ns_ip": NS}, {"allow_tcp": "443"})
+    assert "closed for other machines and for containers on this server by this firewall: 53/udp (named), 445/tcp (smbd)\n" in r.stdout
+
+
 def test_a_firewall_only_the_scan_knows_is_left_alone(tmp_path):
     lab = server(tmp_path)
     r = lab.run("firewall_policy", {"ns_ip": NS, **DENIES})
@@ -616,6 +697,62 @@ def test_the_rule_for_an_address_novashield_had_before_goes(tmp_path, tool):
     lab.timer("t2").unlink()
     r = lab.run("firewall_policy", info(NS, NS6), {"ssh_sources": "2001:db8:5::/64"}, token="t3")
     assert r.returncode == 0 and sources(lab, tool) == {NS, "2001:db8:5::/64"}, r.stdout
+
+
+def move(lab, client="203.0.113.77"):
+    return lab.sh(pbs.follow_address(), {"NS_SSH_CLIENT": f"{client} 50000 22"})
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("version", ["0.35", "0.36"])
+def test_the_rule_for_novashield_moves_with_its_address(tmp_path, shell, version):
+    lab = server(tmp_path, shell)
+    if version == "0.35":
+        lab.file("ufw-0.35", "")
+    ufw(lab, "allow 443/tcp", "allow proto tcp from 192.0.2.200 to any port 22")
+    assert lab.run("firewall_policy", {"ns_ip": NS}, {"allow_tcp": "443"}).returncode == 0
+    lab.timer().unlink()  # confirmed
+    lab.tool("iptables", f'cat {lab.root}/run/ufw.json | grep -o "allow.*22" >/dev/null && echo "-A ufw-user-input -p tcp -m tcp --dport 22 -j ACCEPT"')
+    before = rules(lab, "443")
+    r = move(lab)
+    assert r.returncode == 0 and "port 22: the rule 'NovaShield management' is for 203.0.113.77 now" in r.stdout, r.stdout
+    assert decides(lab, "203.0.113.77") == "allow" and decides(lab, NS) == decides(lab, "192.0.2.9") == "limit"  # like everybody else
+    assert ("allow", "192.0.2.200") in rules(lab) and rules(lab, "443") == before
+    now = in_force(lab)
+    assert move(lab).returncode == 10 and in_force(lab) == now  # nothing left to do
+    for client, net in ((NS6, "2001:db8:5::/64"), ("2001:db8:9::1", "2001:db8:9::/64")):  # IPv6 has a rule of its own, for the whole network
+        assert move(lab, client).returncode == 0 and rules(lab) == {("limit", "0.0.0.0/0"), ("limit", "::/0"), ("allow", "192.0.2.200"), ("allow", "203.0.113.77"), ("allow", net)}
+        assert decides(lab, client) == "allow"
+    assert move(lab, "2001:db8:9::2").returncode == move(lab).returncode == 10
+
+
+def test_the_rule_moves_only_where_everybody_may_use_ssh(tmp_path):
+    lab = server(tmp_path)
+    r = lab.run("firewall_policy", {"ns_ip": NS}, {"ssh_sources": "203.0.113.0/24"})
+    lab.timer().unlink()
+    now = in_force(lab)
+    assert r.returncode == 0 and move(lab).returncode == 10 and in_force(lab) == now  # it got in by another rule, and may be back at the old address
+    lab.file("run/novashield-rollback-t9.sh", "")
+    assert move(lab).returncode == 75 and in_force(lab) == now  # a playbook is at work
+
+
+def test_no_rule_moves_without_ufw_or_the_playbook(tmp_path):
+    lab = server(tmp_path)
+    assert move(lab).returncode == 10 and in_force(lab) is None
+    ufw(lab, "limit 22/tcp", "allow proto tcp from 198.51.100.9 to any port 22", "enable")
+    now = in_force(lab)
+    assert move(lab).returncode == 10 and in_force(lab) == now
+
+
+def test_an_empty_chain_is_filled_again(tmp_path):
+    """ufw empties its chain before it loads the changed rules. When that fails in between, nobody would get in."""
+    lab = server(tmp_path)
+    assert lab.run("firewall_policy", {"ns_ip": NS}).returncode == 0
+    lab.timer().unlink()
+    (lab.bin / "ufw").rename(lab.bin / "ufw.real")
+    lab.tool("ufw", f'echo "$*" >> {tmp_path}/calls; exec {lab.bin}/ufw.real "$@"')
+    lab.tool("iptables", "exit 0")
+    assert move(lab).returncode == 0 and lab.file("calls").splitlines()[-1] == "reload"
 
 
 # --------------------------------------------------------------------------------------------- firewalld

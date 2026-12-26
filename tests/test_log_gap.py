@@ -187,7 +187,7 @@ def test_a_first_report_that_does_not_arrive(fleet, logins, monkeypatch, first):
     """The whole way: the stream begins, its report fails or takes long, a line arrives, and a later report has the gap."""
     monkeypatch.setattr(realtime, "_watchers", {})
     real = engine.probe_first
-    monkeypatch.setattr(engine, "probe_first", lambda hid: real(hid, 0.5))
+    monkeypatch.setattr(engine, "probe_first", lambda hid, conn: real(hid, conn, 0.5))
     change(fleet.hid, log_cursors={"ssh": time.time() - 300})
     gap, live, asked = login("203.0.113.51", 100), ssh("203.0.113.52", 1), []
 

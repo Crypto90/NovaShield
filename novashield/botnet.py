@@ -13,9 +13,17 @@ request still takes the site down. This module looks at one server's web traffic
 * the request rate against the median of the same hour on the previous seven days.
 
 A signature that carries most of the traffic from more than ``shield_botnet_min_ips`` addresses and looks like
-that raises an alarm on the server with the evidence, the top networks and a ready-made web server rule
-(playbook ``web_scraper_block``: User-Agent + no Referer + no application cookie -> 403). Blocking the
-addresses in the firewall is no answer: there are too many and each one is gone after a request.
+that raises an alarm on the server with the evidence, the top networks and - for outdated browser versions - a
+ready-made web server rule (playbook ``web_scraper_block``: User-Agent + no Referer + no application cookie -> 403).
+Blocking the addresses in the firewall is no answer: there are too many and each one is gone after a request.
+
+An app, a feed or a link shared in a messenger brings thousands of addresses with a request or two and no Referer as
+well: without a sign that only a bot gives, the alarm stays a warning. For a User-Agent that real visitors may send (a
+current browser, anything NovaShield cannot date) no block is offered (spared). An administrator can still name it in
+the playbook, except for a version that is current: for that one NovaShield writes no rule at all.
+
+A server has one rule file: what is added comes to what is there (extended_rule), and what the rule turns away is no
+longer counted as traffic (Traffic.refused).
 
 Nothing here scores or blocks addresses - the per-address Active Shield stays as it is.
 """
@@ -52,10 +60,19 @@ ASSET = re.compile(r"\.(css|js|mjs|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|ot
 # the application appends its session to every link: the client did not keep the cookie (phpBB sid=, PHP, Java ...)
 SESSION_IN_URL = re.compile(r"[?&;](sid|phpsessid|jsessionid|session_?id|s)=[0-9a-z]{16,}", re.I)
 VERSION = re.compile(r"\d+(?:[._]\d+)*")
-BROWSER = [  # (name, pattern, reference major, reference date, days per major release)
-    ("Chrome", re.compile(r"\b(?:Chrome|CriOS|Edg|EdgA|EdgiOS)/(\d+)\."), 120, date(2023, 12, 5), 31.5),
-    ("Firefox", re.compile(r"\b(?:Firefox|FxiOS)/(\d+)\."), 121, date(2023, 12, 19), 29.0),
+BROWSER = [  # (name, pattern, [(reference major, its release, days per major release from then on)])
+    ("Chrome", re.compile(r"\b(?:Chrome|CriOS|Edg|EdgA|EdgiOS)/(\d+)\."),
+     [(120, date(2023, 12, 5), 31.5), (153, date(2026, 9, 8), 15.2)]),  # every two weeks since then, with breaks
+    ("Firefox", re.compile(r"\b(?:Firefox|FxiOS)/(\d+)\."), [(121, date(2023, 12, 19), 29.0), (154, date(2026, 8, 18), 15.2)]),
 ]
+FIREFOX_ESR = {140, 153}  # extended support releases: Debian and companies use them for more than a year
+# What Chrome, Edge and Firefox themselves put before a "/". Anything else (SamsungBrowser/, OPR/, Build/ of a WebView, an app) has
+# versions of its own and may be built on an old Chrome although it is current
+OWN_TOKENS = {"Mozilla", "AppleWebKit", "Chrome", "CriOS", "Edg", "EdgA", "EdgiOS", "Mobile", "Safari", "Version", "Gecko", "Firefox", "FxiOS"}
+TOKEN = re.compile(r"([A-Za-z][\w.\-]*)/")
+OUTDATED = 12  # major versions behind that count as outdated by default: half a year
+CURRENT = 3  # fewer versions behind: no rule, whoever asks for it
+MAX_UAS = 10  # User-Agents in one rule (playbooks.scraper_params)
 OTHER = "(other user agents, group 0)"  # with a digit: family() leaves none, so no User-Agent has this name
 
 
@@ -126,20 +143,45 @@ def family(ua: str) -> str:
 
 
 def expected_major(name: str, today: date) -> int | None:
-    for n, _, major, ref, days in BROWSER:
+    for n, _, steps in BROWSER:
         if n == name:
+            major, ref, days = [x for x in steps if x[1] <= today][-1]
             return major + int((today - ref).days / days)
     return None
 
 
 def browser_age(ua: str, today: date) -> tuple[str, int, int] | None:
-    """(browser, major version, majors behind the current release) - estimated from the release cadence."""
-    for name, rx, major, ref, days in BROWSER:
+    """(browser, major version, majors behind the current release) - estimated from the release cadence. None: not a plain Chrome,
+    Edge or Firefox. (The WebView in an app sends "; wv)", from Android 17 on without Build/.)"""
+    if not set(TOKEN.findall(ua)) <= OWN_TOKENS or "; wv)" in ua:
+        return None
+    for name, rx, _ in BROWSER:
         m = rx.search(ua)
         if m:
             v = int(m.group(1))
-            return name, v, major + int((today - ref).days / days) - v
+            return name, v, 0 if name == "Firefox" and v in FIREFOX_ESR else expected_major(name, today) - v
     return None
+
+
+def current(ua: str, today: date) -> str:
+    """Which current browser version a User-Agent is ("": none, or one NovaShield cannot date)."""
+    age = browser_age(ua, today)
+    return f"{age[0]} {age[1]}" if age and age[2] < CURRENT else ""
+
+
+def spared(ua: str, settings: dict[str, Any], today: date) -> str:
+    """Why NovaShield does not offer to block a User-Agent: real visitors may send it ("": only an outdated browser version does)."""
+    from .remediation.playbooks import SCRAPER_UA_RE
+
+    if not SCRAPER_UA_RE.match(ua):
+        return f"the User-Agent is not a plain browser string: {ua[:80]!r}"
+    age = browser_age(ua, today)
+    if age is None:
+        return (f"{ua[:80]!r} is no Chrome/Edge/Firefox version NovaShield can date - an app, a feed reader, the preview of a messenger "
+                "or another current browser may send it")
+    if age[2] < _num(settings, "shield_botnet_outdated_versions", OUTDATED):
+        return f"{age[0]} {age[1]} is a current browser version (about {max(0, age[2])} behind) - real visitors use it"
+    return ""
 
 
 def _count(c: Counter, key: str, limit: int) -> None:
@@ -252,6 +294,7 @@ class Traffic:
         self.host_id = host_id
         self.keep = KEEP_MIN  # minutes of buckets: check() lowers it to what the window needs
         self.watched: dict[str, int] = {}  # exact User-Agents seen() was asked for -> minute of their last request
+        self.refused: set[str] | None = None  # those the scraper rule of this server names (None: not looked up yet)
         self.buckets: dict[int, _Bucket] = {}
         self.hours: Counter = Counter()  # hour (epoch // 3600) -> requests not yet written to the database
         self.latest = 0
@@ -265,6 +308,10 @@ class Traffic:
         status = int(info.get("status") or 0)
         ua = str(info.get("ua") or "")[:512]
         with self.lock:
+            if status == 403 and self.refused and ua in self.refused:
+                # turned away by the web server: no traffic of the site any more, only a sign that the scraper still tries (seen)
+                self.watched[ua] = max(self.watched.get(ua, 0), minute)
+                return
             self.hours[minute * BUCKET_S // 3600] += 1
             if ua in self.watched:
                 self.watched[ua] = max(self.watched[ua], minute)
@@ -322,8 +369,8 @@ class Traffic:
             for ua in uas:
                 if ua not in self.watched:  # first question: what the minutes still know, from now on every request counts
                     self.watched[ua] = max((k for k, b in self.buckets.items() if any(ua in g.members for g in b.groups.values())), default=0)
-            self.watched = {ua: self.watched[ua] for ua in uas}
-            return any(m and m >= self.latest - KEEP_MIN for m in self.watched.values())
+            self.watched = {ua: m for ua, m in self.watched.items() if ua in uas or ua in (self.refused or ())}
+            return any(m and m >= self.latest - KEEP_MIN for ua, m in self.watched.items() if ua in uas)
 
     def take_hours(self) -> dict[int, int]:
         with self.lock:
@@ -349,7 +396,13 @@ def observe(host_id: int, info: dict[str, Any]) -> None:
     """One access log request (parse_web_line's info) of a server."""
     if info.get("waf") or not info.get("ts") or not info.get("ip"):
         return
-    traffic(host_id).add(info)
+    t = traffic(host_id)
+    if t.refused is None:  # the first request since the start: check() keeps it up to date from now on
+        from .db import session_scope
+
+        with session_scope() as db:
+            t.refused = set(rule_uas(installed_rule(db, host_id)))
+    t.add(info)
 
 
 def forget(host_id: int) -> None:
@@ -372,13 +425,15 @@ def _num(settings: dict[str, Any], key: str, default: float) -> float:
 def analyse(snap: dict[str, Any], settings: dict[str, Any], today: date, baseline: float | None = None,
             minutes: float = 10) -> dict[str, Any] | None:
     """The verdict on one window of traffic (None: nothing to report). Pure - the tests call it directly."""
+    from .remediation.playbooks import SCRAPER_UA_RE
+
     total = snap["total"]
     min_req = _num(settings, "shield_botnet_min_requests", 600)
     if total < max(1, min_req):
         return None
     share_min = _num(settings, "shield_botnet_ua_share", 0.4)
     min_ips = _num(settings, "shield_botnet_min_ips", 1000)
-    behind_min = _num(settings, "shield_botnet_outdated_versions", 6)
+    behind_min = _num(settings, "shield_botnet_outdated_versions", OUTDATED)
     factor = _num(settings, "shield_botnet_spike_factor", 3.0)
     per_hour = total * 60.0 / max(1.0, minutes)
     spike = bool(baseline and factor > 0 and per_hour >= factor * baseline)
@@ -396,6 +451,7 @@ def analyse(snap: dict[str, Any], settings: dict[str, Any], today: date, baselin
         ips = g.ips.count()
         share = g.req / total
         signals: list[str] = []
+        strong = 0  # signals that only a bot gives; the others come with an app, a feed or a link in a messenger as well
         noref = g.noref / g.req
         if noref >= 0.8:
             signals.append(f"{noref:.0%} of its requests carry no Referer")
@@ -407,14 +463,18 @@ def analyse(snap: dict[str, Any], settings: dict[str, Any], today: date, baselin
         if g.sid / g.req >= 0.3:
             signals.append(f"{g.sid / g.req:.0%} carry a session ID in the URL - the client keeps no cookies, "
                            "so every request opens a new session")
+            strong += 1
         if g.trap >= 3:
+            strong += 1
             signals.append(f"{g.trap} of its requests went to the trap path that robots.txt forbids")
         if ips and g.req / ips <= 2:
             signals.append(f"about {g.req / ips:.1f} requests per address")
         members = g.members.most_common()
         old = [(ua, n, a) for ua, n in members for a in [browser_age(ua, today)] if a and a[2] >= behind_min]
         old_req = sum(n for _, n, _ in old)
-        if old and old_req >= 0.5 * sum(n for _, n in members):
+        outdated = bool(old) and old_req >= 0.5 * sum(n for _, n in members)
+        if outdated:
+            strong += 1
             name = old[0][2][0]
             versions = sorted({a[1] for _, _, a in old})
             signals.append(f"outdated {name} {'/'.join(map(str, versions))} - about {old[0][2][2]} versions behind "
@@ -422,13 +482,19 @@ def analyse(snap: dict[str, Any], settings: dict[str, Any], today: date, baselin
         if spike:
             signals.append(f"traffic is {per_hour / baseline:.1f}x the usual for this hour")
         candidate = share >= share_min and ips >= min_ips
-        uas = [ua for ua, n in members if n >= 0.1 * g.req][:5] or [members[0][0]] if members else []
+        if outdated:  # visitors with a current version of the same browser are in the signature as well: never named
+            uas = [ua for ua, n, _ in old if n >= 0.02 * old_req][:MAX_UAS]
+        else:
+            uas = [ua for ua, n in members if n >= 0.1 * g.req][:5] or [ua for ua, _ in members[:1]]
         result.update({
-            "family": fam, "user_agents": uas, "requests": g.req, "share": round(share, 3), "ips": ips,
+            "family": fam, "user_agents": uas, "covers": round(sum(g.members[ua] for ua in uas) / g.req, 3), "shares": {ua: g.members[ua] / g.req for ua in uas},
+            "spared": next((why for ua in uas if (why := spared(ua, settings, today))), ""),
+            "playbook": all(SCRAPER_UA_RE.match(ua) and not current(ua, today) for ua in uas),  # the playbook would take them
+            "requests": g.req, "share": round(share, 3), "ips": ips,
             "signals": signals, "noref": round(noref, 3), "top_networks": g.nets.most_common(5),
             "top_paths": g.paths.most_common(5), "candidate": candidate,
         })
-        if candidate and len(signals) >= 2:
+        if candidate and strong and len(signals) >= 2:
             result["level"] = "crit"
         elif candidate and signals:
             result["level"] = "warn"
@@ -471,6 +537,12 @@ def rule_text(det: dict[str, Any], cookie: str = "") -> dict[str, str]:
     return {"apache": apache, "nginx": nginx}
 
 
+def _covers(det: dict[str, Any]) -> str:
+    """How much of the signature a rule with the named User-Agents reaches, where it is not (nearly) everything."""
+    share = det.get("covers", 1)
+    return "" if share >= 0.9 else f"These User-Agents send at least {share:.0%} of the signature's requests; its other versions still get through. "
+
+
 def describe(det: dict[str, Any], host_name: str, cookie: str = "") -> str:
     lines = []
     if det.get("family"):
@@ -489,10 +561,16 @@ def describe(det: dict[str, Any], host_name: str, cookie: str = "") -> str:
     if det.get("e503") and det["total"]:
         lines.append(f"The server answered 503 to {det['e503'] / det['total']:.0%} of all requests - visitors and uptime "
                      "monitors are affected (e.g. phpBB's session limit or an exhausted PHP worker pool).")
-    if det.get("family"):
+    if det.get("family") and det.get("spared"):
+        lines.append(f"No block is offered: {det['spared']}. A rule would turn away those of them who come without a Referer, for example from "
+                     "a messenger, an app or a bookmark. " + ("If you know that only a bot sends it, name it yourself in the playbook 'Block a "
+                     f"distributed scraper' on {host_name}." if det.get("playbook") else "NovaShield writes no such rule, not with its playbook either.")
+                     + " (Blocking the addresses does not help: too many, each used once or twice.)")
+    elif det.get("family"):
         lines.append("Blocking the addresses does not help (too many, each used once or twice). Block the signature at "
                      f"the web server instead: playbook 'Block a distributed scraper' on {host_name} (configtest, graceful "
-                     "reload, automatic restore on error), or add this rule yourself:")
+                     "reload, automatic restore on error), or add this rule yourself. " + _covers(det) + "It also turns away a visitor who "
+                     "still uses exactly such an old version and comes without a Referer" + (" and without the cookie" if cookie else "") + ":")
         lines.append(rule_text(det, cookie)["apache"])
     return "\n".join(lines)
 
@@ -536,6 +614,7 @@ def check(db, host: Host, settings: dict[str, Any], now: datetime | None = None,
         return _active.get(host.id)
     t.last_check = mono
     now = now or utcnow()
+    t.refused = set(rule_uas(installed_rule(db, host.id)))
     hours = t.take_hours()
     if hours:
         _store_hours(db, host.id, hours, now)
@@ -550,6 +629,7 @@ def check(db, host: Host, settings: dict[str, Any], now: datetime | None = None,
 
 
 ALARM_KEY = "web_botnet"
+MAX_TOLD = 50  # signatures and User-Agents an alarm remembers
 
 
 def _apply(db, host: Host, det: dict[str, Any] | None, now: datetime, settings: dict[str, Any] | None = None) -> None:
@@ -564,14 +644,16 @@ def _apply(db, host: Host, det: dict[str, Any] | None, now: datetime, settings: 
         if prev:
             state.pop(ALARM_KEY, None)
             host.alarm_state = state
+            t = _traffic.get(host.id)
             notify("health", "low", f"Recovered: web traffic on {host.name} is back to normal",
-                   f"The distributed scraper / traffic spike reported at {prev.get('since', '?')} UTC is over.",
+                   f"The distributed scraper / traffic spike reported at {prev.get('since', '?')} UTC is over."
+                   + (" The scraper still tries: the web server turns it away with 403." if t is not None and t.refused and t.seen(list(t.refused)) else ""),
                    host=host.name, dedup_key=f"botnet:{host.id}:ok", link_path=link)
         return
     cookie = cookie_hint(det.get("top_paths") or [])
     cookie_rule = "phpbb3_" if cookie == "phpbb" else cookie
     is_bot = bool(det.get("family")) and det["level"] in ("crit", "warn")
-    title = (f"Distributed scraper on {host.name}: {det['ips']:,} addresses, one browser signature" if is_bot else
+    title = (f"{'Distributed' if level == 'crit' else 'Possible distributed'} scraper on {host.name}: {det['ips']:,} addresses, one browser signature" if is_bot else
              f"Web traffic spike on {host.name}: {det['per_hour']:,}/h (usually {det['baseline'] or 0:,}/h)")
     text = describe(det, host.name, cookie_rule) if is_bot else describe({**det, "family": None}, host.name)
     down = monitors_down_for(db, host)
@@ -579,33 +661,52 @@ def _apply(db, host: Host, det: dict[str, Any] | None, now: datetime, settings: 
         text = f"Uptime monitors down right now: {', '.join(down)} - most likely because of this.\n" + text
     kind_title = "Distributed scraper" if is_bot else "Web traffic spike"
     uas = det.get("user_agents") or []
-    new = not (prev.get("level") == level and prev.get("title") == kind_title)
-    auto_note, auto_start = ("" if new else prev.get("auto_note", "")), False
-    if new and is_bot and level == "crit" and (settings or {}).get("shield_botnet_auto_block"):
-        why = auto_block_refusal(host, uas, settings or {}, now)
-        auto_start = not why
-        auto_note = (f"Not blocked automatically: {why}." if why else
-                     f"Blocked automatically at the web server ({_stamp(now)} UTC) - a second message reports the result.")
+    changed = not (prev.get("level") == level and prev.get("title") == kind_title)
+    # a scraper that goes on with another User-Agent is news in a running alarm, too: after 1, 4, 16 and then every 24 hours at most
+    told = prev.get("told") or [x for ua in prev.get("user_agents") or [] for x in (family(ua), ua)]
+    signs = [det["family"], *([] if det.get("spared") else uas)] if is_bot else []
+    times = 0 if changed else prev.get("told_again", 0)
+    again = not changed and any(x not in told for x in signs) and now - _time(prev.get("told_at"), now) >= timedelta(hours=min(4 ** times, 24))
+    new = changed or again
+    auto_note, auto_params = "", None
+    if is_bot and level == "crit" and (settings or {}).get("shield_botnet_auto_block"):
+        cur, gone = (host.options or {}).get(AUTO_KEY) or {}, _taken_out(db, host.id)
+        left_out = "; ".join(f"{gone[ua]} has taken it out of the rule on the server: {ua}" for ua in uas if ua in gone)
+        mine = [ua for ua in uas if ua not in gone]
+        if mine and (prev.get("auto_note") or "").startswith("Blocked") and set(mine) <= set(_automatic(host)) and cur.get("result") in (None, "success") \
+                and now - _time(cur.get("at"), EPOCH) < timedelta(minutes=det["minutes"] + 5):
+            auto_note = prev["auto_note"]  # the requests from before the rule are still in the window
+        else:
+            why = left_out if left_out and not mine else auto_block_refusal(host, mine, settings or {}, now)
+            if not why:
+                auto_params, why = extended_rule(db, host, mine, cookie_rule)
+            auto_note = (f"Not blocked automatically: {why}." if why else
+                         f"Blocked automatically at the web server ({_stamp(now)} UTC) - a second message reports the result."
+                         + (f" Not with it: {left_out}." if left_out else ""))
     if auto_note:
         text = auto_note + "\n" + text
-    entry = {"level": level, "since": prev.get("since") or now.strftime("%Y-%m-%dT%H:%M:%SZ"), "title": kind_title,
+    entry = {"level": level, "since": prev.get("since") or _stamp(now), "title": kind_title,
              "value": det.get("ips") if is_bot else det.get("per_hour"), "unit": " addresses" if is_bot else " requests/h",
-             "detail": text[:4000], "user_agents": uas, "cookie": cookie_rule, "auto_note": auto_note}
+             "detail": text[:4000], "user_agents": [] if det.get("spared") else uas, "cookie": cookie_rule, "auto_note": auto_note,
+             "told": list(dict.fromkeys(told + signs))[-MAX_TOLD:] if new else told, "told_again": times + again,
+             "told_at": _stamp(now) if new else prev.get("told_at") or _stamp(now)}
     state[ALARM_KEY] = entry
     host.alarm_state = state
     _active[host.id] = {"host": host.name, "title": title, "summary": text.split("\n")[0][:300], "since": entry["since"],
                         "e503": det.get("e503", 0), "total": det.get("total", 0), "domains": _domains(host)}
-    if auto_start:
-        _start_auto_block(db, host, uas, cookie_rule, now)
+    if auto_params:
+        _start_auto_block(db, host, mine, auto_params, round(sum(det["shares"][ua] for ua in mine), 3) if det.get("shares") else 1, now)
     if not new:
         return  # already reported, nothing changed
+    if again and level == "crit":
+        title = f"The scraper on {host.name} goes on with another User-Agent"
     actions = []
-    if is_bot and host.kind == "linux" and uas and not auto_start:
+    if is_bot and host.kind == "linux" and uas and not det.get("spared") and not auto_params:
         actions.append({"action": "block_scraper", "label": "Block at the web server (403)",
-                        "params": {"host_id": host.id, "user_agents": uas[:5], "cookie": cookie_rule}})
+                        "params": {"host_id": host.id, "user_agents": uas, "cookie": cookie_rule}})
     severity = "critical" if level == "crit" else ("high" if is_bot else "medium")
     notify("attack_detected" if is_bot else "health", severity, title, text, host=host.name,
-           dedup_key=f"botnet:{host.id}:{level}", link_path=link, actions=actions or None)
+           dedup_key=f"botnet-ua:{host.id}:{_stamp(now)}" if again else f"botnet:{host.id}:{level}", link_path=link, actions=actions or None)
 
 
 def _domains(host: Host) -> list[str]:
@@ -645,6 +746,89 @@ def explain_monitor(target: str, host_id: int | None = None) -> str:
     return f"Likely cause: {a['title']} (since {a['since']} UTC){share}. {a['summary']}"
 
 
+# --------------------------------------------------------------------------- the scraper rule of a server
+
+
+def _rule_jobs(db, host_id: int, n: int) -> list[Any]:
+    """(parameters, who started it) of the last jobs that wrote or removed the rule, or are about to: the jobs of a server run one
+    after the other, so the next one replaces what the one before it writes."""
+    from .models import Job
+
+    return (db.query(Job.params, Job.triggered_by).filter(Job.host_id == host_id, Job.playbook == "web_scraper_block", Job.status.in_(("success", "running", "queued")))
+            .order_by(Job.id.desc()).limit(n).all())
+
+
+def installed_rule(db, host_id: int) -> dict[str, Any]:
+    """The parameters of the rule the server has, or gets from a job that is on its way ({}: none)."""
+    last = next(iter(_rule_jobs(db, host_id, 1)), None)
+    return dict(last.params or {}) if last is not None and (last.params or {}).get("action") != "remove" else {}
+
+
+def rule_uas(rule: dict[str, Any]) -> list[str]:
+    raw = rule.get("user_agents") or []
+    return [ua for x in (raw if isinstance(raw, list) else str(raw).splitlines()) if (ua := str(x).strip())]
+
+
+def extended_rule(db, host: Host, uas: list[str], cookie: str) -> tuple[dict[str, Any] | None, str]:
+    """The parameters of a job that adds these User-Agents to the rule the server has - there is one file, and a new rule replaces it.
+    Or why that is not possible. When there are too many, automatic ones that nobody sends any more make room, never what a person added."""
+    rule = installed_rule(db, host.id)
+    have = rule_uas(rule)
+    if set(uas) <= set(have):
+        return None, ("the rule on the server names these User-Agents already - if their requests still get through some minutes after its job, "
+                      "check whether every website has the rule")
+    if have and str(rule.get("require_no_referer", True)).lower() not in ("true", "1", "yes", "on"):
+        return None, "the rule on the server also turns away requests with a Referer - add these User-Agents to it yourself, in the playbook"
+    other = str(rule.get("cookie") or "")
+    if other and cookie and other != cookie:
+        return None, f"the rule on the server looks for another cookie ({other}, not {cookie}) - add these User-Agents to it yourself, in the playbook"
+    auto, t = _automatic(host), _traffic.get(host.id)
+    stay = [ua for ua in have if ua not in auto or t is not None and t.seen([ua])]
+    merged = list(dict.fromkeys(stay + uas + have))[:MAX_UAS]
+    if not set(uas) & set(merged):
+        return None, f"the rule on the server is full ({MAX_UAS} User-Agents that still come or that a person added)"
+    return {**rule, "action": "install", "user_agents": "\n".join(merged), "cookie": other or cookie, "require_no_referer": True}, ""
+
+
+def _automatic(host: Host) -> list[str]:
+    """The User-Agents NovaShield itself has put into the rule."""
+    cur = (host.options or {}).get(AUTO_KEY) or {}
+    return [] if cur.get("state") in ("by hand", "removed", "failed") else cur.get("user_agents") or []
+
+
+def _taken_out(db, host_id: int) -> dict[str, str]:
+    """The User-Agents somebody took out of the rule, and who: they are not put back automatically."""
+    out: dict[str, str] = {}
+    after = ""  # who wrote the rule after the one looked at
+    for params, who in _rule_jobs(db, host_id, 100):
+        for ua in rule_uas(params or {}) if (params or {}).get("action") != "remove" else []:
+            out.setdefault(ua, after)
+        after = who
+    return {ua: who for ua, who in out.items() if who not in ("", AUTO_ACTOR)}
+
+
+async def by_hand(host_id: int, job_id: int) -> None:
+    """Somebody runs the playbook on this server: once that has worked the rule is theirs, and nothing of it expires."""
+    from .db import session_scope
+
+    while (status := await _wait_job(job_id)) == "timeout":  # other jobs of the server come first
+        pass
+    with session_scope() as db:
+        host = db.get(Host, host_id)
+        if status == "success" and host is not None and (host.options or {}).get(AUTO_KEY):
+            _set_block(host, state="by hand")
+
+
+def without_automatic(db, host: Host) -> dict[str, Any] | None:
+    """The parameters of a job that takes away what was blocked automatically and leaves what a person added (None: nothing of
+    it is left in the rule)."""
+    auto, rule = set(_automatic(host)), installed_rule(db, host.id)
+    if not auto & set(rule_uas(rule)):
+        return None
+    rest = [ua for ua in rule_uas(rule) if ua not in auto]
+    return {**rule, "user_agents": "\n".join(rest)} if rest else {"action": "remove"}
+
+
 # --------------------------------------------------------------------------- automatic blocking (opt-in)
 
 AUTO_KEY = "scraper_block"  # host.options: the scraper rule NovaShield put on this server's web server
@@ -657,7 +841,6 @@ JOB_WAIT_S = 420.0
 def auto_block_refusal(host: Host, uas: list[str], settings: dict[str, Any], now: datetime) -> str:
     """Why a critical scraper alarm must NOT be blocked automatically on this server ("" = it may)."""
     from . import engine, gate
-    from .remediation.playbooks import SCRAPER_UA_RE
 
     names = [str(n).strip().lower() for n in settings.get("shield_botnet_auto_block_hosts") or [] if str(n).strip()]
     if names and host.name.lower() not in names:
@@ -672,31 +855,26 @@ def auto_block_refusal(host: Host, uas: list[str], settings: dict[str, Any], now
                 "'manage' (on the server: novashield-gate set-tier manage)")
     if not uas:
         return "no exact User-Agent to block"
-    behind_min = _num(settings, "shield_botnet_outdated_versions", 6)
     for ua in uas:
-        if not SCRAPER_UA_RE.match(ua):
-            return f"the User-Agent is not a plain browser string: {ua[:80]!r}"
-        age = browser_age(ua, now.date())
-        if age is None:
-            return (f"{ua[:80]!r} is no Chrome/Edge/Firefox version NovaShield can date - only outdated browser "
-                    "signatures are blocked automatically")
-        if age[2] < behind_min:
-            return (f"{age[0]} {age[1]} is a current browser version (about {max(0, age[2])} behind) - real visitors use it, "
-                    "so it is never blocked automatically")
-    hours = _num(settings, "shield_botnet_auto_block_hours", 24)
+        if why := spared(ua, settings, now.date()):
+            return why
+    hours = max(1.0, _num(settings, "shield_botnet_auto_block_hours", 24))  # asked at every check: not again while a job runs or right after it failed
     prev = (host.options or {}).get(AUTO_KEY) or {}
-    if prev.get("auto") and prev.get("at") and hours > 0:
-        try:
-            last = datetime.strptime(prev["at"], "%Y-%m-%dT%H:%M:%SZ")
-        except ValueError:
-            last = None
-        if last and now - last < timedelta(hours=hours):
-            return f"it was already blocked automatically at {prev['at']} UTC (at most once in {hours:g} h per server)"
+    if prev.get("auto") and now - _time(prev.get("at"), EPOCH) < timedelta(hours=hours):
+        failed = prev.get("result") not in (None, "success")
+        return (f"the attempt at {prev['at']} UTC failed" if failed else f"it was already blocked automatically at {prev['at']} UTC") + f" (at most once in {hours:g} h per server)"
     return ""
 
 
 def _stamp(now: datetime) -> str:
     return now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _time(stamp: Any, default: datetime) -> datetime:
+    try:
+        return datetime.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return default
 
 
 def _set_block(host: Host, **changes: Any) -> dict[str, Any]:
@@ -727,14 +905,15 @@ def _spawn(coro) -> None:
         log.warning("no event loop - automatic scraper block not started")
 
 
-def _start_auto_block(db, host: Host, uas: list[str], cookie: str, now: datetime) -> None:
+def _start_auto_block(db, host: Host, uas: list[str], params: dict[str, Any], covers: float, now: datetime) -> None:
     from .audit import audit
 
-    params = {"action": "install", "user_agents": "\n".join(uas), "cookie": cookie, "require_no_referer": True}
-    _set_block(host, state="pending", auto=True, at=_stamp(now), last_seen=_stamp(now), user_agents=list(uas),
-               cookie=cookie, job=None)
+    have, before = rule_uas(installed_rule(db, host.id)), _automatic(host)
+    mine = [ua for ua in rule_uas(params) if ua in before or ua not in have]  # what expires one day: not what a person has put into the rule
+    _set_block(host, state="pending", auto=True, at=_stamp(now), last_seen=_stamp(now), user_agents=mine, cookie=params["cookie"], covers=covers,
+               job=None, result=None)
     audit(db, AUTO_ACTOR, "shield.scraper_autoblock", host.name,
-          f"critical distributed-scraper alarm: blocking {uas} (no Referer, no cookie {cookie or '-'}) at the web server")
+          f"critical distributed-scraper alarm: blocking {uas} (no Referer, no cookie {params['cookie'] or '-'}) at the web server")
     _spawn(_run_block_job(host.id, host.name, params, "install"))
 
 
@@ -780,13 +959,15 @@ async def _run_block_job(host_id: int, name: str, params: dict[str, Any], what: 
         now = utcnow()
         if what == "install":
             cur = _set_block(host, state="applied" if ok else "failed", job=jid, result=status, applied_at=_stamp(now) if ok else None)
+            kept = [ua for ua in cur.get("user_agents") or [] if ua in rule_uas(installed_rule(db, host_id))]
+            if not ok and kept:  # the rule from before is still there
+                cur = _set_block(host, state="applied", user_agents=kept)
         else:
             cur = _set_block(host, state="removed" if ok else "applied", removed_job=jid, removed_at=_stamp(now) if ok else None,
                              result=status)
         audit(db, actor, f"shield.scraper_auto{'block' if what == 'install' else 'unblock'}.{'done' if ok else 'failed'}",
               name, f"job #{jid}: {status}{' - ' + reason if reason else ''}")
-        uas = cur.get("user_agents") or []
-        cookie = cur.get("cookie") or ""
+        uas, cookie = rule_uas(params), params.get("cookie") or ""
     link = f"/#/jobs/{jid}" if jid else f"/#/hosts/{host_id}"
     if what == "install":
         rule = rule_text({"user_agents": uas}, cookie)["apache"]
@@ -794,7 +975,7 @@ async def _run_block_job(host_id: int, name: str, params: dict[str, Any], what: 
             notify("job", "high", f"Distributed scraper blocked automatically on {name}",
                    "Requests with these exact User-Agents, no Referer" + (f" and no cookie matching '{cookie}'" if cookie else "")
                    + " now get 403 from the web server (checked: configtest, the site still answers a normal browser):\n"
-                   + "\n".join(f"  {u}" for u in uas) + f"\n\nRule:\n{rule}", host=name,
+                   + "\n".join(f"  {u}" for u in uas) + f"\n\n{_covers(cur)}".rstrip() + f"\n\nRule:\n{rule}", host=name,
                    dedup_key=f"autoblock:{host_id}", link_path=link,
                    actions=[{"action": "unblock_scraper", "label": "Undo (remove the rule)", "params": {"host_id": host_id}}])
         else:
@@ -804,30 +985,31 @@ async def _run_block_job(host_id: int, name: str, params: dict[str, Any], what: 
     else:
         notify("job", "medium" if ok else "high",
                f"Scraper rule on {name} {'removed' if ok else 'could NOT be removed: ' + status}",
-               reason or "", host=name, dedup_key=f"autounblock:{host_id}", link_path=link)
+               reason + (". What was added by hand is still refused:\n" + "\n".join(f"  {u}" for u in uas) if uas else ""),
+               host=name, dedup_key=f"autounblock:{host_id}", link_path=link)
     return status
 
 
 def _expire(db, host: Host, t: "Traffic", settings: dict[str, Any], now: datetime) -> None:
-    """Take an automatic rule away after `shield_botnet_auto_block_expire_days` without a single request of its
-    signature (its blocked requests still show up in the access log as 403)."""
+    """Take away what was blocked automatically after `shield_botnet_auto_block_expire_days` without a single request of its
+    signature (its blocked requests still show up in the access log as 403). When that fails, it is tried again a day later."""
     cur = (host.options or {}).get(AUTO_KEY) or {}
-    if not cur.get("auto") or cur.get("state") != "applied":
+    if not cur.get("auto") or cur.get("state") not in ("applied", "pending", "expiring"):  # (the last two: NovaShield was restarted meanwhile)
         return
     if t.seen(cur.get("user_agents") or []):
         if cur.get("last_seen", "")[:15] != _stamp(now)[:15]:  # at most one write per 10 minutes
             _set_block(host, last_seen=_stamp(now))
         return
     days = _num(settings, "shield_botnet_auto_block_expire_days", 7)
-    try:
-        last = datetime.strptime(cur.get("last_seen") or cur.get("at") or "", "%Y-%m-%dT%H:%M:%SZ")
-    except ValueError:
+    if days <= 0 or now - _time(cur.get("last_seen") or cur.get("at"), now) < timedelta(days=days) or now - _time(cur.get("tried"), EPOCH) < timedelta(days=1):
         return
-    if days <= 0 or now - last < timedelta(days=days):
+    params = without_automatic(db, host)
+    if params is None:
+        _set_block(host, state="by hand")
         return
     from .audit import audit
 
     reason = f"the signature sent no request for {days:g} days (last seen {cur.get('last_seen')} UTC)"
-    _set_block(host, state="expiring")
+    _set_block(host, state="expiring", tried=_stamp(now))
     audit(db, AUTO_ACTOR, "shield.scraper_autounblock", host.name, reason)
-    _spawn(_run_block_job(host.id, host.name, {"action": "remove"}, "remove", reason))
+    _spawn(_run_block_job(host.id, host.name, params, "remove", reason))

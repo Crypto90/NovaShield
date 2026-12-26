@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from .models import Setting
-from .values import number
+from .values import MAX_INT, number
 
 DEFAULTS: dict[str, Any] = {
     # Scanning
@@ -39,7 +39,7 @@ DEFAULTS: dict[str, Any] = {
     "shield_botnet_min_ips": 1000,  # distinct addresses of that signature within the window
     "shield_botnet_min_requests": 600,  # requests per window below which nothing is judged (small sites)
     "shield_botnet_spike_factor": 3.0,  # request rate vs. the median of the same hour on the last 7 days (0 = off)
-    "shield_botnet_outdated_versions": 6,  # Chrome/Firefox this many major versions behind counts as outdated
+    "shield_botnet_outdated_versions": 12,  # Chrome/Firefox this many major versions behind counts as outdated (half a year)
     # opt-in: a CRITICAL scraper alarm runs the web_scraper_block playbook by itself (outdated browser signatures only)
     "shield_botnet_auto_block": False,
     "shield_botnet_auto_block_hosts": [],  # server names it applies to (empty = every server)
@@ -158,10 +158,11 @@ def set_settings(db: Session, values: dict[str, Any]) -> dict[str, Any]:
         default = DEFAULTS[key]
         if isinstance(default, bool):
             value = bool(value)
-        elif isinstance(default, int) and not isinstance(default, bool):
-            value = int(limited(key, float(value)))
-        elif isinstance(default, float):
-            value = float(value)
+        elif isinstance(default, (int, float)):
+            value = number(value, -MAX_INT, MAX_INT, None)
+            if value is None:  # an emptied field, for example
+                raise ValueError(f"{key.replace('_', ' ')} must be a number")
+            value = type(default)(limited(key, value))
         elif isinstance(default, list) and not isinstance(value, list):
             raise ValueError(f"{key} must be a list")
         elif isinstance(default, list):

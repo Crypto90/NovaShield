@@ -23,6 +23,7 @@ from typing import Any, Iterable
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from . import shield
 from .models import HealthSample, Host, Job, Monitor, Scan, ThreatEvent, ThreatIP, utcnow
 
 
@@ -141,7 +142,7 @@ def render(db: Session) -> str:
     o.metric("shield_known_attackers", "gauge", "addresses in the threat database",
              [({}, db.query(ThreatIP).count())])
     since = now - timedelta(hours=24)
-    rows24 = db.query(ThreatEvent.kind, func.sum(ThreatEvent.count)).filter(ThreatEvent.ts >= since).group_by(ThreatEvent.kind).all()
+    rows24 = db.query(ThreatEvent.kind, func.sum(ThreatEvent.count)).filter(ThreatEvent.ts >= since, shield.ATTACKS).group_by(ThreatEvent.kind).all()
     o.metric("attack_events_24h", "gauge", "attack events in the last 24 hours", [({"kind": k}, n or 0) for k, n in rows24])
 
     # jobs, monitors, AI

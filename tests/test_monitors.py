@@ -165,3 +165,12 @@ def test_attack_numbers_are_read_by_time():
         assert len(plans) >= 5 and not [p for p in plans if "SCAN threat_events" in p]
         assert db.execute(text("SELECT count(*) FROM threat_events")).scalar() == 250
         db.query(ThreatEvent).delete()
+
+
+@pytest.mark.parametrize("url,host,name", [("https://[2001:db8::a]:8443/", "2001:db8::a", None), ("https://192.0.2.1/", "192.0.2.1", None), ("https://www.own.example/", "www.own.example", "www.own.example")])
+def test_a_certificate_is_checked_for_a_name_only(monkeypatch, url, host, name):
+    from novashield.scanner import external
+
+    asked = []
+    monkeypatch.setattr(external, "tls_info", lambda *a: asked.append(a[:3]) or {"days_left": 9})
+    assert asyncio.run(monitors._cert_days(url)) == 9 and asked[0][0] == host and asked[0][2] == name

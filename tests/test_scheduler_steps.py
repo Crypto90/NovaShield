@@ -119,6 +119,7 @@ def test_backup_and_clean_up_run_beside_the_ticks(monkeypatch):
         return type("P", (), {"name": what})()
 
     monkeypatch.setattr(backup, "auto_backup", lambda keep: slow("backup"))
+    monkeypatch.setattr(backup, "last_try", lambda: 1.0)
     monkeypatch.setattr(scheduler, "retention", lambda settings: slow("retention"))
     hid = add_host("due-as-well")
 

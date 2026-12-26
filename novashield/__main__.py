@@ -9,9 +9,12 @@ warnings.filterwarnings("ignore", message=".*DSA is deprecated.*")
 
 import datetime as dt
 import ipaddress
+import logging
 import os
 import socket
 from pathlib import Path
+
+log = logging.getLogger("novashield")
 
 
 def ensure_certificate(data_dir: Path) -> tuple[Path, Path]:
@@ -59,7 +62,11 @@ def main() -> None:
     if tls != "off":
         cert = os.environ.get("NOVASHIELD_TLS_CERT")
         key = os.environ.get("NOVASHIELD_TLS_KEY")
+        if cert and key and not (os.access(cert, os.R_OK) and os.access(key, os.R_OK)):
+            log.warning("NOVASHIELD_TLS_CERT or NOVASHIELD_TLS_KEY cannot be read in the container - using NovaShield's own certificate")
+            cert = None
         if not (cert and key):
+            os.environ.pop("NOVASHIELD_TLS_CERT", None)  # push agents are given the key of the certificate they meet (own_pin)
             c, k = ensure_certificate(settings.data_dir)
             cert, key = str(c), str(k)
         kwargs.update(ssl_certfile=cert, ssl_keyfile=key)

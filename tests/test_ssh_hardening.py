@@ -1,6 +1,7 @@
 # NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The SSH playbook keeps the ways in that people use, names them, and puts back exactly what was there."""
+import hashlib
 import time
 
 import pytest
@@ -280,3 +281,56 @@ def test_a_configuration_sshd_cannot_read(tmp_path):
     lab.tool("sshd", f'[ "$1" != -t ] || [ ! -f {tmp_path}/etc/ssh/sshd_config.d/00-novashield.conf ]')  # it rejects the new file
     r = lab.run("ssh_hardening", info())
     assert r.returncode == 1 and "sshd -t rejected" in r.stdout and not lab.file("etc/ssh/sshd_config.d/00-novashield.conf") and not lab.timer().exists()
+
+
+def test_passwords_somebody_has_allowed_since_the_last_scan(tmp_path):
+    """The box is ticked because passwords were off then, and nobody was warned."""
+    for off in ("no", "yes"):
+        (tmp_path / off).mkdir()
+        lab, drop = server(tmp_path / off), "etc/ssh/sshd_config.d/00-novashield.conf"
+        lab.tool("sshd", f'[ "$1" != -T ] || printf "passwordauthentication {off}\\nkbdinteractiveauthentication no\\n"')
+        r = lab.run("ssh_hardening", info(password="no"))
+        assert r.returncode == (off == "yes") and ("Nothing was changed - scan this server" in r.stdout) is (off == "yes") is not bool(lab.file(drop)), r.stdout
+        assert lab.timer().exists() is (off == "no")
+    assert lab.run("ssh_hardening", info(password="no"), {"disable_password_auth": False}, "t2").returncode == 0  # nothing is switched off
+    lab.timer("t2").unlink()
+    assert lab.run("ssh_hardening", info(password="yes"), {"disable_password_auth": True}, "t3").returncode == 0  # somebody chose it, and read who needs a password
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_a_choice_another_file_overrides_is_named(tmp_path, shell):
+    lab = server(tmp_path, shell)
+    now = ["permitrootlogin without-password", "passwordauthentication no"]
+
+    def run(token, **params):
+        lab.tool("sshd", f"[ \"$1\" != -T ] || cat <<'E'\n" + "\n".join(now) + "\nE")
+        r = lab.run("ssh_hardening", info(), params, token)
+        lab.timer(token).unlink()
+        assert r.returncode == 0, r.stdout
+        return [l.replace(str(tmp_path), "") for l in r.stdout.splitlines() if "NOTE" in l]
+    assert run("t1", root_login="prohibit-password", disable_password_auth=True) == run("t2") == []
+    lab.file("etc/ssh/sshd_config.d/00-lab.conf", "PermitRootLogin yes\n")
+    lab.file("etc/ssh/sshd_config.d/50-cloud-init.conf", "PasswordAuthentication yes\n")  # comes later and does nothing
+    now[0] = "permitrootlogin yes"
+    assert run("t3", root_login="no") == ["[novashield] NOTE: 'PermitRootLogin no' does not take effect, /etc/ssh/sshd_config.d/00-lab.conf sets it first"]
+    now[1] = "passwordauthentication yes"
+    (tmp_path / "etc/ssh/sshd_config.d/50-cloud-init.conf").unlink()
+    assert run("t4", root_login="server", disable_password_auth=True) == ["[novashield] NOTE: 'PasswordAuthentication no' does not take effect, /etc/ssh/sshd_config sets it first"]
+
+
+def test_the_playbook_says_what_it_changed(tmp_path):
+    lab, drop = server(tmp_path), "etc/ssh/sshd_config.d/00-novashield.conf"
+
+    def run(token, **params):
+        r = lab.run("ssh_hardening", info(), params, token)
+        lab.timer(token).unlink()
+        return [l.replace(str(tmp_path), "").split()[1:] for l in r.stdout.splitlines() if l.startswith("NS_CHANGED")]
+
+    def now():
+        return hashlib.sha256(lab.file(drop).encode()).hexdigest()
+    assert run("t1") == [["/" + drop, "-", now()]]
+    old = now()
+    assert run("t2") == [] and run("t3", root_login="no") == [["/" + drop, old, now()]] != [["/" + drop, old, old]]
+    old, main = now(), lab.file("etc/ssh/sshd_config")
+    lab.file("etc/ssh/sshd_config", "# >>> NovaShield (managed)\nPermitRootLogin no\n# <<< NovaShield\n" + main)  # the block of an older version goes
+    assert [c[0] for c in run("t4", root_login="no")] == ["/etc/ssh/sshd_config"] and lab.file("etc/ssh/sshd_config") == main

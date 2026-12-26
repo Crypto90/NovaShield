@@ -1,7 +1,7 @@
 // NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { html, get, post, patch, gradeBadge, healthPill, statusDot, scoreBar, ago, dur, toast, copyText, csv, formData, modal, closeModal, confirmDialog } from "../lib.js";
-import { state, reload } from "../app.js";
+import { state, reload, goAndShow } from "../app.js";
 
 export default {
   title: "Systems",
@@ -59,10 +59,12 @@ export default {
     view(el) { state.hostView = el.dataset.v; rerender(); },
     sort(el) { const k = el.dataset.k; state.hostSort = state.hostSort === k ? "-" + k : k; rerender(); },
     async bulk(el) {
+      const hosts = state.data.hosts;
       const r = await post("/hosts/bulk", { ids: [...state.sel], action: el.dataset.op });
-      toast(`${el.textContent.trim()}: ${r.count} system(s)`, "ok"); reload();
+      showAnswers(`${el.textContent.trim()}: ${r.count} system(s)`, r.results, hosts); reload();
     },
     async bulkDelete() {
+      const hosts = state.data.hosts;
       const m = modal(html`<h2>Delete ${state.sel.size} system(s)?</h2><p class="muted">Their scans, findings and history are removed from NovaShield.</p>
         <label class="check"><input type="radio" name="bulk-mode" value="none"> Only delete them from NovaShield</label>
         <label class="check"><input type="radio" name="bulk-mode" value="cleanup" checked> Also remove NovaShield's firewall rules (nftables table, boot service, isolation) from the servers</label>
@@ -73,12 +75,21 @@ export default {
         m.querySelector("#bulk-del").disabled = true;
         try {
           const r = await post("/hosts/bulk", { ids: [...state.sel], action: "delete", cleanup: mode !== "none", uninstall: mode === "uninstall" });
-          closeModal(); state.sel = new Set(); toast(`Deleted ${r.count} system(s)`, "ok"); reload();
+          closeModal(); state.sel = new Set(); showAnswers(`Deleted ${r.count} system(s)`, r.results, hosts); reload();
         } catch (e) { toast(e.message, "err"); m.querySelector("#bulk-del").disabled = false; }
       };
     },
   },
 };
+
+// What was done, and what it left on the servers or why one was skipped (host id -> text)
+export function showAnswers(title, answers, hosts) {
+  const told = hosts.filter((h) => answers[h.id]);
+  if (!told.length) return toast(title, "ok");
+  modal(html`<h2>${title}</h2><p class="muted">On the server${told.length > 1 ? "s" : ""}:</p><div class="kv">${told.map((h) => html`<div>${h.name}</div>
+    <div class="mono small">${answers[h.id].split("; ").map((x) => html`<div>${x}</div>`)}</div>`)}</div>
+    <div class="foot"><button class="btn primary" data-action="close">OK</button></div>`);
+}
 
 // ------------------------------------------------------------------ resources of many servers at a glance
 
@@ -165,8 +176,7 @@ export async function hostFormView(h, prefill = {}) {
              username: (prefill.kind || "linux") === "linux" ? "novashield" : "root",
              sudo_mode: "nopasswd", tags: [], notes: "", expected_ports: [], web_urls: [], credential_id: managed && managed.id, options: {} };
   const kind = h.kind;
-  const sshCreds = creds.filter((c) => c.kind === "ssh_key" || c.name.endsWith(" password"));
-  const credOpts = sshCreds.map((c) => html`<option value="${c.id}" ${h.credential_id === c.id ? "selected" : ""}>${c.name} (${c.kind === "ssh_key" ? "SSH key" : "password"})</option>`);
+  const credOpts = creds.map((c) => html`<option value="${c.id}" ${h.credential_id === c.id ? "selected" : ""}>${c.name} (${c.kind === "ssh_key" ? "SSH key" : "password"})</option>`);
   const install = managed ? await get(`/credentials/${managed.id}/install`).catch(() => null) : null;
   const winCmd = managed ? `Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Start-Service sshd; Set-Service sshd -StartupType Automatic; ` +
     `Add-Content -Path "$env:ProgramData\\ssh\\administrators_authorized_keys" -Value '${managed.public_key}'; ` +
@@ -176,7 +186,7 @@ export async function hostFormView(h, prefill = {}) {
   const verify = (h.options || {}).verify_tls ?? (m.defaults || {}).verify_tls ?? true;
   const show = (kinds) => (kinds.includes(kind) ? "" : "hidden");
   return html`
-  <form data-form="saveHost" data-id="${h.id || ""}" data-meta="${JSON.stringify(meta)}">
+  <form data-form="saveHost" data-id="${h.id || ""}" data-credential="${(h.id && h.credential_id) || ""}" data-meta="${JSON.stringify(meta)}">
     <input type="hidden" name="kind" value="${kind}">
     <div class="field"><label>Type</label><div class="kindgrid">${KINDS.map(([k, l, d]) => html`<button type="button" class="kindcard ${k === kind ? "on" : ""}" data-action="pickKind" data-v="${k}" ${h.id && k !== kind ? "disabled" : ""}>
       <b>${l}</b><span>${d}</span></button>`)}</div></div>
@@ -204,7 +214,7 @@ export async function hostFormView(h, prefill = {}) {
       </div>
       <div class="grid g2">
         <div class="field"><label>Authentication</label><select name="credential_id" data-change="authSel">
-          ${credOpts}<option value="password">New password ...</option></select>
+          ${isNew || creds.some((c) => c.id === h.credential_id) ? "" : html`<option value="" selected>${h.credential_id ? "Stays as it is" : "None"}</option>`}${credOpts}<option value="password">New password ...</option></select>
           <div class="help">Recommended: the NovaShield key (Ed25519), or a post-quantum ML-DSA key generated under Settings for servers with OpenSSH 10.6+. Passwords are stored encrypted.</div></div>
         <div class="field" data-show-auth="password" hidden><label>SSH password</label><input name="password" type="password" autocomplete="new-password"></div>
         <div class="field" data-kinds="linux" ${show(["linux"])}><label>Sudo password (only for "sudo with password")</label><input name="sudo_password" type="password" autocomplete="new-password" placeholder="${h.has_sudo_password ? "•••••• (unchanged)" : ""}"></div>
@@ -369,7 +379,7 @@ export async function saveHostForm(form) {
   else if (SSH_KINDS.includes(kind)) {
     Object.assign(body, { port: Number(d.ssh_port) || 22, username: d.ssh_user.trim() || "root", options: { host_key_fps: d.host_key_fps || "" } });
     if (d.credential_id === "password") { if (!d.password) throw new Error("Enter the SSH password"); body.password = d.password; }
-    else if (d.credential_id) body.credential_id = Number(d.credential_id);
+    else if (d.credential_id && d.credential_id !== form.dataset.credential) body.credential_id = Number(d.credential_id);  // only a login that was changed
   }
   if (kind === "linux") {
     Object.assign(body, { sudo_mode: agent ? "none" : d.sudo_mode, auto_security_updates: d.auto_security_updates, auto_harden: d.auto_harden,
@@ -392,9 +402,7 @@ export async function saveHostForm(form) {
     return Number(id);
   }
   const h = await post("/hosts", body);
-  location.hash = `#/hosts/${h.id}`;
-  if (h.agent_setup) setTimeout(() => showAgentSetup(h.name, h.agent_setup), 400);
-  else toast(`${h.name} added - first scan running`, "ok");
+  goAndShow(`#/hosts/${h.id}`, () => (h.agent_setup ? showAgentSetup(h.name, h.agent_setup) : toast(`${h.name} added - first scan running`, "ok")));
   return h.id;
 }
 

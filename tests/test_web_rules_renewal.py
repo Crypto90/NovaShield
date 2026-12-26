@@ -47,6 +47,17 @@ def sent(monkeypatch):
     return out
 
 
+@pytest.fixture(scope="module", autouse=True)
+def only_these():
+    """webrules.renew() looks at every server that is online, also at the hundreds that other tests have left."""
+    with session_scope() as db:
+        left = [i for i, in db.query(Host.id).filter(Host.enabled.is_(True))]
+        db.query(Host).filter(Host.id.in_(left)).update({"enabled": False})
+    yield
+    with session_scope() as db:
+        db.query(Host).filter(Host.id.in_(left)).update({"enabled": True})
+
+
 @pytest.fixture()
 def host():
     with session_scope() as db:
@@ -188,6 +199,7 @@ RENEW = [("waf_modsecurity", {"action": "renew", "server": "nginx"})]
 
 @pytest.mark.parametrize("seen,want", [
     ({"waf": ["modsecurity-nginx"], "waf_policy": OLD}, RENEW), ({"waf": ["modsecurity-nginx"], "waf_policy": OLD, "waf_first": True}, RENEW),
+    ({"waf": ["modsecurity-nginx"], "waf_policy": pbs.waf_policy_hash({}, 2)}, RENEW),
     ({"waf": ["modsecurity-nginx"], "waf_policy": NEW}, []),
     ({"waf": ["modsecurity-nginx"], "waf_policy": "0123456789ab"}, []),  # another policy: it waits for its roll-out
     ({"waf": ["modsecurity-nginx"], "waf_policy": "none"}, []), ({"waf": ["modsecurity-nginx"], "waf_policy": OLD, "waf_edited": True}, []),
@@ -212,7 +224,7 @@ def test_a_waf_that_blocks_waits_for_its_roll_out(host, second, started, sent):
         assert started == RENEW + [("waf_modsecurity", {"action": "renew", "server": "apache"})] and sent == []
         with session_scope() as db:
             for j in db.query(Job).filter(Job.playbook == "waf_modsecurity"):
-                j.status, j.output = "success", f"[novashield] the rules here stay\n{pbs.WAF_KEPT} blocks\n"
+                j.status, j.output = "success", f"[novashield] the rules here stay\n{pbs.WAF_KEPT} blocks{pbs.WAF_FIRST}\n"
         for hid, kind in ((host, "nginx"), (second, "apache")):
             scan(hid, minutes=60, waf=[f"modsecurity-{kind}"], waf_mode="On", waf_policy=before)
         job(host, "waf_modsecurity", {"action": "allowlist", "server": "nginx"})  # (a change of the allowlist is no roll-out)
@@ -225,14 +237,16 @@ def test_a_waf_that_blocks_waits_for_its_roll_out(host, second, started, sent):
             set_settings(db, {"waf_policy": {}})
 
 
-@pytest.mark.parametrize("mode,rules,waits", [("On", [], True), ("DetectionOnly", [], False), ("DetectionOnly", [{"id": 942100, "path": "/"}], True)])
-def test_the_pages_say_whether_the_new_rules_come_by_themselves(host, mode, rules, waits):
+@pytest.mark.parametrize("version,mode,rules,waits", [(1, "On", [], True), (1, "DetectionOnly", [], False), (1, "DetectionOnly", [{"id": 942100, "path": "/"}], True),
+                                                       (2, "On", [], True), (2, "DetectionOnly", [{"id": 942100, "path": "/"}], False)])  # version 2 knew the start page
+def test_the_pages_say_whether_the_new_rules_come_by_themselves(host, version, mode, rules, waits):
     policy = {"mode": "block" if mode == "On" else "detect", "rules": rules}
-    facts = {"servers": ["nginx|1.24"], "waf": ["modsecurity-nginx"], "waf_mode": mode, "waf_own": True, "waf_policy": pbs.waf_policy_hash(policy, 1)}
+    facts = {"servers": ["nginx|1.24"], "waf": ["modsecurity-nginx"], "waf_mode": mode, "waf_own": True, "waf_policy": pbs.waf_policy_hash(policy, version)}
     scan(host, **facts)
     with session_scope() as db:
         row = next(s for s in waf_routes._servers(db, policy) if s["host_id"] == host)
-    assert row["old_rules"] and bool(row["waits"]) == waits and ("refuse more" in row["waits"]) == (mode == "On") and ("rule 942100" in row["waits"]) == bool(rules)
+    assert row["old_rules"] and bool(row["waits"]) == waits and ("refuse more" in row["waits"]) == (mode == "On") and ("rule 942100" in row["waits"]) == (waits and bool(rules))
+    assert ("from 500 KB" in row["waits"]) == (mode == "On" and version == 1)
     found = next(r for r in checks.waf(checks.Context(kind="linux", facts={"websites": facts}, settings={"waf_policy": policy})) if r.check_id == "WAF-002")
     assert ("with your next roll-out" in found.remediation) == waits and ("by itself" in found.remediation) != waits and row["waits"] in found.remediation
 
@@ -244,10 +258,24 @@ def test_the_message_gives_the_reason_that_applies(host, started, sent, mode, se
     with session_scope() as db:
         set_settings(db, {"waf_policy": policy})
     try:
-        job(host, "waf_modsecurity", {"action": "renew", "server": server}, output=f"{pbs.WAF_KEPT}{' blocks' if mode == 'On' else ''}\n", actor=webrules.ACTOR)
+        job(host, "waf_modsecurity", {"action": "renew", "server": server}, output=f"{pbs.WAF_KEPT}{' blocks' if mode == 'On' else ''}{pbs.WAF_FIRST}\n", actor=webrules.ACTOR)
         webrules.renew()
         assert len(sent) == 1 and [x in sent[0][3] for x in ("refuse more", "start page alone")] == reasons
         assert apache in sent[0][3] and ("Apache" in sent[0][3]) is bool(apache)
+    finally:
+        with session_scope() as db:
+            set_settings(db, {"waf_policy": {}})
+
+
+def test_the_message_about_rules_of_the_version_before(host, started, sent):
+    """They have the limits and the start page already: nothing is said about these."""
+    policy = {"mode": "block", "rules": [{"id": 942100, "path": "/"}]}
+    with session_scope() as db:
+        set_settings(db, {"waf_policy": policy})
+    try:
+        job(host, "waf_modsecurity", {"action": "renew", "server": "apache"}, output=f"{pbs.WAF_KEPT} blocks\n", actor=webrules.ACTOR)
+        webrules.renew()
+        assert len(sent) == 1 and "because in block mode new ones can refuse more.\nRoll out the policy" in sent[0][3]
     finally:
         with session_scope() as db:
             set_settings(db, {"waf_policy": {}})

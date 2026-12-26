@@ -16,7 +16,7 @@ from typing import Any, Awaitable, Iterable
 import httpx
 
 from .. import selfaddr, traps
-from ..netutil import Client
+from ..netutil import Client, ip_obj
 
 SCAN_PORTS = sorted({
     21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 465, 587, 873, 993, 995, 1433, 1521, 2049, 2375,
@@ -260,6 +260,21 @@ def user_agent(tag: str) -> str:
     return f"{UA[:-1]}; {tag})" if tag else UA
 
 
+# a website: host (an IPv6 address stands in brackets) and port
+SITE = re.compile(r"(?:https?://)?(?:\[([^\]]+)\]|([^:/?#]+))(?::(\d{1,5}))?(?:[/?#]|$)")
+
+
+def _site(target: str) -> str:
+    """An address or a website as it can stand in a URL."""
+    a = target.strip().strip("[]")
+    return f"[{a}]" if "://" not in a and (a.count(":") > 1 or "%" in a) and "/" not in a and "]" not in a else target.strip()
+
+
+def _name(host: str) -> str | None:
+    """The host when it is a name: a certificate can be checked for it."""
+    return host if host and ":" not in host and ip_obj(host) is None else None
+
+
 def _root(url: str) -> str:
     """Where the files of a website are looked for: its address without a query and without the slash at the end."""
     return str(httpx.URL(url).copy_with(query=None, fragment=None)).rstrip("/")
@@ -386,6 +401,7 @@ async def external_scan(address: str, extra_ports: list[int], expected_ports: li
     among them - these are checked only there. Takes at most SCAN_S; "incomplete" says what was left out then."""
     loop = asyncio.get_running_loop()
     end = time.monotonic() + SCAN_S
+    address = address.strip("[]")
     open_ports, late = await scan_ports(address, SCAN_PORTS + list(extra_ports) + list(expected_ports), time.monotonic() + PORTS_S)
     result: dict[str, Any] = {"address": address, "open_ports": open_ports, "expected_ports": expected_ports,
                               "tls": [], "http": [], "sensitive_files": [], "sensitive_probed": 0}
@@ -396,8 +412,7 @@ async def external_scan(address: str, extra_ports: list[int], expected_ports: li
     pinned = {n: ips[0] for n, ips in pins.items()}
     pinned.update((await _until(end, (_reachable(n, ips) for n, ips in pins.items() if len(ips) > 1)))[0])
     bases: dict[str, str | None] = {}  # URL -> the address it is checked at, if it is fixed
-    for t in web_targets:
-        t = t.strip()
+    for t in map(_site, web_targets):
         if not t:
             continue
         if t.startswith(("http://", "https://")):
@@ -406,9 +421,9 @@ async def external_scan(address: str, extra_ports: list[int], expected_ports: li
             bases[f"https://{t}"] = bases[f"http://{t}"] = pinned.get(t)
     if not web_targets:
         if 443 in open_ports:
-            bases[f"https://{address}"] = None
+            bases[f"https://{_site(address)}"] = None
         if 80 in open_ports:
-            bases[f"http://{address}"] = None
+            bases[f"http://{_site(address)}"] = None
     bases = dict(list(bases.items())[:24])
     async with Client(limit=PROBE_BYTES, cut=True, total=15, cookies=0, verify=False, timeout=10, headers={"User-Agent": ua},  # noqa: S501
                       event_hooks={"request": [selfaddr.record_request], "response": [selfaddr.record_response]}) as client:
@@ -416,17 +431,13 @@ async def external_scan(address: str, extra_ports: list[int], expected_ports: li
         missing += [f"{late} websites"] if late else []
         tls_targets = []
         for b, ip in bases.items():
-            if b.startswith("https://"):
-                hostport = re.split(r"[/?#]", b[8:])[0]
-                host, _, port = hostport.partition(":")
-                sni = host if not re.match(r"^[\d.:\[\]]+$", host) else None
-                tls_targets.append((address if host == address else ip or host, int(port or 443), sni))
+            if b.startswith("https://") and (m := SITE.match(b)):  # (http_info says what is wrong with any other URL)
+                host = m[1] or m[2]
+                tls_targets.append((address if host == address else ip or host, int(m[3] or 443), _name(host)))
         tls_targets = list(dict.fromkeys(tls_targets))[:12]
         covered = {p for _, p, _ in tls_targets}
-        names = [re.split(r"[/?#:]", t.split("://", 1)[-1])[0] for t in web_targets]
-        sni_name = next((n for n in names if n and not re.match(r"^[\d.:\[\]]+$", n)), None)
-        if not re.match(r"^[\d.:\[\]]+$", address):
-            sni_name = address
+        sites = [m[1] or m[2] for t in web_targets if (m := SITE.match(_site(t)))]
+        sni_name = _name(address) or next(filter(None, map(_name, sites)), None)
         jobs = [(h, p, s, None) for h, p, s in tls_targets]
         jobs += [(address, p, sni_name, TLS_PORTS[p]) for p in open_ports if p in TLS_PORTS and p not in covered][:8]
         checked, late = await _until(end, (loop.run_in_executor(TLS_POOL, tls_info, h, p, s, 8, st) for h, p, s, st in jobs))

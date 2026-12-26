@@ -615,7 +615,7 @@ whose() {  # ACCOUNT [KEY]
       [ -e "$f" ] || [ -L "$f" ] || continue
       if [ -L "$h/.ssh" ] || [ -L "$f" ] || [ ! -f "$f" ]; then w="$w, its key file is a link"
       elif awk -v g="command=\"$LIB/gate\"" -v b="${2:-}" '/^[ \t]*(#|\r?$)/ { next }
-          { own = index($0, g) || $NF == "novashield-honeypot-sensor"; for (i = 1; i <= NF; i++) if (b != "" && $i == b) own = 1 } !own { n = 1 } END { exit !n }' "$f"; then
+          { own = index($0, g) || ($NF == "novashield-honeypot-sensor" && index($1, ",command=\"/bin/false\"")); for (i = 1; i <= NF; i++) if (b != "" && $i == b) own = 1 } !own { n = 1 } END { exit !n }' "$f"; then
         w="$w, it has other SSH keys"; fi
     done
     # (what a new home has, and what a login over SSH leaves in it)
@@ -800,10 +800,12 @@ cmd_uninstall() {  # [ACCOUNT] [KEY] - remove everything NovaShield put on this 
       if rootdir "$h" && rootdir "$h/.ssh"; then
         # a link made by root (Proxmox VE keeps root's keys in /etc/pve): the file it leads to
         [ -L "$a" ] && l=$(readlink -f "$a" 2>/dev/null) && [ -f "$l" ] && rootdir "${l%/*}" && a=$l
-        FILES="$FILES$a
+        FILES="${FILES}root:$a
 "
         R=$(sh -c "$AK_EDIT" sh "$a" "$LIB/gate" "$B" </dev/null 2>/dev/null)
       elif [ "$name" != root ]; then
+        FILES="$FILES$name:$a
+"
         # shellcheck disable=SC2086
         R=$(cd / && $LIM su -s /bin/sh -c "$AK_EDIT" "$name" sh "$a" "$LIB/gate" "$B" </dev/null 2>/dev/null)
       else
@@ -827,10 +829,13 @@ cmd_uninstall() {  # [ACCOUNT] [KEY] - remove everything NovaShield put on this 
   done <<PASSWD
 $(awk -F: '{print $1 ":" $6}' /etc/passwd)
 PASSWD
-  # root's file with the same key, but without the gate (it may also be somebody's own key): only named
-  while IFS= read -r a; do
-    [ -n "$MINE" ] && [ -f "$a" ] && awk -v k=",$MINE" '{ for (i = 1; i <= NF; i++) if (length($i) > 40 && index(k, "," $i ",")) hit = 1 }
-      END { exit !hit }' "$a" 2>/dev/null && say "NOTE: $a has the same key without the gate - remove that line if only NovaShield uses the key"
+  # files with the same key, but without the gate (it may also be somebody's own key): only named. An account's own file is read with its rights
+  while IFS=: read -r name a; do
+    [ -n "$MINE" ] && [ -f "$a" ] || continue
+    # shellcheck disable=SC2086
+    if [ "$name" = root ]; then cat "$a"; else (cd / && $LIM su -s /bin/sh -c 'cat "$1"' "$name" sh "$a" </dev/null); fi 2>/dev/null | awk -v k=",$MINE" '
+      { for (i = 1; i <= NF; i++) if (length($i) > 40 && index(k, "," $i ",")) hit = 1 } END { exit !hit }' &&
+      say "NOTE: $a has the same key without the gate - remove that line if only NovaShield uses the key"
   done <<FILES
 $FILES
 FILES

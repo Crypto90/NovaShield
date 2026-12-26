@@ -9,5 +9,5 @@ warnings.filterwarnings("ignore", message=".*DSA is deprecated.*")
 
 # Version scheme: every part is one digit - 0.4.9 is followed by 0.5.0, 0.9.9 by 1.0.0 (never 0.4.10).
 # A published version tag is never moved: a broken build gets the next number.
-__version__ = "0.6.3"
+__version__ = "0.6.4"
 SUPPORT_URL = "https://ko-fi.com/crypto90"  # support the project

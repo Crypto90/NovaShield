@@ -15,10 +15,14 @@ updates:
     ignore:  # security fixes of the same Python (new digests); a new Python version is a deliberate change
       - dependency-name: python
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
-  - package-ecosystem: pip
+  - package-ecosystem: pip  # requirements*.in and, compiled from them with hashes, requirements*.txt
     directory: /
     schedule:
       interval: weekly
+    allow:  # what the direct dependencies bring as well
+      - dependency-type: all
+    cooldown:  # nothing that came out a few hours ago (security fixes do not wait)
+      default-days: 7
     groups:
       python:
         patterns: ["*"]

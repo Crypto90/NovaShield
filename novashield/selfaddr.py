@@ -203,7 +203,8 @@ def ways_in(h: Any) -> list[tuple[str, bool, datetime]]:
 
 
 def login_sources(db: Any, h: Any) -> Callable[[Any], str]:
-    """For the logins a server reports: "own" - NovaShield itself; "shared" - somebody else from the address NovaShield has there, a
+    """For the logins a server reports: "own" - NovaShield itself; "key" - with its key and account, but from an address it is not known
+    to have (only of a server that says where it sees NovaShield); "shared" - somebody else from the address NovaShield has there, a
     device behind the same router for example; "" - from anywhere else. The address is where the server sees NovaShield - or saw it
     then, a log may be read after the address has changed. NovaShield itself may also come from every other address in the /64 of
     these (IPv6), from what this machine uses, and from what two servers or an admin say."""
@@ -211,14 +212,16 @@ def login_sources(db: Any, h: Any) -> Callable[[Any], str]:
         return lambda ev: ""  # NovaShield does not log in there
     before = (h.observed_since or datetime.min) + timedelta(seconds=SLACK_S) if h.observed_before else datetime.min
     nets = [n for n, _ in own_networks() + confirmed_networks(host_rows(db), answers(db))]
-    ways = ways_in(h)
+    ways, key_fp = ways_in(h), h.credential.fingerprint if h.credential is not None and h.observed_source_ip else None
 
     def source(ev: Any) -> str:
         a, seen = ip_obj(ev.ip), [h.observed_source_ip, *([h.observed_before] if ev.ts <= before else [])]
         with_key = ev.extra.get("method", "publickey") == "publickey"
-        if any((ev.user, with_key) == (user, key) and ev.ts <= until for user, key, until in ways) and (
-                ev.ip in seen or (a is not None and any(n is not None and a.version == n.version and a in n for n in [*nets, *map(view_network, seen)]))):
-            return "own"
+        if any((ev.user, with_key) == (user, key) and ev.ts <= until for user, key, until in ways):
+            if ev.ip in seen or (a is not None and any(n is not None and a.version == n.version and a in n for n in [*nets, *map(view_network, seen)])):
+                return "own"
+            if key_fp and ev.extra.get("key") == key_fp:
+                return "key"
         return "shared" if ev.ip in seen else ""
     return source
 

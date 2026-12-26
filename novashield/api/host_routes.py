@@ -26,7 +26,7 @@ from ..models import (Credential, Finding, HealthSample, Host, Job, RiskAcceptan
 from ..remediation import playbooks as pbs
 from ..remediation import runner
 from ..scanner.checks import CATEGORIES
-from .. import alarms, engine, findings, gate, notify, realtime, selfaddr
+from .. import alarms, botnet, engine, findings, gate, notify, realtime, selfaddr, shield
 from .common import ADDRESS_RE, clean_tags, iso, model_dict
 
 router = APIRouter(prefix="/api", route_class=DbRoute)
@@ -410,7 +410,7 @@ def host_out(db: Session, h: Host, full: bool = False, settings: dict[str, Any] 
         except (ArithmeticError, TypeError, ValueError):  # odd numbers from this server: the list of all servers goes on
             d["resources"] = None
     d["attacks_24h"] = db.query(func.sum(ThreatEvent.count)).filter(
-        ThreatEvent.host_id == h.id, ThreatEvent.ts >= utcnow() - timedelta(hours=24)).scalar() or 0
+        ThreatEvent.host_id == h.id, ThreatEvent.ts >= utcnow() - timedelta(hours=24), shield.ATTACKS).scalar() or 0
     if full:
         last_any = _latest_scan(db, h.id, done_only=False)
         d["last_scan"] = {"id": last_any.id, "status": last_any.status, "error": last_any.error,
@@ -790,7 +790,8 @@ async def _cleanup_host(hid: int, uninstall: bool = False) -> str:
         try:
             return await engine.remove_from_host(hid)
         except Exception as exc:  # noqa: BLE001
-            return f"not removed: {exc}"
+            by_hand = "; finish on the server with: sudo novashield-gate uninstall" if engine.access_of_id(hid).get("mode") == "gate" else ""
+            return f"not removed: {exc}{by_hand}"
     if engine.access_of_id(hid).get("mode") == "agent":
         return "skipped (push agent: uninstall it on the server with novashield-gate uninstall)"
     try:
@@ -1023,6 +1024,18 @@ def host_findings(hid: int, p: Principal = Depends(current_principal), db: Sessi
                                         "evidence", "remediation", "playbook", "accepted", "items"]) for f in rows]}
 
 
+@router.post("/findings/{fid}/confirm")
+def confirm_changes(fid: int, p: Principal = Depends(require("operator")), db: Session = Depends(get_db)):
+    """ "This was me": what a check of changes (CHG-...) found is known from now on."""
+    f = db.get(Finding, fid)
+    if f is None or not f.check_id.startswith(findings.CHANGES) or f.status != "warn":
+        raise HTTPException(404, "not found")
+    if not findings.confirm(db, f):
+        raise HTTPException(409, "there is a newer scan - look at its result first")
+    audit(db, p.username, "change.confirmed", db.get(Host, f.host_id).name, f"{f.title} ({len(f.items or [])}): {', '.join(f.items or [])[:1500]}", ip=p.ip)
+    return {"ok": True}
+
+
 @router.get("/hosts/{hid}/scans")
 def host_scans(hid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     rows = db.query(Scan).filter(Scan.host_id == hid).order_by(Scan.id.desc()).limit(200).all()
@@ -1180,7 +1193,7 @@ def host_health(hid: int, hours: int = 24, p: Principal = Depends(current_princi
 
 @router.get("/hosts/{hid}/threats")
 def host_threats(hid: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
-    rows = (db.query(ThreatEvent).filter(ThreatEvent.host_id == hid, ThreatEvent.ts >= utcnow() - timedelta(days=7))
+    rows = (db.query(ThreatEvent).filter(ThreatEvent.host_id == hid, ThreatEvent.ts >= utcnow() - timedelta(days=7), shield.ATTACKS)
             .order_by(ThreatEvent.ts.desc()).limit(500).all())
     return [model_dict(r, ["id", "ip", "kind", "count", "ts", "sample"]) for r in rows]
 
@@ -1234,6 +1247,8 @@ async def create_job(body: JobIn, p: Principal = Depends(require("operator"))):
         if pb.risk == "high" and pb.id not in ("release_isolation",) and not p.has("operator"):
             raise HTTPException(403, "operator role required")
         jid = runner.start_job(body.host_id, body.playbook, body.params, p.username)
+        if body.playbook == "web_scraper_block":
+            botnet._spawn(botnet.by_hand(body.host_id, jid))
     except pbs.PlaybookError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"id": jid}

@@ -268,7 +268,7 @@ while :; do
     fi
     rm -f "$SPOOL/bundle"
     # tell NovaShield why - it shows the reason on the server's page
-    why=$(grep -v '^ *$' "$SPOOL/update.out" | tail -1 | tr -cd '[:print:]' | cut -c1-300)
+    why=$(grep -v '^ *$' "$SPOOL/update.out" | tail -1 | tr -cd ' -~' | cut -c1-300)  # (not every busybox knows [:print:])
     { gate version 2>&1; echo "NOVASHIELD-UPDATE-FAILED ${why:-the signed release could not be downloaded}"; } > "$SPOOL/hello"
     call POST /api/agent/v1/hello "$SPOOL/hello" >/dev/null
   fi

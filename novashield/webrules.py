@@ -5,7 +5,7 @@
 What a playbook left on a server stays there when NovaShield is updated. Where it may run playbooks, it runs them again with the
 parameters of their last success - like after a change of the allowlist (allowsync.py). The scripts replace only what they find: what
 somebody took out by hand stays out. The WAF gets the base rules of this version where it follows the central policy and only detects. One
-that blocks would refuse requests it let through before: there only the log gets its size limit, Apache hands on large requests whole,
+that blocks could refuse requests it let through before: there only the log gets its size limit, Apache hands on large requests whole,
 and one message says that a roll-out brings the rest. These jobs send no messages of their own: another one names what still does not
 work after the last attempt. Each run starts one job per server only: a firewall that limits new connections to SSH (a handful in 30
 seconds) would refuse the next ones, also those of the probes. A job that could not even connect says nothing about the rules: it is no
@@ -85,7 +85,7 @@ def outdated(db: Any, host: Host) -> list[tuple[str, dict[str, Any]]]:
     policy, servers, done = get_setting(db, "waf_policy") or {}, [s for s in OTHER if f"modsecurity-{s}" in (seen.get("waf") or [])], _renewed(db, host)
     # (the scan names the policy of nginx alone where both have a WAF: once nginx has its new rules, it is Apache's turn)
     second = len(servers) == 2 and list(done) == ["nginx"] and seen.get("waf_policy") == pbs.waf_policy_hash(policy)
-    if (second or seen.get("waf_policy") == pbs.waf_policy_hash(policy, 1)) and not seen.get("waf_edited") \
+    if (second or pbs.waf_rules_of(policy, seen.get("waf_policy") or "")) and not seen.get("waf_edited") \
             and not newer(WAF, Job.status == "success"):  # (one that failed has put everything back)
         # (with both of them the scan names the policy of nginx alone: it cannot say that Apache went back to an earlier state)
         out += [(WAF, {"action": "renew", "server": s}) for s in servers if s not in done or len(servers) == 1 and pbs.WAF_KEPT not in (done[s].output or "")]
@@ -115,7 +115,7 @@ def renew() -> None:
                 continue
             busy = db.query(Job).filter(Job.host_id == h.id, Job.status.in_(["queued", "running"])).count() > 0
             told = (h.options or {}).get("webrules_told", 0)
-            kept += [(h.id, h.name, j.id, server + " blocks" * (f"{pbs.WAF_KEPT} blocks" in j.output)) for server, j in _renewed(db, h).items()
+            kept += [(h.id, h.name, j.id, server + j.output.partition(pbs.WAF_KEPT)[2].partition("\n")[0]) for server, j in _renewed(db, h).items()
                      if pbs.WAF_KEPT in (j.output or "") and j.id > told]
             if db.query(Job).filter(Job.host_id == h.id, Job.triggered_by == ACTOR, Job.started_at > now - timedelta(hours=1), REFUSED).count() >= 3:
                 continue  # nobody gets in there: a few tries an hour, and what is to be said about the others does not wait for it
@@ -186,14 +186,15 @@ def _tell(failed: list[tuple[int, str, int, str]]) -> None:
 
 def _tell_kept(kept: list[tuple[int, str, int, str]]) -> None:
     names, servers = _told(kept), {server for *_, server in kept}
+    first = {s.removesuffix(pbs.WAF_FIRST) for s in servers if s.endswith(pbs.WAF_FIRST)}
     with session_scope() as db:
         policy = get_setting(db, "waf_policy") or {}
-    why = pbs.waf_waits(policy, "On" if any("blocks" in s for s in servers) else "") or "the policy has changed since"
+    why = pbs.waf_waits(policy, "On" if any("blocks" in s for s in servers) else "", 1 if first else 2) or "the policy has changed since"
     notify("job", "medium", f"The WAF on {', '.join(names)}: new rules wait for your roll-out",
            f"NovaShield left the ones of the earlier version in place, because {why}.\n"
-           + ("If other pages need these exclusions, press \"All pages\" next to them first.\n" if pbs.waf_waits(policy, "") else "")
+           + ("If other pages need these exclusions, press \"All pages\" next to them first.\n" if first and pbs.waf_waits(policy, "") else "")
            + ("On Apache the old ones passed on only the first 128 KB of a request. That is over: what is larger arrives whole, but until the roll-out the WAF does "
-              "not read it (forms with files it does).\n" if "apache blocks" in servers else
-              "On Apache the WAF does not read requests over 128 KB until then, nor those that do not say their length. They arrive whole.\n" if "apache" in servers else "")
+              "not read it (forms with files it does).\n" if "apache blocks" in first else
+              "On Apache the WAF does not read requests over 128 KB until then, nor those that do not say their length. They arrive whole.\n" if "apache" in first else "")
            + "Roll out the policy when it suits you (Active Shield - WAF policy). With the mode \"detect\" the hits there show first what would be refused.",
            host=names[0] if len(names) == 1 else "", dedup_key=f"waf-rules:{max(jid for _, _, jid, _ in kept)}", link_path="/#/shield/waf")

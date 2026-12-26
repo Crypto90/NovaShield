@@ -2,11 +2,19 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """File integrity monitoring, package verification and the internet view (Shodan InternetDB)."""
 import asyncio
+import subprocess
 
 import httpx
+import pytest
 
+from gate_lab import SHELLS, Lab
+from novashield import engine, gate
+from novashield.db import session_scope
+from novashield.models import Finding, Job, utcnow
 from novashield.scanner import checks, internetdb
-from novashield.scanner.parse import parse_integrity
+from novashield.scanner.parse import parse_all, parse_integrity
+from scan_helpers import Server, add_host, connect, host, notes, report
+from test_collector_limits import _part
 
 H1, H2, H3 = "a" * 64, "b" * 64, "c" * 64
 LINES = [
@@ -51,6 +59,11 @@ def test_integrity_checks_flag_tampered_binaries_and_preload():
     assert r["INT-003"].status == "pass" and r["INT-004"].status == "pass"
     r = _run({"integrity": parse_integrity([f"f={H1}|/etc/passwd"])})
     assert r["INT-003"].status == "na"
+    # a verification that did not come to its end: what it has found counts, that it has found nothing does not
+    r = _run({"integrity": parse_integrity([l for l in LINES if not l.startswith("verify_done")])})
+    assert (r["INT-003"].status, r["INT-003"].severity, r["INT-003"].items) == ("fail", "critical", ["/usr/bin/ps"])
+    r = _run({"integrity": parse_integrity(["verify_tool=dpkg", "v=.M.......    /usr/bin/passwd"])})
+    assert r["INT-003"].status == "na"
 
 
 def test_drift_of_critical_files_and_binaries():
@@ -62,7 +75,7 @@ def test_drift_of_critical_files_and_binaries():
     r = _run(cur, prev)
     assert r["CHG-007"].status == "warn" and r["CHG-007"].severity == "high"
     assert "changed /etc/sudoers" in r["CHG-007"].evidence and "new /etc/sudoers.d/backdoor" in r["CHG-007"].evidence
-    # sudo changed but the package database vouches for it -> informational
+    # sudo changed and none of the verified packages is modified -> informational
     assert r["CHG-008"].status == "info" and "/usr/bin/sudo" in r["CHG-008"].evidence
     # same change without package verification -> suspicious
     cur["integrity"]["verify_done"] = False
@@ -70,6 +83,139 @@ def test_drift_of_critical_files_and_binaries():
     assert r["CHG-008"].status == "warn" and r["CHG-008"].severity == "high"
     r = _run(prev, prev)
     assert r["CHG-007"].status == "pass" and "CHG-008" not in r
+
+
+OWNED = ["o=/usr/bin/sudo|sudo 1.9.15-3", "o=/bin/ps|procps 4.0.4-4", "verified=procps sudo"]  # (procps still knows its programs without /usr)
+
+
+def test_a_changed_program_needs_an_update_of_its_package():
+    """It is explained when its package was verified and is another version than before - not because nothing else was found."""
+    lines = [l for l in LINES if not l.startswith("v=")]
+    before = {"sshd": {}, "integrity": parse_integrity([*lines, f"b={H1}|/usr/bin/lsof", *OWNED])}
+    assert before["integrity"]["verified"] == ["procps", "sudo"] and before["integrity"]["owners"] == {"/bin/sudo": "sudo 1.9.15-3", "/bin/ps": "procps 4.0.4-4"}
+
+    def changed(path, owner="", *more, previous=before):
+        now = [l for l in lines if not l.endswith("|" + path)] + [f"b={H3}|{path}", *([f"o={path}|{owner}"] if owner else []), "verified=sudo", *more]
+        r = _run({"sshd": {}, "integrity": parse_integrity(now)}, previous)["CHG-008"]
+        return r.status, r.severity, r.evidence
+    assert changed("/usr/bin/sudo", "sudo 1.9.15-4") == ("info", "info", "/usr/bin/sudo")
+    assert changed("/usr/bin/sudo", "sudo 1.9.15-3") == ("warn", "high", "/usr/bin/sudo (sudo 1.9.15-3 is the version it was before)")
+    assert changed("/usr/bin/lsof") == ("warn", "high", "/usr/bin/lsof (it belongs to no package)")
+    assert changed("/usr/bin/ps", "procps 4.0.5-1", "v=??5??????   /bin/ps") == ("warn", "high", "/usr/bin/ps (not as its package brought it)")
+    # the first scan with a newer gate: nobody knows the version before
+    old = {"sshd": {}, "integrity": parse_integrity(lines)}
+    assert changed("/usr/bin/sudo", "sudo 1.9.15-3", previous=old)[0] == "info"
+    # an older gate does not say which packages it verifies
+    r = _run({"sshd": {}, "integrity": parse_integrity([l.replace(f"b={H1}|/usr/bin/sudo", f"b={H3}|/usr/bin/sudo") for l in lines])}, old)["CHG-008"]
+    assert r.status == "info" and "does not say" in r.detail and "verified against" not in r.detail
+
+
+def test_another_file_in_the_place_of_a_program():
+    """The list has the file a program really is. A link to another one, or a program that comes first in the PATH, is a new path."""
+    lines = [*LINES[:5], "verify_tool=dpkg", "verify_done=1", *OWNED]
+    before = {"sshd": {}, "integrity": parse_integrity(lines)}
+
+    def after(path, *more, previous=before):
+        now = [l for l in lines if not l.endswith("|/usr/bin/ps") and not l.startswith("o=/bin/ps")]
+        return _run({"sshd": {}, "integrity": parse_integrity([*now, f"b={H2}|{path}", *more])}, previous).get("CHG-008")
+    r = after("/opt/ps")
+    assert (r.status, r.severity, r.evidence, r.items) == ("warn", "high", "/opt/ps (it belongs to no package)", ["/opt/ps"])
+    assert after("/usr/local/sbin/ps").status == "warn"
+    assert after("/usr/bin/procps-ng", "o=/usr/bin/procps-ng|procps-ng 4") is None  # of another package
+    assert after("/opt/ps", previous={"sshd": {}, "integrity": parse_integrity([*lines, f"b={H2}|/opt/ps"])}) is None  # known
+    # a system without a package database, or an older gate: nobody can say whose program it is
+    old = [l for l in LINES if not l.startswith("v")]
+    assert "CHG-008" not in _run({"sshd": {}, "integrity": parse_integrity([*old, f"b={H2}|/opt/ps"])}, before)
+
+
+@pytest.mark.parametrize("os_id,name", [("synology-dsm", "DSM"), ("arch", "the system")])
+def test_a_system_without_a_package_database_novashield_reads(os_id, name):
+    """Nobody can say there whether an update has changed a program."""
+    lines = [l for l in LINES if not l.startswith("v")]
+    before, now = ({"sshd": {}, "os": {"id": os_id}, "integrity": parse_integrity([x.replace(f"b={H1}|/usr/bin/sudo", f"b={h}|/usr/bin/sudo") for x in lines])} for h in (H1, H3))
+    r = _run(now, before)["CHG-008"]
+    assert (r.status, r.severity, r.items, r.evidence) == ("warn", "high", ["/usr/bin/sudo"], "/usr/bin/sudo (no package database NovaShield reads)")
+    assert f"The usual cause is an update of {name}." in r.detail and "not through an update" not in r.detail
+    assert "There is no package database" not in r.detail and "dpkg, rpm and apk" in r.detail  # Arch has one: pacman's
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_the_packages_of_all_compared_programs_are_verified(tmp_path, shell):
+    lab = Lab(tmp_path, shell)
+    for name in ("lsof", "sudo", "ps", "own"):
+        lab.tool(name, "exit 0", log=False)
+    b = lab.bin
+    lab.tool("dpkg-query", f"""case "$1" in
+-S) shift; for p in "$@"; do case "$p" in {b}/lsof) echo "lsof: $p" ;; {b}/sudo) echo "sudo-rs:amd64: $p" ;; {b}/ps) echo "diversion by x from: $p"; echo "procps: $p" ;; esac; done; echo "no path found" >&2; exit 1 ;;
+-W) shift 2; for p in "$@"; do case "$p" in lsof|sudo-rs|procps|bash) echo "$p 1.0-1" ;; net-tools) echo "net-tools " ;; esac; done ;; esac""", log=False)
+    lab.tool("dpkg", f'[ "$1" = --verify ] && echo "$*" >> {tmp_path}/verified && echo "??5??????   {b}/lsof" && exit 1', log=False)
+    part = _part("integrity")(gate.files()["collect.sh"]).replace("for b in sudo", "for b in own sudo").replace("lim 60 dpkg --verify", "lim 2 dpkg --verify")
+    (tmp_path / "part.sh").write_text(lab.redirect(part))
+
+    def scan():
+        out = subprocess.run([*lab.shell, str(tmp_path / "part.sh")], env=lab.env() | {"NS_MODE": "scan"}, capture_output=True, text=True, timeout=60).stdout
+        return parse_all(out)[0]
+    facts = scan()["integrity"]
+    assert facts["owners"] == {f"{b}/lsof": "lsof 1.0-1", f"{b}/sudo": "sudo-rs 1.0-1", f"{b}/ps": "procps 1.0-1"} and f"{b}/own" in facts["bins"]
+    assert facts["verified"] == ["bash", "lsof", "procps", "sudo-rs"] and (tmp_path / "verified").read_text() == "--verify bash lsof procps sudo-rs\n"
+    assert facts["verify_done"] and [m["path"] for m in facts["modified"]] == [f"{b}/lsof"]
+    assert "(bash, lsof, procps, sudo-rs)" in _run({"integrity": {**facts, "modified": []}})["INT-003"].detail
+    # a verification that did not come to its end has verified nothing
+    lab.tool("dpkg", "exec sleep 30", log=False)
+    facts = scan()
+    assert not facts["integrity"]["verify_done"] and "verification of the packages" in facts["meta"]["_warning"]
+    assert _run({"integrity": facts["integrity"]})["INT-003"].status == "na"
+
+
+def test_alpine_verifies_all_packages(tmp_path):
+    lab = Lab(tmp_path)
+    lab.tool("sudo", "exit 0", log=False)
+    lab.tool("apk", """case "$1" in info) shift 2; for p in "$@"; do echo "$p is owned by some-1.0-r0"; done ;; audit) echo "U etc/motd" ;; esac""", log=False)
+    text = lab.redirect(_part("integrity")(gate.files()["collect.sh"])).replace("has dpkg", "false").replace("has rpm", "false")
+    (tmp_path / "part.sh").write_text(text)
+    out = subprocess.run([*lab.shell, str(tmp_path / "part.sh")], env=lab.env() | {"NS_MODE": "scan"}, capture_output=True, text=True, timeout=60).stdout
+    facts = parse_all(out)[0]["integrity"]
+    assert facts["verify_tool"] == "apk" and facts["verify_done"] and facts["owners"][f"{lab.bin}/sudo"] == "some-1.0-r0"
+    assert _run({"integrity": facts})["INT-003"].detail == "Core packages verified with apk: no modified programs or libraries."
+
+
+def test_what_a_playbook_wrote_is_no_news(monkeypatch):
+    """The message after the SSH playbook named the playbook's own file - and still has to come when somebody else changes it."""
+    sent, hid = notes(monkeypatch), add_host("own-changes", status="online")
+    files, drop, now = {"/etc/passwd": H1, "/etc/ssh/sshd_config": H1}, "/etc/ssh/sshd_config.d/00-novashield.conf", {}
+
+    def scan() -> tuple[str, list[str]]:
+        sent.clear()
+        connect(monkeypatch, Server(report(extra="@@NS:sshd\npermitrootlogin no\n@@NS:integrity\n" + "".join(f"f={h}|{p}\n" for p, h in {**files, **now}.items()))))
+        asyncio.run(engine.scan_host(hid))
+        with session_scope() as db:
+            f = db.query(Finding).filter(Finding.host_id == hid, Finding.check_id == "CHG-007").order_by(Finding.id.desc()).first()
+            return (f.evidence or f.detail if f else ""), [t for e, _, t in sent if e == "change"]
+
+    def job(*lines: str, playbook="ssh_hardening", status="success"):
+        with session_scope() as db:
+            db.add(Job(host_id=hid, playbook=playbook, status=status, triggered_by="admin", finished_at=utcnow(), output="\n".join(["NS_CHANGED " + l for l in lines]) + "\n"))
+    scan()
+    job(f"{drop} - {H2}")
+    now[drop] = H2
+    assert scan() == (f"Changed by a NovaShield playbook, and by nobody since: {drop}", [])
+    assert scan() == ("", [])
+    job(f"{drop} {H2} {H3}")
+    job(f"{drop} {H3} {H1}", playbook="honeypot_sensor")  # two of them between two scans
+    now[drop] = H1
+    assert scan()[1] == []
+    job(f"{drop} {H1} {H2}")
+    now[drop] = H3  # and then somebody else
+    assert scan() == (f"changed {drop}", [f"Changes detected on {host(hid).name}"])
+    job(f"{drop} {H1} {H2}")  # somebody changed it before the playbook did
+    now[drop] = H2
+    assert len(scan()[1]) == 1
+    job(f"{drop} {H2} {H1}", status="rolled_back")
+    now[drop], files["/etc/passwd"] = H1, H3
+    assert scan()[0] == f"changed /etc/passwd; changed {drop}"
+    job(f"{drop} {H1} -")
+    del now[drop]
+    assert scan()[1] == []
 
 
 def test_internetdb_lookup_and_checks(monkeypatch):

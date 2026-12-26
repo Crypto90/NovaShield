@@ -1,7 +1,7 @@
 # NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """AVM FRITZ!Box via TR-064 (SOAP). Create a dedicated FRITZ!Box user with 'FRITZ!Box settings' permission
-(Home Network > Users) and enable 'Allow access for applications' (Home Network > Network > Network settings)."""
+(System > FRITZ!Box Users) and enable 'Allow access for applications' (Home Network > Network > Network settings)."""
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
@@ -86,31 +86,55 @@ async def _safe(fn, default=None):
 
 async def collect(api: ApiTarget) -> dict:
     tr = TR064(api)
+    errors: dict[str, str] = {}  # what the box refused or did not answer, and why
+    missing: list[str] = []  # what this model does not offer
     async with api.client(timeout=25) as c:
         await tr.load(c)
         info = await tr.call(c, "DeviceInfo:1", "GetInfo")
-        ui = await _safe(tr.call(c, "UserInterface:1", "GetInfo"), {}) if tr.has("UserInterface:1") else {}
-        wan_svc = "WANPPPConnection:1" if tr.has("WANPPPConnection:1") else "WANIPConnection:1"
-        wan_ip = (await _safe(tr.call(c, wan_svc, "GetExternalIPAddress"), {}) or {}).get("NewExternalIPAddress", "")
-        mappings = []
-        if tr.has(wan_svc):
-            n = int((await _safe(tr.call(c, wan_svc, "GetPortMappingNumberOfEntries"), {}) or {}).get("NewPortMappingNumberOfEntries", 0) or 0)
-            for i in range(min(n, 200)):
-                m = await _safe(tr.call(c, wan_svc, "GetGenericPortMappingEntry", NewPortMappingIndex=i))
+
+        async def ask(what: str, service: str, action: str, key: str, **args: Any) -> dict[str, str]:
+            """An answer the checks go by: without the value ``key`` it is none, and {} here."""
+            if not tr.has(service):
+                missing.append(what)
+                return {}
+            try:
+                answer = await tr.call(c, service, action, **args)
+                if key in answer:
+                    return answer
+                errors[what] = f"{service}#{action} did not say {key}"
+            except (ApiError, httpx.HTTPError, ET.ParseError) as exc:
+                errors[what] = str(exc) or type(exc).__name__
+            return {}
+        ui = await ask("update state", "UserInterface:1", "GetInfo", "NewUpgradeAvailable")
+        # many models list both services: the box says which one is its internet connection, without that answer both are read
+        wans = [s for s in ("WANPPPConnection:1", "WANIPConnection:1") if tr.has(s)]
+        used = (await _safe(tr.call(c, "Layer3Forwarding:1", "GetDefaultConnectionService")) or {}).get("NewDefaultConnectionService", "")
+        wans = [s for s in wans if s.split(":")[0] in used] or wans
+        if not wans:
+            missing.append("port forwardings")
+        wan_ip, mappings = "", []
+        for wan in wans:
+            ip = (await _safe(tr.call(c, wan, "GetExternalIPAddress")) or {}).get("NewExternalIPAddress", "")
+            wan_ip = wan_ip or (ip if ip != "0.0.0.0" else "")
+            count = await ask("port forwardings", wan, "GetPortMappingNumberOfEntries", "NewPortMappingNumberOfEntries")
+            for i in range(min(int(count.get("NewPortMappingNumberOfEntries") or 0), 200)):
+                m = await ask("port forwardings", wan, "GetGenericPortMappingEntry", "NewExternalPort", NewPortMappingIndex=i)
                 if m:
-                    mappings.append({"external_port": int(m.get("NewExternalPort") or 0), "protocol": m.get("NewProtocol", ""),
-                                     "internal_client": m.get("NewInternalClient", ""), "internal_port": int(m.get("NewInternalPort") or 0),
-                                     "enabled": m.get("NewEnabled") == "1", "description": m.get("NewPortMappingDescription", ""),
-                                     "lease": int(m.get("NewLeaseDuration") or 0)})
-        remote = await _safe(tr.call(c, "X_AVM-DE_RemoteAccess:1", "GetInfo"), {}) if tr.has("X_AVM-DE_RemoteAccess:1") else {}
-        myfritz = await _safe(tr.call(c, "X_AVM-DE_MyFritz:1", "GetInfo"), {}) if tr.has("X_AVM-DE_MyFritz:1") else {}
-        upnp = await _safe(tr.call(c, "X_AVM-DE_UPnP:1", "GetInfo"), {}) if tr.has("X_AVM-DE_UPnP:1") else {}
+                    entry = {"external_port": int(m.get("NewExternalPort") or 0), "protocol": m.get("NewProtocol", ""),
+                             "internal_client": m.get("NewInternalClient", ""), "internal_port": int(m.get("NewInternalPort") or 0),
+                             "enabled": m.get("NewEnabled") == "1", "description": m.get("NewPortMappingDescription", ""),
+                             "lease": int(m.get("NewLeaseDuration") or 0)}
+                    if len(wans) == 1 or entry not in mappings:
+                        mappings.append(entry)
+        remote = await ask("remote access", "X_AVM-DE_RemoteAccess:1", "GetInfo", "NewEnabled")
+        myfritz = await ask("MyFRITZ!", "X_AVM-DE_MyFritz:1", "GetInfo", "NewEnabled")
+        upnp = await ask("UPnP", "X_AVM-DE_UPnP:1", "GetInfo", "NewEnable")
         wlans = []
         for i in range(1, 5):
             svc = f"WLANConfiguration:{i}"
             if not tr.has(svc):
                 continue
-            w = await _safe(tr.call(c, svc, "GetInfo"), {})
+            w = await ask(f"Wi-Fi {i}", svc, "GetInfo", "NewEnable")
             if not w:
                 continue
             wps = await _safe(tr.call(c, svc, "X_AVM-DE_GetWPSInfo"), {})
@@ -149,16 +173,20 @@ async def collect(api: ApiTarget) -> dict:
                      "wan_ip": wan_ip, "port_mappings": mappings, "remote_access": {"enabled": (remote or {}).get("NewEnabled") == "1",
                      "port": (remote or {}).get("NewPort", ""), "letsencrypt": (remote or {}).get("NewLetsEncryptEnabled") == "1"},
                      "myfritz": {"enabled": (myfritz or {}).get("NewEnabled") == "1", "name": (myfritz or {}).get("NewDynDNSName", "")},
-                     "upnp": {"enabled": (upnp or {}).get("NewEnable") == "1"}, "wlans": wlans, "hosts": hosts},
+                     "upnp": {"enabled": (upnp or {}).get("NewEnable") == "1"}, "wlans": wlans, "hosts": hosts, "errors": errors, "missing": missing},
     }
+
+    def shown(what: str, text: str) -> str:
+        return "unknown" if what in errors else "not offered by this model" if what in missing else text
     facts["inventory"] = {"sections": [
-        section_kv("Router", {"Model": model, "FRITZ!OS": fw, "Update available": f"yes ({facts['fritzbox']['upgrade_version']})" if upgrade else "no",
-                              "Internet IP": wan_ip or "unknown", "Remote access (internet)": "on" if facts["fritzbox"]["remote_access"]["enabled"] else "off",
-                              "MyFRITZ!": "on" if facts["fritzbox"]["myfritz"]["enabled"] else "off",
-                              "UPnP port sharing": "on" if facts["fritzbox"]["upnp"]["enabled"] else "off"}),
+        section_kv("Router", {"Model": model, "FRITZ!OS": fw, "Update available": shown("update state", f"yes ({facts['fritzbox']['upgrade_version']})" if upgrade else "no"),
+                              "Internet IP": wan_ip or "unknown", "Remote access (internet)": shown("remote access", "on" if facts["fritzbox"]["remote_access"]["enabled"] else "off"),
+                              "MyFRITZ!": shown("MyFRITZ!", "on" if facts["fritzbox"]["myfritz"]["enabled"] else "off"),
+                              "UPnP port sharing": shown("UPnP", "on" if facts["fritzbox"]["upnp"]["enabled"] else "off")}),
         section_table("Port forwardings (open to the internet)", ["External port", "Protocol", "Internal client", "Internal port", "Description", "Enabled"],
                       [[m["external_port"], m["protocol"], m["internal_client"], m["internal_port"], m["description"], "yes" if m["enabled"] else "no"] for m in mappings],
-                      note="Forwardings created by devices (UPnP) and apps; on newer FRITZ!OS manually created port sharings may only show in the FRITZ!Box UI."),
+                      note=("The FRITZ!Box did not say which ones it has. " if "port forwardings" in errors else "") +
+                      "Forwardings created by devices (UPnP) and apps; on newer FRITZ!OS manually created port sharings may only show in the FRITZ!Box UI."),
         section_table("Wi-Fi networks", ["#", "SSID", "Enabled", "Security", "Standard", "WPS"],
                       [[w["index"], w["ssid"], "yes" if w["enabled"] else "no", w["beacon"], w["standard"], w["wps"]] for w in wlans]),
         section_table("Devices", ["Name", "IP", "MAC", "Active", "Connection"],

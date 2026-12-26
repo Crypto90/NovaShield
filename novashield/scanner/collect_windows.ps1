@@ -15,20 +15,27 @@ $r.isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsId
 
 try { $mp = Get-MpComputerStatus; $r.defender = [ordered]@{ enabled = [bool]$mp.AntivirusEnabled; realtime = [bool]$mp.RealTimeProtectionEnabled
   sigAgeDays = $mp.AntivirusSignatureAge; tamper = [bool]$mp.IsTamperProtected; lastQuickScan = (Iso $mp.QuickScanEndTime) } } catch { $r.defender = $null }
-try { $r.av = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntivirusProduct | ForEach-Object { $_.displayName }) } catch { $r.av = @() }
+$av = @(try { Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntivirusProduct } catch { })
+$r.av = @($av | ForEach-Object { $_.displayName })
+# productState is not documented: in all known values 0x1000 means switched on. Anything else is a doubt, no proof. An upgrade may leave an
+# old entry behind: a name is in doubt when none of its entries is on
+$r.avNotOn = @($av | Group-Object displayName | Where-Object {
+  -not ($_.Group | Where-Object { $null -eq $_.productState -or (($_.productState -shr 12) -band 15) -eq 1 }) } | ForEach-Object { $_.Name })
+$r.firewallService = [string](Get-Service -Name mpssvc).Status
 $r.firewall = @(Get-NetFirewallProfile | ForEach-Object { [ordered]@{ name = [string]$_.Name; enabled = [bool]$_.Enabled; inbound = [string]$_.DefaultInboundAction } })
 
 $ts = Get-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
 $rdp = Get-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
-$r.rdp = [ordered]@{ enabled = ($ts.fDenyTSConnections -eq 0); nla = ($rdp.UserAuthentication -eq 1); port = $rdp.PortNumber }
+$r.rdp = [ordered]@{ enabled = $(if ($ts) { $ts.fDenyTSConnections -eq 0 }); nla = ($rdp.UserAuthentication -eq 1); port = $rdp.PortNumber }
 try { $smb = Get-SmbServerConfiguration; $r.smb = [ordered]@{ v1 = [bool]$smb.EnableSMB1Protocol; signing = [bool]$smb.RequireSecuritySignature } } catch { $r.smb = $null }
 $pol = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
-$r.uac = [ordered]@{ enabled = ($pol.EnableLUA -ne 0); consentAdmin = $pol.ConsentPromptBehaviorAdmin }
+$r.uac = [ordered]@{ enabled = $(if ($pol) { $pol.EnableLUA -ne 0 }); consentAdmin = $pol.ConsentPromptBehaviorAdmin }
 try { $r.bitlocker = @(Get-BitLockerVolume | ForEach-Object { [ordered]@{ mount = $_.MountPoint; status = [string]$_.ProtectionStatus; pct = $_.EncryptionPercentage } }) } catch { $r.bitlocker = @() }
 $r.systemDrive = $env:SystemDrive
 
 try { $r.admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { [string]$_.Name }) } catch { $r.admins = @() }
 $users = @(Get-LocalUser)
+$r.users = $users.Count
 $g = $users | Where-Object { $_.SID.Value -like '*-501' }
 $a = $users | Where-Object { $_.SID.Value -like '*-500' }
 $r.guestEnabled = [bool]($g -and $g.Enabled)
@@ -41,7 +48,7 @@ try {
   $sess = New-Object -ComObject Microsoft.Update.Session
   $res = $sess.CreateUpdateSearcher().Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
   $r.pending = @($res.Updates | ForEach-Object { [ordered]@{ title = $_.Title; severity = $_.MsrcSeverity; kb = (@($_.KBArticleIDs) -join ',')
-      security = [bool](@($_.Categories) | Where-Object { $_.Name -match 'Security' }) } })
+      security = [bool](@($_.Categories) | Where-Object { $_.CategoryID -eq '0fa1201d-4330-4fa8-8ae9-b877473b6441' }) } })  # Security Updates: its name is translated
 } catch { $r.pendingError = $_.Exception.Message; $r.pending = @() }
 $r.rebootPending = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')
 $au = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
@@ -58,12 +65,24 @@ $r.stoppedAuto = @(Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND S
   Where-Object { $_.Name -notmatch '^(sppsvc|RemoteRegistry|gupdate|gupdatem|edgeupdate|edgeupdatem|MapsBroker|tiledatamodelsvc|WbioSrvc|CDPSvc|BITS|wuauserv|TrustedInstaller|GoogleUpdater.*|MicrosoftEdgeElevationService|Intel.*|SysMain|DoSvc|UsoSvc|WaaSMedicSvc|ShellHWDetection|sedsvc|clr_optimization.*)$' } |
   ForEach-Object { [string]$_.Name })
 
-$since = (Get-Date).AddHours(-24)
-if ($env:NS_SINCE) { try { $since = [DateTimeOffset]::FromUnixTimeSeconds([int64]$env:NS_SINCE).LocalDateTime } catch {} }
-$r.failedLogons = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625; StartTime = $since } -MaxEvents 5000 |
-  ForEach-Object { [string]$_.Properties[19].Value } | Where-Object { $_ -and $_ -ne '-' } | Group-Object |
-  Sort-Object Count -Descending | Select-Object -First 50 | ForEach-Object { [ordered]@{ ip = $_.Name; count = $_.Count } })
+# The next scan reads on from here. What is written while the logs are read is left to it: nothing is lost, nothing is told twice
 $r.now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$until = [DateTimeOffset]::FromUnixTimeSeconds($r.now).LocalDateTime
+$since = (Get-Date).AddHours(-24)
+if ([int64]$env:NS_SINCE -gt 0) { try { $since = [DateTimeOffset]::FromUnixTimeSeconds([int64]$env:NS_SINCE).LocalDateTime } catch {} }
+$from = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625; StartTime = $since; EndTime = $until } -MaxEvents 5000 | ForEach-Object { [string]$_.Properties[19].Value })
+$r.failedLogons = @($from | Where-Object { $_ -and $_ -ne '-' } | Group-Object |
+  Sort-Object Count -Descending | Select-Object -First 50 | ForEach-Object { [ordered]@{ ip = $_.Name; count = $_.Count } })
+$r.failedNoAddress = @($from | Where-Object { -not $_ -or $_ -eq '-' }).Count
+# The security log has no address for logons over SSH, sshd's own log has. Every account may write to that one: only what the system account
+# (sshd) wrote counts. The logins come first: many failures must not push them out
+$all = @(Get-WinEvent -FilterHashtable @{ LogName = 'OpenSSH/Operational'; StartTime = $since; EndTime = $until } -MaxEvents 20000 |
+  Where-Object { $_.Properties[0].Value -like 'sshd*' -and $_.Properties[1].Value -match '^(Accepted|Failed password) ' })
+$ssh = @($all | Where-Object { [string]$_.UserId -eq 'S-1-5-18' })
+$r.sshOther = $all.Count - $ssh.Count
+$failed = @($ssh | Where-Object { $_.Properties[1].Value -like 'Failed *' })
+$r.sshFailures = $failed.Count
+$r.ssh = @(@($ssh | Where-Object { $_.Properties[1].Value -like 'Accepted *' } | Select-Object -First 200) + @($failed | Select-Object -First 2000) | ForEach-Object { "$(Iso $_.TimeCreated) sshd: $($_.Properties[1].Value)" })
 # Pure ASCII, everything else as \u00e4: the output does not depend on the code page of the console. Half of a surrogate pair is not a
 # character (file names may contain one): U+FFFD takes its place
 $json = ($r | ConvertTo-Json -Depth 6 -Compress) -replace '[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]', [string][char]0xFFFD

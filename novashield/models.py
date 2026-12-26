@@ -21,7 +21,7 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255))
-    role: Mapped[str] = mapped_column(String(16), default="viewer")  # admin | operator | viewer
+    role: Mapped[str] = mapped_column(String(16), default="viewer")  # admin | operator | viewer | none (the SSO provider named no role)
     totp_secret_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     totp_last_counter: Mapped[int] = mapped_column(Integer, default=0)
@@ -32,6 +32,7 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     webauthn_handle: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)  # random user handle for passkeys
     oidc_sub: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)  # "issuer|subject" for SSO users
+    last_sso: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # the last time the provider let this account in
 
 
 class Passkey(Base):

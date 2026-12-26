@@ -16,7 +16,7 @@ META_RE = re.compile(r"^@@NS(?:-[0-9a-f]{8,32})?:meta\s*$", re.M)
 DOMAIN_RE = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?")
 WILDCARD_ADDRS = {"0.0.0.0", "::", "*", "[::]", ""}
 # What stands in the logs is written by whoever talks to the server: it never decides whether a report is read. Of a log only the
-# newest megabytes and lines are kept, shared between its files (a collector sends 4000 lines of up to twelve web logs). Of any
+# newest megabytes and lines are kept, shared between its files (a collector sends 48,000 lines of up to 41 web logs). Of any
 # other section that is too long the beginning and the end are kept: most have some kilobytes, the longest some hundred.
 LOGS = {"ssh_log": 8, "web_log": 64, "app_log": 8}  # name -> megabytes
 LOG_LINES, LOG_FILES = 60_000, 200
@@ -473,10 +473,9 @@ def parse_listening(lines: list[str]) -> list[dict[str, Any]]:
             pass
         else:
             continue
-        process = ""
+        held: list[tuple[int, str]] = []  # by which processes, the one that has it longest first (as far as their numbers tell)
         if "users:((" in line:  # ss
-            m = re.search(r'users:\(\("([^"]+)"', line)
-            process = m.group(1) if m else ""
+            held = sorted((int(pid), name) for name, pid in re.findall(r'"([^"]+)",(?:pid=)?(\d{1,10})', line.partition("users:((")[2]))
             local = parts[4] if parts[1] in ("LISTEN", "UNCONN") else parts[3]
             state = parts[1]
         else:  # ss without process info or netstat
@@ -487,7 +486,7 @@ def parse_listening(lines: list[str]) -> list[dict[str, Any]]:
                 state = parts[5] if len(parts) > 5 and parts[5].isupper() else "UNCONN"
                 last = parts[-1]
                 if "/" in last:
-                    process = last.split("/", 1)[1]
+                    held = [(0, last.split("/", 1)[1])]
         if proto.startswith("tcp") and state not in ("LISTEN",):
             continue
         host, port = _split_addr(local)
@@ -498,15 +497,27 @@ def parse_listening(lines: list[str]) -> list[dict[str, Any]]:
         if key in seen:
             continue
         seen.add(key)
+        programs = list(dict.fromkeys(name for _, name in held))
         out.append({
-            "proto": proto[:3], "addr": host or "*", "port": port, "process": process, "family": family,
-            "exposed": not is_loopback(host),
+            "proto": proto[:3], "addr": host or "*", "port": port, "family": family, "exposed": not is_loopback(host),
+            "process": next((name for pid, name in held if pid != 1), held[0][1] if held else ""),  # (systemd only keeps it open for another one)
+            **({"processes": programs} if len(programs) > 1 else {}),
         })
     return sorted(out, key=lambda r: (r["proto"], r["port"]))
 
 
+def _closed(rules: list[str]) -> bool:
+    """Does a list of iptables deny by default: by its policy, or by a last rule that takes everything?"""
+    rules = [l for l in rules if l.startswith(("-P INPUT", "-A INPUT"))]
+    return any(l.startswith(("-P INPUT DROP", "-P INPUT REJECT")) for l in rules) or bool(rules and re.match(r"-A INPUT -j (DROP|REJECT)( |$)", rules[-1]))
+
+
 def parse_firewall(lines: list[str]) -> dict[str, Any]:
+    """The state of the firewall. IPv4 decides about "default_deny"; IPv6 has lists of its own, easily forgotten: "ipv6_open" when nothing
+    denies there by default and the server has a public IPv6 address (collectors before 0.6.4 do not say)."""
     text = "\n".join(lines)
+    four, _, rest = text.partition("#ip6tables")
+    six = False
     fw: dict[str, Any] = {"backends": [], "active": False, "default_deny": False, "details": {}}
     if "#ufw" in text:
         fw["backends"].append("ufw")
@@ -514,7 +525,7 @@ def parse_firewall(lines: list[str]) -> dict[str, Any]:
             fw["active"] = True
             fw["details"]["ufw"] = "active"
             if re.search(r"Default: (deny|reject) \(incoming\)", text):
-                fw["default_deny"] = True
+                fw["default_deny"] = six = True  # (also with IPV6=no: ufw closes it then)
         else:
             fw["details"]["ufw"] = "inactive"
     m = re.search(r"#firewalld state=(\S*)", text)
@@ -523,12 +534,14 @@ def parse_firewall(lines: list[str]) -> dict[str, Any]:
         fw["details"]["firewalld"] = m.group(1) or "not running"
         if m.group(1) == "running":
             fw["active"] = True
-            fw["default_deny"] = True  # firewalld zones reject unlisted services by default
+            fw["default_deny"] = six = True  # firewalld zones reject unlisted services by default
     m = re.search(r"#nft rules=(\d+)", text)
     if m:
         fw["backends"].append("nftables")
         fw["details"]["nft_rules"] = _int(m.group(1), 0)
-        if any("policy drop" in l.partition("hook input ")[2] and not l.startswith("ip6:") for l in lines):  # IPv4 decides, see below
+        drops = [l.partition(":")[0] for l in lines if "policy drop" in l.partition("hook input ")[2]]  # families of the tables
+        six = six or "ip6" in drops or "inet" in drops
+        if any(f != "ip6" for f in drops):
             fw["active"] = True
             fw["default_deny"] = True
     if "#iptables" in text:
@@ -536,15 +549,18 @@ def parse_firewall(lines: list[str]) -> dict[str, Any]:
         ipt = [l for l in lines if l.startswith("-P INPUT") or l.startswith("-A INPUT")]
         rules = [l for l in ipt if l.startswith("-A INPUT")]
         fw["details"]["iptables_input_rules"] = len(rules)
-        # denied by default: by the policy, or by a last rule that takes everything. IPv4 decides: the list for IPv6 behind it is one
-        # of its own, and only its beginning is known
-        four = [l for l in text.partition("#ip6tables")[0].splitlines() if l.startswith(("-P INPUT", "-A INPUT"))]
-        if any(l.startswith(("-P INPUT DROP", "-P INPUT REJECT")) for l in four) or four and re.match(r"-A INPUT -j (DROP|REJECT)( |$)", four[-1]):
+        six = six or _closed(rest.splitlines())
+        if _closed(four.splitlines()):
             fw["active"] = True
             fw["default_deny"] = True
         # rules that are not just fail2ban/docker/kubernetes/novashield plumbing
         elif any(not any(x in l for x in ("f2b-", "DOCKER", "novashield", "cali-", "KUBE-")) for l in ipt if not l.startswith("-P INPUT ACCEPT")):
             fw["active"] = True
+    # A chain of nftables with the policy "accept" may still end with a rule that drops everything: nothing is claimed then. (The one
+    # of ip6tables is known, its rules are in the list above.)
+    chains = [l for l in lines if l.startswith(("ip6:", "inet:")) and not ("-P INPUT" in rest and l.startswith("ip6: filter INPUT "))]
+    if fw["default_deny"] and not six and "#public_ipv6" in lines and not chains:
+        fw["ipv6_open"] = True
     return fw
 
 
@@ -625,9 +641,22 @@ def parse_updates(lines: list[str]) -> dict[str, Any]:
             "security_count": sum(1 for p in pending if p.get("security")), "total": len(pending)}
 
 
+def _version(text: str) -> list[tuple[int, Any]]:
+    """A version of dpkg, rpm or apk to compare: the epoch, then numbers as numbers; "~" comes before the end of a part, letters after it."""
+    epoch, _, rest = text.rpartition(":")
+    ranks = {"~": (0, ""), "-": (1, "")}
+    return [(3, _int(epoch, 0)), *(ranks.get(x) or ((3, int(x)) if x.isdigit() else (2, x)) for x in re.findall(r"[~-]|[0-9]{1,18}|[A-Za-z]+", rest)), (1, "")]
+
+
 def parse_packages(lines: list[str]) -> dict[str, Any]:
+    """Name -> version. Of a package that is installed more than once (kernels) the newest; that an older one still runs is UPD-004's business."""
     fmt = ""
     pkgs: dict[str, str] = {}
+
+    def add(name: str, ver: str) -> None:
+        if name not in pkgs or _version(pkgs[name]) < _version(ver):
+            pkgs[name] = ver
+
     for line in lines:
         if line.startswith("#fmt="):
             fmt = line[5:]
@@ -638,14 +667,14 @@ def parse_packages(lines: list[str]) -> dict[str, Any]:
                 name, ver = parts
                 if fmt == "rpm" and ver.startswith("0:"):
                     ver = ver[2:]
-                pkgs[name] = ver
+                add(name, ver)
         elif fmt == "synopkg":
             continue  # parsed by parse_all (needs the display names too)
         elif fmt == "apk":
             # musl-1.2.4-r2 x86_64 {musl} (MIT) [installed]
             m = re.match(r"^(\S+)-(\d[^-\s]*-r\d+)\s+\S+\s+\{([^}]+)\}", line)
             if m:
-                pkgs[m.group(3)] = m.group(2)
+                add(m.group(3), m.group(2))
     return {"fmt": fmt, "packages": pkgs}
 
 
@@ -725,9 +754,11 @@ def parse_containers(lines: list[str]) -> dict[str, Any]:
                                 "tags": [t for t in parts[3].split(",") if t],
                                 "digests": [d for d in (parts[4] if len(parts) > 4 else "").split(",") if d]}
     containers = []
+    unread = {n for n, v in runtimes.items() if v == "unreachable"} | set(m.get("unread", []))  # runtimes whose containers are not all in the list
     for c in m.get("ctr", []):
         p = c.split("|")
-        if len(p) < 20:
+        if len(p) < 20 or _int(p[18]) is None:  # the runtime gave up in the middle of the line
+            unread.add(p[0])
             continue
         mounts = []
         for mnt in p[10].split(";"):
@@ -767,7 +798,7 @@ def parse_containers(lines: list[str]) -> dict[str, Any]:
     for raw in m.get("daemon_json", []):
         daemon = _json_object(raw)
     return {"runtimes": runtimes, "containers": containers, "sock": (m.get("sock") or [""])[0], "swarm": (m.get("swarm") or [""])[0],
-            "daemon": daemon, "trivy": trivy, "kubernetes": m.get("k8s", [])}
+            "daemon": daemon, "trivy": trivy, "kubernetes": m.get("k8s", []), "unread": sorted(unread)}
 
 
 def parse_kernel(lines: list[str]) -> dict[str, Any]:
@@ -802,12 +833,14 @@ def parse_ssh_keys(lines: list[str]) -> list[dict[str, Any]]:
 def parse_persistence(lines: list[str]) -> dict[str, Any]:
     m = kv_multi(lines)
     return {"cron": sorted(m.get("cron", [])), "enabled_units": sorted(m.get("enabled", [])),
-            "suid": sorted(m.get("suid", []))}
+            "suid": sorted(m.get("suid", [])),
+            # files that start programs and are not as a package brought them (missing: this collector does not list them)
+            **({"starts": sorted({"|".join(x.partition("|")[::-2]) for x in m.get("start", [])})} if "starts" in m else {})}
 
 
 def parse_incomplete(lines: list[str]) -> dict[str, list[str]]:
     """Lists that are not complete: accounts whose keys could not be read, parts of "persistence", protocols of the open ports."""
-    known = {"persistence": {"enabled_units", "suid"}, "listening": {"tcp", "udp"}}
+    known = {"persistence": {"enabled_units", "suid", "starts"}, "listening": {"tcp", "udp"}}
     return {k: v for k, words in kv_multi(lines).items() if k == "ssh_keys" or k in known
             if (v := sorted({w for w in words if k == "ssh_keys" or w in known[k]}))}
 
@@ -823,12 +856,13 @@ def complete_from(facts: dict[str, Any], previous: dict[str, Any] | None) -> Non
         return
     prev = previous if previous and "sshd" in previous else {}
     unknown = prev.get("incomplete") or {} if prev else marks
-    facts["incomplete"] = {k: left for k, v in marks.items() if (left := [x for x in v if x in unknown.get(k, [])])}
+    lists = prev.get("persistence") or {}  # (a list the collector of that scan did not know is not in there)
+    facts["incomplete"] = {k: left for k, v in marks.items() if (left := [x for x in v if x in unknown.get(k, []) or k == "persistence" and x not in lists])}
     if users := marks.get("ssh_keys"):
         have = {(k["user"], k["fingerprint"]) for k in facts["ssh_keys"]}
         facts["ssh_keys"] += [k for k in prev.get("ssh_keys", []) if k["user"] in users and (k["user"], k["fingerprint"]) not in have]
     for name in marks.get("persistence", []):
-        facts["persistence"][name] = sorted({*facts["persistence"][name], *(prev.get("persistence") or {}).get(name, [])})
+        facts["persistence"][name] = sorted({*facts["persistence"].get(name, []), *(prev.get("persistence") or {}).get(name, [])})
     if protos := marks.get("listening"):
         have = {(l["proto"], l["addr"], l["port"]) for l in facts["listening"]}
         old = [l for l in prev.get("listening", []) if l["proto"] in protos and (l["proto"], l["addr"], l["port"]) not in have]
@@ -874,6 +908,11 @@ def parse_certs(lines: list[str]) -> dict[str, Any]:
     return {"certs": certs, "letsencrypt": bool(m.get("letsencrypt")), "renew": m.get("renew", []), "acmesh": bool(m.get("acmesh"))}
 
 
+def bare(path: str) -> str:
+    """The path of a program without the /usr it got when /bin became /usr/bin: some packages still know it without."""
+    return path.removeprefix("/usr")
+
+
 def parse_integrity(lines: list[str]) -> dict[str, Any]:
     """Hashes of critical files/binaries, /etc/ld.so.preload and package verification results.
 
@@ -884,7 +923,8 @@ def parse_integrity(lines: list[str]) -> dict[str, Any]:
     bins: dict[str, str] = {}
     preload: list[str] = []
     modified: list[dict[str, Any]] = []
-    tool, done = "", False
+    owners: dict[str, str] = {}
+    tool, done, verified = "", False, None
     for line in lines:
         key, _, val = line.partition("=")
         if key in ("f", "b") and "|" in val:
@@ -897,6 +937,11 @@ def parse_integrity(lines: list[str]) -> dict[str, Any]:
             tool = val.strip()
         elif key == "verify_done":
             done = True
+        elif key == "verified":
+            verified = val.split()
+        elif key == "o":
+            path, _, owner = val.partition("|")
+            owners[bare(path)] = owner.strip()
         elif key == "v":
             m = re.match(r"^(missing|[.?A-Za-z0-9]{8,9})\s+(?:([cdglr])\s+)?(/\S.*)$", val.strip())
             if not m:
@@ -907,7 +952,9 @@ def parse_integrity(lines: list[str]) -> dict[str, Any]:
         elif key == "a":
             st, _, path = val.partition(" ")
             modified.append({"path": "/" + path.lstrip("/"), "flags": st, "config": False, "content": st in ("U", "D")})
-    return {"files": files, "bins": bins, "preload": preload, "verify_tool": tool, "verify_done": done, "modified": modified}
+    out = {"files": files, "bins": bins, "preload": preload, "verify_tool": tool, "verify_done": done, "modified": modified}
+    # which packages were verified, and "<package> <version>" of each program (missing: this collector does not say)
+    return out if verified is None else {**out, "verified": verified, "owners": owners}
 
 
 def parse_proxmox(lines: list[str]) -> dict[str, Any]:
@@ -946,6 +993,7 @@ def parse_all(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
             "sshd": parse_sshd(s.get("sshd", [])),
             "ssh_version": " ".join(s.get("ssh_version", [])).strip(),
             "listening": parse_listening(s.get("listening", [])),
+            "all_programs": True,  # (of a port that several hold are in that list; before 0.6.4 it was any one)
             "firewall": parse_firewall(s.get("firewall", [])),
             "firewall_raw": "\n".join(s.get("firewall_raw", []))[:20000],
             "intrusion": kv(s.get("intrusion", [])),

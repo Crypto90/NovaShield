@@ -25,11 +25,13 @@ export default {
       <div class="card kpi"><div class="label">Changes</div><div class="value">${f.fixed_findings} fixed</div><div class="hint">${f.new_findings} new high/critical</div></div>
       <div class="card kpi"><div class="label">Attacks</div><div class="value">${num(a.events)}</div><div class="hint">${num(a.ips)} IPs · ${num(a.blocked)} blocked</div></div>
     </div>
-    <div class="card" style="margin-bottom:16px"><h3>Systems</h3>${r.hosts.length ? html`<div class="table-wrap"><table><thead><tr><th>System</th><th>Score</th><th>Critical</th><th>High</th><th>New this period</th><th>Fixed</th></tr></thead><tbody>
+    <div class="card" style="margin-bottom:16px"><h3>Systems</h3>${r.hosts.length ? html`<div class="table-wrap"><table><thead><tr><th>System</th><th>Score</th><th>Critical</th><th>High</th><th>New this period</th><th>Fixed</th><th>Changed on the system</th></tr></thead><tbody>
       ${r.hosts.map((h) => html`<tr><td><a href="#/hosts/${h.id}"><b>${h.name}</b></a></td><td>${gradeBadge(h.grade)} ${h.score ?? ""}${delta(h.delta)}</td>
         <td>${h.critical || html`<span class="faint">0</span>`}</td><td>${h.high || html`<span class="faint">0</span>`}</td>
         <td class="small">${h.new.length ? h.new.map((x) => html`<div>${sevBadge(x.severity)} ${x.title}</div>`) : html`<span class="faint">–</span>`}</td>
-        <td class="small">${h.fixed_count ? html`<span class="st-pass">${h.fixed_count}</span> ${h.fixed.slice(0, 3).map((x) => x.title).join(", ")}` : html`<span class="faint">–</span>`}</td></tr>`)}</tbody></table></div>`
+        <td class="small">${h.fixed_count ? html`<span class="st-pass">${h.fixed_count}</span> ${h.fixed.slice(0, 3).map((x) => x.title).join(", ")}` : html`<span class="faint">–</span>`}</td>
+        <td class="small" style="overflow-wrap:anywhere">${h.changes.length ? h.changes.map((c) => html`<div>${c.at.slice(0, 10)} ${c.title}: <span class="mono">${c.what}</span>${c.open ? html` <span class="pill warn">not confirmed</span>` : ""}</div>`) : html`<span class="faint">–</span>`}
+          ${h.changes_count > h.changes.length ? html`<div class="muted">and ${h.changes_count - h.changes.length} more</div>` : ""}</td></tr>`)}</tbody></table></div>`
       : html`<div class="empty">No scanned systems.</div>`}</div>
     <div class="grid g2" style="margin-bottom:16px">
       <div class="card"><h3>Attacks</h3><div class="kv"><div>Events</div><div>${num(a.events)} from ${num(a.ips)} addresses</div><div>Attackers blocked</div><div>${num(a.blocked)}</div>

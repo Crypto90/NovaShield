@@ -3,6 +3,8 @@
 """Commands over SSH: limited output, limited time, and a broken connection is an error everywhere."""
 import asyncio
 import json
+import os
+import subprocess
 import time
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -91,6 +93,50 @@ def test_results_of_ordinary_commands():
             r = await c.stream("cat", text, out)
             assert (r.exit_status, r.stdout[-7:], "".join(seen)) == (3, "to the side"[-7:], text + "to the side")
     asyncio.run(run())
+
+
+def test_a_login_to_a_known_server_is_one_connection():
+    """Firewalls count connections: with two for every login, a few logins in a row were refused."""
+    async def run():
+        async def nothing(p, cmd):
+            p.exit(0)
+        async with server(nothing) as t:
+            seen, real = [], asyncio.get_running_loop().create_connection
+
+            async def counted(*a, **k):
+                seen.append(a[1:])
+                return await real(*a, **k)
+            asyncio.get_running_loop().create_connection = counted
+            async with await ssh.connect(t) as c:
+                t.pinned_host_key = c.host_key
+            seen.clear()
+            async with await ssh.connect(t) as c:
+                assert c.host_key == t.pinned_host_key and len(seen) == 1
+            t.expected_fps = [ssh.fingerprint(t.pinned_host_key)]
+            async with await ssh.connect(t):
+                assert len(seen) == 2
+            other = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
+            t.pinned_host_key, presented, t.expected_fps = other, t.pinned_host_key, []
+            with pytest.raises(ssh.HostKeyMismatch) as e:  # before anything of the login is sent
+                await ssh.connect(t)
+            assert (e.value.expected_fp, e.value.presented_fp) == (ssh.fingerprint(other), ssh.fingerprint(presented))
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["none", "nopasswd", "password"])
+def test_scripts_know_where_novashield_comes_from(tmp_path, mode):
+    """The address sshd tells the account; sudo takes it out of the environment."""
+    sudo = tmp_path / "sudo"
+    sudo.write_text("""#!/bin/sh
+while :; do case $1 in -S) read -r pw; [ "$pw" = "it's" ] || exit 1; shift ;; -p) shift 2 ;; -*) shift ;; *) break ;; esac; done
+exec env -i PATH="$PATH" "$@"
+""")
+    sudo.chmod(0o755)
+    conn = ssh.Connection(ssh.Target("192.0.2.1", 22, "chris", sudo_mode=mode, sudo_password="it's"), None, "")
+    cmd, text = conn.wrap('echo "$NS_SSH_CLIENT|$A"', env={"A": "a 'b' $c"})
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "SSH_CLIENT": "2001:db8::5 50000 22"}
+    r = subprocess.run(["sh", "-c", cmd], input=text, env=env, capture_output=True, text=True, timeout=20)
+    assert r.stdout == "2001:db8::5 50000 22|a 'b' $c\n", r.stderr
 
 
 def test_output_of_a_command_is_limited(monkeypatch):

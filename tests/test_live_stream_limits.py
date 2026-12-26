@@ -28,7 +28,7 @@ def host(monkeypatch):
         db.flush()
         hid = h.id
     yield SimpleNamespace(id=hid, sent=sent)
-    realtime._watchers.pop(hid, None)
+    realtime.forget(hid)
     with session_scope() as db:
         db.delete(db.get(Host, hid))
         db.query(ThreatEvent).delete()

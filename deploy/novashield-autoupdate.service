@@ -1,7 +1,7 @@
 # NovaShield auto-update (see novashield-autoupdate.sh). Install:
 #   sudo cp novashield-autoupdate.service novashield-autoupdate.timer /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now novashield-autoupdate.timer
-# Adjust User= and the paths to your installation.
+# Adjust User= and the path of the script to your installation.
 [Unit]
 Description=NovaShield auto-update
 Wants=network-online.target docker.service
@@ -10,5 +10,4 @@ After=network-online.target docker.service
 [Service]
 Type=oneshot
 User=shield
-Environment=NOVASHIELD_COMPOSE_DIR=/opt/novashield
 ExecStart=/opt/novashield/deploy/novashield-autoupdate.sh

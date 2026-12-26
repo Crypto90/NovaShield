@@ -2,28 +2,78 @@ name: Container image
 
 # Builds multi-arch images (amd64 + arm64, e.g. Raspberry Pi) and publishes them to
 #   ghcr.io/<owner>/novashield
-# Only after the test suite passed. Tags: latest (default branch), <branch>, sha-<short>, <version> for v* tags,
-# and <app version> from the default branch - but only the FIRST build of a version: a published version tag
-# is never overwritten, so a stack pinned to it keeps getting the same image.
+# Only from the default branch and only after the test suite passed; every other branch and pull request is tested by
+# ci.yml, which builds the image as well and publishes nothing. Tags: latest, <branch>, sha-<short> and <app version> -
+# but only the FIRST build of a version: a published version tag is never overwritten, so a stack pinned to it keeps
+# getting the same image.
 # Every image carries an SBOM, BuildKit provenance and a signed GitHub build attestation:
-#   gh attestation verify oci://ghcr.io/<owner>/novashield:<version> --owner <owner>
+#   gh attestation verify oci://ghcr.io/<owner>/novashield:<version> --repo <owner>/NovaShield \
+#     --signer-workflow <owner>/NovaShield/.github/workflows/docker.yml --source-ref refs/heads/<default branch>
 # Deployments should pin a version (or digest) and update deliberately - no generic auto-updaters. The only automatic
-# path is NovaShield's own opt-in, host-side deploy/novashield-autoupdate.sh (backup, health check, rollback) on :latest.
+# path is NovaShield's own opt-in, host-side deploy/novashield-autoupdate.sh (attestation, backup, health check, rollback)
+# on :latest. It expects images from this workflow: do not rename this file.
 on:
   push:
     branches: ["**"]
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# One run at a time for a branch: two that both find a version free would both publish it. The newest one waits, a running one is never
+# stopped.
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   test:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     uses: ./.github/workflows/ci.yml
 
-  image:
+  # The release key never ships in an image. Servers pin its public half at their first gate installation and from then on
+  # install only gate files signed with it. It is the secret NOVASHIELD_RELEASE_KEY of the environment "release" (limit
+  # that environment to the default branch in the repository's settings). This job installs nothing and can publish nothing.
+  # Without the key a fork gets an image without a signed gate release, NovaShield's own repository none.
+  sign:
     needs: test
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    environment: release
+    outputs:
+      release: ${{ steps.sign.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Manifest of the gate files
+        run: |
+          mkdir release
+          python3 -m novashield.release manifest --seq "$(git log -1 --format=%ct)" > release/manifest
+          cat release/manifest
+      - id: sign
+        name: Sign the gate release
+        # the only step that sees the key, and openssl the only program that gets it
+        env:
+          NOVASHIELD_RELEASE_KEY: ${{ secrets.NOVASHIELD_RELEASE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$NOVASHIELD_RELEASE_KEY" ] && [ "$GITHUB_REPOSITORY" = Crypto90/NovaShield ]; then
+            echo "::error::NOVASHIELD_RELEASE_KEY is not set - a published version could never get its signed gate release later"
+            exit 1
+          elif [ -z "$NOVASHIELD_RELEASE_KEY" ]; then
+            echo "::warning::NOVASHIELD_RELEASE_KEY is not set - this image carries no signed gate release"
+            exit 0
+          fi
+          cd release
+          openssl pkey -in <(printf '%s\n' "$NOVASHIELD_RELEASE_KEY") -pubout -out release.pub
+          openssl pkeyutl -sign -rawin -inkey <(printf '%s\n' "$NOVASHIELD_RELEASE_KEY") -in manifest -out sig
+          openssl pkeyutl -verify -rawin -pubin -inkey release.pub -in manifest -sigfile sig
+          base64 -w0 sig > manifest.sig
+          echo "signed with release key $(openssl pkey -pubin -in release.pub -outform DER | sha256sum | cut -c1-16)"
+          echo "release=$(tar -c manifest manifest.sig release.pub | base64 -w0)" >> "$GITHUB_OUTPUT"
+
+  image:
+    needs: [test, sign]
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -36,6 +86,14 @@ jobs:
         run: |
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/novashield" >> "$GITHUB_ENV"
           echo "APP_VERSION=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' novashield/__init__.py)" >> "$GITHUB_ENV"
+      - name: Signed gate release
+        if: needs.sign.outputs.release != ''
+        env:
+          RELEASE: ${{ needs.sign.outputs.release }}
+        run: |
+          mkdir -p novashield/scanner/release
+          echo "$RELEASE" | base64 -d | tar -x -C novashield/scanner/release
+          ls -l novashield/scanner/release
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
@@ -43,40 +101,25 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.13"
-      - name: Sign the gate release
-        # The release key is a repository secret - it never ships in an image. Servers pin its public half at their
-        # first gate installation and from then on install only gate files signed with it.
-        env:
-          NOVASHIELD_RELEASE_KEY: ${{ secrets.NOVASHIELD_RELEASE_KEY }}
-        run: |
-          if [ -z "$NOVASHIELD_RELEASE_KEY" ]; then
-            echo "::warning::NOVASHIELD_RELEASE_KEY is not set - this image carries no signed gate release"
-            exit 0
-          fi
-          pip install --quiet cryptography
-          python -m novashield.release sign --key-env NOVASHIELD_RELEASE_KEY --seq "$(git log -1 --format=%ct)"
       - name: Is this version already published?
-        if: github.ref_type == 'branch'
         run: |
-          # a version tag is published once and never moved: later commits with the same version only get sha/branch tags
-          if docker buildx imagetools inspect "$IMAGE:$APP_VERSION" >/dev/null 2>&1; then
+          # a version tag is published once and never moved: later commits with the same version only get sha/branch tags.
+          # Only the registry's "not found" means that it is free. No answer or any other error ends the job: run it again
+          if answer=$(docker buildx imagetools inspect "$IMAGE:$APP_VERSION" 2>&1); then
             echo "VERSION_TAG=false" >> "$GITHUB_ENV"; echo "$IMAGE:$APP_VERSION exists - not overwritten"
+          elif grep -qF "$IMAGE:$APP_VERSION: not found" <<< "$answer"; then
+            echo "VERSION_TAG=true" >> "$GITHUB_ENV"; echo "$IMAGE:$APP_VERSION is new"
           else
-            echo "VERSION_TAG=true" >> "$GITHUB_ENV"
+            echo "$answer"; echo "::error::the registry does not say whether $IMAGE:$APP_VERSION exists - nothing was published"; exit 1
           fi
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
         with:
           images: ${{ env.IMAGE }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{ env.APP_VERSION }},enable=${{ github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && env.VERSION_TAG == 'true' }}
+            type=raw,value=latest
+            type=raw,value=${{ env.APP_VERSION }},enable=${{ env.VERSION_TAG == 'true' }}
             type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
             type=sha
           labels: |
             org.opencontainers.image.title=NovaShield

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 from datetime import datetime, timedelta
 from typing import Any
@@ -22,6 +21,7 @@ import httpx
 
 from .db import session_scope
 from .models import Monitor, MonitorDaily, MonitorResult, utcnow
+from .netutil import ip_obj
 from .notify import notify
 from . import vitals
 
@@ -109,7 +109,7 @@ async def _cert_days(target: str) -> int | None:
         return None
     from .scanner.external import TLS_POOL, tls_info
 
-    sni = u.hostname if not re.match(r"^[\d.:]+$", u.hostname) else None
+    sni = u.hostname if ":" not in u.hostname and ip_obj(u.hostname) is None else None
     info = await asyncio.get_running_loop().run_in_executor(TLS_POOL, tls_info, u.hostname, u.port or 443, sni, 10)
     return info.get("days_left")
 

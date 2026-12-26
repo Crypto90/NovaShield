@@ -9,7 +9,10 @@ from fastapi.testclient import TestClient
 from novashield import engine, gate, realtime
 from novashield.api import agent_routes
 from novashield.connectors.ssh import RunResult, SSHError
+from novashield.crypto import get_vault
+from novashield.db import session_scope
 from novashield.main import create_app
+from novashield.models import Credential, Host
 from scan_helpers import Server, add_host, change, connect, host, notes, scans
 
 LOADED = "NOVASHIELD: shield loaded - confirm token=abc123 within 90s"
@@ -173,3 +176,95 @@ def test_an_agent_keeps_its_rules_and_its_lines_are_taken_once(monkeypatch):
         assert host(hid).shield_status.startswith(engine.SHIELD_ERROR) and host(hid).status == "online"
         assert push()["shield"] == loaded and host(hid).shield_status == "active"
     realtime.forget(hid)
+
+
+# --------------------------------------------------------------------------- two changes of the rules at the same time
+
+
+class _OneToken:
+    """The gate of a server: it confirms only what was loaded last."""
+
+    def __init__(self, hangs: bool = False):
+        self.hangs, self.sent, self.token, self.rules, self.open = hangs, [], None, "", 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+    async def run(self, command, input=None, timeout=120, limit=None, out=None):
+        verb, *args = command.split()[1:]
+        if verb == "version":
+            return RunResult(0, f"NOVASHIELD-GATE version={gate.version()} tier=manage forced=1 user=novashield from=- files={gate.files_hash()} removes=1 shield=-\nroot=ok\n", "", 0.0)
+        self.sent.append(verb)
+        await asyncio.sleep(0.02)
+        if self.hangs:
+            raise SSHError(f"command timed out after {timeout}s")
+        if verb == "shield-sync":
+            self.token = f"token{len(self.sent)}"
+            return RunResult(0, f"NOVASHIELD: shield loaded - confirm token={self.token} within 90s", "", 0.0)
+        if verb == "shield-confirm" and args != [self.token]:
+            return RunResult(6, "", "NOVASHIELD-GATE: no change waiting for this token (rolled back already?)", 0.0)
+        return RunResult(0, "NOVASHIELD: ok", "", 0.0)
+
+
+SERVERS: dict[int, _OneToken] = {}
+
+
+def _gated(monkeypatch, srv, name: str) -> int:
+    hid = add_host(name, username="novashield", status="online", shield_enabled=True, options={"access": {"mode": "gate", "tier": "manage", "version": gate.version()}})
+    SERVERS[hid] = srv
+
+    async def opener(host_id, purpose="scan"):
+        return SERVERS[host_id]
+    monkeypatch.setattr(engine, "open_host", opener)
+    return hid
+
+
+def test_two_changes_at_the_same_time_are_both_confirmed(monkeypatch):
+    sent, srv = notes(monkeypatch), _OneToken()
+    hid = _gated(monkeypatch, srv, "twice")
+
+    async def both(*kinds: dict):
+        return await asyncio.gather(*(engine.sync_shield(srv, hid, **k) for k in kinds))
+    # a probe and a scan: the second one leaves it to the first
+    assert asyncio.run(both({"table_present": False}, {"table_present": False})) == ["synced", "unchanged"]
+    assert srv.sent == ["shield-sync", "shield-confirm"] and sent == []
+    srv.sent.clear()
+    # a probe that has a new blocklist to load, and "Update gates"
+    change(hid, shield_hash="an older list")
+    assert asyncio.run(both({"table_present": True}, {"force": True})) == ["synced", "synced"]
+    assert srv.sent == ["shield-sync", "shield-confirm"] * 2 and sent == [] and host(hid).shield_status == "active"
+    assert not engine._shield_turns
+
+
+def test_a_server_that_hangs_holds_up_nobody_else(monkeypatch):
+    sent, stuck, fine = notes(monkeypatch), _OneToken(hangs=True), _OneToken()
+    a, b = _gated(monkeypatch, stuck, "stuck"), _gated(monkeypatch, fine, "fine")
+
+    async def go(*calls):
+        return await asyncio.gather(*(engine.sync_shield(s, h, **k) for s, h, k in calls))
+    assert asyncio.run(go((stuck, a, {}), (stuck, a, {}), (fine, b, {}))) == ["error", "unchanged", "synced"]
+    assert stuck.sent == ["shield-sync"]  # it does not take the same time once more
+    assert "timed out" in host(a).shield_status and sent == []
+    stuck.hangs = False
+    assert asyncio.run(go((stuck, a, {}))) == ["synced"]
+    stuck.hangs = True
+    stuck.sent.clear()
+    assert asyncio.run(go((stuck, a, {"force": True}), (stuck, a, {"force": True}))) == ["error", "error"] and stuck.sent == ["shield-sync"] * 2
+
+
+def test_the_tier_is_lowered_when_the_rules_are_confirmed(monkeypatch):
+    sent, srv = notes(monkeypatch), _OneToken()
+    hid = _gated(monkeypatch, srv, "lowered")
+    with session_scope() as db:
+        h, c = db.get(Host, hid), Credential(name=f"lowered-{hid}", kind="ssh_key", secret_enc=get_vault().encrypt("key", "credential"), public_key="ssh-ed25519 AAAA nova")
+        h.credential = c
+
+    async def both():
+        sync = asyncio.create_task(engine.sync_shield(srv, hid))
+        await asyncio.sleep(0.01)
+        return await asyncio.gather(sync, engine.restrict_access(hid, "monitor"))
+    assert asyncio.run(both())[0] == "synced"
+    assert srv.sent[:3] == ["shield-sync", "shield-confirm", "lower"] and sent == []

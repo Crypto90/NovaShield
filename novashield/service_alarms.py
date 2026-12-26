@@ -91,7 +91,8 @@ def _found(facts: dict[str, Any], old: dict[str, Any], entry: dict[str, Any], no
         found = {**{f"unit:{u}": why for u, why in _loops(entry["runs"], rows, now).items()}, **found}
     entry["ctr"] = old.get("ctr") or {}
     if ctrs and "unreachable" not in (ctrs.get("runtimes") or {}).values():
-        kinds.append("container:")
+        if not ctrs.get("unread"):  # (what an incomplete list does not name can be there all the same)
+            kinds.append("container:")
         found.update({f"container:{n}": why for n, why in _sick(entry["ctr"], ctrs.get("containers") or []).items()})
         entry["ctr"] = {str(c["name"])[:120]: _count(c.get("restarts")) for c in (ctrs.get("containers") or [])[:200]} or entry["ctr"]
     return found, tuple(kinds)
@@ -127,7 +128,7 @@ def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str,
     for key, e in was.items():
         if key in bad:
             continue
-        if not key.startswith(kinds):  # this report says nothing about it
+        if not key.startswith(kinds) and key not in running:  # this report says nothing about it
             bad[key] = e
         elif e["told"] and (key not in running or e["n"] >= OFTEN) and now - (e["good"] or now) < JOB_S:
             bad[key] = {**e, "good": e["good"] or now}

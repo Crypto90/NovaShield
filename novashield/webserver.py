@@ -17,11 +17,12 @@ import asyncio
 import errno
 import heapq
 import logging
+import os
 import socket
 import sys
 import time
 import weakref
-from threading import RLock
+from threading import RLock, Timer
 from typing import Any
 
 import h11
@@ -345,10 +346,14 @@ def _raise_file_limit(want: int = 8192) -> None:
         log.warning("open file limit unchanged: %s", exc)
 
 
+STOP_S = 3  # for open requests when NovaShield stops
+
+
 def server(app: Any, **kwargs: Any) -> uvicorn.Server:
-    """A uvicorn server with these limits (for sockets of listen_on). Proxy headers are read by auth.client_ip only."""
-    return uvicorn.Server(uvicorn.Config(app, **{"loop": "asyncio", "http": Protocol, "ws": "none", "proxy_headers": False,
-                                                 "server_header": False, "log_level": "warning", **kwargs}))
+    """A uvicorn server with these limits (for sockets of listen_on). Proxy headers are read by auth.client_ip only. Docker ends the
+    process 10 seconds after it asked for that: waiting messages (up to 5 seconds, main.lifespan) have to be sent by then."""
+    return uvicorn.Server(uvicorn.Config(app, **{"loop": "asyncio", "http": Protocol, "ws": "none", "proxy_headers": False, "server_header": False,
+                                                 "log_level": "warning", "timeout_graceful_shutdown": STOP_S, **kwargs}))
 
 
 def serve(app: Any, host: str, port: int, **kwargs: Any) -> None:
@@ -359,8 +364,16 @@ def serve(app: Any, host: str, port: int, **kwargs: Any) -> None:
     except OSError as exc:
         logging.getLogger("uvicorn.error").error("cannot listen on %s port %s: %s", host, port, exc)
         sys.exit(3)  # uvicorn's code for a failed start
+
+    async def run() -> None:
+        await srv.serve(sockets=sockets)
+        # Everything is sent and stored. The first process of a container is not ended by the signal: it would wait for its worker
+        # threads, and one that asks a name server without an answer takes longer than Docker does
+        last = Timer(1, os._exit, (0,))
+        last.daemon = True
+        last.start()
     try:
-        srv.run(sockets=sockets)
+        asyncio.run(run())
     except KeyboardInterrupt:
         pass
     if not srv.started:

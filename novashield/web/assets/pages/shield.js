@@ -76,7 +76,7 @@ export default {
           <td>${h.realtime ? (h.realtime.connected ? html`<span class="pill cyan">● live · ${num(h.realtime.lines)} lines</span>` : html`<span class="pill warn" title="${h.realtime.error}">reconnecting</span>`) : html`<span class="pill">off</span>`}</td>
           <td class="small muted">${ago(h.shield_last_sync)}</td></tr>`)}</tbody></table></div>
     </div>
-    <div class="card" style="margin-bottom:16px"><div class="head"><h3>Attacker database</h3><span class="small muted">sorted by current (decaying) threat score</span></div>
+    <div class="card" style="margin-bottom:16px"><div class="head"><h3>Attacker database</h3><span class="small muted">blocked by hand or by the AI first, then by current (decaying) threat score</span></div>
       ${o.top.length ? html`<div class="table-wrap" data-keep-scroll style="max-height:620px;overflow:auto"><table><thead><tr><th>IP</th><th>Origin</th><th>Score</th><th>Status</th><th>Attack types</th><th>Systems</th><th>Events</th><th>Last seen</th><th></th></tr></thead><tbody>
       ${o.top.map((t) => html`<tr><td><a class="mono" href="#/shield/ip/${t.ip}">${t.target || t.ip}</a> ${t.prefix_len ? html`<span class="pill" title="IPv6 attackers count per network: a host can use a new address of its /${t.prefix_len} for every request">network</span>` : ""} ${repPill(t.rep_verdict)}</td><td class="small">${origin(t)}</td><td><b>${t.current_score}</b></td>
         <td>${t.status === "blocked" ? html`<span class="pill bad">blocked ${t.blocked_until ? "· " + ago(t.blocked_until).replace("in ", "") + " left" : ""}</span>` : t.protected ? html`<span class="pill violet" title="${t.protected_reason}">protected</span><div class="small muted">${t.protected_reason}</div>` : html`<span class="pill">watching</span>`}</td>
@@ -100,8 +100,8 @@ export default {
     },
     async sync() { const r = await post("/shield/sync"); toast(r.note, "ok"); },
     async ownAddress(el) { await post("/shield/own-address", { network: el.dataset.net, own: !!el.dataset.own }); toast(el.dataset.own ? "Protected on all systems" : "Treated like any other address", "ok"); reload(); },
-    async unblock(el) { await post("/shield/unblock", { ip: el.dataset.ip }); toast(`${el.dataset.ip} unblocked`, "ok"); reload(); },
-    async quickBlock(el) { await post("/shield/block", { ip: el.dataset.ip, hours: 24, note: "manual" }); toast(`${el.dataset.ip} blocked for 24h`, "ok"); reload(); },
+    async unblock(el) { const r = await post("/shield/unblock", { ip: el.dataset.ip }); toast(`${r.unblocked.join(" and ")} unblocked`, "ok"); reload(); },
+    async quickBlock(el) { const r = await post("/shield/block", { ip: el.dataset.ip, hours: 24, note: "manual" }); toast(r.longer || `${r.blocked} blocked for 24h`, "ok"); reload(); },
     async delFeed(el) { await del(`/shield/feeds/${el.dataset.id}`); toast("Removed - systems sync within seconds", "ok"); reload(); },
     async country(el) { state.data.sel = el.dataset.cc; reload(); },
     async hours(el) { location.hash = `#/shield/map/${el.dataset.h}`; },
@@ -116,7 +116,7 @@ export default {
       const rule = Number(el.dataset.rule), path = el.dataset.path || "";
       const what = { [state.data.waf.size_rule]: "Larger bodies", 200002: "Bodies the WAF cannot read", 200003: "Bodies the WAF cannot read", 200007: "Requests with 1000 or more values" }[rule];
       const body = what ? ` ${what} then reach the application there without a check.` : "";
-      const scope = await confirmDialog(`Exclude rule ${rule}?`, `Rule ${rule} will no longer fire for ${wafScope(path)} on every server once the policy is rolled out.${body} Only do this for false positives (legitimate requests of your applications).`, { ok: path ? `Exclude for ${path}` : "Exclude everywhere" });
+      const scope = await confirmDialog(`Exclude rule ${rule}?`, `Rule ${rule} will no longer fire for ${wafScope(path)} on every server once the policy is rolled out.${body} Only do this for false positives (legitimate requests of your applications).`, { ok: path ? "Exclude here" : "Exclude everywhere" });
       if (!scope) return;
       await post("/waf/exclusions", { id: rule, path, note: `false positive (${el.dataset.count} hits)` });
       toast(`Rule ${rule} excluded - roll the policy out to apply it`, "ok"); reload();
@@ -171,7 +171,8 @@ export default {
         "One server goes first; the others follow in small groups only when it succeeded and its web server still answers. " +
         "Each server's config is validated before the web server reloads and restored on error. A first installation only detects."
         + (!install && start.length ? ` Exclusions for "/" (rule ${start.join(", ")}) count for the start page alone; with the rules of NovaShield 0.6.2 and before they counted for every page. If other pages need them, press "All pages" next to them first.` : "")
-        + (!install && waf.policy.mode === "block" ? " In block mode the WAF also refuses requests that are larger than what it reads or that it cannot read (the limits are on this page) - with the rules of NovaShield 0.6.2 and before it did not." : ""), { ok: install ? "Install" : "Roll out" }))) return;
+        + (!install && waf.policy.mode === "block" ? " In block mode the WAF refuses PUT, PATCH, DELETE, WebDAV, git and uploads of container images, unless the rules for them are excluded"
+          + (waf.protocol.length ? ` ("Methods and protocol" on this page names what came in the last 7 days)` : "") + ". It also refuses requests that are larger than what it reads or that it cannot read (the limits are on this page) - with the rules of NovaShield 0.6.2 and before it did not." : ""), { ok: install ? "Install" : "Roll out" }))) return;
       const r = await post("/waf/rollout", { install });
       toast(`${r.started.length ? `${r.started[0].name} goes first` : "Nothing started"}${(r.queued || []).length ? `, then ${r.queued.length} more` : ""}${r.manual.length ? ` - ${r.manual.length} need you: ${r.manual.map((m) => `${m.name} (${m.reason})`).join(", ")}` : ""}`, r.manual.length ? "" : "ok");
       setTimeout(reload, 1500);
@@ -191,7 +192,7 @@ export default {
       await put("/waf/policy", { ...state.data.waf.policy, mode: d.mode, paranoia: Number(d.paranoia), threshold: Number(d.threshold), exclusions: d.exclusions.trim() });
       toast("WAF policy saved - roll it out to apply it", "ok"); reload();
     },
-    async block(form) { const d = formData(form); await post("/shield/block", { ip: d.ip.trim(), hours: Number(d.hours) || 24, note: d.note }); toast(`${d.ip} blocked`, "ok"); reload(); },
+    async block(form) { const d = formData(form); const r = await post("/shield/block", { ip: d.ip.trim(), hours: Number(d.hours) || 24, note: d.note }); toast(r.longer || `${r.blocked} blocked`, "ok"); reload(); },
     async allow(form) { const d = formData(form); await post("/shield/allow", { cidr: d.cidr.trim() }); toast("Added to allowlist", "ok"); reload(); },
     async feed(form) { const d = formData(form); await post("/shield/feeds", { name: d.name, url: d.url.trim() }); toast("Feed added - downloading", "ok"); reload(); },
   },
@@ -234,7 +235,7 @@ function mapView(d) {
     <div class="card">${sel ? html`<div class="head"><h3>${flag(sel)} ${countryName(sel)}</h3>
         ${sel === "??" ? "" : blockedCC[sel] ? html`<button class="btn sm" data-action="unblockNet" data-id="${blockedCC[sel]}">Unblock country</button>` : html`<button class="btn sm danger" data-action="blockNet" data-cc="${sel}">Block country</button>`}</div>
       <div class="kv"><div>Events</div><div><b>${num(c[sel].events)}</b></div><div>Attacking IPs</div><div>${c[sel].ips}</div><div>Blocked</div><div>${c[sel].blocked}</div></div>
-      <h4 style="margin-top:12px">Top attackers</h4>${c[sel].top.map(([ip, ev, st]) => html`<div class="row" style="padding:4px 0"><a class="mono grow" href="#/shield/ip/${ip}">${ip}</a>
+      <h4 style="margin-top:12px">Top attackers</h4>${c[sel].top.map(([ip, ev, st, name]) => html`<div class="row" style="padding:4px 0"><a class="mono grow" href="#/shield/ip/${ip}">${name}</a>
         ${st === "blocked" ? html`<span class="pill bad">blocked</span>` : repPill(st)}<span class="small muted">${num(ev)}</span></div>`)}`
       : html`<div class="empty">No attacks in this period 🎉</div>`}</div>
   </div>
@@ -362,10 +363,13 @@ function ipDetail({ ipView, ip }) {
   const rep = (t && t.rep) || {};
   const ab = rep.abuseipdb;
   const cs = rep.crowdsec;
-  return html`<div class="pagehead"><div><h1 class="mono">${ip} ${t ? repPill(t.rep_verdict) : ""}</h1><div class="sub"><a href="#/shield">← Active Shield</a>
+  // in a network: which address it was (what goes beyond a few of them is stored together under the network)
+  const from = (x) => (!(t && t.prefix_len) ? "" : x.ip === t.ip ? "several addresses · " : html`<span class="mono">${x.ip}</span> · `);
+  return html`<div class="pagehead"><div><h1 class="mono">${t ? t.target : ip} ${t ? repPill(t.rep_verdict) : ""}</h1><div class="sub"><a href="#/shield">← Active Shield</a>
       ${g ? html` · ${flag(g.country)} ${countryName(g.country)} · AS${g.asn} ${g.as_name}` : ""}</div></div>
     <div class="row">${ipView.reputation_configured ? html`<button class="btn" data-action="reputation" data-ip="${ip}">Check reputation</button>` : ""}
       ${t && t.status === "blocked" ? html`<button class="btn" data-action="unblock" data-ip="${ip}">Unblock</button>` : ipView.protected_reason ? "" : html`<button class="btn danger" data-action="quickBlock" data-ip="${ip}">Block 24h</button>`}</div></div>
+    ${t && t.prefix_len ? html`<div class="notice" style="margin-bottom:16px">IPv6 attackers count per network: a host can use a new address of its /${t.prefix_len} for every request. This page is about the whole network${t.ip === ip ? "" : html` of <span class="mono">${ip}</span>`}.</div>` : ""}
     ${ipView.protected_reason ? html`<div class="notice" style="margin-bottom:16px">🛡 <b>Protected - never blocked:</b> ${ipView.protected_reason}.</div>` : ""}
     ${t ? html`<div class="grid g4" style="margin-bottom:16px">
       <div class="card kpi"><div class="label">Status</div><div class="value">${t.status}</div><div class="hint">${t.blocked_until ? "until " + dt(t.blocked_until) : t.note}</div></div>
@@ -382,10 +386,10 @@ function ipDetail({ ipView, ip }) {
       ${Object.entries(rep.errors || {}).map(([k, v]) => html`<div class="notice warn">${k}: ${v}</div>`)}
       <div class="small faint">checked ${ago(t.rep_checked)}</div></div>` : ""}
     ${(ipView.honeypot || []).length ? html`<div class="card" style="margin-bottom:16px"><h3>SSH honeypot sessions</h3>${ipView.honeypot.map((x) => html`<div style="padding:6px 0;border-bottom:1px solid rgba(150,165,255,.07)">
-      <div class="small muted">${ago(x.started_at)} · ${x.client}${x.logged_in ? " · logged into fake shell" : ""}</div>
+      <div class="small muted">${ago(x.started_at)} · ${from(x)}${x.client}${x.logged_in ? " · logged into fake shell" : ""}</div>
       <div class="small mono">${(x.attempts || []).map(([u, p]) => `${u} / ${p}`).join(" · ")}</div>
       ${(x.commands || []).length ? html`<pre>${x.commands.join("\n")}</pre>` : ""}</div>`)}</div>` : ""}
-    <div class="card"><h3>Events</h3><div class="feed">${ipView.events.map((e) => html`<div class="item"><span class="t">${ago(e.ts)}</span><span>${KIND_LABEL[e.kind] || e.kind} ×${e.count} on <b>${e.host}</b>
+    <div class="card"><h3>Events</h3><div class="feed">${ipView.events.map((e) => html`<div class="item"><span class="t">${ago(e.ts)}</span><span>${from(e)}${KIND_LABEL[e.kind] || e.kind} ×${e.count} on <b>${e.host}</b>
       <div class="small faint mono">${e.sample}</div></span></div>`)}</div></div>`;
 }
 
@@ -407,8 +411,8 @@ function wafView({ waf }) {
         <div class="field"><label>Anomaly score threshold</label><input name="threshold" type="number" min="2" max="100" value="${pol.threshold}"></div>
         <div class="field"><label>Application exclusions</label><input name="exclusions" value="${pol.exclusions}" placeholder="${waf.known_exclusions.join(", ")}"></div>
       </div>
-      <p class="small muted">Start with detect, watch the hits below for a few days, exclude what is legitimate, then switch to block. The shield counts the attacks the WAF sees in both modes. While it only detects, a method or a detail of the protocol alone (rules 911xxx and 920xxx: PUT, DELETE, WebDAV ...) shows in the hits and counts nothing. Block mode refuses PUT, PATCH, DELETE, WebDAV, git and uploads of container images with 403, and a few refusals block the visitor on every server: where your applications need them, first exclude the rules the hits show for them (911100, 920420, 920450). Paranoia 1 has few false positives; higher levels need tuning.</p>
-      <p class="small muted">The WAF reads forms, JSON and XML up to 500 KB with fewer than 1000 values, and forms with files up to 13 MB (Apache: 130 MB) with up to 500 KB of text. In block mode larger ones get the answer 413 and those it cannot parse 422 - they show in the hits as rule ${waf.size_rule} or 200002 to 200007 and can be excluded for a path. On nginx a larger form with files passes without being read: how large it may be there is up to client_max_body_size of the site. Other uploads (WebDAV, git, container images) have no size limit; over 500 KB they are not read.</p>
+      <p class="small muted">Start with detect, watch the hits below for a few days, exclude what is legitimate, then switch to block. The shield counts the attacks the WAF sees in both modes. A method or a detail of the protocol alone (rules 911xxx and 920xxx: PUT, DELETE, WebDAV ...) and, with CRS 3, plain HTML that somebody saves (941100, 941130, 941160, 941170, 941180) show below and count nothing. Block mode refuses them with 403, so PUT, PATCH, DELETE, WebDAV, git and uploads of container images no longer work: where your applications need them, first exclude the rules the hits show for them (911100, 920420, 920450). Name what runs there in the application exclusions (wordpress, nextcloud ...), already while the WAF only detects: some blocks of a WordPress page look like commands, and saving them counts otherwise. Paranoia 1 has few false positives; higher levels need tuning.</p>
+      <p class="small muted">The WAF reads forms, JSON and XML up to 500 KB with fewer than 1000 values, and forms with files up to 13 MB (Apache: 130 MB) with up to 500 KB of text. In block mode larger ones get the answer 413 and those it cannot parse 422 - they show in the hits as rule ${waf.size_rule} or 200002 to 200007 and can be excluded for a path. On nginx a larger form with files passes without being read: how large it may be there is up to client_max_body_size of the site. Other uploads (WebDAV, git, container images) have no size limit in the WAF; over 500 KB they are not read. JSON that begins with a byte order mark counts as unreadable.</p>
       <button class="btn primary">Save policy</button></form>
     <div class="card"><h3>Servers <span class="faint small">${withWaf.length} with WAF · ${drift.length} differ</span></h3>
       ${waf.servers.length ? html`<table><thead><tr><th>Server</th><th>WAF</th><th>Mode</th><th>Policy</th></tr></thead><tbody>${waf.servers.map((s) => html`<tr>
@@ -420,20 +424,22 @@ function wafView({ waf }) {
           ${s.can_run ? "" : html`<span class="pill" title="NovaShield may not run scripts there - use the playbook preview to apply it by hand">manual (${s.access === "agent" ? "agent" : s.tier})</span>`}</td></tr>`)}</tbody></table>`
         : html`<div class="empty">No nginx or Apache server found yet.</div>`}</div>
   </div>
-  <div class="grid g2">
-    <div class="card"><h3>Rule exclusions <span class="faint small">${pol.rules.length}</span></h3>
+  <div class="card" style="margin-bottom:16px"><h3>Rule exclusions <span class="faint small">${pol.rules.length}</span></h3>
       ${pol.rules.length ? html`<table><thead><tr><th>Rule</th><th>Path</th><th>Note</th><th></th></tr></thead><tbody>${pol.rules.map((r, i) => html`<tr>
-        <td class="mono">${r.id}</td><td class="small">${wafScope(r.path)}</td><td class="small muted">${r.note} ${r.added ? `· ${r.added}` : ""}</td>
+        <td class="mono">${r.id}</td><td class="small" style="min-width:150px;overflow-wrap:anywhere">${wafScope(r.path)}</td><td class="small muted">${r.note} ${r.added ? `· ${r.added}` : ""}</td>
         <td class="nowrap">${r.path === "/" ? html`<button class="btn sm" data-action="wafEverywhere" data-i="${i}" title="Up to NovaShield 0.6.2 an exclusion for / counted for every page">All pages</button> ` : ""}<button class="btn sm" data-action="wafRemoveRule" data-i="${i}">Remove</button></td></tr>`)}</tbody></table>`
-        : html`<div class="empty small">None. Exclude a rule from the hits on the right when it fires on legitimate requests.</div>`}</div>
-    <div class="card"><h3>WAF hits · 7 days <span class="faint small">by rule and path</span></h3>
-      ${waf.hits.length ? html`<div class="table-wrap" style="max-height:520px;overflow:auto"><table><thead><tr><th>Rule</th><th>Path</th><th>Hits</th><th>IPs</th><th>Servers</th><th></th></tr></thead><tbody>${waf.hits.map((h) => html`<tr title="${h.sample}">
+        : html`<div class="empty small">None. Exclude a rule from the hits below when it fires on legitimate requests.</div>`}</div>
+  <div class="card"><h3>WAF hits · 7 days <span class="faint small">by rule and path</span></h3>
+      ${waf.hits.length ? html`${wafHits(waf.hits)}
+        <p class="small muted">Many hits from one or two IPs are usually an attack; the same rule firing for many different visitors on one path of your application is usually a false positive.</p>`
+        : html`<div class="empty small">No WAF events in the last 7 days.</div>`}
+      ${waf.protocol.length ? html`<h3 style="margin-top:16px">Methods and protocol <span class="faint small">by rule and first folder</span></h3>${wafHits(waf.protocol)}
+        <p class="small muted">Also plain HTML of an editor. None of this is an attack by itself, but block mode refuses it: exclude what your applications need.</p>` : ""}</div>`;
+}
+
+const wafHits = (hits) => html`<div class="table-wrap" style="max-height:520px;overflow:auto"><table><thead><tr><th>Rule</th><th>Path</th><th>Hits</th><th>IPs</th><th>Servers</th><th></th></tr></thead><tbody>${hits.map((h) => html`<tr title="${h.sample}">
         <td class="mono">${h.rule || html`<span class="st-warn">many</span>`}</td><td class="mono small" style="min-width:170px;max-width:280px;word-break:break-all">${h.path}</td><td>${num(h.count)}${h.blocked ? html` <span class="faint small">(${h.blocked} blocked)</span>` : ""}</td>
         <td>${h.ips}</td><td class="small">${h.hosts.join(", ")}</td>
         ${h.rule ? html`<td class="nowrap">${h.here ? html`<button class="btn sm" data-action="wafExclude" data-rule="${h.rule}" data-path="${h.path}" data-count="${h.count}" title="False positive on ${wafScope(h.path)}">Exclude here</button>` : ""}
           <button class="btn sm" data-action="wafExclude" data-rule="${h.rule}" data-path="" data-count="${h.count}" title="False positive everywhere">everywhere</button></td>`
-          : html`<td class="small muted">More hits in one request than the log lists. The same form with fewer fields shows the rules.</td>`}</tr>`)}</tbody></table></div>
-        <p class="small muted">Many hits from one or two IPs are usually an attack; the same rule firing for many different visitors on one path of your application is usually a false positive.</p>`
-        : html`<div class="empty small">No WAF events in the last 7 days.</div>`}</div>
-  </div>`;
-}
+          : html`<td class="small muted">More hits in one request than the log lists. The same form with fewer fields shows the rules.</td>`}</tr>`)}</tbody></table></div>`;

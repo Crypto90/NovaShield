@@ -38,7 +38,7 @@ STANDINS = {
     "apache2ctl": """
         case "$*" in
           -M) [ -e ROOT/etc/apache2/mods-enabled/security2.load ] && echo ' security2_module (shared)'; exit 0 ;;
-          *DUMP_INCLUDES) echo 'Included configuration files:'; for f in ROOT/etc/apache2/*.conf ROOT/etc/modsecurity/*.conf; do echo "    (12) $f"; done ;;
+          *DUMP_INCLUDES) echo 'Included configuration files:'; for f in ROOT/etc/apache2/*.conf ROOT/etc/modsecurity/*.conf ROOT/usr/share/modsecurity-crs/rules/*.conf; do echo "    (12) $f"; done ;;
           configtest) ! grep -rqs nonsense ROOT/etc/apache2 ROOT/etc/modsecurity ;;
         esac""",
     "a2enmod": "touch ROOT/etc/apache2/mods-enabled/security2.load",

@@ -297,3 +297,14 @@ def test_the_pinned_certificate_with_curl(tmp_path, own):
         assert r.returncode == 0 and "--pinnedpubkey" in r.stdout and "hello=0" in r.stdout, r.stderr
     else:  # neither NovaShield's key nor valid for the address
         assert r.returncode == 60 and r.stdout.startswith("[]") and "hello" not in r.stdout
+
+
+def test_the_reason_of_a_failed_update_is_readable(tmp_path):
+    """A busybox without character classes takes the letters of their name instead, and only those were left."""
+    tr = tmp_path / "tr"
+    tr.write_text(f'#!/bin/sh\ncase $2 in "[:"*) set -- "$1" ":[]print" ;; esac\nexec {shutil.which("tr")} "$@"\n')
+    tr.chmod(0o755)
+    (tmp_path / "update.out").write_text("checking\n\x1b[1mNOVASHIELD-GATE:\x1b[0m the signature is not valid\t(key 7)\n\n")
+    line = next(l for l in gate.files()["agent.sh"].splitlines() if l.strip().startswith("why="))
+    r = subprocess.run(["sh", "-c", f'SPOOL={tmp_path}\n{line}\necho "$why"'], env={"PATH": f"{tmp_path}:{os.environ['PATH']}"}, capture_output=True, text=True, timeout=20)
+    assert r.stdout == "[1mNOVASHIELD-GATE:[0m the signature is not valid(key 7)\n"

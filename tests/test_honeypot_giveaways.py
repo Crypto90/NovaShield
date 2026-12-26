@@ -13,7 +13,6 @@ Each check runs against the plain fake shell and the one for AI agents with the 
 """
 import asyncio
 import re
-import socket
 import time
 from collections import OrderedDict, defaultdict
 from types import SimpleNamespace
@@ -26,15 +25,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from novashield import honeyshell, honeyworld, ssh_honeypot, traps
 from novashield.db import session_scope
 from novashield.models import Host, ThreatEvent
+from ports import free_port
 
 RELEASE_OF = {"8.2p1": "20.04", "8.9p1": "22.04", "9.6p1": "24.04"}
 KERNEL_OF = {"20.04": "5.4.", "22.04": "5.15.", "24.04": "6.8."}
-
-
-def _port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def _installation(tmp_path, n):
@@ -107,7 +101,7 @@ async def _installations(tmp_path, monkeypatch, mode: str) -> list[dict]:
         data = _installation(tmp_path / mode, n)
         monkeypatch.setattr(ssh_honeypot, "get_settings", lambda d=data: SimpleNamespace(data_dir=d))
         monkeypatch.setattr(ssh_honeypot, "_keys", {}, raising=False)
-        port = _port()
+        port = free_port()
         if mode == "plain":
             await ssh_honeypot.reconfigure(port, shell=True)
         else:

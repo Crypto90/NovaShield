@@ -16,6 +16,11 @@ from novashield import honeypot, realtime, sensors, ssh_honeypot
 from novashield.db import session_scope
 from novashield.models import HoneypotSession, Host, ThreatEvent
 from novashield.remediation import playbooks as pbs
+from novashield.scanner import checks, parse
+from phone_helpers import phone  # noqa: F401
+from ports import free_port
+from scan_helpers import change
+from test_scan_news import lab  # noqa: F401
 
 INFO = {"ssh_ports": [22], "sensor": {"key": "ssh-ed25519 " + "A" * 68 + " novashield-honeypot-sensor", "user": "novashield",
                                       "from": "198.51.100.250"}}
@@ -66,12 +71,6 @@ def test_sensor_key_is_made_once_and_stays_secret():
 # --------------------------------------------------------------------------- through a real sshd
 
 
-def _port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def _sshd():
     for p in ("/usr/sbin/sshd", "/usr/local/sbin/sshd"):
         if os.path.exists(p):
@@ -86,7 +85,7 @@ def sshd(tmp_path, monkeypatch):
     if not exe:
         pytest.skip("no sshd")
     user = getpass.getuser()
-    port, ssh_p, tcp_p, other = _port(), _port(), _port(), _port()
+    port, ssh_p, tcp_p, other = free_port(), free_port(), free_port(), free_port()
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(tmp_path / "hostkey")], check=True)
     with session_scope() as db:
         _, pub = sensors.key(db)
@@ -131,6 +130,42 @@ class SimpleNs:
         self.__dict__.update(kw)
 
 
+def _open(*ports, by="sshd"):
+    return parse.parse_listening([f'tcp LISTEN 0 128 {a}:{p} {a}:* users:(("{by}",pid=812,fd=9))' for p in ports for a in ("0.0.0.0", "[::]")])
+
+
+def test_the_ports_of_the_sensor_are_no_news(lab):  # noqa: F811
+    """What NovaShield lets sshd open there is no dangerous service. Another program on such a port is, and any other port."""
+    decoys = "NovaShield's own decoys (honeypot sensor): "
+    lab.facts["firewall"] = {"active": False}
+    lab.facts["listening"], lab.external = _open(22), {"open_ports": [22], "expected_ports": [22]}
+    lab.scan()
+    change(lab.id, options={"honeypot_sensor": {"ssh": 2222, "tcp": [2375, 5900], "at": "2026-12-01T00:00:00Z"}})
+    lab.facts["listening"], lab.external["open_ports"] = _open(22, 2222, 2375, 5900), [22, 2222, 2375, 5900]
+    lab.facts["internet_view"] = [{"ip": "192.0.2.10", "ports": [22, 5900]}]
+    assert lab.scan() == []
+    for check, left_out in (("EXP-001", "2375/tcp, 5900/tcp"), ("NET-003", "2375/tcp, 5900/tcp"), ("EXP-007", "2222/tcp, 2375/tcp, 5900/tcp"), ("CHG-003", "2222/tcp, 2375/tcp, 5900/tcp")):
+        f = lab.finding(check)
+        assert (f.status, f.evidence) == ("pass", decoys + left_out), check
+    assert lab.finding("NET-004").status == "pass" and lab.finding("EXP-101").status == "info" and lab.finding("EXP-101").evidence.endswith(decoys + "5900/tcp")
+    assert lab.scan() == [] and lab.finding("CHG-003").evidence == ""
+    # the sensor is off, and a program of the server has one of its ports
+    lab.facts["listening"], lab.external["open_ports"] = [*_open(22, 2222, 2375), *_open(5900, by="Xvnc"), *_open(6379, by="redis-server")], [22, 2222, 2375, 5900, 6379]
+    assert {n.event for n in lab.scan()} == {"finding", "change"}
+    assert lab.finding("EXP-001").items == ["5900/tcp VNC", "6379/tcp Redis"] and lab.finding("EXP-001").evidence.endswith(decoys + "2375/tcp")
+    assert lab.finding("CHG-003").items == ["tcp/5900 (Xvnc)", "tcp/6379 (redis-server)"] and lab.finding("NET-003").items == ["Redis tcp/6379", "VNC tcp/5900"]
+    change(lab.id, options={})  # no sensor any more
+    lab.facts["listening"] = _open(22, 2375)
+    lab.scan()
+    assert "2375/tcp Docker" in " ".join(lab.finding("EXP-001").items) and lab.finding("NET-004").status == "fail"
+
+
+def test_a_port_of_the_servers_own_sshd_is_no_decoy():
+    facts = {"listening": _open(2222, 5900), "sshd": {"config": {"port": ["22", "2222"]}}}
+    ctx = checks.Context(kind="linux", facts=facts, sensor_ports={2222, 5900})
+    assert checks._decoys(ctx) == {5900} and checks._decoys(checks.Context(kind="linux", facts=facts)) == set()
+
+
 def test_attackers_on_the_sensor_reach_the_honeypot(sshd):
     async def scenario():
         await ssh_honeypot.reconfigure(0, shell=True, ai=False)
@@ -142,6 +177,10 @@ def test_attackers_on_the_sensor_reach_the_honeypot(sshd):
                     break
                 await asyncio.sleep(0.1)
             assert s.status["state"] == "listening", (s.status, sshd.log.read_text()[-600:])
+            if shutil.which("ss"):  # how the scan tells these ports from others (OpenSSH 9.8 and newer: sshd-session)
+                here = parse.parse_listening(subprocess.run(["ss", "-H", "-tlnp"], capture_output=True, text=True, timeout=30).stdout.splitlines())
+                ctx = checks.Context(kind="linux", facts={"listening": here}, sensor_ports={sshd.ssh_p, sshd.tcp_p})
+                assert all(l["process"].startswith("sshd") for l in here if l["port"] in ctx.sensor_ports) and checks._decoys(ctx) == ctx.sensor_ports
             # an attacker logs in to the sensor's SSH honeypot port and runs a command in the fake shell
             async with asyncssh.connect("127.0.0.1", sshd.ssh_p, username="root", password="123456", known_hosts=None, client_keys=None,
                                         config=None, agent_path=None, preferred_auth="password") as c:

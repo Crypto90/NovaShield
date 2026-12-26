@@ -21,7 +21,7 @@ log = logging.getLogger("novashield.vulns")
 OSV_API = "https://api.osv.dev/v1"
 OSV_BUCKET = "https://osv-vulnerabilities.storage.googleapis.com"
 CACHE_DAYS = 3
-MAX_DETAILS = 1500
+MAX_FETCH = 1500  # records asked for in one scan; the next one goes on with the rest
 
 
 def ecosystem_for(os_facts: dict[str, str]) -> str | None:
@@ -120,59 +120,98 @@ def classify(record: dict[str, Any], affected: dict[str, Any] | None) -> tuple[s
 CVE_LEVEL = re.compile(r"^(CVE-|DEBIAN-CVE-|UBUNTU-CVE-|ALPINE-CVE-)")
 
 
+YEAR = re.compile(r"(?<!\d)((?:19|20)\d\d)[-:](\d+)")
+
+
+def _age(vid: str) -> tuple[int, int]:
+    """To sort the ids of any database, the newest first."""
+    m = YEAR.search(vid)
+    return (-int(m[1]), -int(m[2])) if m else (0, 0)
+
+
+def _short(rec: dict[str, Any]) -> dict[str, Any]:
+    """What NovaShield reads of a record. One about a kernel names every version and binary package of every release: some hundred kilobytes."""
+    part = lambda a, k, names: {n: v for n, v in (a.get(k) or {}).items() if n in names}  # noqa: E731
+    return {**{k: rec[k] for k in ("id", "aliases", "upstream", "severity") if k in rec},
+            "summary": str(rec.get("summary") or rec.get("details") or "")[:500],
+            "affected": [{"package": a.get("package") or {}, "ranges": a.get("ranges") or [], "ecosystem_specific": part(a, "ecosystem_specific", ("urgency", "severity")),
+                          "database_specific": part(a, "database_specific", ("severity",))} for a in rec.get("affected") or []]}
+
+
 async def _fetch_detail(client: httpx.AsyncClient, vid: str, eco_base: str) -> dict[str, Any] | None:
+    """None: no answer. {}: there is no such record (any more)."""
+    gone = 0
     for url in (f"{OSV_API}/vulns/{vid}", f"{OSV_BUCKET}/{eco_base}/{vid}.json"):
         try:
             r = await client.get(url)
             if r.status_code == 200:
-                return r.json()
-        except (httpx.HTTPError, ValueError):
+                return _short(r.json())
+            gone += r.status_code == 404
+        except (httpx.HTTPError, ValueError, AttributeError, TypeError):
             continue
-    return None
+    return {} if gone == 2 else None
 
 
-async def lookup(packages: dict[str, str], ecosystem: str, client: httpx.AsyncClient | None = None) -> list[dict[str, Any]]:
-    """Return vulnerability matches for installed packages (deduplicated, noise filtered)."""
+async def _ask(client: httpx.AsyncClient, packages: dict[str, str], ecosystem: str) -> dict[str, list[str]]:
+    """Package -> ids of what is known about its version. An answer with many of them comes in pages."""
+    found: dict[str, list[str]] = {}
+    queries = [{"package": {"name": n, "ecosystem": ecosystem}, "version": packages[n]} for n in sorted(packages)]
+    pages = 0
+    while queries:
+        chunk, queries, pages = queries[:500], queries[500:], pages + 1
+        if pages > 500:
+            raise ValueError("the answer of OSV.dev does not end")
+        r = await client.post(f"{OSV_API}/querybatch", json={"queries": chunk})
+        r.raise_for_status()
+        for q, res in zip(chunk, r.json().get("results", [])):
+            res = res or {}
+            found.setdefault(q["package"]["name"], []).extend(v["id"] for v in res.get("vulns") or [])
+            token = res.get("next_page_token")
+            if token and token != q.get("page_token"):
+                queries.append({**q, "page_token": token})
+    # prefer CVE-level records over advisories bundling several CVEs
+    return {n: [v for v in vids if CVE_LEVEL.match(v)] or vids for n, vids in found.items() if vids}
+
+
+async def lookup(packages: dict[str, str], ecosystem: str, client: httpx.AsyncClient | None = None) -> tuple[list[dict[str, Any]], int]:
+    """Vulnerability matches for installed packages (deduplicated, noise filtered; what has a fix first, then the most severe and the
+    newest), and how many records could not be read yet."""
     own = client is None
     client = client or Client(limit=32 * MIB, timeout=30, headers={"User-Agent": "NovaShield", "Accept-Encoding": "gzip"})
     try:
-        names = sorted(packages)
-        ids_by_pkg: dict[str, list[str]] = {}
-        for i in range(0, len(names), 500):
-            chunk = names[i : i + 500]
-            body = {"queries": [{"package": {"name": n, "ecosystem": ecosystem}, "version": packages[n]} for n in chunk]}
-            r = await client.post(f"{OSV_API}/querybatch", json=body)
-            r.raise_for_status()
-            for name, res in zip(chunk, r.json().get("results", [])):
-                vids = [v["id"] for v in (res or {}).get("vulns", []) or []]
-                if vids:
-                    # prefer CVE-level records over advisories bundling several CVEs
-                    cve_level = [v for v in vids if CVE_LEVEL.match(v)]
-                    ids_by_pkg[name] = cve_level or vids
-        wanted = sorted({v for vs in ids_by_pkg.values() for v in vs})[:MAX_DETAILS]
+        ids_by_pkg = await _ask(client, packages, ecosystem)
+        turn: dict[str, int] = {}  # the newest of every package first, then the second ...: thousands of a kernel do not push out the others
+        for vids in ids_by_pkg.values():
+            for i, vid in enumerate(sorted(vids, key=_age)):
+                turn[vid] = min(i, turn.get(vid, i))
+        wanted = sorted(turn, key=lambda v: (turn[v], _age(v), v))
         details: dict[str, dict[str, Any]] = {}
-        older: dict[str, dict[str, Any]] = {}
+        older: set[str] = set()
         cutoff = utcnow() - timedelta(days=CACHE_DAYS)
         with session_scope() as db:
-            for row in db.query(VulnCache).filter(VulnCache.vuln_id.in_(wanted)).all():
-                (details if row.fetched_at >= cutoff else older)[row.vuln_id] = row.data
-        missing = [v for v in wanted if v not in details]
+            for i in range(0, len(wanted), 500):
+                for vid, data, at in db.query(VulnCache.vuln_id, VulnCache.data, VulnCache.fetched_at).filter(VulnCache.vuln_id.in_(wanted[i:i + 500])):
+                    details[vid] = _short(data)
+                    if at < cutoff:
+                        older.add(vid)
+        # what is not known at all comes before what is only not new any more
+        missing = sorted((v for v in wanted if v not in details or v in older), key=lambda v: v in older)[:MAX_FETCH]
         eco_base = ecosystem.split(":")[0]
         sem = asyncio.Semaphore(12)
+        fetched: dict[str, dict[str, Any] | None] = {}
 
         async def get(vid: str) -> None:
             async with sem:
-                d = await _fetch_detail(client, vid, eco_base)
-                if d:
-                    details[vid] = d
+                fetched[vid] = await _fetch_detail(client, vid, eco_base)
 
         await asyncio.gather(*(get(v) for v in missing))
         if missing:
             with session_scope() as db:
-                for vid in missing:
-                    if vid in details:
-                        db.merge(VulnCache(vuln_id=vid, data=details[vid], fetched_at=utcnow()))
-        details = {**older, **details}  # a record that could not be fetched again: what is known of it, not nothing
+                for vid, rec in fetched.items():
+                    if rec:
+                        db.merge(VulnCache(vuln_id=vid, data=rec, fetched_at=utcnow()))
+        details.update({vid: rec for vid, rec in fetched.items() if rec})  # one that could not be fetched again: what is known of it, not nothing
+        unread = sum(1 for v in wanted if v not in details and fetched.get(v) != {})
         matches: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
         for pkg, vids in ids_by_pkg.items():
@@ -199,9 +238,11 @@ async def lookup(packages: dict[str, str], ecosystem: str, client: httpx.AsyncCl
                 matches.append({
                     "package": pkg, "installed_version": packages[pkg], "fixed_version": fixed, "vuln_id": primary,
                     "aliases": aliases, "severity": sev, "cvss": cvss,
-                    "summary": (rec.get("summary") or rec.get("details") or "")[:500],
+                    "summary": rec["summary"],
                 })
-        return matches
+        level = ("critical", "high", "medium", "low")
+        matches.sort(key=lambda m: (not m["fixed_version"], level.index(m["severity"]) if m["severity"] in level else 4, _age(m["vuln_id"])))
+        return matches, unread
     finally:
         if own:
             await client.aclose()

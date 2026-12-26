@@ -12,7 +12,8 @@ compromised NovaShield panel can deliver an update, but never its own code.
 * `manifest.sig`    Ed25519 signature of the manifest (base64)
 * `release.pub`     the public key (PEM). A server pins it at its first gate installation.
 
-Signing (CI or a maintainer):  python -m novashield.release sign --key release.pem [--seq N]
+Signing (a maintainer):        python -m novashield.release sign --key release.pem [--seq N]
+Signing (CI):                  python -m novashield.release manifest --seq N, which openssl signs (.github/workflows/docker.yml)
 Create a key:                  openssl genpkey -algorithm ed25519 -out release.pem
 """
 from __future__ import annotations
@@ -143,8 +144,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--key-env", help="name of an environment variable holding the PEM key (CI secret)")
     s.add_argument("--seq", type=int, help="release sequence number (default: now) - must grow from release to release")
     s.add_argument("--out", type=Path, help="output folder (default: novashield/scanner/release)")
+    m = sub.add_parser("manifest", help="print the manifest of this source tree, to be signed with openssl")
+    m.add_argument("--seq", type=int, required=True, help="release sequence number")
     sub.add_parser("show", help="show the signed release of this tree")
     a = ap.parse_args(argv)
+    if a.cmd == "manifest":
+        sys.stdout.write(build_manifest(a.seq))
+        return 0
     if a.cmd == "sign":
         pem = Path(a.key).read_bytes() if a.key else os.environ.get(a.key_env or "", "").encode()
         if not pem.strip():

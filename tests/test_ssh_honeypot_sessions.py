@@ -18,6 +18,7 @@ import pytest
 from novashield import honeybox, honeypot, honeyshell, honeysys, ssh_honeypot
 from novashield.db import session_scope
 from novashield.models import HoneypotSession, ThreatEvent, ThreatIP, utcnow
+from ports import free_port
 
 KW = dict(username="root", password="123456", known_hosts=None, client_keys=None, config=None, preferred_auth="password", agent_path=None)
 
@@ -43,10 +44,7 @@ def pot(monkeypatch):
             db.query(ThreatEvent).filter(ThreatEvent.kind == "ssh_honeypot").delete()
             db.query(ThreatIP).filter(ThreatIP.ip.in_(("127.0.0.1", "198.51.100.5"))).delete()
     clean()
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    yield SimpleNamespace(port=port, told=told)
+    yield SimpleNamespace(port=free_port(), told=told)
     asyncio.run(ssh_honeypot.reconfigure(0))
     clean()
 

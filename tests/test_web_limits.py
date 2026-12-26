@@ -4,8 +4,11 @@
 import gc
 import socket
 import ssl
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -15,6 +18,7 @@ from novashield import config, main, webserver
 from novashield.__main__ import ensure_certificate
 from novashield.main import create_app
 from novashield.webserver import Places, Protocol
+from ports import free_port
 from web_helpers import add_user, browser, drop_user, http_server, token_of
 
 
@@ -481,3 +485,54 @@ def test_the_owner_sees_that_connections_were_refused(places):
         assert "1 connections refused" in item["detail"] and "198.51.100.7" in item["detail"]
     finally:
         drop_user("boss")
+
+
+# The whole process, like the first one of a container: a signal nobody handles does not end it.
+PROCESS = '''
+import asyncio, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+from novashield import webserver
+
+async def app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        await receive()
+        await send({"type": "lifespan.startup.complete"})
+        await receive()
+        print("messages sent", flush=True)
+        await send({"type": "lifespan.shutdown.complete"})
+    else:
+        asyncio.get_running_loop().run_in_executor(None, time.sleep, 60)  # a name server that does not answer
+        await receive()
+        await asyncio.sleep(1 if scope["path"] == "/soon" else 60)
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"4")]})
+        await send({"type": "http.response.body", "body": b"done"})
+webserver.serve(app, "127.0.0.1", int(sys.argv[1]))
+print("ended", flush=True)
+'''
+
+
+def test_open_requests_do_not_keep_novashield_from_stopping():
+    port = free_port()
+    p = subprocess.Popen([sys.executable, "-c", PROCESS, str(port)], stdout=subprocess.PIPE, text=True, cwd=Path(webserver.__file__).parents[1])
+    try:
+        def client(text: bytes) -> socket.socket:
+            for _ in range(100):
+                try:
+                    s = socket.create_connection(("127.0.0.1", port), 5)
+                    s.sendall(text)
+                    return s
+                except OSError:
+                    time.sleep(0.1)
+            pytest.fail("the server does not start")
+        busy = [client(b"GET /forever HTTP/1.1\r\nHost: x\r\n\r\n"), client(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{"), client(b"GET /x HT"), client(b"")]
+        soon = client(b"GET /soon HTTP/1.1\r\nHost: x\r\n\r\n")
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        p.terminate()
+        assert soon.recv(1000).startswith(b"HTTP/1.1 200")  # what is ready within three seconds is still answered
+        out, _ = p.communicate(timeout=20)
+        assert 2.9 < time.monotonic() - t0 < 7 and p.returncode == 0 and out.startswith("messages sent\n")
+        del busy
+    finally:
+        p.kill()
+        p.wait()

@@ -222,8 +222,9 @@ class Connection:
             # The password is fed on stdin, never on the command line. The marker
             # protects against sudo not asking (cached/NOPASSWD): the inner shell
             # discards everything up to the marker, so the password is never executed.
-            reader = f"while IFS= read -r l; do [ \"$l\" = {SUDO_MARKER} ] && exec {inner_env} sh -s; done"
-            cmd = f"sudo -S -k -p '' sh -c {shlex.quote(reader)}"
+            # (behind sudo $SSH_CLIENT is empty: the shell in front of it hands it on as an argument)
+            reader = f"NS_SSH_CLIENT=$1; export NS_SSH_CLIENT; while IFS= read -r l; do [ \"$l\" = {SUDO_MARKER} ] && exec env {assigns} sh -s; done"
+            cmd = f"sudo -S -k -p '' sh -c {shlex.quote(reader)} sh \"$SSH_CLIENT\""
             payload = f"{self.target.sudo_password or self.target.password or ''}\n{SUDO_MARKER}\n{script}"
             return cmd, payload
         return f"{inner_env} sh -s", script
@@ -295,10 +296,8 @@ async def connect(target: Target, timeout: float = 20) -> Connection:
     expected = {f.rstrip("=") for f in target.expected_fps}
     pinned_fp = fingerprint(target.pinned_host_key).rstrip("=") if target.pinned_host_key else None
     if target.pinned_host_key and (not expected or pinned_fp in expected):
-        presented = await fetch_host_key(target.address, target.port, timeout, _algs_for(target.pinned_host_key))
-        pinned = asyncssh.import_public_key(target.pinned_host_key)
-        if pinned.export_public_key("openssh").decode().strip() != presented:
-            raise HostKeyMismatch(pinned.get_fingerprint("sha256"), fingerprint(presented))
+        # the login itself accepts no other key. One connection, not two: firewalls count them (ufw's "limit": 6 within 30 seconds)
+        presented = asyncssh.import_public_key(target.pinned_host_key).export_public_key("openssh").decode().strip()
     else:
         # nothing pinned yet, or the admin verified other fingerprints (e.g. the Ed25519 key while an older
         # NovaShield pinned the RSA key): the server must present one of the verified keys, which is then pinned
@@ -329,8 +328,12 @@ async def connect(target: Target, timeout: float = 20) -> Connection:
         kwargs["kbdint_auth"] = False
     try:
         conn = await asyncssh.connect(**kwargs)
-    except asyncssh.HostKeyNotVerifiable as exc:  # race: key changed between fetch and connect
-        raise HostKeyMismatch(fingerprint(target.pinned_host_key or presented), "unknown") from exc
+    except asyncssh.HostKeyNotVerifiable as exc:
+        try:
+            other = fingerprint(await fetch_host_key(target.address, target.port, timeout, _algs_for(presented)))
+        except SSHError:
+            other = "unknown"
+        raise HostKeyMismatch(fingerprint(presented), other) from exc
     except asyncssh.PermissionDenied as exc:
         raise SSHError(f"authentication failed for {target.username}@{target.address}") from exc
     except (OSError, asyncssh.Error, asyncio.TimeoutError) as exc:

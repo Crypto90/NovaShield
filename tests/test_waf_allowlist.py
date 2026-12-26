@@ -85,6 +85,30 @@ def test_the_base_rules_of_a_new_version_leave_the_mode(tmp_path, web):
 
 @linux
 @pytest.mark.parametrize("web", ["nginx", "apache"])
+def test_a_renewal_works_while_the_package_manager_is_busy(tmp_path, web):
+    """The action renew installs only what is missing. A roll-out does what it always did."""
+    s, main = Server(tmp_path, web), FILES[web][0]
+    crs = s.write("usr/share/modsecurity-crs/rules/REQUEST-901-INITIALIZATION.conf", "# CRS\n")
+    assert s.run().returncode == 0
+    (s.root / "bin/apt-get").write_text(f'#!/bin/sh\necho "apt-get $*" >> {s.calls}\nexit 100\n')
+    s.write(main, s.text(main).replace("SecAuditLogType Serial", "SecAuditLogType Serial\nSecDataDir /tmp/"))  # as an earlier version wrote it
+    r = s.run(action="renew")
+    assert r.returncode == 0 and "SecDataDir" not in s.text(main) and "installing" not in r.stdout and not [c for c in s.called if c.startswith("apt-get")], r.stdout
+    assert s.run().returncode == 1 and "apt-get install" in " ".join(s.called)
+    crs.unlink()
+    crs.parent.rmdir()
+    assert s.run(action="renew").returncode == 1 and "apt-get install" in " ".join(s.called)
+    crs.parent.mkdir()
+    crs.write_text("# CRS\n")
+    if web == "nginx":
+        s.write("etc/nginx/conf.d/x.conf", "nonsense\n")  # nginx does not take its configuration: the module may be gone
+    else:
+        (s.root / "etc/apache2/mods-enabled/security2.load").unlink()
+    assert s.run(action="renew").returncode == 1 and "apt-get install" in " ".join(s.called)
+
+
+@linux
+@pytest.mark.parametrize("web", ["nginx", "apache"])
 @pytest.mark.parametrize("mode,rules", [("On", []), ("DetectionOnly", [{"id": 942100, "path": "/"}])])
 def test_what_refuses_more_waits_for_a_roll_out(tmp_path, web, mode, rules):
     """New rules on a server that blocks, and exclusions for the start page that counted for every page: every request gets the answer it got before."""
@@ -97,7 +121,7 @@ def test_what_refuses_more_waits_for_a_roll_out(tmp_path, web, mode, rules):
     edited = s.facts()["waf_edited"]
     for changed in (web == "apache", False):
         r = s.run(policy, ALLOW, action="renew")
-        assert r.returncode == 0 and r.stdout.splitlines()[-1] == pbs.WAF_KEPT + " blocks" * (mode == "On") and not (s.root / allow).exists(), r.stdout
+        assert r.returncode == 0 and r.stdout.splitlines()[-1] == pbs.WAF_KEPT + " blocks" * (mode == "On") + pbs.WAF_FIRST and not (s.root / allow).exists(), r.stdout
         mark = f"SecRuleEngine {mode}\n"
         want = before.replace(mark, mark + pbs.WAF_APACHE_LOG + "\n") if web == "apache" else before  # no rule changes
         assert s.text(main).splitlines()[2:] == want.splitlines()[2:] and s.facts()["waf_edited"] == edited
@@ -105,6 +129,20 @@ def test_what_refuses_more_waits_for_a_roll_out(tmp_path, web, mode, rules):
         assert [c for c in s.called if c.startswith(("apt-get", "nginx -s", "apache2ctl graceful", "service"))] == ["apache2ctl graceful"] * changed
     r = s.run(policy, action="install")
     assert r.returncode == 0 and "id:109010" in s.text(main) and f"SecRuleEngine {mode}" in s.text(main), r.stdout
+
+
+@linux
+@pytest.mark.parametrize("web", ["nginx", "apache"])
+def test_rules_of_the_version_before_wait_only_where_they_block(tmp_path, web):
+    """They know the start page already: an exclusion for it is no reason to wait."""
+    s, main, rules = Server(tmp_path, web), FILES[web][0], [{"id": 942100, "path": "/"}]
+    assert s.run({"mode": "detect", "rules": rules}).returncode == 0
+    new = s.text(main)
+    for mode, kept in (("DetectionOnly", False), ("On", True)):
+        before = s.write(main, new.replace("SecRuleEngine DetectionOnly", f"SecRuleEngine {mode}").replace('"id:109014,', '"id:109089,')).read_text()  # other rules than now
+        r = s.run({"mode": "block" if kept else "detect", "rules": rules}, action="renew")
+        assert r.returncode == 0 and (r.stdout.splitlines()[-1] == pbs.WAF_KEPT + " blocks") is kept, r.stdout
+        assert (s.text(main) == before) is kept and ('"id:109014,' in s.text(main)) is not kept
 
 
 LIMITS = "SecRequestBodyAccess On\nSecRequestBodyLimit 13107200\nSecRequestBodyNoFilesLimit 131072\nSecRequestBodyLimitAction ProcessPartial\n"

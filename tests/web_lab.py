@@ -14,16 +14,11 @@ from pathlib import Path
 import pytest
 
 from novashield.remediation import playbooks as pbs
+from ports import free_port
 
 PATHS = ("/etc/nginx", "/etc/apache2", "/etc/httpd", "/etc/modsecurity", "/var/log/nginx", "/var/log/apache2", "/var/log/httpd", "/var/backups/novashield",
          "/var/lib/novashield-traps-web", "/run/novashield")
 SHELL = "/bin/dash" if os.path.exists("/bin/dash") else "sh"
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def request(port: int, path: str = "/", host: str = "a.example", method: str = "GET", headers: dict | None = None) -> tuple[int, dict, str]:

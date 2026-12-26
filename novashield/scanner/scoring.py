@@ -41,6 +41,8 @@ def category_scores(findings: Iterable[dict[str, Any]]) -> dict[str, dict[str, A
     out = {}
     for cat, items in cats.items():
         applicable = [f for f in items if f.get("status") != "na"]
+        if not applicable:
+            continue
         out[cat] = {
             "score": max(0, round(100 - sum(deduction(f) for f in items))),
             "fail": sum(1 for f in applicable if f["status"] == "fail" and not f.get("accepted")),

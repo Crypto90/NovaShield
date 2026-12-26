@@ -51,7 +51,7 @@ ending() {  # FILE LINES - its last lines; of a file over 32 MB its last 32 MB
 }
 answers() {  # FILE LINES - can this much of it be read in time? (The next time it comes from memory.)
   ending "$1" "$2" >/dev/null
-  case $? in 124|137|143) note "$1 did not answer within $WAIT seconds - it was not read"; WAIT=3; return 1 ;; esac
+  case $? in 124|137|143) note "$1 did not answer within $WAIT seconds - it was not read"; WAIT=$((WAIT > 3 ? 3 : 1)); return 1 ;; esac
 }
 # FILE LINES - the last lines of a file that answers. The second tail takes them all at once: the time limit is for the disk,
 # not for what is done with them.
@@ -63,7 +63,7 @@ CUT='
   BEGIN {
     BS = "\\\\\\\\"; while (length(BS) < 4096) BS = BS BS
     i = split("ts time time_stamp status user_id client_ip remote_ip remote_address remoteaddr method uri request request_line headers " \
-              "transaction response http_code producer secrules_engine audit_data messages message details ruleid log parts", x, " ")
+              "transaction response http_code producer secrules_engine components audit_data messages message details ruleid data log parts", x, " ")
     for (; i > 0; i--) WANT[x[i]] = 1
     HEAD["user-agent"] = HEAD["referer"] = 1
   }
@@ -127,7 +127,7 @@ CUT='
         } else if (c != ":" && c != " " && !skip) out = out c
       }
       if (P >= N) break
-      t = text(a, k == "log" ? 16400 : (k == "message" || name[d] == "messages") ? 900 : 4400)  # (with \" for each quote in it)
+      t = text(a, k == "log" ? 16400 : k == "data" ? 200 : (k == "message" || name[d] == "messages") ? 900 : 4400)  # (with \" for each quote in it)
       if (iskey) {
         iskey = 0; k = tolower(t)
         if (!skip) {
@@ -151,8 +151,8 @@ CUT='
 # Log lines on stdin -> the newest ones, at most BYTES of them. When that is not enough for all, JSON lines are shortened too, and
 # then the log with the most text loses its oldest lines. Status 3: lines newer than SINCE were left out, 4: it took too long.
 # Several logs at once: a line "$NS_TAG 0|1 FILE" before each (1: only its last 32 MB follow); the files that lost lines go to stderr.
-clip() {  # BYTES [SINCE]
-  lim 50 awk -v max="$1" -v since="${2:-0}" "$CUT"'
+clip() {  # BYTES [SINCE [LINES of each]]
+  lim 50 awk -v max="$1" -v since="${2:-0}" -v each="${3:-4000}" "$CUT"'
     function when(s,   d, m, y, z) {  # time of a web log line in seconds since 1970; not known: a very late one
       if (substr(s, 1, 1) == "{" && match(s, /"ts":[0-9]+/)) return substr(s, RSTART + 5, RLENGTH - 5) + 0
       if (!match(s, /\[[0-3][0-9]\/[A-Z][a-z][a-z]\/[0-9][0-9][0-9][0-9]:[0-9][0-9]:[0-9][0-9]:[0-9][0-9] [+-][0-9][0-9][0-9][0-9]\]/)) return 1e12
@@ -172,7 +172,7 @@ clip() {  # BYTES [SINCE]
         put(b, ++gone[b], ""); delete l[b, gone[b]]
       } }
     END {
-      for (i = 0; i <= g; i++) if ((gone[i] || (part[i] && n[i] < 4000)) && when(l[i, gone[i] + 1]) > since + 0) { lost = 3; if (i && ++k <= 3) files = files " " name[i] }
+      for (i = 0; i <= g; i++) if ((gone[i] || (part[i] && n[i] < each)) && when(l[i, gone[i] + 1]) > since + 0) { lost = 3; if (i && ++k <= 3) files = files " " name[i] }
       print lost + 0 files  # the first line: everything was looked at in time
       for (i = 0; i <= g; i++) {
         if (i) print "#file=" name[i]
@@ -189,10 +189,16 @@ first() { awk -v n="$1" 'NR <= n { print } END { exit (NR > n ? 3 : 0) }'; }  # 
 # Only complete lines of the tool count (a process name may contain a line break).
 ports() {  # MAX ss|netstat|proc
   awk -v max="$1" -v by="$2" '
+    function once(s,  u, n, e, i, name, had, out) {  # ss names every process that holds the port, the first one last: each program once
+      if (!(u = index(s, "users:(("))) return s
+      n = split(substr(s, u + 8), e, /\),\(/); sub(/\)\)[ \t]*$/, "", e[n])
+      for (i = n; i; i--) { name = e[i]; sub(/,pid=[0-9]+,fd=[0-9]+$/, "", name); if (!had[name]++) out = "(" e[i] (out == "" ? "" : ")," out) }
+      return substr(s, 1, u + 6) out "))"
+    }
     BEGIN { f = by == "ss" ? 5 : by == "netstat" ? 4 : 2 }  # the field with the address
     !/^(tcp|udp)/ || $f !~ /:[0-9A-F]+$/ || (by == "ss" && $2 != (/^tcp/ ? "LISTEN" : "UNCONN")) || (by == "netstat" && /^tcp/ && $6 != "LISTEN") || seen[$1, $f]++ { next }
     { c = ($f ~ /^127\.|^\[?::1\]?:[0-9]+$|^[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]7F:|^00000000000000000000000001000000:/ ? 3 : 1) + /^udp/
-      l[c, ++n[c]] = substr($0, 1, 400) }
+      l[c, ++n[c]] = substr(once($0), 1, 400) }
     END {
       for (c = 1; c <= 4; c++) {
         if (c == 3) { k = 0; max = max / 10 }
@@ -267,10 +273,22 @@ a=$(cpu_sample); sleep 1; b=$(cpu_sample)
 echo "cpu=$a $b"
 awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal|SwapFree):/{gsub(":","",$1); print "mem_"$1"="$2}' /proc/meminfo
 echo "rootfs_opts=$(awk '$2=="/"{print $4}' /proc/mounts | tail -1)"
-rr=0; [ -f /var/run/reboot-required ] && rr=1
-if has needs-restarting; then lim 60 needs-restarting -r >/dev/null 2>&1; [ $? = 1 ] && rr=1; fi
-# (only directories: DSM keeps its modules directly in /lib/modules, without a per-kernel directory)
-km=$(ls -1 /lib/modules 2>/dev/null | sort -V | tail -1); [ -n "$km" ] && [ -d "/lib/modules/$km" ] && [ "$(uname -r)" != "$km" ] && rr=1
+# Kernels installed since the server started (ctime of their modules): a restart brings them into use. One that was there before was not
+# started then and will not be the next time either: another kind of kernel beside this one, or a boot loader that is set to this one.
+new_kernels() {
+  up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+  for d in /lib/modules/*/kernel; do
+    v=${d%/kernel}; v=${v##*/}
+    [ -n "$up" ] && [ -d "$d" ] && [ "$v" != "$(uname -r)" ] && [ "$(stat -c %Z "$d" 2>/dev/null || echo 0)" -gt $(($(date +%s) - up)) ] && echo "$v"
+  done
+}
+KERNELS=$(new_kernels)
+NR=""  # what the package manager says about a restart: 1 needed, 0 not needed, anything else: it could not say (its errors have status 1 too)
+if has needs-restarting; then
+  l=$(lim 60 needs-restarting -r 2>/dev/null); NR=$?
+  case "$l" in *"Reboot is required"*|*"Reboot is suggested"*) NR=1 ;; *) [ $NR != 1 ] || NR=error ;; esac
+fi
+rr=0; if [ -f /var/run/reboot-required ] || [ -n "$KERNELS" ] || [ "$NR" = 1 ]; then rr=1; fi
 echo "reboot_required=$rr"
 if [ "$SYSTEMD" = 1 ]; then
   echo "failed_units=$(lim 15 systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
@@ -339,24 +357,28 @@ else
 fi
 
 sec web_log
-set --; seen=" "
-for f in /var/log/nginx/*access*.log /var/log/apache2/*access*.log /var/log/httpd/*access*log /var/log/caddy/*.log /var/log/novashield-waf/audit.log; do
-  [ -f "$f" ] && [ -r "$f" ] || continue
-  case "$seen" in *" $f "*) continue ;; esac
-  seen="$seen$f "
-  answers "$f" 4000 || continue
-  set -- "$@" "$f"; [ $# -ge 12 ] && break
-done
+SINCE=$(($(date +%s) - 86400)); [ "$NS_SINCE_WEB" -gt $SINCE ] 2>/dev/null && SINCE=$NS_SINCE_WEB
+# The log of the WAF, and the 40 others that were written to last: hosting servers have one for each site.
+logs=$(ls -td /var/log/nginx/*access*.log /var/log/apache2/*access*.log /var/log/httpd/*access*log /var/log/caddy/*.log 2>/dev/null)
+set --
+while IFS= read -r f; do
+  [ -f "$f" ] && [ -r "$f" ] && answers "$f" 4000 && set -- "$@" "$f"
+done <<NSLOGS
+/var/log/novashield-waf/audit.log
+$(echo "$logs" | head -40 | sort)
+NSLOGS
+more=$(echo "$logs" | tail -n +41 | while IFS= read -r f && [ "$(stat -c %Y "$f" 2>/dev/null || echo 0)" -ge "$SINCE" ]; do echo; done | wc -l)
+[ "$more" -eq 0 ] || note "web logs: $more more were written to and not read - there is room for 40"
+EACH=4000; [ $# -le 12 ] || EACH=$((48000 / $#))  # lines
 weblogs() {
   for f in "$@"; do
     if over "$f" 33554432; then echo "$NS_TAG 1 $f"; else echo "$NS_TAG 0 $f"; fi
-    newest "$f" 4000
+    newest "$f" $EACH
   done
 }
 if [ $# -gt 0 ]; then
-  SINCE=$(($(date +%s) - 86400)); [ "$NS_SINCE_WEB" -gt $SINCE ] 2>/dev/null && SINCE=$NS_SINCE_WEB
   exec 3>&1
-  L=$(weblogs "$@" | clip 20000000 $SINCE 2>&1 >&3); r=$?
+  L=$(weblogs "$@" | clip 20000000 $SINCE $EACH 2>&1 >&3); r=$?
   exec 3>&-
   if [ $r = 4 ]; then  # nothing was sent yet: the end of every log, its lines as they are
     note "web logs: too much for this server to go through in time - only the last 1 MB of each was read"
@@ -471,10 +493,15 @@ sec firewall
 if has ufw; then echo "#ufw"; lim 20 ufw status verbose 2>/dev/null; fi
 if has firewall-cmd; then echo "#firewalld state=$(lim 20 firewall-cmd --state 2>/dev/null)"; lim 20 firewall-cmd --list-all 2>/dev/null; fi
 if has nft; then echo "#nft rules=$(lim 20 nft list ruleset 2>/dev/null | grep -cE '^\s+(ip|ip6|tcp|udp|iif|oif|ct|meta|counter|jump|drop|accept|reject)')"
-  lim 20 nft list chains 2>/dev/null | awk '$1 == "table" { family = $2 } /hook input/ { print family ": " $0 }' | head -20
+  # (NovaShield, fail2ban and CrowdSec have tables of their own for the addresses they block: no policy of the server)
+  lim 20 nft list chains 2>/dev/null | awk '$1 == "table" { family = $2; table = $3; bans = $3 ~ /^(novashield$|f2b-|crowdsec)/ } $1 == "chain" { chain = $2 }
+    /hook input/ && !bans { print family ": " table " " chain " " $0 }' | head -20
 fi
-if has iptables; then echo "#iptables"; lim 20 iptables -S INPUT 2>/dev/null | awk 'NR < 60 { print } { l = $0 } END { if (NR >= 60) print l }'; echo "#iptables_total=$(lim 20 iptables -S 2>/dev/null | wc -l)"; fi
-if has ip6tables; then echo "#ip6tables"; lim 20 ip6tables -S INPUT 2>/dev/null | head -10; fi
+ends() { awk 'NR < 60 { print } { l = $0 } END { if (NR >= 60) print l }'; }  # the first rules and the last one
+if has iptables; then echo "#iptables"; lim 20 iptables -S INPUT 2>/dev/null | ends; echo "#iptables_total=$(lim 20 iptables -S 2>/dev/null | wc -l)"; fi
+if has ip6tables; then echo "#ip6tables"; lim 20 ip6tables -S INPUT 2>/dev/null | ends; fi
+# an address other machines on the internet can use (00: global; fc and fd: local networks)
+awk '$4 "" == "00" && $1 !~ /^f[cd]/ { f = 1 } END { exit !f }' /proc/net/if_inet6 2>/dev/null && echo "#public_ipv6"
 sec firewall_raw
 if has ufw && lim 20 ufw status 2>/dev/null | grep -q active; then lim 20 ufw status numbered 2>/dev/null
 elif has firewall-cmd && lim 20 firewall-cmd --state >/dev/null 2>&1; then lim 20 firewall-cmd --list-all-zones 2>/dev/null | head -150
@@ -489,32 +516,43 @@ done
 
 # ------------------------------------------------------------------ updates / packages
 sec updates
+# "#refresh=failed": the package lists could not be brought up to date, or not read at all. That nothing is pending says nothing then.
+asked() {  # NEEDED SECONDS COMMAND... - its output in $l; anything but 0 and NEEDED is no answer
+  _n=$1; shift; l=$(lim "$@" 2>/dev/null); _r=$?
+  [ $_r = 0 ] || [ $_r = "$_n" ] || { [ -n "$late" ] || echo "#refresh=failed"; late=1; return 1; }
+}
+late=""; REFRESH=0; [ "${NS_REFRESH:-0}" = 1 ] && [ "$IS_ROOT" = 1 ] && REFRESH=1
 if has apt-get; then
   echo "#pm=apt"
-  if [ "${NS_REFRESH:-0}" = 1 ] && [ "$IS_ROOT" = 1 ]; then
-    lim 60 apt-get update -qq >/dev/null 2>&1 || echo "#refresh=failed"
-  fi
-  lim 180 apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | grep '^Inst ' | head -3000
-elif has dnf; then
-  echo "#pm=dnf"
-  R="-C"; [ "${NS_REFRESH:-0}" = 1 ] && [ "$IS_ROOT" = 1 ] && R="--refresh"
-  lim 60 dnf -q $R check-update 2>/dev/null | sed '/^Obsoleting/,$d' | head -3000
+  # (without the option a server of packages that does not answer is no error. An apt that does not know it ignores it.)
+  [ $REFRESH = 0 ] || asked 0 120 apt-get update -qq -o APT::Update::Error-Mode=any
+  asked 0 180 apt-get -s -o Debug::NoLocking=1 dist-upgrade
+  printf '%s\n' "$l" | grep '^Inst ' | head -3000
+elif has dnf || has yum; then
+  # (yum fetches by itself what has expired, also in the list of security updates)
+  if has dnf; then P=dnf NEW=--refresh C=-C SEC=--security; else P=yum NEW="" C="" SEC=security; fi
+  echo "#pm=$P"
+  # Status 100: there are updates. Also a repository that may be left out (skip_if_unavailable) has to answer; what the server
+  # knows from the last time is asked for when one does not.
+  if [ $REFRESH = 1 ]; then asked 100 120 $P -q $NEW --setopt='*.skip_if_unavailable=0' check-update; else asked 100 60 $P -q $C check-update; fi ||
+    asked 100 60 $P -q -C check-update
+  printf '%s\n' "$l" | sed '/^Obsoleting/,$d' | head -3000
+  asked 0 60 $P -q $C updateinfo list $SEC || asked 0 60 $P -q -C updateinfo list $SEC
   echo "#security"
-  lim 60 dnf -q -C updateinfo list --security 2>/dev/null | head -3000
-elif has yum; then
-  echo "#pm=yum"
-  lim 60 yum -q check-update 2>/dev/null | sed '/^Obsoleting/,$d' | head -3000
-  echo "#security"
-  lim 60 yum -q updateinfo list security 2>/dev/null | head -3000
+  printf '%s\n' "$l" | head -3000
 elif has apk; then
   echo "#pm=apk"
-  [ "${NS_REFRESH:-0}" = 1 ] && [ "$IS_ROOT" = 1 ] && lim 60 apk update -q >/dev/null 2>&1
-  lim 60 apk version -l '<' 2>/dev/null | tail -n +2 | head -3000
+  [ $REFRESH = 0 ] || asked 0 120 apk update -q
+  asked 0 60 apk version -l '<'
+  printf '%s\n' "$l" | tail -n +2 | head -3000
 elif has zypper; then
   echo "#pm=zypper"
-  lim 60 zypper -q -n --no-refresh list-updates 2>/dev/null | head -3000
+  [ $REFRESH = 0 ] || asked 0 120 zypper -q -n refresh
+  asked 0 60 zypper -q -n --no-refresh list-updates
+  printf '%s\n' "$l" | head -3000
+  asked 0 60 zypper -q -n --no-refresh list-patches --category security
   echo "#security"
-  lim 60 zypper -q -n --no-refresh list-patches --category security 2>/dev/null | head -3000
+  printf '%s\n' "$l" | head -3000
 elif has pacman; then
   echo "#pm=pacman"
   (lim 60 checkupdates 2>/dev/null || lim 60 pacman -Qu 2>/dev/null) | head -3000
@@ -549,9 +587,9 @@ fi
 
 sec reboot
 [ -f /var/run/reboot-required ] && echo "required_file=1" && cat /var/run/reboot-required.pkgs 2>/dev/null | head -20 | sed 's/^/pkg=/'
-if has needs-restarting; then lim 60 needs-restarting -r >/dev/null 2>&1; echo "needs_restarting=$?"; fi
+[ -z "$NR" ] || echo "needs_restarting=$NR"
 echo "running=$(uname -r)"
-km=$(ls -1 /lib/modules 2>/dev/null | sort -V | tail -1); [ -n "$km" ] && [ -d "/lib/modules/$km" ] && echo "newest_module=$km"
+[ -z "$KERNELS" ] || printf 'newest_module=%s\n' $KERNELS
 
 sec autoupdates
 if has apt-config; then
@@ -617,13 +655,20 @@ sec containers
 for rt in docker podman; do
   has $rt || continue
   if [ "$rt" = docker ] && [ ! -S /var/run/docker.sock ] && [ ! -S /run/docker.sock ]; then continue; fi
+  v=$(lim 10 $rt --version 2>/dev/null); health=Health  # ("docker" can be Podman, too. Podman 3 has the health under another name)
+  case "$v" in podman*) [ "$rt" = podman ] || ! has podman || continue; case "$v" in *" "[123].*) health=Healthcheck ;; esac ;; esac
   lim 60 $rt info >/dev/null 2>&1 || { echo "runtime=$rt|unreachable"; continue; }
   echo "runtime=$rt|$(lim 30 $rt version --format '{{.Server.Version}}' 2>/dev/null)"
   [ "$rt" = docker ] && echo "sock=$(stat -c '%a %U %G' /var/run/docker.sock 2>/dev/null)"
   [ "$rt" = docker ] && echo "swarm=$(lim 30 docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null)"
   [ "$rt" = docker ] && [ -f /etc/docker/daemon.json ] && echo "daemon_json=$(tr -d '\n\t' </etc/docker/daemon.json | head -c 4000)"
-  ids=$(lim 30 $rt ps -aq 2>/dev/null | head -200)
-  [ -n "$ids" ] && lim 60 $rt inspect --format '{{.Name}}|{{.Config.Image}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.RestartCount}}|{{.HostConfig.Privileged}}|{{.HostConfig.NetworkMode}}|{{.HostConfig.PidMode}}|{{join .HostConfig.CapAdd ","}}|{{range .Mounts}}{{.Source}}:{{.Destination}}:{{.RW}};{{end}}|{{.Config.User}}|{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.Memory}}|{{.HostConfig.RestartPolicy.Name}}|{{.Created}}|{{.Image}}|{{range $p, $c := .NetworkSettings.Ports}}{{range $c}}{{.HostIp}}:{{.HostPort}}->{{$p}},{{end}}{{end}}|{{.State.ExitCode}}|{{.State.StartedAt}}' $ids 2>/dev/null | sed "s/^/ctr=$rt|/"
+  for try in 1 2; do  # (a container that was removed in between: once more)
+    ids=$(lim 30 $rt ps -aq 2>/dev/null); r=$?; l=""
+    [ -z "$ids" ] || { l=$(lim 60 $rt inspect --format '{{.Name}}|{{.Config.Image}}|{{.State.Status}}|{{with .State.'$health'}}{{.Status}}{{end}}|{{.RestartCount}}|{{.HostConfig.Privileged}}|{{.HostConfig.NetworkMode}}|{{.HostConfig.PidMode}}|{{join .HostConfig.CapAdd ","}}|{{range .Mounts}}{{.Source}}:{{.Destination}}:{{.RW}};{{end}}|{{.Config.User}}|{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.Memory}}|{{.HostConfig.RestartPolicy.Name}}|{{.Created}}|{{.Image}}|{{range $p, $c := .NetworkSettings.Ports}}{{range $c}}{{.HostIP}}:{{.HostPort}}->{{$p}},{{end}}{{end}}|{{.State.ExitCode}}|{{.State.StartedAt}}' $(echo "$ids" | head -200) 2>/dev/null); r=$?; }
+    [ $r != 0 ] || break
+  done
+  [ -z "$l" ] || printf '%s\n' "$l" | sed "s/^/ctr=$rt|/"
+  [ $r = 0 ] || echo "unread=$rt"  # not all of them are in the list
   imgs=$(lim 30 $rt ps -a --format '{{.Image}}' 2>/dev/null | sort -u | head -100)
   [ -n "$imgs" ] && lim 60 $rt image inspect --format '{{.Id}}|{{.Created}}|{{join .RepoTags ","}}|{{join .RepoDigests ","}}' $imgs 2>/dev/null | sed "s/^/img=$rt|/"
   # runtime drift: files changed inside running containers since they started (immutable images should not change)
@@ -710,6 +755,86 @@ fi
 l=$(lim 60 find /usr /bin /sbin /opt -xdev -type f -perm -4000 2>/dev/null); r=$?
 printf '%s\n' "$l" | head -100 | sed -n 's/^./suid=&/p'
 part $r "SUID programs" persistence=suid
+# Files that start programs: at set times, at boot, at a login or together with another program. Listed ("<checksum>|<path>") is only
+# what no package vouches for - a new package, or an update of one, changes nothing here. The checksum is the kind the package database has.
+packaged() {  # PLACE... -> "<checksum> <path>" of the files that packages brought. Status not 0: they are not all there
+  if has dpkg-query; then
+    sed -n 's/^ \(\/[^ ]*\) \([0-9a-f]\{32\}\).*/\2 \1/p' /var/lib/dpkg/status
+    cat /var/lib/dpkg/info/*.md5sums
+    [ -z "$(ls /var/lib/dpkg/updates)" ]  # (else packages are being installed right now)
+  elif has rpm; then
+    # shellcheck disable=SC2046
+    lim 60 rpm -q --qf '[%{FILEDIGESTS} %{FILENAMES}\n]' $(lim 60 find -L "$@" -maxdepth 3 -type f -exec rpm -qf --qf '%{NAME}\n' {} + | grep -v ' ' | sort -u)
+  elif has apk; then
+    awk 'BEGIN { for (i = 0; i < 64; i++) v[substr("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", i + 1, 1)] = i }
+      { k = substr($0, 1, 2); t = substr($0, 3) } k == "F:" { d = t } k == "R:" { f = t }
+      k == "Z:" && t ~ /^Q1/ && d ~ /^etc/ {  # a SHA-1 in base64: two characters are three hexadecimal digits
+        h = ""; for (i = 3; i < 29; i += 2) h = h sprintf("%03x", v[substr(t, i, 1)] * 64 + v[substr(t, i + 1, 1)])
+        print h sprintf("%x", int(v[substr(t, 29, 1)] / 4)), d "/" f }' /lib/apk/db/installed
+  fi 2>/dev/null
+}
+if has dpkg-query; then SUM=md5sum; elif has rpm; then SUM=sha256sum; elif has apk; then SUM=sha1sum; else SUM=sha256sum; fi
+if has $SUM; then
+  set -- /etc/crontab /etc/anacrontab /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/periodic \
+    /var/spool/cron/crontabs /var/spool/cron/tabs /var/spool/cron/atjobs /var/spool/at /etc/systemd/system /etc/systemd/user \
+    /etc/systemd/system-generators /etc/systemd/user-generators /usr/local/lib/systemd /etc/rc.d /etc/local.d /usr/local/etc/rc.d \
+    /etc/profile.d /etc/environment.d /etc/ssh/sshrc /etc/pam.d /etc/ld.so.conf /etc/ld.so.conf.d /etc/modules /etc/modules-load.d \
+    /etc/modprobe.d /etc/udev/rules.d /etc/update-motd.d
+  for f in /etc/init.d /etc/rc?.d; do [ -L "$f" ] || set -- "$@" "$f"; done  # (a link: another name of what is in /etc/rc.d)
+  for f in /var/spool/cron/* $(grep -lsiE 'invoke|install-pkgs|auto-detect|::(bin|tools)' /etc/apt/apt.conf /etc/apt/apt.conf.d/*); do
+    [ ! -f "$f" ] || set -- "$@" "$f"  # (of the settings of apt those that start something)
+  done
+  if has dpkg-query || has rpm; then  # places of the packages: listed is what was changed or added there
+    for f in /usr/lib /lib; do [ -L $f ] || set -- "$@" $f/systemd/system $f/systemd/user $f/systemd/system-generators $f/systemd/user-generators $f/udev/rules.d $f/modprobe.d; done
+  fi
+  links=$(find "$@" -maxdepth 3 -type l 2>/dev/null)
+  # (hidden files and what an update puts next to a changed file are read by nobody)
+  files=$(lim 30 find -L "$@" -maxdepth 3 -type f ! -name '.*' ! -name '*~' ! -name '*.dpkg-[a-z][a-z][a-z]' ! -name '*.dpkg-dist' \
+    ! -name '*.ucf-[a-z][a-z][a-z]' ! -name '*.ucf-dist' ! -name '*.rpmnew' ! -name '*.rpmsave' ! -name '*.rpmorig' ! -path '/var/spool/at/spool/*' \
+    -exec $SUM {} + 2>/dev/null); r=$?
+  homes=$(IFS='
+'; set -f  # they belong to their accounts: read are only regular files, up to 1 MB
+    # shellcheck disable=SC2046
+    set -- $(awk -F: '($7 !~ /(nologin|false)$/ || $1 == "root") && $6 != "" { n = split(".bashrc .bash_profile .bash_login .bash_logout .bash_aliases .profile .zshenv .zshrc .ssh/rc .config/systemd/user", f, " ")
+      for (i = 1; i <= n; i++) print $6 "/" f[i] }' /etc/passwd)
+    unset IFS
+    [ $# -gt 0 ] || exit 0
+    lim 10 find "$@" -maxdepth 3 ! -type d \( ! -type f -o -size +2048 \) 2>/dev/null | sed 's/^/unread  /'
+    lim 20 find "$@" -maxdepth 3 -type f -size -2049 -exec $SUM {} + 2>/dev/null); h=$?
+  l=$({ printf '%s\n' "$links" | sed 's/^/l /'; printf '%s\n' "$files" | sed 's/^/f /'; printf '%s\n' "$homes" | sed 's/^/h /'; packaged "$@" && echo all; } | awk '
+    function name(p) { sub(/^[ *\/]*(usr\/)?/, "", p); return p }  # (a package may know a file without the /usr it is in today)
+    $1 == "l" { link[substr($0, 3)]; next }
+    $1 == "f" || $1 == "h" {
+      s = substr($0, 3); if (s ~ /^\\/) { s = substr(s, 2); gsub(/\\\\/, "\\", s) }  # the way an unusual name is written
+      if ((i = index(s, " ")) < 2) next
+      sum[++n] = substr(s, 1, i - 1); path[n] = substr(s, i + 2); want[sum[n]]
+      kind[n] = $1 == "f" && path[n] in link ? "l" : $1; if (kind[n] == "f") here[sum[n]]
+      next
+    }
+    $1 == "all" { all = 1 }
+    $1 in want { any[$1]; brought[$1, name(substr($0, length($1) + 1))] }
+    END {
+      if (!all) { print "?"; exit }
+      for (i = 1; i <= n; i++) {
+        # a link, or a file in a home: does a package have the same file anywhere? A link may also stand for a file looked at here
+        if (kind[i] == "f" ? (sum[i], name(path[i])) in brought : sum[i] in any || (kind[i] == "l" && sum[i] in here)) continue
+        if (kind[i] == "f" && path[i] ~ /^\/etc\/systemd\/(system|user)\/snap[.-][^\/]*$/) continue  # see below
+        if (path[i] ~ /^\/var\/spool\/(cron\/atjobs|at)\//) sub(/[^\/]*$/, "*", path[i])  # (the job of "at" has a number for a name)
+        print "start=" sum[i] "|" path[i]
+      }
+    }' | sort -u | first 2000) || { mark persistence=starts; note "more than 2000 files that start programs - the rest is not in the list"; }
+  if [ "$l" = "?" ]; then mark persistence=starts; note "files that start programs were not compared: packages were being installed, or their database does not answer"
+  else printf '%s\n' "$l"; fi
+  for f in /etc/systemd/system/snap[.-]* /etc/systemd/user/snap[.-]*; do  # of a snap: without what is another one after every update (its revision) or start of snapd (the times of a timer)
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    sed '/^OnCalendar=/d; s/revision x\{0,1\}[0-9]*$//; s/_x\{0,1\}[0-9]*\.snap/.snap/g; s/-x\{0,1\}[0-9]*\.mount/.mount/g; s#\(/snap/[^/ ]*\)/x\{0,1\}[0-9][0-9]*#\1#g' "$f" |
+      $SUM | sed "s#[^0-9a-f].*#|$(printf '%s\n' "$f" | sed 's/-x\{0,1\}[0-9]*\.mount$/.mount/; s/\\/\\\\/g')#; s/^/start=/"
+  done | sort -u
+  for f in /var/lib/systemd/linger/*; do [ ! -f "$f" ] || echo "start=0|$f"; done  # services of this account run without a login
+  part $r "files that start programs" persistence=starts
+  part $h "files that start programs, in the homes" persistence=starts
+  echo "starts=read"
+fi
 
 # ------------------------------------------------------------------ websites hosted here
 sec websites
@@ -809,34 +934,57 @@ fi
 
 # ------------------------------------------------------------------ file integrity (hashes + package verification)
 sec integrity
+B=""
 if has sha256sum; then
   for f in /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers /etc/sudoers.d/* /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* \
            /etc/pam.d/sshd /etc/pam.d/sudo /etc/pam.d/common-auth /etc/pam.d/system-auth /etc/pam.d/password-auth /etc/ld.so.preload \
            /etc/hosts /etc/rc.local /etc/profile /etc/bash.bashrc /etc/environment /etc/security/access.conf /root/.bashrc /root/.profile; do
     [ -f "$f" ] && echo "f=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)|$f"
   done
-  for b in sudo su passwd login ssh sshd ps ls netstat ss top find bash sh curl wget crontab systemctl id who w lsof ip cron; do
+  B=$(for b in sudo su passwd login ssh sshd ps ls netstat ss top find bash sh curl wget crontab systemctl id who w lsof ip cron; do
     p=$(command -v $b 2>/dev/null) || continue
     case "$p" in /*) ;; *) continue ;; esac
     p=$(readlink -f "$p" 2>/dev/null || echo "$p")
     echo "b=$(sha256sum "$p" 2>/dev/null | cut -d' ' -f1)|$p"
-  done | sort -u
+  done | sort -u)
+  printf '%s\n' "$B"
+  B=$(printf '%s\n' "$B" | sed 's/^[^|]*|//')  # their paths
 fi
 [ -s /etc/ld.so.preload ] && grep -vE '^\s*(#|$)' /etc/ld.so.preload | head -5 | sed 's/^/preload=/'
+# Verified are the core packages and those of the programs above; "o=" names the package of a program and its version.
+# (A package may know a program without the /usr it is in today.)
+r=0
+# shellcheck disable=SC2086,SC2046
 if has dpkg; then
-  P=$(dpkg-query -W -f='${Package}\n' openssh-server openssh-client sudo coreutils procps util-linux login passwd bash libpam-modules \
-      libpam-runtime systemd iproute2 net-tools findutils curl wget cron libc6 libc-bin 2>/dev/null)
   echo "verify_tool=dpkg"
-  [ -n "$P" ] && lim 60 dpkg --verify $P 2>/dev/null | grep -vE '^missing|/usr/share/(doc|man|info|locale|lintian)/' | head -60 | sed 's/^/v=/'
+  O=$(lim 60 dpkg-query -S $B $(printf '%s\n' "$B" | sed 's/^\/usr//') 2>/dev/null | sed -n 's/^\([^ ,:]*\)\(:[a-z0-9]*\)\{0,1\}: \//\1 \//p')
+  P=$(dpkg-query -W -f='${Package} ${Version}\n' openssh-server openssh-client sudo coreutils procps util-linux login passwd bash libpam-modules \
+      libpam-runtime systemd iproute2 net-tools findutils curl wget cron libc6 libc-bin $(printf '%s\n' "$O" | cut -d' ' -f1) 2>/dev/null | awk 'NF > 1' | sort -u)
+  printf '%s\n' "$P" "$O" | awk '$2 !~ /^\// { v[$1] = $2; next } v[$1] != "" { print "o=" $2 "|" $1 " " v[$1] }'
+  P=$(printf '%s\n' "$P" | cut -d' ' -f1 | sort -u)
+  [ -z "$P" ] || { l=$(lim 60 dpkg --verify $P 2>/dev/null); r=$?; }
+  printf '%s\n' "$l" | grep -vE '^missing|/usr/share/(doc|man|info|locale|lintian)/|^$' | head -60 | sed 's/^/v=/'
 elif has rpm; then
   echo "verify_tool=rpm"
-  lim 60 rpm -V --nodeps --noscripts openssh-server openssh-clients sudo coreutils procps-ng util-linux shadow-utils bash pam systemd \
-      iproute net-tools findutils curl wget cronie glibc 2>/dev/null | grep -vE ' is not installed|^missing|/usr/share/(doc|man|info|locale)/' | head -60 | sed 's/^/v=/'
+  O=$([ -z "$B" ] || lim 60 rpm -qf --qf '[%{=NAME} %{=VERSION}-%{=RELEASE} %{FILENAMES}\n]' $B 2>/dev/null | sort -u | awk -v b="$(echo $B)" '
+    function name(p) { sub(/^\/usr/, "", p); return p }
+    BEGIN { n = split(b, x, " "); for (i = 1; i <= n; i++) want[name(x[i])] } NF == 3 && name($3) in want')
+  printf '%s\n' "$O" | sed -n 's/^\([^ ]* [^ ]*\) \(.*\)/o=\2|\1/p'
+  P=$(rpm -q --qf '%{NAME}\n' openssh-server openssh-clients sudo coreutils procps-ng util-linux shadow-utils bash pam systemd \
+      iproute net-tools findutils curl wget cronie glibc $(printf '%s\n' "$O" | cut -d' ' -f1) 2>/dev/null | grep -v ' ' | sort -u)
+  [ -z "$P" ] || { l=$(lim 60 rpm -V --nodeps --noscripts $P 2>/dev/null); r=$?; }
+  printf '%s\n' "$l" | grep -vE ' is not installed|^missing|/usr/share/(doc|man|info|locale)/|^$' | head -60 | sed 's/^/v=/'
 elif has apk; then
   echo "verify_tool=apk"
-  lim 60 apk audit --system 2>/dev/null | grep -E '^[AUD] (usr/)?(s?bin|lib)/' | head -60 | sed 's/^/a=/'
+  echo "verified="  # (all of them)
+  [ -z "$B" ] || lim 60 apk info --who-owns $B 2>/dev/null | sed -n 's/^\(\/.*\) is owned by \([^ ]*\)$/o=\1|\2/p'
+  l=$(lim 60 apk audit --system 2>/dev/null); r=$?
+  printf '%s\n' "$l" | grep -E '^[AUD] (usr/)?(s?bin|lib)/' | head -60 | sed 's/^/a=/'
 fi
-echo "verify_done=1"
+# shellcheck disable=SC2086
+[ -z "${P:-}" ] || echo "verified=$(echo $P)"
+part $r "verification of the packages"
+case $r in 124|137|143) ;; *) echo "verify_done=1" ;; esac
 
 # ------------------------------------------------------------------ Proxmox VE
 sec proxmox

@@ -40,14 +40,14 @@ def test_automatic_snapshots_are_encrypted(backups):
     assert path.suffix == ".nssnap" and path.stat().st_mode & 0o077 == 0
     blob = path.read_bytes()
     assert blob.startswith(backup.SNAP_MAGIC) and b"SQLite format 3" not in blob and b"snapshot-plaintext-marker" not in blob
-    db_bytes = backup.decrypt_snapshot(path)
     out = backups / "check.sqlite"
-    out.write_bytes(db_bytes)
+    with out.open("wb") as f:
+        backup.decrypt_snapshot(path, f.write)
     with sqlite3.connect(out) as con:
         assert con.execute("select count(*) from settings where value like '%snapshot-plaintext-marker%'").fetchone()[0] == 1
     out.unlink()
     with pytest.raises(backup.BackupError, match="another vault key"):
-        backup.decrypt_snapshot(path, secret_key="some-other-instance-key-0123456789")
+        backup.decrypt_snapshot(path, lambda data: None, secret_key="some-other-instance-key-0123456789")
     assert [s["encrypted"] for s in backup.list_backups()] == [True]
     assert not list(backups.glob(".*"))  # no plain copy left behind
 
@@ -58,7 +58,9 @@ def test_plain_snapshots_from_older_versions_get_encrypted(backups):
     backup.encrypt_plain_snapshots(backups)
     assert not plain.exists()
     enc = backups / "novashield-20261201-030000.nssnap"
-    assert backup.decrypt_snapshot(enc).startswith(b"SQLite format 3\x00")
+    data = []
+    backup.decrypt_snapshot(enc, data.append)
+    assert data[0].startswith(b"SQLite format 3\x00")
     for i in range(3):  # keep: the oldest go
         backup.auto_backup(keep=2)
         time.sleep(1.05)

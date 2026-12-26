@@ -74,17 +74,18 @@ export default {
     },
     restoreSnapshot(el) {
       const name = el.dataset.name;
-      confirmWithPassword(`Restore snapshot ${name}?`, "All current data is replaced by this snapshot and NovaShield restarts. The current database is kept as a pre-restore snapshot.", "Restore", async (password) => {
+      confirmWithPassword(`Restore snapshot ${name}?`, `All current data is replaced by this snapshot and NovaShield restarts. ${THEN} The current database is kept as a pre-restore snapshot.`, "Restore", async (password) => {
         const res = await post(`/backup/snapshots/${encodeURIComponent(name)}/restore`, { password });
-        toast(res.note, "ok");
-        waitForRestart();
+        waitForRestart(res.note);
       });
     },
     async clearKey(el) { await put("/intel", { [el.dataset.k]: "" }); toast("Key removed", "ok"); reload(); },
     async checkUpdates() {
       const r = await post("/updates/check");
-      state.status.update = { latest: r.latest, available: r.available, url: r.url };
-      toast(r.available ? `NovaShield ${r.latest} is available` : r.latest ? "You are up to date" : "Could not reach GitHub", r.available ? "" : "ok"); reload();
+      state.status.update = r;
+      if (r.error) toast(`Update check: ${r.error}`, "err");
+      else toast(r.available ? `NovaShield ${r.latest} is available` : "You are up to date", r.available ? "" : "ok");
+      reload();
     },
     delPasskey(el) {
       confirmWithPassword(`Remove passkey "${el.dataset.name}"?`, "You can no longer sign in with it.", "Remove", async (password) => {
@@ -137,14 +138,14 @@ export default {
     async backupRestore(form) {
       const file = form.elements.file.files[0];
       if (!file) throw new Error("Choose a backup file");
-      if (!(await confirmDialog("Restore this backup?", "All current data is replaced by the backup and NovaShield restarts.", { danger: true, ok: "Restore" }))) return;
+      if (!(await confirmDialog("Restore this backup?", `All current data is replaced by the backup and NovaShield restarts. ${THEN}`, { danger: true, ok: "Restore" }))) return;
       const r = await fetch("/api/backup/restore", { method: "POST", credentials: "same-origin",
-        headers: { "X-NovaShield": "1", "X-Backup-Passphrase": form.elements.passphrase.value, "X-NovaShield-Password": form.elements.password.value,
+        headers: { "X-NovaShield": "1", "X-Backup-Passphrase-Enc": encodeURIComponent(form.elements.passphrase.value),
+          "X-Backup-Vault-Key-Enc": encodeURIComponent(form.elements.vault_key.value), "X-NovaShield-Password-Enc": encodeURIComponent(form.elements.password.value),
           "Content-Type": "application/octet-stream" }, body: file });
       const res = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(res.detail || `HTTP ${r.status}`);
-      toast(res.note, "ok");
-      await waitForRestart();
+      await waitForRestart(res.note);
     },
     async offsite(form) {
       const d = formData(form);
@@ -173,7 +174,8 @@ export default {
         role_claim: d.role_claim.trim(), admin_values: csv(d.admin_values), operator_values: csv(d.operator_values), default_role: d.default_role,
         auto_create: d.auto_create, allowed_domains: csv(d.allowed_domains) };
       if (d.client_secret) body.client_secret = d.client_secret;
-      confirmWithPassword("Save the single sign-on settings?", "These settings decide who can sign in.", "Save", async (pw) => {
+      confirmWithPassword("Save the single sign-on settings?", d.enabled ? "These settings decide who can sign in."
+        : "While single sign-on is off, its accounts can sign in only with a passkey, and the provider is not asked any more: keep an admin with a password you know, and delete the accounts that should not get in.", "Save", async (pw) => {
         await put("/sso", { ...body, confirm_password: pw }); toast("Single sign-on saved", "ok"); reload();
       }, "primary");
     },
@@ -249,6 +251,7 @@ export default {
   },
 };
 
+const THEN = "Users, passwords, authenticators and passkeys are those of that time as well: sign in with the password you had then.";
 const MASK = "********";
 const DESTINATION = ["server", "url", "webhook_url", "smtp_host", "smtp_port", "security"];
 
@@ -296,7 +299,8 @@ function offsiteCard(o) {
     <div class="grid g3"><div class="field"><label>Access key ID</label><input name="access_key_id" value="${o.access_key_id || ""}" autocomplete="off"></div>
       <div class="field"><label>Secret access key</label><input name="secret_access_key" type="password" autocomplete="new-password" placeholder="${o.secret_access_key_set ? "•••••• (saved)" : ""}"></div>
       <div class="field"><label>Backup passphrase (min. 12)</label><input name="passphrase" type="password" autocomplete="new-password" placeholder="${o.passphrase_set ? "•••••• (saved)" : ""}"></div></div>
-    <label class="check"><input type="checkbox" name="include_key" ${o.include_key ? "checked" : ""}> Include the vault key (restore anywhere with the passphrase alone - otherwise keep NOVASHIELD_SECRET_KEY safe yourself)</label>
+    <label class="check"><input type="checkbox" name="include_key" ${o.include_key || (o.key_in_volume && !o.bucket) ? "checked" : ""}> Include the vault key (restore anywhere with the passphrase alone - otherwise keep ${o.key_in_volume ? "data/secret.key" : "NOVASHIELD_SECRET_KEY"} safe yourself)</label>
+    ${o.enabled && !o.include_key && o.key_in_volume ? html`<div class="notice bad">These backups cannot be restored when this machine is lost: they do not contain the vault key, and it exists only in data/secret.key on this machine. Include it, or keep a copy of that file somewhere else.</div>` : ""}
     <div class="field"><label>Your password (needed when the target, its keys, the interval or the number of copies change)</label><input name="confirm_password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
     <div class="row"><button class="btn primary">Save</button><button type="button" class="btn" data-action="offsiteTest">Test connection</button><button type="button" class="btn" data-action="offsiteRun">Back up now</button>
       <span class="small muted">${o.last_upload ? `Last upload ${ago(o.last_upload)} · ${(o.last_size / 1048576).toFixed(1)} MB` : "No upload yet"}${o.last_error ? html` · <span class="pill bad">${o.last_error}</span>` : ""}</span></div></form>`;
@@ -320,7 +324,10 @@ function confirmWithPassword(title, text, ok, run, style = "danger") {
   pw.onkeydown = (e) => { if (e.key === "Enter") yes.click(); };
 }
 
-async function waitForRestart() {
+async function waitForRestart(note) {
+  modal(html`<h2>NovaShield restarts</h2><p>${note}</p>`);  // stays until the page is there again
+  // reloading the page would show the stored one instead of the browser's question about another certificate
+  for (const worker of await navigator.serviceWorker?.getRegistrations().catch(() => []) || []) await worker.unregister();
   for (let i = 0; i < 60; i++) {
     await new Promise((ok) => setTimeout(ok, 3000));
     try { if ((await fetch("/api/status")).ok && i > 1) { location.reload(); return; } } catch { /* restarting */ }
@@ -356,8 +363,8 @@ const VIEWS = {
             <li>Run NovaShield inside your LAN or reach it through a VPN (WireGuard, Tailscale). <b>No port forwarding, no DMZ / exposed host.</b></li>
             <li>Servers: the <b>gate</b> with the lowest tier that does the job, or the <b>push agent</b> where NovaShield should have no access at all.</li>
             <li>Read-only accounts for routers, firewalls, Portainer and AWS - write rights only where you use NovaShield's buttons.</li>
-            <li>Passkeys or TOTP for every user; the master key in <span class="mono">NOVASHIELD_SECRET_KEY</span>, not on the data volume.</li>
-            <li>Update NovaShield deliberately (pinned version) - never with an auto-updater.</li></ul></div>
+            <li>2FA (TOTP) for every user with a password, also next to a passkey; the master key in <span class="mono">NOVASHIELD_SECRET_KEY</span>, not on the data volume.</li>
+            <li>Update NovaShield deliberately (pinned version) - never with a general auto-updater like Watchtower.</li></ul></div>
       </div></div>`;
   },
   general(d) {
@@ -376,8 +383,9 @@ const VIEWS = {
         ${chk("Scan container images with Trivy where installed", "container_image_scan", s.container_image_scan)}</div>
       <div class="card"><h3>Automation & retention</h3>
         <div class="field"><label>Maintenance window (server local time)</label><input name="maintenance_window" value="${s.maintenance_window}" placeholder="02:00-05:00">
-          <div class="help">Auto-patching, auto-hardening and auto-reboots only run inside this window.</div></div>
-        ${num("Keep history (days)", "retention_days", s.retention_days, "Of the SSH honeypot at most the newest 5,000 sessions with a login and 20,000 without one are kept.")}
+          <div class="help">Auto-patching, auto-hardening and auto-reboots only run inside this window.</div>
+          ${d.settings.window_opens ? "" : html`<div class="notice warn small">This is not a time window like 02:00-05:00, so none of them ever runs.</div>`}</div>
+        ${num("Keep history (days)", "retention_days", s.retention_days, "At least 7. Of the SSH honeypot at most the newest 5,000 sessions with a login and 20,000 without one are kept.")}
         ${num("Repeat identical alerts after (minutes)", "notify_cooldown_minutes", s.notify_cooldown_minutes)}
         ${num("Blocked attackers & honeypot hits: one summary every (minutes)", "notify_summary_minutes", s.notify_summary_minutes, "Instead of one message per attacker. 0 = one message each (very noisy). Critical alerts and a device of your own network go out at once.")}
         ${num("At most messages per channel and hour", "notify_max_per_hour", s.notify_max_per_hour, "One server gets at most a quarter of it. What is over the limit follows as one message, important things within minutes. Less important messages never keep a more severe one back. 0 = no limit.")}
@@ -406,16 +414,16 @@ const VIEWS = {
         ${chk("Realtime protection: stream logs from servers (blocks within seconds)", "realtime_enabled", s.realtime_enabled)}
         <h3 style="margin-top:14px">Distributed scrapers</h3>
         ${chk("Detect scrapers spread over thousands of addresses (one browser signature, a request or two per address)", "shield_botnet_detection", s.shield_botnet_detection)}
-        <div class="help">Per-address limits never see them. The alarm names the signature, its networks and proposes a web server rule (403) - firewall blocks cannot help here.</div>
+        <div class="help">Per-address limits never see them. The alarm names the signature and its networks and, for outdated browser versions, proposes a web server rule (403) - firewall blocks cannot help here. An app, a feed or a link shared in a messenger looks similar: that is a warning at most, without a block.</div>
         ${num("Share of all requests one signature must reach (0-1)", "shield_botnet_ua_share", s.shield_botnet_ua_share)}
         ${num("...from at least this many addresses", "shield_botnet_min_ips", s.shield_botnet_min_ips)}
         ${num("Window (minutes)", "shield_botnet_window_minutes", s.shield_botnet_window_minutes)}
         ${num("Traffic spike: times the usual rate of the hour (0 = off)", "shield_botnet_spike_factor", s.shield_botnet_spike_factor, "Compared with the median of the same hour on the previous 7 days.")}
         ${chk("Block automatically when the alarm is critical", "shield_botnet_auto_block", s.shield_botnet_auto_block)}
-        <div class="help">Runs the playbook 'Block a distributed scraper' with the exact User-Agents of the alarm (no Referer, no app cookie → 403). Only outdated Chrome/Edge/Firefox signatures, never a current browser version; needs the 'manage' tier; configtest, a check with an ordinary browser and automatic restore. You get the rule and an Undo button.</div>
-        <div class="field"><label>...only on these servers (names, empty = all)</label><input name="shield_botnet_auto_block_hosts" value="${(s.shield_botnet_auto_block_hosts || []).join(", ")}" placeholder="MusicBot Netcup VPS"></div>
+        <div class="help">Runs the playbook 'Block a distributed scraper' with the exact User-Agents of the alarm (no Referer, no app cookie → 403). Only outdated Chrome/Edge/Firefox versions, never a current one; they are added to the rule the server has. What somebody took out of the rule is not put back. Needs the 'manage' tier; configtest, a check with an ordinary browser and automatic restore. You get the rule and an Undo button.</div>
+        <div class="field"><label>...only on these servers (names, empty = all)</label><input name="shield_botnet_auto_block_hosts" value="${(s.shield_botnet_auto_block_hosts || []).join(", ")}" placeholder="web-01, web-02"></div>
         ${num("At most one automatic block per server within (hours)", "shield_botnet_auto_block_hours", s.shield_botnet_auto_block_hours)}
-        ${num("Remove the rule after days without the signature (0 = keep)", "shield_botnet_auto_block_expire_days", s.shield_botnet_auto_block_expire_days)}</div>
+        ${num("Remove what was blocked automatically after days without the signature (0 = keep)", "shield_botnet_auto_block_expire_days", s.shield_botnet_auto_block_expire_days)}</div>
       <div class="card"><h3>Never block</h3>
         <div class="field"><label>Allowlist (IPs / CIDRs)</label><textarea name="shield_allowlist" placeholder="one IP or CIDR per line">${(s.shield_allowlist || []).join("\n")}</textarea>
           <div class="help">Has the last word everywhere: the firewall, web protection, the WAF, the scraper rule and fail2ban never block these addresses. After a change NovaShield writes those rules again on every server where it installed them. Behind a proxy or CDN the web server must see the visitor's real address (real_ip / mod_remoteip) - until then its rules apply to everybody the proxy hands on.</div></div>
@@ -512,16 +520,18 @@ const VIEWS = {
         <div class="field"><label>Client secret</label><input name="client_secret" type="password" autocomplete="new-password" placeholder="${c.client_secret_set ? "•••••• (saved)" : "leave empty for public clients"}"></div></div>
       <div class="grid g3"><div class="field"><label>Button label</label><input name="label" value="${c.label}"></div>
         <div class="field"><label>Scopes</label><input name="scopes" value="${c.scopes}"></div>
-        <div class="field"><label>Role claim</label><input name="role_claim" value="${c.role_claim}"></div></div>
+        <div class="field"><label>Role claim</label><input name="role_claim" value="${c.role_claim}"><div class="help">One that only the administrators of the provider can change, like groups. An e-mail address gives a role only when the provider confirms it (email_verified). Without that an account keeps the role it has as long as every single sign-on names it, and does not get it back afterwards.</div></div></div>
       <div class="grid g3"><div class="field"><label>Admin if the claim contains</label><input name="admin_values" value="${(c.admin_values || []).join(", ")}"></div>
         <div class="field"><label>Operator if it contains</label><input name="operator_values" value="${(c.operator_values || []).join(", ")}"></div>
         <div class="field"><label>Everyone else</label><select name="default_role">${[["viewer", "viewer (read only)"], ["operator", "operator"], ["none", "no access"]].map(([v, l]) => html`<option value="${v}" ${c.default_role === v ? "selected" : ""}>${l}</option>`)}</select></div></div>
       <div class="grid g2"><div class="field"><label>Only these e-mail domains (optional)</label><input name="allowed_domains" value="${(c.allowed_domains || []).join(", ")}" placeholder="example.com"></div>
         <div class="field" style="align-self:end"><label class="check"><input type="checkbox" name="auto_create" ${c.auto_create ? "checked" : ""}> Create NovaShield users on first sign-in</label></div></div>
-      <p class="small faint">Roles are synced at every sign-in. SSO users never take over local accounts with the same name. Use your provider's MFA - NovaShield's 2FA prompt is skipped for SSO.</p>
+      <p class="small faint">Roles are synced at every single sign-on. When the provider names none (and "everyone else" has no access), the account is closed until it does: sessions, API tokens and passkeys stop working. The only admin who can still sign in always stays admin. An admin with a password counts as one who can, so keep that password.
+        Whoever is blocked at the provider and does not come back keeps an open session until it ends, passkeys and API tokens for at most 30 days after the last single sign-on - "Reset 2FA" or "Delete" above ends all of it at once.</p>
+      <p class="small faint">SSO users never take over local accounts with the same name. Use your provider's MFA - NovaShield's 2FA prompt is skipped for SSO.</p>
       <button class="btn primary">Save</button></form>` : "";
     return html`<div class="grid g2"><div class="card"><h3>Users</h3><table><thead><tr><th>User</th><th>Role</th><th>2FA</th><th>Last login</th><th></th></tr></thead><tbody>
-      ${d.users.map((u) => html`<tr><td><b>${u.username}</b></td><td>${u.role}</td><td>${u.totp_enabled ? html`<span class="pill ok">on</span>` : html`<span class="pill warn">off</span>`}</td>
+      ${d.users.map((u) => html`<tr><td><b>${u.username}</b></td><td>${u.role === "none" ? html`<span title="The single sign-on provider names no role for this account">no access</span>` : u.role}</td><td>${u.sso ? html`<span class="pill" title="Its second factor is up to the provider">SSO</span>` : u.totp_enabled ? html`<span class="pill ok">on</span>` : html`<span class="pill warn">off</span>`}</td>
         <td class="small muted">${ago(u.last_login)} ${u.last_login_ip || ""}</td><td>${u.id !== state.me.id ? html`<button class="btn sm ghost" data-action="resetUser" data-id="${u.id}" data-name="${u.username}" title="Lost phone or compromised account: removes 2FA, passkeys, sessions and API tokens">Reset 2FA</button> <button class="btn sm ghost" data-action="delUser" data-id="${u.id}" data-name="${u.username}">Delete</button>` : ""}</td></tr>`)}</tbody></table></div>
       <form data-form="user" class="card"><h3>Add user</h3><div class="field"><label>Username</label><input name="username" required></div>
         <div class="field"><label>Password</label><input name="password" type="password" required autocomplete="new-password"></div>
@@ -565,7 +575,7 @@ const VIEWS = {
     const up = state.status.update || {};
     return html`<div class="grid g2">
       <form data-form="backupCreate" class="card"><h3>Download an encrypted backup</h3>
-        <p class="small muted">Everything: systems, history, settings, users, notification channels. Encrypted with your passphrase (scrypt + AES-256-GCM) - keep it somewhere else than this server.</p>
+        <p class="small muted">Everything: systems, history, settings, users, notification channels, and NovaShield's own certificate, which push agents know. Encrypted with your passphrase (scrypt + AES-256-GCM) - keep it somewhere else than this server.</p>
         <div class="field"><label>Passphrase (min. 12 characters)</label><input name="passphrase" type="password" minlength="12" required autocomplete="new-password"></div>
         <label class="check"><input type="checkbox" name="include_key" checked> Include the vault key (needed to restore on a new machine; without it stored passwords and keys cannot be decrypted)</label>
         <div class="field"><label>Your password (needed with the vault key)</label><input name="password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
@@ -574,6 +584,7 @@ const VIEWS = {
         <p class="small muted">Replaces all current data with the backup. NovaShield restarts and comes back with the restored data (the container restarts automatically).</p>
         <div class="field"><label>Backup file (.nsbackup)</label><input name="file" type="file" accept=".nsbackup" required></div>
         <div class="field"><label>Passphrase</label><input name="passphrase" type="password" required autocomplete="off"></div>
+        <div class="field"><label>Vault key of that installation (only if the backup does not include it)</label><input name="vault_key" type="password" autocomplete="new-password" placeholder="its NOVASHIELD_SECRET_KEY or data/secret.key"></div>
         <div class="field"><label>Your password</label><input name="password" type="password" autocomplete="current-password" placeholder="${confirmHint()}"></div>
         <button class="btn danger">Restore backup</button></form>
       <form data-form="backupAuto" class="card"><h3>Automatic snapshots</h3>
@@ -588,14 +599,16 @@ const VIEWS = {
           : html`<p class="small faint" style="margin-top:10px">No snapshots yet.</p>`}</form>
       ${offsiteCard(d.offsite || {})}
       <div class="card"><h3>Updates</h3><div class="kv"><div>Installed</div><div>${state.status.version}</div>
-        <div>Latest release</div><div>${up.latest || "not checked yet"} ${up.available ? html`<span class="pill warn">update available</span>` : up.latest ? html`<span class="pill ok">up to date</span>` : ""}</div></div>
-        <div class="row" style="margin-top:10px"><button class="btn" data-action="checkUpdates">Check now</button>${up.url ? html`<a class="btn ghost" href="${up.url}" target="_blank" rel="noopener noreferrer">Release notes</a>` : ""}</div>
-        <p class="small muted" style="margin-top:10px">Update: pull the new image and recreate the container (Portainer: stack › Editor › "Update the stack" with re-pull image; Compose from source: <span class="mono">git pull && docker compose up -d --build</span>). Your data volume stays; the database is migrated automatically.</p></div>
+        <div>Latest version</div><div>${up.latest || (up.error ? "unknown" : "not checked yet")} ${up.available ? html`<span class="pill warn">update available</span>` : up.latest ? html`<span class="pill ok">up to date</span>` : ""}
+          ${up.error ? html`<div class="small st-warn">Last check: ${up.error}</div>` : ""}</div></div>
+        <div class="row" style="margin-top:10px"><button class="btn" data-action="checkUpdates">Check now</button>${up.url ? html`<a class="btn ghost" href="${up.url}" target="_blank" rel="noopener noreferrer">What's new</a>` : ""}</div>
+        <p class="small muted" style="margin-top:10px">The check reads the version in NovaShield's public repository on GitHub twice a day; nothing about your installation is sent. <span class="mono">NOVASHIELD_UPDATE_CHECK=false</span> in the container's environment switches it off.</p>
+        <p class="small muted" style="margin-top:10px">Update: pull the new image and recreate the container (Portainer: set <span class="mono">NOVASHIELD_VERSION</span> to the new version in the stack's environment, then "Update the stack" with re-pull image; Compose from source, with the file you installed with: <span class="mono">git pull && docker compose up -d --build</span> on a server, <span class="mono">git pull && docker compose -f docker-compose.home.yml up -d --build</span> at home). Your data volume stays; the database is migrated automatically.</p></div>
     </div>`;
   },
   account(d) {
     return html`<div class="grid g2"><div class="card"><h3>Passkeys</h3>
-        <p class="small muted">Sign in with Face ID, Touch ID, Windows Hello, your phone or a security key - phishing-proof and no password or 2FA code needed.
+        <p class="small muted">Sign in with Face ID, Touch ID, Windows Hello, your phone or a security key - phishing-proof and no password or 2FA code needed.${state.me.sso ? " While single sign-on is switched on, it has to be used once at least every 30 days." : " Your password goes on working: protect it with 2FA as well."}
           Passkeys need NovaShield on a domain name with HTTPS (or localhost).</p>
         ${d.passkeys.length ? html`<table><thead><tr><th>Name</th><th>Domain</th><th>Added</th><th>Last used</th><th></th></tr></thead><tbody>${d.passkeys.map((k) => html`<tr>
           <td>${k.name} ${k.backed_up ? html`<span class="pill cyan" title="synced to your account (e.g. iCloud / Google)">synced</span>` : ""}</td><td class="small mono">${k.rp_id}</td>
@@ -609,7 +622,7 @@ const VIEWS = {
       <div class="field"><label>Repeat new password</label><input name="new2" type="password" required autocomplete="new-password"></div><button class="btn primary">Change password</button></form>`}
       <div class="card"><h3>Two-factor authentication</h3>${state.me.totp_enabled ? html`<div class="notice ok">2FA is enabled for your account.</div>
         <form data-form="totpDisable">${passwordField("Password to disable 2FA", "password")}<button class="btn danger">Disable 2FA</button></form>`
-        : html`<div class="notice warn">Protect your NovaShield account with an authenticator app - this account controls all your servers.</div><button class="btn primary" data-action="totpSetup">Enable 2FA</button>`}</div></div>`;
+        : state.me.sso ? html`<p class="small muted">This account signs in through single sign-on - its second factor is set up at your provider.</p>` : html`<div class="notice warn">Protect your NovaShield account with an authenticator app - this account controls all your servers.</div><button class="btn primary" data-action="totpSetup">Enable 2FA</button>`}</div></div>`;
   },
   risks(d) {
     return html`<div class="card"><h3>Accepted risks</h3><p class="small muted">Accepted findings stay visible but no longer lower the score and are not reported. What a check finds beyond that, or with a higher severity, counts as usual.</p>

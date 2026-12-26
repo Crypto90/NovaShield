@@ -34,15 +34,26 @@ log = logging.getLogger("novashield.realtime")
 WATCH_SCRIPT = (Path(__file__).parent / "scanner" / "watch.sh").read_text()
 LIVE_SAMPLES = 360  # one hour of 10-second metrics
 
+PRIVILEGED = "sudo|wheel|admin|root|docker|adm|lxd|incus-admin|disk|shadow"  # groups with the rights of root, or the way to them
+# (program, what it says, severity, title). Each rule is about one program: sudo also logs the command that somebody typed.
 ACCOUNT_RULES = [
-    (re.compile(r"new user: name=([^,\s]+)"), "high", "New user account created: {0}"),
-    (re.compile(r"add '([^']+)' to (?:shadow )?group '(sudo|wheel|admin|root|docker|adm|lxd)'"), "high", "User {0} added to privileged group {1}"),
-    (re.compile(r"new group: name=([^,\s]+)"), "low", "New group created: {0}"),
-    (re.compile(r"password changed for (\S+)"), "medium", "Password changed for {0}"),
-    (re.compile(r"sudo:\s+(\S+) : (?:\d+ )?incorrect password attempts?"), "medium", "Failed sudo password for {0}"),
-    (re.compile(r"FAILED SU \(to (\S+)\) (\S+)"), "medium", "Failed su to {0} by {1}"),
+    ("useradd", re.compile(r"new user: name=([^,\s]+), UID=0,"), "critical", "User {0} was given the rights of root (UID 0)"),
+    ("useradd", re.compile(r"new user: name=([^,\s]+)"), "high", "New user account created: {0}"),
+    ("useradd usermod", re.compile(rf"add '([^']+)' to (?:shadow )?group '({PRIVILEGED})'"), "high", "User {0} added to privileged group {1}"),
+    ("gpasswd", re.compile(rf"user (\S+) added by \S+ to group ({PRIVILEGED})$"), "high", "User {0} added to privileged group {1}"),
+    ("gpasswd", re.compile(rf"members of group ({PRIVILEGED}) set by \S+ to (\S+)"), "high", "Members of privileged group {0} are now {1}"),
+    ("usermod", re.compile(r"change user '([^']+)' UID from '\d+' to '0'"), "critical", "User {0} was given the rights of root (UID 0)"),
+    ("usermod", re.compile(r"change user '([^']+)' shell from '[^']*(?:nologin|false)' to '([^']+)(?<!nologin)(?<!false)'"), "medium", "Account {0} can sign in now (shell {1})"),
+    ("useradd groupadd", re.compile(r"new group: name=([^,\s]+)"), "low", "New group created: {0}"),
+    ("passwd chpasswd", re.compile(r"password changed for (\S+)"), "medium", "Password changed for {0}"),
+    ("usermod", re.compile(r"change user '([^']+)' password"), "medium", "Password changed for {0}"),
+    ("sudo", re.compile(r"^\s*(\S+) : (?:\d+ )?incorrect password attempts?"), "medium", "Failed sudo password for {0}"),
+    ("sudo", re.compile(r"^\s*(\S+) : user NOT (?:in sudoers|authorized on host)"), "medium", "{0} tried sudo without the right to use it"),
+    ("su", re.compile(r"^FAILED SU \(to (\S+)\) (\S+)"), "medium", "Failed su to {0} by {1}"),
 ]
-ACCOUNT_TAG = re.compile(r"(?:^|\s)(?:useradd|usermod|groupadd|gpasswd|passwd|chpasswd|sudo|su)(?:\[\d+\])?$")
+# all that sudo-rs says about a wrong password (watch.sh)
+SUDO_RS_RULE = ("sudo", re.compile(r"^pam_unix\(sudo[^)]*:auth\): authentication failure;.* ruser=(\S+)"), "medium", "Failed sudo password for {0}")
+ACCOUNT_TAG = re.compile(r"(?:^|\s)(useradd|usermod|groupadd|gpasswd|passwd|chpasswd|sudo|su)(?:\[\d+\])?$")
 KERNEL_RULES = [
     (re.compile(r"Out of memory: Killed process \d+ \(([^)]+)\)"), "health", "high", "OOM killer terminated {0}"),
     (re.compile(r"(I/O error|EXT4-fs error|XFS .*error|Buffer I/O error|blk_update_request: .*error|nvme.*(timeout|reset))", re.I), "health", "critical", "Disk / filesystem errors"),
@@ -383,7 +394,7 @@ class Watcher:
         try:
             waited: list[tuple] = []
             if probe:
-                note = await engine.probe_first(self.host_id)
+                note = await engine.probe_first(self.host_id, self.conn)
                 self.probed = time.monotonic()
                 if note:
                     self.crowd = (note, time.time())
@@ -461,7 +472,7 @@ class Watcher:
             keys.append(key)
             read[source] = max(read.get(source, 0.0), stamp)
             return False
-        ssh_lines, web_lines, app_lines, other, trap_lines = [], [], [], [], []
+        ssh_lines, web_lines, app_lines, other, people, trap_lines = [], [], [], [], [], []
         for l in lines:
             body = shield.clip_line(l[:1], l[2:])
             if l.startswith("S "):
@@ -471,6 +482,8 @@ class Watcher:
             elif l.startswith("A "):  # logins of self-hosted services (mail, Proxmox, Nextcloud ...)
                 if not self.docker_parts.continues(body):
                     app_lines.append(body)
+            elif l.startswith("P "):  # su, sudo and passwd of an account of the server
+                people.append(body)
             elif l.startswith("T "):  # a fake secret file was opened on the server
                 trap_lines.append(body)
         with session_scope() as db:
@@ -537,6 +550,8 @@ class Watcher:
         said: dict[str, set[str]] = defaultdict(set)
         for body in other:
             _guarded(self._alert, name, body, said)
+        for body in people:
+            _guarded(self._alert, name, body, said, True)
         _guarded(self._more_alerts, name, said)
 
     def _metrics(self, line: str) -> None:
@@ -591,24 +606,27 @@ class Watcher:
                 out.append(shield.LogEvent(info["ts"], key, kind, f"{n} {what}", extra={"count": n}))
         return out
 
-    def _alert(self, host_name: str, body: str, said: dict[str, set[str]]) -> None:
+    def _alert(self, host_name: str, body: str, said: dict[str, set[str]], anyone: bool = False) -> None:
         """Report what a line of the system log says about accounts or the kernel. said: the alerts of these lines so far, per rule -
-        a repeated line adds nothing, and no rule takes the place of another one."""
+        a repeated line adds nothing, and no rule takes the place of another one. anyone: every account of the server can write
+        such a line, so only what it may be about counts: su, sudo and passwd."""
         # rules only apply to lines of the program they describe (the tag before ": "), never to text anywhere
-        tag = body.split(": ", 1)[0] if ": " in body else ""
-        if ACCOUNT_TAG.search(tag):
-            rules = [(rx, "account", sev, tmpl) for rx, sev, tmpl in ACCOUNT_RULES]
-        elif tag.endswith(" kernel") or tag == "kernel":
+        tag, _, text = body.partition(": ")
+        program = m[1] if (m := ACCOUNT_TAG.search(tag)) else ""
+        if program in ("su", "sudo", "passwd") or program and not anyone:
+            rules = [(rx, "account", sev, tmpl) for progs, rx, sev, tmpl in [*ACCOUNT_RULES, *([SUDO_RS_RULE] if anyone else [])] if program in progs.split()]
+            body = re.sub(r"( ; COMMAND=\S+).*", r"\1", body)  # what follows it may be a secret
+        elif not anyone and (tag.endswith(" kernel") or tag == "kernel"):
             rules = KERNEL_RULES
         else:
             return
         for rx, event, sev, tmpl in rules:
-            m = rx.search(body)
+            m = rx.search(text)
             if m:
                 what = tmpl.format(*m.groups())
                 if tmpl.startswith("Disk") and (disk := DISK.search(body)):
                     what += f" ({disk[0]})"
-                key = f"acct:{self.host_id}:{m.group(0)}" if event == "account" else f"kern:{self.host_id}:{what}"  # another program or disk is news
+                key = f"{'acct' if event == 'account' else 'kern'}:{self.host_id}:{what}"  # another account, program or disk is news
                 if key not in said[tmpl]:
                     said[tmpl].add(key)
                     if len(said[tmpl]) <= MAX_ALERTS:
@@ -617,7 +635,7 @@ class Watcher:
                 return
 
     def _more_alerts(self, host_name: str, said: dict[str, set[str]]) -> None:
-        for _, event, sev, tmpl in [(rx, "account", sev, tmpl) for rx, sev, tmpl in ACCOUNT_RULES] + KERNEL_RULES:
+        for event, sev, tmpl in dict.fromkeys([("account", *r[2:]) for r in ACCOUNT_RULES] + [r[1:] for r in KERNEL_RULES]):
             n = len(said[tmpl])
             if n > MAX_ALERTS:
                 notify(event, sev, f"{n - MAX_ALERTS} more on {host_name}: {tmpl.format('...', '...')}",
@@ -652,6 +670,7 @@ def forget(host_id: int) -> None:
     from . import engine, sensors
 
     engine.agent_shields.pop(host_id, None)
+    _shield_cache.pop(host_id, None)  # (the next new server can get the same number)
     sensors.restart(host_id)  # a deleted or changed server stops being a sensor
     w = _watchers.pop(host_id, None)
     if w:

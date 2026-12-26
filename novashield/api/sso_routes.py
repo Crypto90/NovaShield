@@ -18,7 +18,8 @@ from sqlalchemy.orm import Session
 from .. import oidc, webauthn
 from ..audit import audit, audit_refused
 from ..config import get_settings
-from ..auth import Principal, client_ip, create_session, require, session_principal, step_up, throttle
+from ..auth import (ROLE_LEVEL, SSO_DAYS, Principal, client_ip, create_session, only_admin, recheck_session, require,
+                    session_principal, sso_days, step_up, throttle)
 from ..crypto import hash_password
 from ..db import DbRoute, get_db
 from ..models import Passkey, User, utcnow
@@ -94,6 +95,7 @@ def passkey_register_finish(body: PasskeyFinishIn, request: Request, p: Principa
         raise HTTPException(400, f"passkey not accepted: {exc}") from exc
     if db.query(Passkey).filter(Passkey.credential_id == res["credential_id"]).first():
         raise HTTPException(409, "this passkey is already registered")
+    recheck_session(db, request)
     db.add(Passkey(user_id=p.user_id, credential_id=res["credential_id"], public_key=res["public_key"], sign_count=res["sign_count"],
                    name=body.name.strip() or "Passkey", rp_id=ch["rp_id"], backed_up=res["backed_up"]))
     audit(db, p.username, "passkey.added", body.name, ch["rp_id"], ip=p.ip)
@@ -153,6 +155,13 @@ def passkey_login_finish(body: PasskeyLoginIn, request: Request, response: Respo
         audit_refused("?", "login.passkey_failed", str(exc)[:100], ip=ip)
         raise HTTPException(401, f"passkey sign-in failed: {exc}") from exc
     throttle.success(attempt)
+    if user.oidc_sub:  # the provider has the last word about this account, so it is asked from time to time
+        if sso_days(db, user) <= 0 and not only_admin(db, user):
+            db.rollback()  # the audit entry is written on its own
+            audit_refused(user.username, "login.passkey_failed", user.username, f"no single sign-on for {SSO_DAYS} days", ip=ip)
+            raise HTTPException(403, f"your last single sign-on was {SSO_DAYS} or more days ago: sign in that way once, then this passkey "
+                                     "works again - or ask an admin for an account with a password")
+        user.last_sso = user.last_sso or utcnow()  # not known from before 0.6.4: the days count from now on
     _login(db, user, request, response, f"passkey {k.name}")
     db.commit()
     return _user_out(user)
@@ -216,12 +225,18 @@ async def oidc_callback(request: Request, code: str = "", state: str = "", error
     except httpx.HTTPError as exc:
         log.warning("single sign-on: the provider did not answer: %s", exc)
         return _bounce("/?sso_error=start")
-    role = oidc.map_role(cfg, claims)
     new_admin = False
     sub = f"{cfg['issuer']}|{claims.get('sub')}"
     user = db.query(User).filter(User.oidc_sub == sub).first()
+    role = oidc.map_role(cfg, claims, user.role if user is not None and user.role in ROLE_LEVEL else None)
+    keep = user is not None and role != "admin" and only_admin(db, user)
     if role is None:
-        return await refused(oidc.username_for(claims), "login.sso_denied", "no NovaShield role for this account", "no_role")
+        if user is not None and user.role in ROLE_LEVEL and not keep:  # its sessions, API tokens and passkeys count again when it gets a role
+            audit(db, "sso", "user.role_synced", user.username, f"{user.role} -> none", ip=ip)
+            user.role = "none"
+            db.commit()
+        return await refused(oidc.username_for(claims), "login.sso_denied", "no NovaShield role for this account"
+                             + (" - it stays admin, no other admin could sign in" if keep else "") + oidc.unverified(cfg, claims), "no_role")
     if user is None:
         if not cfg["auto_create"]:
             return await refused(oidc.username_for(claims), "login.sso_denied", "account not provisioned", "not_linked")
@@ -235,12 +250,15 @@ async def oidc_callback(request: Request, code: str = "", state: str = "", error
         db.flush()
         new_admin = role == "admin"
         audit(db, "sso", "user.created", name, f"{role} via {cfg['issuer']}", ip=ip)
+    elif keep:
+        audit(db, "sso", "user.role_kept", user.username, f"the provider says {role}, but no other admin could sign in", ip=ip)
     elif user.role != role:
         audit(db, "sso", "user.role_synced", user.username, f"{user.role} -> {role}", ip=ip)
         user.role = role
         new_admin = role == "admin"
     page = _bounce("/")
     page.delete_cookie(OIDC_COOKIE, path="/api/auth/oidc")
+    user.last_sso = utcnow()
     _login(db, user, request, page, f"SSO {cfg['issuer']}")
     db.commit()
     if new_admin:
@@ -269,6 +287,7 @@ async def sso_put(values: dict[str, Any], request: Request, p: Principal = Depen
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(400, f"cannot read the provider configuration: {exc}") from exc
         out = oidc.set_config(db, values)
+    recheck_session(db, request)
     audit(db, p.username, "sso.updated", out["issuer"], ", ".join(k for k in values if k != "client_secret"), ip=p.ip)
     db.commit()
     account_notice("single sign-on settings changed", p.username)

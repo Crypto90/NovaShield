@@ -281,3 +281,27 @@ def test_remove_from_host_per_access_mode(monkeypatch):
     calls.clear()
     out = asyncio.run(engine.remove_from_host(host({"mode": "agent", "tier": "protect"})))
     assert "sudo novashield-gate uninstall" in out and calls == []  # NovaShield has no access to agent servers
+
+
+def test_a_server_that_does_not_answer_is_finished_by_hand(monkeypatch):
+    import asyncio
+
+    from novashield import engine
+    from novashield.api import host_routes
+
+    async def nobody(host_id, purpose="scan"):
+        raise engine.SSHError("cannot reach 192.0.2.81:22")
+
+    monkeypatch.setattr(engine, "open_host", nobody)
+    said = {}
+    for mode in ("gate", "legacy"):  # without the gate there is no such command
+        with session_scope() as db:
+            h = Host(name=f"gone-{mode}", address="192.0.2.81", kind="linux", options={"access": {"mode": mode}})
+            db.add(h)
+            db.flush()
+            hid = h.id
+        said[mode] = asyncio.run(host_routes._cleanup_host(hid, uninstall=True))
+        with session_scope() as db:
+            db.delete(db.get(Host, hid))
+    assert said == {"gate": "not removed: cannot reach 192.0.2.81:22; finish on the server with: sudo novashield-gate uninstall",
+                    "legacy": "not removed: cannot reach 192.0.2.81:22"}

@@ -48,8 +48,8 @@ function authShell(inner) {
 
 function showSetup() {
   root().innerHTML = authShell(html`
-    <div class="notice">First start: create the administrator account. The one-time <b>setup token</b> is printed in the
-    NovaShield log (<code>docker compose logs novashield</code>) and stored in <code>data/setup-token.txt</code>.</div>
+    <div class="notice">First start: create the administrator account. The one-time <b>setup token</b> is in the file
+    <code>setup-token.txt</code> of NovaShield's data folder: <code>docker exec novashield cat /data/setup-token.txt</code></div>
     <form data-form="setup">
       <div class="field"><label>Setup token</label><input name="token" required autocomplete="off"></div>
       <div class="field"><label>Admin username</label><input name="username" value="admin" required></div>
@@ -147,41 +147,61 @@ async function refreshBadges() {
   } catch { /* ignore */ }
 }
 
-export async function renderPage(silent = false) {
+let turn = 0, opening = false, drawn = "";  // opening: the page that was called up is not on the screen yet; drawn: its forms as they were filled
+const entered = (main) => JSON.stringify([...main.querySelectorAll("form")].map(formData));
+const boxes = (main) => [...main.querySelectorAll(".card, .table-wrap, [data-keep-scroll]")];
+
+// Nobody would lose what is typed, chosen or shown in a dialog when the page is drawn again
+function untouched(main) {
+  const el = document.activeElement;
+  const typing = el && ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) && main.contains(el);
+  return !document.querySelector(".modal-bg") && !typing && !document.hidden && entered(main) === drawn;
+}
+
+function draw(main, page, data, params) {
+  const scroll = opening ? [] : boxes(main).map((e) => [e.scrollLeft, e.scrollTop]);
+  const unfolded = opening ? [] : [...main.querySelectorAll("details[data-key][open]")].map((e) => e.dataset.key);
+  state.data = data;
+  main.innerHTML = page.view(data, params, state).s;
+  applyBars(main);
+  if (page.mount) page.mount(main, data, params, state);
+  main.querySelectorAll("details[data-key]").forEach((e) => { e.open = unfolded.includes(e.dataset.key); });
+  boxes(main).forEach((e, i) => { if (scroll[i]) [e.scrollLeft, e.scrollTop] = scroll[i]; });
+  document.title = `${page.title ? (typeof page.title === "function" ? page.title(data) : page.title) + " · " : ""}NovaShield`;
+  drawn = entered(main);
+}
+
+// silent: the page is there already; timed: nobody asked for it, it is only drawn while that disturbs nobody
+export async function renderPage(silent = false, timed = false) {
   const { page, key, params } = parseHash();
   const main = document.getElementById("main");
+  clearInterval(state.timer);
   if (!main) return;
+  const mine = ++turn;  // an answer that comes after the next call belongs to a page nobody looks at any more
   if (!silent) {
-    state.page = page; state.params = params;
+    opening = true; state.page = page; state.params = params;
     document.querySelectorAll(".nav a").forEach((a) => a.classList.toggle("active", a.getAttribute("href") === `#/${key}` || (key === "dashboard" && a.getAttribute("href") === "#/dashboard")));
   }
   try {
     const data = await page.load(params, state);
-    if (state.page !== page) return;
-    state.data = data;
-    const keep = silent ? main.querySelector("[data-keep-scroll]") : null;
-    const scroll = keep ? keep.scrollTop : 0;
-    main.innerHTML = page.view(data, params, state).s;
-    applyBars(main);
-    if (page.mount) page.mount(main, data, params, state);
-    const k2 = main.querySelector("[data-keep-scroll]");
-    if (k2 && silent) k2.scrollTop = scroll;
-    document.title = `${page.title ? (typeof page.title === "function" ? page.title(data) : page.title) + " · " : ""}NovaShield`;
+    if (mine !== turn) return;
+    if (!timed || opening || untouched(main)) draw(main, page, data, params);
   } catch (e) {
-    if (e.status === 401) return;
-    if (!silent) main.innerHTML = html`<div class="card"><h2>Could not load this page</h2><p class="muted">${e.message}</p></div>`.s;
+    if (mine !== turn || e.status === 401) return;
+    if (opening) { main.innerHTML = html`<div class="card"><h2>Could not load this page</h2><p class="muted">${e.message}</p></div>`.s; drawn = entered(main); }
   }
-  clearInterval(state.timer);
+  opening = false;
   const every = typeof page.refresh === "function" ? page.refresh(state.data) : page.refresh;
-  if (every) {
-    state.timer = setInterval(() => {
-      const active = document.activeElement;
-      const typing = active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName) && main.contains(active);
-      if (!document.querySelector(".modal-bg") && !typing && !document.hidden) renderPage(true);
-    }, every);
-  }
+  if (every) state.timer = setInterval(() => { if (untouched(main)) renderPage(true, true); }, every);
 }
 export const reload = () => renderPage(true);
+
+// Go to a page and show something there: a change of page closes the dialogs that are open.
+export function goAndShow(hash, show) {
+  if (location.hash === hash) return show();
+  window.addEventListener("hashchange", show, { once: true });
+  location.hash = hash;
+}
 
 async function boot() {
   try {

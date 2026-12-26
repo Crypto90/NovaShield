@@ -61,18 +61,18 @@ def test_an_unreachable_server_is_not_scanned_at_every_tick(monkeypatch, only):
     opened = connect(monkeypatch, SSHError("connection refused"))
     for _ in range(10):
         tick()
-    assert [p for _, p in opened] == ["scan", "probe"]  # one attempt each, the probe is the next look at it
+    assert [p for _, p in opened] == ["scan", "probe", "probe"]  # the probe is the next look at it, and decides at its second attempt
     assert scans(hid) == [("failed", "connection refused")] and host(hid).status == "offline"
     for _ in range(3):
         later(hid, 6)
         tick()
-    assert [p for _, p in opened][2:] == ["probe"] * 3  # while it is down the probes look whether it is back
+    assert [p for _, p in opened][3:] == ["probe"] * 3  # while it is down the probes look whether it is back
     later(hid, 6 * 60)
     for _ in range(3):
         tick()
-    assert [p for _, p in opened][5:] == ["scan", "probe"] and host(hid).scan_fails == 1  # what fails while it is down does not count
+    assert [p for _, p in opened][6:] == ["scan", "probe"] and host(hid).scan_fails == 1  # what fails while it is down does not count
     with session_scope() as db:
-        assert db.query(HealthSample).filter(HealthSample.host_id == hid).count() == 7
+        assert db.query(HealthSample).filter(HealthSample.host_id == hid).count() == 6
 
 
 def test_a_server_that_is_back_is_scanned_without_waiting(monkeypatch, only):
@@ -80,7 +80,7 @@ def test_a_server_that_is_back_is_scanned_without_waiting(monkeypatch, only):
     hid = add_host("back", status="online", last_scan_at=utcnow() - timedelta(hours=7), last_seen=utcnow())
     only(hid)
     connect(monkeypatch, SSHError("connection refused"))
-    for minutes in (0, 6, 361, 361, 1):
+    for minutes in (0, 1, 6, 361, 361, 1):
         later(hid, minutes) if minutes else None
         tick()
     assert host(hid).scan_fails == 1 and host(hid).status == "offline" and len(scans(hid)) == 3
@@ -460,7 +460,9 @@ def windows(**changes) -> str:
     {"av": [None]}, {"av": "Other AV"}, {"admins": [None, 5]}, {"os": "Windows"}, {"failedLogons": {"ip": "192.0.2.77", "count": "3"}},
     {"failedLogons": [{"ip": "192.0.2.77", "count": 1e30}, {"ip": "192.0.2.77", "count": "1,5"}, None, 7]}, {"now": "abc"}, {"now": float("inf")},
     {"now": float("nan")}, {"health": {"cpu": "x", "memTotalMB": "8,000", "memFreeMB": 10, "disks": {"name": "C:", "size": "1", "free": None}}},
-    {"listening": [{"proto": "tcp", "addr": "0.0.0.0", "port": "http"}]}, {"defender": {"enabled": True, "realtime": True, "sigAgeDays": "old"}}])
+    {"listening": [{"proto": "tcp", "addr": "0.0.0.0", "port": "http"}]}, {"defender": {"enabled": True, "realtime": True, "sigAgeDays": "old"}},
+    {"ssh": [None, 5, "x sshd: Failed password for \ud83d from 192.0.2.77 port 1 ssh2"], "sshFailures": "many", "sshOther": [], "failedNoAddress": -1, "users": {}},
+    {"ssh": {"a": 1}, "avNotOn": [None], "firewallService": 4, "uac": {"enabled": []}, "rdp": "on"}])
 def test_windows_reports_with_unusual_types(monkeypatch, changes):
     notes(monkeypatch)
     hid = add_host("win", kind="windows")
@@ -512,7 +514,7 @@ def test_a_windows_server_that_answers_nonsense_shows_an_error_once(monkeypatch)
         asyncio.run(engine.scan_host(hid))
     assert host(hid).status == "error" and [s for s, _ in scans(hid)] == ["failed"] * 3
     assert [(e, s) for e, s, _ in sent] == [("host_down", "medium")] and "could not be scanned" in sent[0][2]
-    connect(monkeypatch, Server(windows()))
+    connect(monkeypatch, Server(windows(uac={"enabled": False})))
     asyncio.run(engine.scan_host(hid))
     assert host(hid).status == "online" and host(hid).scan_fails == 0 and [t.split(" of ")[0] for _, _, t in sent[1:]] == ["First scan"]
 

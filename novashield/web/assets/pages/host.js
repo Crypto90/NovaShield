@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { html, raw, get, post, put, patch, del, gauge, lineChart, gradeBadge, sevBadge, statusIcon, healthPill, statusDot, scoreBar,
   ago, dt, dur, num, pct, bytesMB, toast, modal, closeModal, confirmDialog, formData, csv, KIND_LABEL, CAT_ICON } from "../lib.js";
-import { state, reload } from "../app.js";
-import { hostFormView, hostFormActions, hostFormChanges, saveHostForm, openEditHost, showAgentSetup, HOST_KIND_LABEL } from "./hosts.js";
+import { state, reload, goAndShow } from "../app.js";
+import { hostFormView, hostFormActions, hostFormChanges, saveHostForm, openEditHost, showAgentSetup, showAnswers, HOST_KIND_LABEL } from "./hosts.js";
 
 const TABS = [["overview", "Overview"], ["inventory", "Inventory"], ["findings", "Findings"], ["vulns", "Updates & CVEs"], ["network", "Network & Port Guard"],
   ["containers", "Containers"], ["attacks", "Attacks"], ["jobs", "Jobs"], ["history", "History"]];
@@ -14,6 +14,7 @@ const KIND_TABS = {
   endpoint: ["overview", "findings", "network", "attacks", "history"],
   portainer: ["overview", "inventory", "findings", "containers", "history"],
 };
+const updatesUnknown = (d) => (d.findings || []).some((x) => x.check_id === "UPD-001" && x.status === "na");
 const tabsFor = (h) => KIND_TABS[h.kind] || ["overview", "inventory", "findings", "network", "history"];
 const RISKY_PORTS = new Set([21, 23, 135, 139, 161, 445, 1433, 1521, 1883, 2375, 3306, 3389, 5000, 5432, 5900, 5984, 6379, 8086, 9000, 9200, 10250, 11211, 27017]);
 const SEV_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
@@ -178,10 +179,8 @@ export default {
         m.querySelector("#del-go").disabled = true;
         try {
           const r = await del(`/hosts/${h.id}?cleanup=${mode !== "none"}&uninstall=${mode === "uninstall"}`);
-          closeModal(); location.hash = "#/hosts";
-          if (r.cleanup) modal(html`<h2>${h.name} deleted</h2><p class="muted">On the server:</p><pre>${r.cleanup.split("; ").join("\n")}</pre>
-            <div class="foot"><button class="btn primary" data-action="close">OK</button></div>`);
-          else toast(`Deleted ${h.name}`, "ok");
+          closeModal();
+          goAndShow("#/hosts", () => showAnswers(`Deleted ${h.name}`, { [h.id]: r.cleanup }, [h]));
         } catch (e) { toast(e.message, "err"); m.querySelector("#del-go").disabled = false; }
       };
     },
@@ -213,6 +212,10 @@ export default {
     },
     async runPlaybook(el) { await openPlaybookDialog(state.data.host, el.dataset.pb || ""); },
     async fix(el) { await openPlaybookDialog(state.data.host, el.dataset.pb); },
+    async confirmChange(el) {
+      try { await post(`/findings/${el.dataset.id}/confirm`); toast("Confirmed - not listed any more from the next scan on", "ok"); }
+      finally { reload(); }
+    },
     async accept(el) {
       const x = state.data.findings.find((f) => f.id === Number(el.dataset.id));
       const named = (x.items || []).filter((i) => i !== "*");
@@ -447,18 +450,21 @@ const TAB_VIEWS = {
     ];
     const failing = d.findings.filter((x) => x.status === "fail" && !x.accepted && x.category !== "health")
       .sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity]).slice(0, 6);
+    const changed = d.findings.filter((x) => x.check_id.startsWith("CHG-") && x.status === "warn" && !x.accepted);
     return html`
     <div class="grid" style="grid-template-columns: 300px 1fr; margin-bottom:16px">
       <div class="card glow"><h4>Security score</h4>${gauge(h.score, h.grade)}
         <div class="small muted" style="margin-top:8px">Health ${h.health_score ?? "–"} · ${d.scan ? `${(d.scan.summary.counts || {}).critical || 0} critical, ${(d.scan.summary.counts || {}).high || 0} high open` : "not scanned yet"}</div></div>
       <div class="card"><h4>Category scores</h4>${Object.keys(cats).length ? html`<div class="grid g2" style="gap:10px 24px">${Object.entries(cats).sort((a, b) => a[1].score - b[1].score).map(([c, v]) => html`
         <a href="#/hosts/${h.id}/findings" style="color:inherit;text-decoration:none"><div class="row" style="gap:8px"><span style="width:22px">${CAT_ICON[c] || "•"}</span><span class="grow">${(h.categories || {})[c] || c}</span>
-        <span class="small ${v.fail ? "st-fail" : v.warn ? "st-warn" : "st-pass"}">${v.fail ? `${v.fail} open` : v.warn ? `${v.warn} warn` : "ok"}</span></div>${scoreBar(v.score)}</a>`)}</div>` : html`<div class="empty">Waiting for the first scan</div>`}</div>
+        <span class="small ${v.fail ? "st-fail" : v.warn ? "st-warn" : "st-pass"}">${v.fail ? `${v.fail} open` : v.warn ? `${v.warn} warn` : "ok"}</span></div>${scoreBar(v.score)}</a>`)}</div>` : html`<div class="empty">${d.scan ? "Nothing was checked" : "Waiting for the first scan"}</div>`}</div>
     </div>
     <div class="grid ${["linux", "windows"].includes(h.kind) ? "g2" : ""}" style="margin-bottom:16px">
       <div class="card"><div class="head"><h3>Fix first</h3><a class="small" href="#/hosts/${h.id}/findings">All findings →</a></div>
         ${failing.length ? failing.map((x) => html`<div class="row" style="padding:7px 0;border-bottom:1px solid rgba(150,165,255,.07)">${sevBadge(x.severity)}<span class="grow">${x.title}</span>
-          ${x.playbook && h.kind === "linux" ? html`<button class="btn sm primary" data-action="fix" data-pb="${x.playbook}">Fix</button>` : ""}</div>`) : html`<div class="empty">Nothing urgent 🎉</div>`}</div>
+          ${x.playbook && h.kind === "linux" ? html`<button class="btn sm primary" data-action="fix" data-pb="${x.playbook}">Fix</button>` : ""}</div>`) : changed.length ? "" : html`<div class="empty">Nothing urgent 🎉</div>`}
+        ${changed.length ? html`<h4 style="margin-top:12px">Changes nobody has confirmed</h4>${changed.map((x) => html`<div class="row" style="padding:7px 0;flex-wrap:nowrap">${sevBadge(x.severity)}<span class="grow" style="min-width:0;overflow-wrap:anywhere">${titleOf(x)}<div class="small muted">${x.evidence.slice(0, 160)}</div></span>
+          <a class="btn sm" href="#/hosts/${h.id}/findings">Look</a></div>`)}` : ""}</div>
       ${!["linux", "windows"].includes(h.kind) ? "" : html`<div class="card">${liveHealth(d)}<h3>Health · 24h</h3>${lineChart(series)}
         <div class="kv" style="margin-top:10px"><div>Load</div><div>${hn.load1 ?? "–"} / ${hn.load5 ?? "–"} / ${hn.load15 ?? "–"} (${hn.nproc || f.nproc || "?"} cores)</div>
         <div>Memory</div><div>${pct(hn.mem_pct)} of ${f.mem_total_mb ? bytesMB(f.mem_total_mb) : "?"}</div>
@@ -471,7 +477,7 @@ const TAB_VIEWS = {
         <div>OS</div><div>${f.os_pretty || h.os_name || "–"}</div><div>Kernel</div><div>${h.kernel || "–"}</div><div>CPU</div><div>${f.cpu_model || "–"}</div>
         <div>Virtualization</div><div>${f.virt || "bare metal / unknown"}</div><div>SSH</div><div class="small">${f.ssh_version || "–"}</div>
         <div>Host key</div><div class="mono small">${h.host_key_fp || "not pinned yet"}</div><div>Packages</div><div>${num(f.package_count)} (${f.pm || "?"})</div>
-        <div>Updates</div><div>${num(f.pending_updates)} pending, <b>${num(f.security_updates)}</b> security</div></div></div>
+        <div>Updates</div><div>${!f.pending_updates && updatesUnknown(d) ? "unknown" : html`${num(f.pending_updates)} pending, <b>${num(f.security_updates)}</b> security`}</div></div></div>
       <div class="card"><h3>Services</h3><div class="kv">
         <div>Firewall</div><div>${f.firewall_active ? html`<span class="pill ok">active</span>` : html`<span class="pill bad">inactive</span>`} ${(f.firewall || []).join(", ")}</div>
         <div>Containers</div><div>${(f.container_runtimes || []).length ? `${f.containers_running} running / ${f.containers_total} (${f.container_runtimes.join(", ")})` : "none"}</div>
@@ -520,7 +526,7 @@ const TAB_VIEWS = {
         <td class="mono small">${v.fixed_version || html`<span class="faint">no fix yet</span>`}</td><td>${v.cvss ?? "–"}</td><td class="small muted">${(v.summary || "").slice(0, 140)}</td></tr>`)}</tbody></table></div></div>` : ""}
       <div class="card"><h3>Pending package updates</h3>${pend.length ? html`<div class="table-wrap"><table><thead><tr><th>Package</th><th>Installed</th><th>Available</th><th>Type</th><th>Advisory</th></tr></thead><tbody>
         ${pend.map((v) => html`<tr><td>${v.package}</td><td class="mono small">${v.installed_version}</td><td class="mono small">${v.fixed_version}</td>
-        <td>${v.security_update ? sevBadge(v.severity === "low" ? "high" : v.severity) : html`<span class="pill">regular</span>`}</td><td class="mono small">${v.vuln_id}</td></tr>`)}</tbody></table></div>` : html`<div class="empty">Up to date ✓</div>`}</div>`;
+        <td>${v.security_update ? sevBadge(v.severity === "low" ? "high" : v.severity) : html`<span class="pill">regular</span>`}</td><td class="mono small">${v.vuln_id}</td></tr>`)}</tbody></table></div>` : html`<div class="empty">${updatesUnknown(d) ? "Unknown - the server could not say which updates are pending" : "Up to date ✓"}</div>`}</div>`;
   },
 
   network(d) {
@@ -586,6 +592,7 @@ const TAB_VIEWS = {
     if (!Object.keys(c.runtimes || {}).length) return html`<div class="card empty">No Docker or Podman found on this host.</div>`;
     return html`<div class="card"><div class="head"><h3>Containers · ${Object.entries(c.runtimes).map(([k, v]) => `${k} ${v}`).join(", ")}</h3>
       ${d.host.kind === "linux" ? html`<button class="btn sm" data-action="fix" data-pb="docker_hardening">Harden Docker daemon</button>` : ""}</div>
+      ${(c.unread || []).length ? html`<p class="small muted">Not all containers could be read: ${c.unread.join(", ")} did not answer or ended with an error.</p>` : ""}
       <div class="table-wrap"><table><thead><tr><th>Name</th><th>Image</th><th>State</th><th>Ports</th><th>Risk flags</th><th>Image age</th></tr></thead><tbody>
       ${list.map((x) => {
         const flags = [];
@@ -636,16 +643,20 @@ const TAB_VIEWS = {
   },
 };
 
+// what nobody has confirmed stays listed: found by this scan or by one before it
+const titleOf = (x) => (x.check_id.startsWith("CHG-") && x.status === "warn" ? x.title.replace(" since last scan", "") : x.title);
+
 function findingRow(x, h) {
   const open = x.status === "fail" || x.status === "warn";
-  return html`<details class="finding ${x.accepted ? "accepted" : ""}">
-    <summary>${statusIcon(x.status)}${sevBadge(x.severity)}<span>${x.title}${x.accepted ? html` <span class="pill">accepted risk</span>` : ""}
+  return html`<details class="finding ${x.accepted ? "accepted" : ""}" data-key="${x.check_id} ${x.title}">
+    <summary>${statusIcon(x.status)}${sevBadge(x.severity)}<span>${titleOf(x)}${x.accepted ? html` <span class="pill">${x.check_id.startsWith("CHG-") ? "confirmed" : "accepted risk"}</span>` : ""}
       ${x.detail && open ? html`<div class="small muted">${x.detail.slice(0, 160)}</div>` : ""}</span>
       <span class="row" style="gap:6px">${open && x.playbook && h.kind === "linux" ? html`<button class="btn sm primary" data-action="fix" data-pb="${x.playbook}">Fix</button>` : ""}<span class="faint small mono">${x.check_id}</span></span></summary>
     <div class="body">${x.detail ? html`<div class="kv"><div>Details</div><div>${x.detail}</div></div>` : ""}
-      ${x.evidence ? html`<div class="kv"><div>Evidence</div><div class="mono small">${x.evidence}</div></div>` : ""}
+      ${x.evidence ? html`<div class="kv"><div>Evidence</div><div class="mono small" style="overflow-wrap:anywhere">${x.evidence}</div></div>` : ""}
       ${x.remediation ? html`<div class="kv"><div>Remediation</div><div>${x.remediation}</div></div>` : ""}
-      ${open && !x.accepted ? html`<div class="row" style="margin-top:8px"><button class="btn sm" data-action="accept" data-id="${x.id}">Accept risk ...</button></div>` : ""}
+      ${open && !x.accepted ? html`<div class="row" style="margin-top:8px">${x.check_id.startsWith("CHG-") ? html`<button class="btn sm primary" data-action="confirmChange" data-id="${x.id}">Confirm: this was me</button>
+        <span class="small muted">Until then it stays listed, and in the weekly report.</span>` : ""}<button class="btn sm" data-action="accept" data-id="${x.id}">Accept risk ...</button></div>` : ""}
     </div></details>`;
 }
 

@@ -85,10 +85,10 @@ class Lab:
         return text
 
     def install(self, name: str, text: str | None = None) -> Path:
-        f = self.lib / name
-        f.write_text(self.redirect(gate.files()[name] if text is None else text))
-        f.chmod(0o755)
-        return f
+        f, new = self.lib / name, self.lib / f".new-{name}"  # (written beside it: the one that is there may just be starting)
+        new.write_text(self.redirect(gate.files()[name] if text is None else text))
+        new.chmod(0o755)
+        return new.replace(f)
 
     def tool(self, name: str, body: str = "exit 0", log: bool = True) -> None:
         f = self.bin / name

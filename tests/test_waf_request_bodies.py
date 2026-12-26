@@ -17,6 +17,7 @@ import urllib.parse
 import pytest
 
 from novashield.remediation import playbooks as pbs
+from ports import free_port
 
 KB, MB = 1000, 1000 * 1000
 FORM, JSON, UPLOAD, RAW = "application/x-www-form-urlencoded", "application/json", "multipart/form-data; boundary=XX", "application/octet-stream"
@@ -56,12 +57,6 @@ class App(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def _port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 @pytest.fixture(scope="module")
 def app():
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), App)
@@ -71,13 +66,13 @@ def app():
 
 
 class Waf:
-    def __init__(self, tmp, kind, app, mode="On", rules=(), allow=(), paranoia=1, first=False):
-        self.port, self.log, self.errors = _port(), tmp / "audit.log", tmp / "err.log"
+    def __init__(self, tmp, kind, app, mode="On", rules=(), allow=(), paranoia=1, first=False, more=""):
+        self.port, self.log, self.errors = free_port(), tmp / "audit.log", tmp / "err.log"
         policy = pbs.waf_policy_clean({"rules": list(rules)})["rules"]
         main = pbs._waf_base(mode, paranoia, 5, [], policy, server=kind, first=first).replace(f"{pbs.WAF_LOG_DIR}/audit.log", str(self.log))
         (tmp / "allow.conf").write_text(pbs._waf_allow(list(allow)) + "\n")
         # (mod_security 2 reads what comes after the CRS in a file of its own)
-        (tmp / "main.conf").write_text(main + "\n" + WORD + ("" if kind == "nginx" else "\n".join(pbs._waf_last(False))) + "\n")
+        (tmp / "main.conf").write_text(main + "\n" + WORD + more + ("" if kind == "nginx" else "\n".join(pbs._waf_last(False))) + "\n")
         if kind == "nginx":
             exe = shutil.which("nginx") or "/usr/sbin/nginx"
             if not NGINX_MODULE or not os.path.exists(exe):
@@ -195,6 +190,13 @@ def test_a_long_text_in_a_large_body_goes_without_the_slow_rules(waf):
         assert w.send("t=" + "a" * n + "slow-word") == w.send("<a>" + "x" * n + "slow-word</a>", "text/xml") == (403, None), n
 
 
+def test_a_field_an_application_exclusion_names_stays_excluded(waf):
+    """Also next to a long text: an editor sends the rest of the page with the section it saves."""
+    w = waf(more='SecAction "id:1004,phase:1,pass,nolog,t:none,ctl:ruleRemoveTargetById=932100;ARGS:wikitext"\n')
+    for n in (10 * KB, 40 * KB, 110 * KB):
+        assert [w.send(f"{field}=slow-word&suffix=" + "a" * n)[0] for field in ("wikitext", "q")] == [200, 403], n
+
+
 @pytest.mark.parametrize("size", [21 * KB, 110 * KB, 140 * KB, 400 * KB])
 def test_the_slow_rules_read_everything_but_a_long_text(waf, size):
     w, long, word = waf(), "a" * size, "slow-word"
@@ -247,7 +249,8 @@ def test_forms_the_application_may_read_otherwise_are_refused(waf):
 def test_a_file_is_not_read_as_a_request(waf, method, path):
     """Programs name the type of the file they send, also when it is JSON or XML."""
     w = waf()
-    for body, ctype in ((json.dumps(list(range(1500))), JSON), ('{"a": 1 /* x */}', JSON), ('{"a": 1}\n{"a": 2}\n', JSON), ("\ufeff{}", JSON), ("<a><b></a>", "text/xml"), LARGE["json"], LARGE["xml"]):
+    for body, ctype in ((json.dumps(list(range(1500))), JSON), ('{"a": 1 /* x */}', JSON), ('{"a": 1}\n{"a": 2}\n', JSON), ("\ufeff{}", JSON), ("<a><b></a>", "text/xml"), LARGE["json"], LARGE["xml"],
+                        ("\1\2", UPLOAD), ("\1\2" * 400 * KB, UPLOAD), ("\1\2" * 400 * KB, FORM)):
         size = len(body.encode())
         assert w.send(body, ctype, path, method) == w.send(body, ctype, path, method, chunked=True) == (200, size), body[:20]
     assert w.send("{}", JSON, path.partition("?")[0] + "?q=forbidden-word", method) == (403, None)
@@ -301,9 +304,33 @@ def test_detection_shows_what_blocking_would_refuse(waf, kind, mode):
     assert ids.count("109010") >= 3 and {"200002", "200007"} <= set(ids)
     for body, ctype, chunked in ((*TICKET, False), (*TICKET, True), *((*x, True) for x in LARGE.values()), ("t=" + "a" * 9 * MB, FORM, True)):
         assert w.send(body, ctype, chunked=chunked) == (200, len(body)), (ctype, chunked)
-    if kind == "apache":  # (nginx has no limit of its own for the text in a form with files; XML without a length is not read)
-        seen = [shield.parse_web_line(json.dumps(e), shield.utcnow())[0] for e in w.entries(10)[5:]]
-        assert ["[109010]" in e.sample for e in seen] == [True] * 5
+    n = 5 if kind == "apache" else 6  # (Apache does not read XML that names no length)
+    seen = [shield.parse_web_line(json.dumps(e), shield.utcnow())[0] for e in w.entries(5 + n)[5:]]
+    assert ["[109010]" in e.sample for e in seen] == [True] * n
+
+
+def test_a_form_with_too_much_text_is_one_short_entry(waf):
+    """Text and files together may have more. The rules read it nowhere: neither where it is refused nor where the WAF only detects."""
+    from novashield import shield
+
+    body = upload(MB, b"forbidden-word counted-word heavy-word" + b"\1" * 600 * KB)
+    for mode, status in (("On", 413), ("DetectionOnly", 200)):
+        w = waf(mode=mode)
+        assert w.send(body, UPLOAD)[0] == status
+        entry = json.dumps(w.entries()[0])
+        ev = shield.parse_web_line(entry, shield.utcnow())[0]
+        assert ev.kind == "waf_body" and "[109010]" in ev.sample and len(entry) < 3000
+
+
+def test_the_work_of_a_rule_on_one_text_has_a_limit(waf, kind):
+    """In general, and on nginx for a row of signs that is no tag."""
+    w = waf(more='SecRule ARGS "@contains <<<<" "id:941160,phase:2,deny,status:403,log,auditlog,msg:\'tag\',t:none,t:urlDecodeUni,t:htmlEntityDecode"\n'
+                 'SecRule ARGS "@rx ^(?:a|aa)+$" "id:1003,phase:2,deny,status:403,log,auditlog,msg:\'row\'"\n')
+    for sign in ("<", "&lt;", "%3C"):  # as the rule sees it
+        assert [w.send(f"t={urllib.parse.quote(sign * n)}")[0] for n in (100, 300)] == [403, 200 if kind == "nginx" else 403], sign
+    started = time.monotonic()
+    assert w.send("t=" + "a" * 10)[0] == 403 and w.send("t=" + "a" * 60 + "b")[0] == 200
+    assert time.monotonic() - started < 20
 
 
 def test_an_excluded_path_gets_its_bodies_whole(waf):
@@ -347,6 +374,8 @@ def test_an_entry_in_the_log_names_the_rules_and_stays_short(waf, kind, mode, st
     for i, (body, rule) in enumerate((
             (fields(20, "counted-word"), 1001), (fields(150, "counted-word"), 1001), (fields(500, "counted-word"), 0),
             (fields(15, "counted-word" + "x" * 30 * KB), 1001), (fields(1, "heavy-word"), 1002),
+            (fields(10, "counted-word") + "x" * 60 * KB, 1001),  # an article with its pictures in two fields can have as many
+            (fields(11, "counted-word") + "x" * 60 * KB, 1001 if kind == "apache" else 0),
             (fields(1, "heavy-word" + "x" * 60 * KB), 1002 if kind == "apache" else 0))):  # Apache writes the beginning of a text only
         assert w.send(body)[0] == status
         entry = json.dumps(w.entries(i + 1)[i])

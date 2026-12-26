@@ -3,7 +3,8 @@
 # NovaShield realtime stream. Read-only: follows the attack-relevant logs and reports health metrics
 # every 10 seconds, so alarms fire within seconds instead of at the next 5-minute probe.
 # Output lines:  W <web log line>   S <auth/kernel log line>   A <failed login of a self-hosted service>
-#                M <metrics>   H (heartbeat)   T <epoch> direct|bulk <path>  (a trap file was opened)
+#                P <what su, sudo or passwd says about an account>   M <metrics>   H (heartbeat)
+#                T <epoch> direct|bulk <path>  (a trap file was opened)
 export LC_ALL=C
 has() { command -v "$1" >/dev/null 2>&1; }
 # A command that can hang (docker, or anything on a network mount whose server is gone) gets a time limit: SECONDS COMMAND...
@@ -38,7 +39,7 @@ CUT='
   BEGIN {
     BS = "\\\\\\\\"; while (length(BS) < 4096) BS = BS BS
     i = split("ts time time_stamp status user_id client_ip remote_ip remote_address remoteaddr method uri request request_line headers " \
-              "transaction response http_code producer secrules_engine audit_data messages message details ruleid log parts", x, " ")
+              "transaction response http_code producer secrules_engine components audit_data messages message details ruleid data log parts", x, " ")
     for (; i > 0; i--) WANT[x[i]] = 1
     HEAD["user-agent"] = HEAD["referer"] = 1
   }
@@ -102,7 +103,7 @@ CUT='
         } else if (c != ":" && c != " " && !skip) out = out c
       }
       if (P >= N) break
-      t = text(a, k == "log" ? 16400 : (k == "message" || name[d] == "messages") ? 900 : 4400)  # (with \" for each quote in it)
+      t = text(a, k == "log" ? 16400 : k == "data" ? 200 : (k == "message" || name[d] == "messages") ? 900 : 4400)  # (with \" for each quote in it)
       if (iskey) {
         iskey = 0; k = tolower(t)
         if (!skip) {
@@ -131,7 +132,8 @@ pfx() {
     printf '%s %s\n' "$1" "$l" || exit 0
   done
 }
-WEB=$(ls /var/log/nginx/*access*.log /var/log/apache2/*access*.log /var/log/httpd/*access*log /var/log/caddy/*.log /var/log/novashield-waf/audit.log 2>/dev/null | sort -u | head -13)
+WEB=$(ls /var/log/novashield-waf/audit.log 2>/dev/null
+  ls -td /var/log/nginx/*access*.log /var/log/apache2/*access*.log /var/log/httpd/*access*log /var/log/caddy/*.log 2>/dev/null | head -200)
 [ -n "$WEB" ] && tail -n0 -q -F $WEB 2>/dev/null | pfx W &
 # Journal fields set by journald itself, not by the sender: the program name (_COMM) AND root (_UID=0), or the
 # kernel transport. A local user can name a process "sshd" or call logger -t sshd - but cannot log as uid 0.
@@ -144,6 +146,15 @@ if [ $JOURNAL = 1 ]; then
   journalctl -f -n0 -q -o short-iso _UID=0 _COMM=sshd _COMM=sshd-session _COMM=sshd-auth _COMM=sudo _COMM=su \
     _COMM=useradd _COMM=usermod _COMM=groupadd _COMM=gpasswd _COMM=passwd _COMM=chpasswd \
     + _TRANSPORT=kernel 2>/dev/null | pfx S &
+  # su, sudo and passwd log under the account that started them, so every account can write such a line. They have a prefix of their
+  # own: NovaShield reads nothing from them but failed attempts and changed passwords. Only those are sent, without the command.
+  # (sudo-rs has no line for failed attempts, only that of PAM - which the other sudo also has when a password was mistyped once)
+  RS="FAILED SU "; case "$(readlink -f "$(command -v sudo 2>/dev/null)" 2>/dev/null)" in */cargo/*|*sudo-rs) RS="pam_unix(sudo:auth): authentication failure;" ;; esac
+  journalctl -f -n0 -q -o short-iso SYSLOG_IDENTIFIER=su SYSLOG_IDENTIFIER=sudo SYSLOG_IDENTIFIER=passwd 2>/dev/null | while IFS= read -r l; do
+    case "$l" in
+      *"FAILED SU "*|*"incorrect password attempt"*|*" : user NOT "*|*"password changed for "*|*"$RS"*) printf 'P %.2000s\n' "${l%% ; COMMAND=*}" || exit 0 ;;
+    esac
+  done &
 else  # no journal: syslog files (any local user can write to them through logger - weaker)
   F=$(ls /var/log/auth.log /var/log/secure /var/log/kern.log 2>/dev/null | head -3)
   [ -n "$F" ] && tail -n0 -q -F $F 2>/dev/null | pfx S &

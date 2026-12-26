@@ -140,20 +140,20 @@ async def run(token: str, actor: str, logged_in_role: str | None = None) -> str:
 
 
 async def _execute(action: str, params: dict[str, Any], actor: str, role: str | None = None) -> str:
-    from . import ai, realtime
-    from .models import AIPendingAction, ThreatIP
+    from . import ai, realtime, shield
+    from .models import AIPendingAction
+    from .settings_store import all_settings
 
     if action == "block_ip":
         return await ai.execute_action("block_ip", {"ip": params["ip"], "hours": float(params.get("hours", 24))}, actor,
                                        reason="from a notification")
     if action == "unblock_ip":
         with session_scope() as db:
-            t = db.query(ThreatIP).filter(ThreatIP.ip == params["ip"]).first()
-            if t is None or t.status != "blocked":
-                return f"{params['ip']} is not blocked"
-            t.status, t.score, t.blocked_until, t.note = "observed", 0.0, None, f"unblocked by {actor}"
+            lifted = shield.unblock(db, params["ip"], actor)
+        if not lifted:
+            return f"{params['ip']} is not blocked"
         realtime.broadcast_block([])
-        return f"{params['ip']} unblocked"
+        return f"{' and '.join(lifted)} unblocked"
     if action in ("ai_approve", "ai_reject"):
         aid = int(params["proposal"])
         with session_scope() as db:
@@ -174,11 +174,21 @@ async def _execute(action: str, params: dict[str, Any], actor: str, role: str | 
             pa.status, pa.result = ("failed" if result.startswith("refused") else "executed"), result
         return result
     if action == "block_scraper":
+        from . import botnet
+        from .models import Host
         from .remediation import playbooks as pbs
         from .remediation import runner
 
-        p = {"action": "install", "user_agents": "\n".join(params.get("user_agents") or []), "cookie": params.get("cookie") or "",
-             "require_no_referer": True}
+        with session_scope() as db:
+            h = db.get(Host, int(params["host_id"]))
+            if h is None:
+                return "unknown server"
+            settings, today = all_settings(db), utcnow().date()
+            why_not = {ua: botnet.spared(ua, settings, today) for ua in params.get("user_agents") or []}
+            uas = [ua for ua, why in why_not.items() if not why]  # a message from before 0.6.4 may name a current browser as well
+            p, why = botnet.extended_rule(db, h, uas, params.get("cookie") or "") if uas else (None, next(iter(why_not.values()), "no User-Agent"))
+        if p is None:
+            return f"refused: {why}"
         try:
             jid = runner.start_job(int(params["host_id"]), "web_scraper_block", p, actor)
         except pbs.PlaybookError as exc:
@@ -193,9 +203,11 @@ async def _execute(action: str, params: dict[str, Any], actor: str, role: str | 
             h = db.get(Host, hid)
             if h is None:
                 return "unknown server"
-            name = h.name
+            name, p = h.name, botnet.without_automatic(db, h)
+            if p is None:
+                return f"nothing of the automatic block is left in the scraper rule on {name} - somebody has changed or removed it since"
             botnet._set_block(h, state="removing", removed_by=actor)
-        botnet._spawn(botnet._run_block_job(hid, name, {"action": "remove"}, "remove", f"undone by {actor}", actor=actor))
+        botnet._spawn(botnet._run_block_job(hid, name, p, "remove", f"undone by {actor}", actor=actor))
         return f"removing the scraper rule on {name} - the result follows as a notification"
     if action == "isolate_host":
         return await ai.execute_action("run_playbook", {"host_id": int(params["host_id"]), "playbook": "isolate_host", "params": {}},

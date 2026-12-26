@@ -127,14 +127,15 @@ def test_backup_roundtrip_and_rekey(tmp_path):
     from novashield.db import session_scope
     from novashield.models import Credential
 
-    blob = backup.create_backup("a-long-backup-passphrase", include_key=True)
-    assert blob.startswith(backup.MAGIC)
-    manifest, db_bytes, key = backup.open_backup(blob, "a-long-backup-passphrase")
-    assert manifest["includes_key"] and key and db_bytes.startswith(b"SQLite format 3")
+    f = backup.create_backup("a-long-backup-passphrase", include_key=True)
+    assert f.read().startswith(backup.MAGIC) and f.seek(0) == 0
+    manifest, key, _ = backup.open_backup(f, "a-long-backup-passphrase", tmp_path / "copy.db")
+    assert manifest["includes_key"] and key and (tmp_path / "copy.db").read_bytes().startswith(b"SQLite format 3")
     import pytest as _p
 
     with _p.raises(backup.BackupError):
-        backup.open_backup(blob, "wrong passphrase!!")
+        f.seek(0)
+        backup.open_backup(f, "wrong passphrase!!", tmp_path / "other.db")
     # rekey re-encrypts secrets to a different vault key
     old, new = Vault(key), Vault("another-key-0123456789-0123456789-0123")
     with session_scope() as db:

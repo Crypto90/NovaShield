@@ -8,6 +8,7 @@ import time
 from contextlib import contextmanager
 from datetime import timedelta
 
+import httpx
 import pytest
 
 from novashield import discovery, engine, netutil, selfaddr, shield
@@ -594,3 +595,105 @@ def test_titles_of_devices_take_no_time():
     t = time.perf_counter()
     assert title((b"<title " * TITLE_BYTES)[:TITLE_BYTES]) == "" and time.perf_counter() - t < 0.5
     assert title(b"<html><TITLE lang='en'>Printer</title>") == "Printer"
+
+
+# --------------------------------------------------------------------------- IPv6 addresses and errors
+
+
+@pytest.fixture()
+def seen(monkeypatch):
+    """What a scan asks for: (URLs, (address, port, name for the certificate)). Nothing is sent."""
+    urls, tls = [], []
+
+    async def ports(host, wanted, end, concurrency=64):
+        urls.append(host)
+        return [22, 80, 443, 8443], 0
+
+    async def info(client, url, ip=None):
+        try:
+            external._request(url, ip)
+        except httpx.InvalidURL as exc:
+            return {"url": url, "error": str(exc)}
+        urls.append(url)
+        return {"url": url, "status": 200, "headers": {}, "cookies": []}
+
+    async def files(client, base, ip=None):
+        external._request(external._root(base) + "/.env", ip)
+        return []
+
+    def cert(host, port, sni, timeout=8, starttls=None):
+        tls.append((host, port, sni))
+        return {"host": sni or host, "port": port, "hostname_checked": bool(sni), "valid": True}
+    monkeypatch.setattr(external, "scan_ports", ports)
+    monkeypatch.setattr(external, "http_info", info)
+    monkeypatch.setattr(external, "probe_sensitive", files)
+    monkeypatch.setattr(external, "tls_info", cert)
+    return urls, tls
+
+
+@pytest.mark.parametrize("address,targets,sites,certs", [
+    ("2001:db8::10", [], ["https://[2001:db8::10]", "http://[2001:db8::10]"], [("2001:db8::10", 443, None), ("2001:db8::10", 8443, None)]),
+    ("[2001:db8::a]", [], ["https://[2001:db8::a]", "http://[2001:db8::a]"], [("2001:db8::a", 443, None), ("2001:db8::a", 8443, None)]),
+    ("fe80::1%eth0", [], ["https://[fe80::1%eth0]", "http://[fe80::1%eth0]"], [("fe80::1%eth0", 443, None), ("fe80::1%eth0", 8443, None)]),
+    ("192.0.2.1", ["https://[2001:db8::1]:9443/"], ["https://[2001:db8::1]:9443"], [("2001:db8::1", 9443, None), ("192.0.2.1", 8443, None)]),
+    ("192.0.2.1", ["2001:db8::1"], ["https://[2001:db8::1]", "http://[2001:db8::1]"], [("2001:db8::1", 443, None), ("192.0.2.1", 8443, None)]),
+    ("2001:db8::10", ["www.own.example", "own.example:9443"], ["https://www.own.example", "http://www.own.example", "https://own.example:9443", "http://own.example:9443"],
+     [("www.own.example", 443, "www.own.example"), ("own.example", 9443, "own.example"), ("2001:db8::10", 8443, "www.own.example")]),
+    ("nas.example", ["https://nas.example/x?a=[b]"], ["https://nas.example/x?a=[b]"], [("nas.example", 443, "nas.example"), ("nas.example", 8443, "nas.example")]),
+    ("192.0.2.1", [], ["https://192.0.2.1", "http://192.0.2.1"], [("192.0.2.1", 443, None), ("192.0.2.1", 8443, None)]),
+    ("192.0.2.1", ["https://own.example:port/", "https://user:pw@own.example/", "https://[::1"], None, [("192.0.2.1", 8443, None)]),
+])
+def test_addresses_of_every_kind(seen, address, targets, sites, certs):
+    urls, tls = seen
+    res = asyncio.run(external.external_scan(address, [], [], targets))
+    assert res["open_ports"] == [22, 80, 443, 8443] and urls[0] == address.strip("[]")
+    assert sites is None or urls[1:] == sites
+    assert sorted(tls, key=str) == sorted(certs, key=str)
+
+
+def test_a_website_with_an_ipv6_address_answers(monkeypatch):
+    try:
+        srv = socket.create_server(("::1", 0), family=socket.AF_INET6)
+    except OSError:
+        pytest.skip("no IPv6 here")
+    port = srv.getsockname()[1]
+
+    def answer():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            with c:
+                c.recv(4096)
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    threading.Thread(target=answer, daemon=True).start()
+
+    async def ports(host, wanted, end, concurrency=64):
+        return [p for p in (port,) if await external.tcp_open(host, p)], 0
+    monkeypatch.setattr(external, "scan_ports", ports)
+    try:
+        res = asyncio.run(external.external_scan("::1", [port], [], [f"http://[::1]:{port}/"]))
+    finally:
+        srv.close()
+    assert res["open_ports"] == [port] and [(h["url"], h["status"]) for h in res["http"]] == [(f"http://[::1]:{port}", 200)]
+
+
+@pytest.mark.parametrize("before", ["online", "unknown"])
+def test_an_error_of_the_scan_says_nothing_about_the_device(monkeypatch, before):
+    from novashield.models import Finding, Scan
+    from scan_helpers import NO_NETWORK, add_host, host, notes
+
+    async def broken(*a, **k):
+        raise ValueError("something unexpected")
+    sent, real = notes(monkeypatch), engine.all_settings
+    monkeypatch.setattr(engine, "external_scan", broken)
+    monkeypatch.setattr(engine, "all_settings", lambda db: {**real(db), **NO_NETWORK, "external_scan_enabled": True})
+    hid = add_host("camera", kind="endpoint", status=before)
+    sid = asyncio.run(engine.scan_host(hid))
+    assert host(hid).status == before and sent == []
+    with session_scope() as db:
+        f = db.query(Finding).filter(Finding.scan_id == sid, Finding.category == "exposure").one()
+        assert (f.check_id, f.status) == ("EXP-012", "na") and "something unexpected" in f.evidence
+        scan = db.get(Scan, sid)
+        assert (scan.status, scan.score, scan.grade, host(hid).score, host(hid).grade) == ("done", None, None, None, None) and scan.summary["categories"] == {}

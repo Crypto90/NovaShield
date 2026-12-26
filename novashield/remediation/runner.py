@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import secrets
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from ..audit import audit
@@ -31,7 +32,7 @@ def host_info(db, host: Host, playbook: str = "") -> dict[str, Any]:
     ports = [int(p) for p in (facts.get("sshd", {}).get("config", {}).get("port", []) or []) if str(p).isdigit()]
     if host.port and host.port not in ports:
         ports.append(host.port)
-    from .. import engine, selfaddr, traps
+    from .. import botnet, engine, selfaddr, traps
     from ..settings_store import get_setting
 
     ns = selfaddr.rule_address(db, host.observed_source_ip or "")  # where the server sees NovaShield (IPv6: the /64)
@@ -45,7 +46,18 @@ def host_info(db, host: Host, playbook: str = "") -> dict[str, Any]:
             "cred_kind": host.credential.kind if host.credential else None,
             "ns_keys": {f for f, in db.query(Credential.fingerprint).filter(Credential.fingerprint.isnot(None))},  # also of a server that has another one by now
             "ns_ip": ns["net"], "ns_stays": ns["stays"], "ns_why": ns["why"], "ns_before": host.observed_before or "", "facts": facts, "os": facts.get("os", {}),
-            "scraper": (host.alarm_state or {}).get("web_botnet") or {}}
+            "scraper": (host.alarm_state or {}).get("web_botnet") or {}, "scraper_rule": botnet.installed_rule(db, host.id)}
+
+
+def own_changes(db, host_id: int, since: datetime, before: dict[str, str], now: dict[str, str]) -> set[str]:
+    """The files whose checksum is another one than at the scan before (path -> checksum) because of playbooks alone: their jobs say what
+    a file was and what they made of it, and nobody has touched it since."""
+    was = dict(before)
+    for out, in db.query(Job.output).filter(Job.host_id == host_id, Job.status == "success", Job.finished_at >= since).order_by(Job.id):
+        for path, old, new in re.findall(r"^NS_CHANGED (/\S+) ([0-9a-f]{64}|-) ([0-9a-f]{64}|-)$", out or "", re.M):
+            if was.get(path, "-") == old:
+                was[path] = new
+    return {p for p in {*before, *now} if before.get(p) != now.get(p) and was.get(p, "-") == now.get(p, "-")}
 
 
 def preview(host_id: int, playbook: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -101,6 +113,8 @@ def abort_stale_jobs(older_than_hours: float | None = None) -> int:
             j.status, j.finished_at = "aborted", utcnow()
             j.output = (j.output or "") + "\n[novashield] aborted: NovaShield restarted or the job hung\n"
             n += 1
+    if n:
+        log.warning("%d job(s) that can never finish marked aborted", n)
     return n
 
 

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """AWS integration (EC2 + Elastic Beanstalk) against a mock AWS API."""
 import asyncio
+import hashlib
 from urllib.parse import parse_qs
 
 import httpx
@@ -91,6 +92,18 @@ def test_sigv4_matches_botocore():
     assert h["authorization"] == ("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261205/eu-central-1/ec2/aws4_request, "
                                   "SignedHeaders=content-type;host;x-amz-date, "
                                   "Signature=d81777abe4e49e751e9f33e60550ce29ba0106712792d190ef9fd88b3dc1e4f7")
+
+
+@pytest.mark.parametrize("method,url,body,signature", [
+    ("GET", "https://s3.example.com/backups?list-type=2&prefix=novashield%2Fnovashield-", b"", "710b0935bde1978dca384687dce45e37618c8000024ad4bb3b096218c316eb7e"),
+    ("GET", "https://backups.s3.example.com/?list-type=2&prefix=b%C3%BCcher%2Fnovashield-", b"", "84e68f65c9e4b777c4b284c3c1cf565848de9d7f6c7d02cae19a1f5042a4c043"),
+    ("PUT", "https://s3.example.com:9000/backups/b%C3%BCcher/x.nsbackup", b"NovaShield", "44add8215b03c013dddc93d4342befbf15c10eb853132f5400ddba30bca92638"),
+    ("DELETE", "https://s3.example.com/backups/novashield/x.nsbackup", b"", "da9dd7d7ac45368a4b3dc1cfc1a07bd450cafa19b70ffc7a590d400a8ec51829"),
+    ("GET", "https://s3.example.com/backups?a-b=1&a=2&list-type=2&prefix=x%20%2By~", b"", "faaf74f50a3bef9fa64215f5026fd72c994a5589f96185a1e0f9fd144ff5ff16")])
+def test_s3_requests_are_signed_like_botocore(method, url, body, signature):
+    h = aws.sigv4_headers(method, url, "eu-central-1", "s3", "AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+                          headers={"x-amz-content-sha256": hashlib.sha256(body).hexdigest()}, amz_date="20261205T040344Z")
+    assert h["authorization"].endswith(f"SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={signature}")
 
 
 def test_collect_inventory_and_checks():
