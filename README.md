@@ -8,7 +8,7 @@
   <img alt="Docker" src="https://img.shields.io/badge/docker-ready-22d3ee?style=for-the-badge&logo=docker&logoColor=white">
   <img alt="Least privilege" src="https://img.shields.io/badge/access-gate%20%7C%20push%20agent-a78bfa?style=for-the-badge">
   <img alt="Self-hosted" src="https://img.shields.io/badge/self--hosted-100%25-a78bfa?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-3920%20passing-2ee59d?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-3936%20passing-2ee59d?style=for-the-badge">
   <a href="https://ko-fi.com/crypto90"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/support-Ko--fi-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white"></a>
 </p>
 
@@ -326,7 +326,7 @@ Environment variables are documented in [`.env.example`](.env.example) - they go
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt -r requirements-dev.txt
-python -m pytest                                                     # 3920 tests
+python -m pytest                                                     # 3936 tests
 NOVASHIELD_TLS=off NOVASHIELD_DATA_DIR=./data python -m novashield   # http://localhost:8443
 ```
 
