@@ -343,7 +343,7 @@ def test_auto_block_runs_the_playbook_once_with_the_alarms_user_agent(jobs):
 def test_auto_block_is_not_started_when_off_warning_only_or_refused(jobs):
     started, spawned, _ = jobs
     hid = _attacked_host("auto2", random.Random(13))
-    assert _check(hid, SETTINGS)["level"] == "crit" and not spawned  # setting off (the default)
+    assert _check(hid, SETTINGS)["level"] == "crit" and not spawned  # setting off
     with session_scope() as db:
         host = db.get(Host, hid)
         warn = {"level": "warn", "family": "x", "user_agents": [BOT_UA], "ips": 2000, "share": 0.5, "total": 5000,
@@ -353,6 +353,26 @@ def test_auto_block_is_not_started_when_off_warning_only_or_refused(jobs):
         botnet._apply(db, host, warn, NOW, AUTO)  # warning only
         assert host.alarm_state["web_botnet"]["level"] == "warn"
     assert not spawned and not started
+
+
+def test_a_new_installation_blocks_scrapers_in_protect_mode_only(jobs):
+    from novashield.settings_store import DEFAULTS
+
+    started, spawned, _ = jobs
+    assert (DEFAULTS["shield_botnet_auto_block"], DEFAULTS["shield_botnet_auto_block_hours"]) == (True, 1)
+    host = Host(id=1, name="forum", kind="linux", address="192.0.2.5", options={})
+    for mode in ("monitor", "off"):
+        assert f"in {mode} mode" in botnet.auto_block_refusal(host, [BOT_UA], {**DEFAULTS, "shield_mode": mode}, NOW)
+    protect = {**DEFAULTS, "shield_mode": "protect"}
+    assert botnet.auto_block_refusal(host, [BOT_UA], protect, NOW) == ""
+    host.options = {"scraper_block": {"auto": True, "at": "2026-12-18T02:00:00Z", "state": "applied"}}
+    at = datetime(2026, 12, 18, 2)
+    assert "at most once" in botnet.auto_block_refusal(host, [BOT_UA], protect, at + timedelta(minutes=59))
+    assert botnet.auto_block_refusal(host, [BOT_UA], protect, at + timedelta(minutes=61)) == ""  # the scraper came back as another browser
+    hid = _attacked_host("auto-monitor", random.Random(17))
+    assert _check(hid, {**AUTO, "shield_mode": "monitor"})["level"] == "crit" and not spawned and not started  # the alarm comes all the same
+    with session_scope() as db:
+        assert "Not blocked automatically: the Active Shield is in monitor mode" in db.get(Host, hid).alarm_state["web_botnet"]["auto_note"]
 
 
 def test_auto_block_refusals():

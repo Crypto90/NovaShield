@@ -267,7 +267,7 @@ def seed(data_dir: Path) -> None:
                "web_404": "37 x 404",
                "nextcloud_auth": "Login failed: 'admin' (Remote IP: '{ip}')",
                "mail_auth": "postfix/smtpd[811]: warning: unknown[{ip}]: SASL LOGIN authentication failed"}
-    settings = {"shield_mode": "protect", "shield_threshold": 20, "shield_ban_hours": [24, 168, 720], "shield_protect_private": True,
+    settings = {"shield_mode": "protect", "shield_threshold": 20, "shield_ban_hours": [24, 168, 720, 2160], "shield_protect_private": True,
                 "shield_allowlist": [], "shield_allowlist_admin_ips": True, "shield_score_decay_hours": 24, "shield_block_ai_crawlers": True}
     with session_scope() as db:
         for name, weight in targets.items():
