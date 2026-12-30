@@ -55,7 +55,7 @@ export default {
         <p class="muted">${(MODES.find((m) => m[0] === o.mode) || MODES[1])[2]}</p>
         <div class="kv"><div>Block threshold</div><div>score ≥ ${o.threshold}</div><div>Ban durations</div><div>${(s.shield_ban_hours || []).map((h) => (h >= 24 ? `${h / 24}d` : `${h}h`)).join(" → ")} (repeat offenders)</div>
         <div>AI crawlers</div><div>${s.shield_block_ai_crawlers ? "blocked" : "allowed (reported only)"}</div><div>Realtime log streaming</div><div>${s.realtime_enabled ? "on" : "off"}</div>
-        <div>Never blocked</div><div class="small">private ranges${s.shield_protect_private ? "" : " (disabled!)"}, Cloudflare edge, your systems, admin login IPs${(s.shield_allowlist || []).length ? ", " + s.shield_allowlist.join(", ") : ""}</div></div></div>
+        <div>Never blocked</div><div class="small">private ranges${s.shield_protect_private ? "" : " (disabled!)"}, Cloudflare edge, your systems, admin login IPs${s.shield_protect_search_engines ? ", search engine crawlers" : ""}${(s.shield_allowlist || []).length ? ", " + s.shield_allowlist.join(", ") : ""}</div></div></div>
       <div class="kpis" style="grid-template-columns: 1fr 1fr">
         <div class="card kpi"><div class="label">Blocked now</div><div class="value">${num(o.counts.blocked)}</div><div class="hint">fleet-wide</div></div>
         <div class="card kpi"><div class="label">Watched IPs</div><div class="value">${num(o.counts.observed)}</div><div class="hint">below threshold</div></div>

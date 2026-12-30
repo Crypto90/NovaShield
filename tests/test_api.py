@@ -266,3 +266,11 @@ def test_admin_networks_and_posture(client):
     items = {i["id"]: i for i in client.get("/api/system/posture").json()["items"]}
     assert items["NS-01"]["status"] in ("warn", "fail") and items["NS-02"]["status"] in ("warn", "fail")
     assert "NS-03" in items and "NS-04" in items
+
+
+def test_the_exemption_of_search_engines_can_be_switched_off(client):
+    page = client.get("/api/settings").json()
+    assert page["values"]["shield_protect_search_engines"] is True and [x["name"] for x in page["search_engines"]] == ["Google", "Bing", "Apple", "DuckDuckGo"]
+    for on in (False, True):
+        assert client.put("/api/settings", headers=H, json={"shield_protect_search_engines": on}).status_code == 200
+        assert client.get("/api/settings").json()["values"]["shield_protect_search_engines"] is on

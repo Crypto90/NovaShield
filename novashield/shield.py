@@ -24,7 +24,7 @@ from urllib.parse import unquote_plus
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
-from . import selfaddr, webpatterns
+from . import crawlers, selfaddr, webpatterns
 from .netutil import clean_ip, ip_obj, net_obj, single_host_net
 from .models import BlockFeed, Host, ThreatEvent, ThreatIP, User, utcnow
 from .notify import notify
@@ -908,6 +908,7 @@ def protected_entries(db: Session, settings: dict[str, Any]) -> list[tuple[IPNet
         out += [(n, "private or special address range") for n in PRIVATE]
     out += [(n, "CDN / proxy range") for n in _nets(CDN_RANGES)]
     out += own_entries(db)
+    out += crawlers.entries(db, settings)
     if settings.get("shield_allowlist_admin_ips", True):
         cutoff = utcnow() - timedelta(days=30)
         for u in db.query(User).filter(User.last_login >= cutoff, User.role == "admin").all():
@@ -1610,6 +1611,7 @@ def evaluate(db: Session, settings: dict[str, Any], ips: Iterable[str] | None = 
         t.score = round(decayed(t.score, t.last_seen, now, half_life), 2)
     if ips is None:  # the periodic run (scheduler): blocks NovaShield's own addresses never should have had
         release_own(db)
+        release_crawlers(db, settings)
         _ask_about_blocked(db)
     if mode == "off":
         return []
@@ -1775,7 +1777,7 @@ def tidy(db: Session) -> int:
     return gone
 
 
-_release_state: dict[str, Any] = {"t": 0.0, "sig": ""}
+_release_state: dict[str, Any] = {"t": 0.0, "sig": "", "crawlers": 0.0}
 
 
 def release_own(db: Session, force: bool = False) -> list[str]:
@@ -1786,13 +1788,39 @@ def release_own(db: Session, force: bool = False) -> list[str]:
     if not own or (not force and sig == _release_state["sig"] and time.time() - _release_state["t"] < 300):
         return []
     _release_state.update(t=time.time(), sig=sig)
-    lifted, ranges = [], NetSet(n for n, _ in own)
+    lifted = _lift(db, own, lambda source, why: source == "manual" and why.startswith("address of your system"), "shield.unblock_own",
+                   "address of NovaShield itself or of one of its systems")
+    if lifted:
+        notify("attack_blocked", "medium", "Lifted blocks of NovaShield's own addresses",
+               f"{', '.join(lifted[:5])} belong to NovaShield itself or to one of your systems (known only now). The blocks are "
+               "lifted; these addresses are protected from now on.",
+               dedup_key="unblock-own", link_path="/#/shield")
+    return lifted
+
+
+def release_crawlers(db: Session, settings: dict[str, Any], force: bool = False) -> list[str]:
+    """Lift the blocks of genuine search engine crawlers from before their addresses were known, every 5 minutes. What somebody blocked by
+    hand stays in the list."""
+    if not force and time.time() - _release_state["crawlers"] < 300 or not (ours := crawlers.entries(db, settings)):
+        return []
+    _release_state["crawlers"] = time.time()
+    lifted = _lift(db, ours, lambda source, why: source == "manual", "shield.unblock_crawler", "address of a search engine crawler")
+    if lifted:
+        notify("attack_blocked", "medium", "Lifted blocks of search engine crawlers",
+               f"{', '.join(lifted[:5])} belong to a search engine: its operator lists these addresses. The blocks are lifted, so that your websites "
+               "stay in the search results.", dedup_key="unblock-crawler", link_path="/#/shield")
+    return lifted
+
+
+def _lift(db: Session, entries: list[tuple[IPNet, str]], stays: Callable[[str, str], bool], action: str, detail: str) -> list[str]:
+    """Lift the blocks that hit these networks, except where ``stays`` (who blocked it, why it is protected) says otherwise."""
+    lifted, ranges = [], NetSet(n for n, _ in entries)
     for r in db.query(ThreatIP.id, ThreatIP.ip, ThreatIP.prefix_len, ThreatIP.source).filter(ThreatIP.status == "blocked").all():
         net = net_obj(target(r))
         if net is None or not ranges.touches(net):
             continue
-        why = protected_reason(target(r), own)
-        if r.source == "manual" and why.startswith("address of your system"):
+        why = protected_reason(target(r), entries)
+        if stays(r.source, why):
             continue
         t = db.get(ThreatIP, r.id)
         t.status, t.blocked_until, t.note = "observed", None, f"protected: {why} - block lifted"
@@ -1805,12 +1833,7 @@ def release_own(db: Session, force: bool = False) -> list[str]:
         db.flush()
         from .models import AuditLog
 
-        db.add(AuditLog(actor="system", action="shield.unblock_own", target=", ".join(lifted)[:250],
-                        detail="address of NovaShield itself or of one of its systems"))
-        notify("attack_blocked", "medium", "Lifted blocks of NovaShield's own addresses",
-               f"{', '.join(lifted[:5])} belong to NovaShield itself or to one of your systems (known only now). The blocks are "
-               "lifted; these addresses are protected from now on.",
-               dedup_key="unblock-own", link_path="/#/shield")
+        db.add(AuditLog(actor="system", action=action, target=", ".join(lifted)[:250], detail=detail))
         from . import realtime
 
         realtime.broadcast_block([])
