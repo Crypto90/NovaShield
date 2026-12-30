@@ -24,7 +24,7 @@ DEFAULTS: dict[str, Any] = {
     # Active Shield
     "shield_mode": "monitor",  # off | monitor | protect
     "shield_threshold": 20.0,
-    "shield_ban_hours": [24, 168, 720],  # escalating bans for repeat offenders
+    "shield_ban_hours": [24, 168, 720, 2160],  # escalating bans for repeat offenders: 1, 7, 30 and 90 days
     "shield_allowlist": [],  # CIDRs/IPs that are never blocked
     "shield_protect_private": True,  # never block private/reserved ranges
     "shield_allowlist_admin_ips": True,  # never block IPs admins logged in from
@@ -40,10 +40,10 @@ DEFAULTS: dict[str, Any] = {
     "shield_botnet_min_requests": 600,  # requests per window below which nothing is judged (small sites)
     "shield_botnet_spike_factor": 3.0,  # request rate vs. the median of the same hour on the last 7 days (0 = off)
     "shield_botnet_outdated_versions": 12,  # Chrome/Firefox this many major versions behind counts as outdated (half a year)
-    # opt-in: a CRITICAL scraper alarm runs the web_scraper_block playbook by itself (outdated browser signatures only)
-    "shield_botnet_auto_block": False,
+    # a CRITICAL scraper alarm runs the web_scraper_block playbook by itself (outdated browser signatures only, shield mode protect)
+    "shield_botnet_auto_block": True,
     "shield_botnet_auto_block_hosts": [],  # server names it applies to (empty = every server)
-    "shield_botnet_auto_block_hours": 24,  # at most one automatic block per server within this many hours
+    "shield_botnet_auto_block_hours": 1,  # at most one automatic block per server within this many hours: a scraper changes its User-Agent
     "shield_botnet_auto_block_expire_days": 7,  # remove the rule after this many days without its signature (0 = keep)
     "shield_ipv6_prefix": 64,  # IPv6 attackers are scored and blocked per /64 (48, 56, 64; 128 = per address)  # blocks per hour that one server's logs alone may justify (0 = no limit)
     "realtime_enabled": True,  # stream logs from servers for instant detection/blocking

@@ -845,6 +845,8 @@ def auto_block_refusal(host: Host, uas: list[str], settings: dict[str, Any], now
     names = [str(n).strip().lower() for n in settings.get("shield_botnet_auto_block_hosts") or [] if str(n).strip()]
     if names and host.name.lower() not in names:
         return "automatic blocking is switched on only for " + ", ".join(names)
+    if (mode := settings.get("shield_mode", "protect")) != "protect":  # monitor promises to watch only
+        return f"the Active Shield is in {mode} mode - it blocks in protect mode only"
     if host.kind != "linux":
         return "it is not an SSH-managed Linux server"
     access = engine.access_of(host)
@@ -858,7 +860,7 @@ def auto_block_refusal(host: Host, uas: list[str], settings: dict[str, Any], now
     for ua in uas:
         if why := spared(ua, settings, now.date()):
             return why
-    hours = max(1.0, _num(settings, "shield_botnet_auto_block_hours", 24))  # asked at every check: not again while a job runs or right after it failed
+    hours = max(1.0, _num(settings, "shield_botnet_auto_block_hours", 1))  # asked at every check: not again while a job runs or right after it failed
     prev = (host.options or {}).get(AUTO_KEY) or {}
     if prev.get("auto") and now - _time(prev.get("at"), EPOCH) < timedelta(hours=hours):
         failed = prev.get("result") not in (None, "success")

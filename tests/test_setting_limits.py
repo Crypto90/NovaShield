@@ -28,8 +28,11 @@ def store():
         db.query(Setting).filter(Setting.key.in_(DEFAULTS)).delete()
 
 
+USUAL = [24, 168, 720, 2160]  # 1, 7, 30 and 90 days
+
+
 @pytest.mark.parametrize("value,result", [([HUGE], [MAX_BAN_HOURS]), ([24, 168, HUGE], [24, 168, MAX_BAN_HOURS]), ([1.5, float("inf")], [1.5, MAX_BAN_HOURS]),
-                                          ([], [24, 168, 720]), (["x", None, -3, 0], [24, 168, 720]), (48, [48]), (None, [24, 168, 720])])
+                                          ([], USUAL), (["x", None, -3, 0], USUAL), (48, [48]), (None, USUAL)])
 def test_ban_hours(store, value, result):
     store(shield_ban_hours=value)
     with session_scope() as db:
