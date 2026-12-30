@@ -30,7 +30,7 @@ from ..notify import CHANNEL_KINDS, EVENTS, SECRET_FIELDS, deliver_test, encrypt
 from ..scheduler import window_opens
 from ..settings_store import DEFAULTS, all_settings, set_settings
 from ..netutil import clean_ip, net_obj
-from .. import alarms, discovery, geo, honeypot, honeyworld, intel, realtime, selfaddr, service_alarms, shield, ssh_honeypot, vitals
+from .. import alarms, crawlers, discovery, geo, honeypot, honeyworld, intel, realtime, selfaddr, service_alarms, shield, ssh_honeypot, vitals
 from .common import iso, model_dict
 from .host_routes import spawn
 
@@ -754,7 +754,7 @@ async def test_channel(cid: int, p: Principal = Depends(require("operator")), db
 def get_settings_api(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     values = all_settings(db)
     return {"values": values, "defaults": DEFAULTS, "realtime": realtime.status(), "window_opens": window_opens(values["maintenance_window"]),
-            "honeypot_ports": honeypot.status(), "ssh_honeypot": ssh_honeypot.status()}
+            "honeypot_ports": honeypot.status(), "ssh_honeypot": ssh_honeypot.status(), "search_engines": crawlers.status(db)}
 
 
 @router.get("/system/posture")

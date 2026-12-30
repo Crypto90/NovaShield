@@ -17,12 +17,12 @@ from .db import session_scope
 from .models import (AIIncident, AIPendingAction, AuditLog, BlockFeed, Finding, HealthSample, HoneypotSession, Host, Job, Scan,
                      ThreatEvent, ThreatIP, UserSession, VulnCache, utcnow)
 from .settings_store import all_settings, limited
-from . import discovery, engine, gate, realtime, shield, vitals
+from . import crawlers, discovery, engine, gate, realtime, shield, vitals
 
 log = logging.getLogger("novashield.scheduler")
 
 _tasks: set[asyncio.Task] = set()
-_state: dict[str, float] = {"feeds": 0.0, "retention": 0.0, "discovery": 0.0, "realtime": 0.0, "updates": 0.0, "backup": 0.0,
+_state: dict[str, float] = {"feeds": 0.0, "crawlers": 0.0, "retention": 0.0, "discovery": 0.0, "realtime": 0.0, "updates": 0.0, "backup": 0.0,
                            "geo": 0.0, "intel": 0.0, "releases": 0.0, "tokens": 0.0, "tidy": 0.0, "autoupdate": 0.0,
                            "webrules": time.time()}  # (not among the many connections of the start)
 _briefing_day = ""
@@ -222,6 +222,8 @@ async def tick() -> None:
         _step(realtime.reconcile)
     if _due("feeds", 12 * 3600):
         spawn(refresh_feeds())
+    if settings.get("shield_protect_search_engines", True) and _due("crawlers", 12 * 3600):
+        spawn(_logged("crawler lists", crawlers.refresh()))
     window = in_window(settings.get("maintenance_window", ""))
     if window:
         _step(automation, settings)

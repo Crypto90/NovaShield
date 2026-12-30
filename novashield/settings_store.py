@@ -28,6 +28,7 @@ DEFAULTS: dict[str, Any] = {
     "shield_allowlist": [],  # CIDRs/IPs that are never blocked
     "shield_protect_private": True,  # never block private/reserved ranges
     "shield_allowlist_admin_ips": True,  # never block IPs admins logged in from
+    "shield_protect_search_engines": True,  # never block the crawlers of Google, Bing, Apple and DuckDuckGo, verified by address (crawlers.py)
     "shield_score_decay_hours": 24,
     "shield_block_ai_crawlers": True,
     "shield_web_flood_requests": 1500,  # requests per IP within 5 minutes
