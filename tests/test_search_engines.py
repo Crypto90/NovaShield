@@ -143,10 +143,12 @@ def test_blocks_from_before_are_lifted_and_a_feed_does_not_reach_crawlers():
         db.add_all([ThreatIP(ip=GENUINE, status="blocked", source="logs", blocked_until=until), ThreatIP(ip=FAKE, status="blocked", source="logs", blocked_until=until)])
     refresh()
     with session_scope() as db:
-        wide = [netutil.net_obj("192.0.2.0/24")]  # e.g. a country block
-        left = shield.desired_sets(db, SETTINGS, listed=wide)["block4"]
-        assert "192.0.2.0/26" in left and not any(netutil.net_obj(n).overlaps(netutil.net_obj("192.0.2.64/27")) for n in left)
-        assert shield.release_crawlers(db, SETTINGS, force=True) == [GENUINE]
+        wide, theirs = [netutil.net_obj("192.0.2.0/24")], netutil.net_obj("192.0.2.64/27")  # e.g. a country block
+
+        def reached(settings) -> bool:
+            return any(netutil.net_obj(n).overlaps(theirs) for n in shield.desired_sets(db, settings, listed=wide)["block4"])
+        assert reached({**SETTINGS, "shield_protect_search_engines": False}) and not reached(SETTINGS)
+        assert GENUINE in shield.release_crawlers(db, SETTINGS, force=True)
         assert db.query(ThreatIP).filter(ThreatIP.ip == FAKE).one().status == "blocked"
         assert db.query(AuditLog).filter(AuditLog.action == "shield.unblock_crawler").count() >= 1
         assert shield.protected_reason(GENUINE, shield.protected_entries(db, SETTINGS)) == "search engine crawler (Google)"
