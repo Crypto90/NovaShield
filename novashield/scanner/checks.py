@@ -979,6 +979,15 @@ KERNEL_SYSCTL = {
     "fs.suid_dumpable": ("0", "core dumps of setuid programs"),
 }
 
+# How many connections the firewall should be able to remember: (from so many MB of memory on, connections). An entry takes about 400
+# bytes, so even a full table needs no more than about 5 % of the memory. Linux itself takes 262,144 from 4 GB on, 65,536
+# from 1 GB on and less below: a server with much memory is fine as it is, a small one is full after a minute of a wave. (The playbook sysctl_hardening uses the same table.)
+CONNTRACK_SIZES = ((0, 16384), (225, 32768), (450, 65536), (900, 131072), (1800, 262144))
+
+
+def conntrack_size(mem_mb: int) -> int:
+    return max(size for least, size in CONNTRACK_SIZES if mem_mb >= least)
+
 
 def _sysctl_deviations(sysctl: dict[str, str], wanted: dict[str, tuple[str, str]]) -> list[str]:
     bad = []
@@ -1011,6 +1020,18 @@ def sysctl_hardening(ctx: Context) -> list[Result]:
     out.append(Result("KRN-003", "hardening", "Kernel exploit mitigations", "low", "fail" if k_bad else "pass",
                       "Some kernel self-protection settings are relaxed." if k_bad else "",
                       evidence="; ".join(k_bad), playbook="sysctl_hardening" if k_bad else None))
+    h = ctx.facts.get("health") or {}
+    table, mem = h.get("conntrack"), h.get("mem_total_mb")
+    if table and mem and not ctx.in_container:  # (a container has the size from its host)
+        want = conntrack_size(mem)
+        small = table["max"] < want
+        out.append(Result("KRN-006", "hardening", "Connection tracking table", "low", "warn" if small else "pass",
+                          "The firewall can remember only a few connections at a time. A wave of requests fills this table within minutes, and then "
+                          "the server turns new connections away, those of real visitors too." if small else "",
+                          evidence=f"nf_conntrack_max={table['max']}" + (f" (want at least {want} with {mem} MB of memory)" if small else "")
+                          + f", {table['count']} in use",
+                          remediation="Apply the NovaShield sysctl hardening profile: a larger table, and dead connections are let go of sooner." if small else "",
+                          playbook="sysctl_hardening" if small else None))
     fwd = sc.get("net.ipv4.ip_forward")
     if fwd == "1":
         out.append(Result("KRN-005", "hardening", "IP forwarding enabled", "info", "info",
@@ -1333,13 +1354,15 @@ def kernel(ctx: Context) -> list[Result]:
 
 # =========================================================================== change detection (drift)
 
-# What NovaShield itself puts where programs are started from, by its checksum: the check of the size of the WAF's log and the
-# Active Shield at boot (cksum, MD5, SHA-1, SHA-256 - whatever this server's list has).
+# What NovaShield itself puts where programs are started from, by its checksum: the check of the size of the WAF's log, the
+# Active Shield at boot and the module that the sysctl settings need by then (cksum, MD5, SHA-1, SHA-256 - whatever this server's list has).
 OWN_STARTS = {f"{path}|{h}" for path, sums in {
     "/etc/cron.d/novashield-waf-log": ("3821986651", "75a910841645313a0bbeb4e71206cd1f", "1db81e815bf79d5f0c35be4361b58362d175012a",
                                            "125465294db04d305fac3e5075d1a4076c2a034c3aa792fccebd8e088f3cc608"),
     "/etc/systemd/system/novashield-waf-log.service": ("159820be1e130096877275a16d54cd8e", "aa5ecc1ee2002eb950c4e5808b6acacaa38f4869b7bc6344c70da3b613c8f7f0"),
     "/etc/systemd/system/novashield-shield.service": ("3b3667e3b5fc8e21a52dc8b3fc682754", "867dfd3ecab316f6c24311eb8d0af14c17bce608171b6f5b81a21c36b093b795"),
+    "/etc/modules-load.d/90-novashield.conf": ("65a23fdacaecc29912d86ebbd1256077", "606849a6268225b5bf3072abcacc4a6efe88be89",
+                                               "9173c5c4cc83e34687e47395a277a850fc2a484925b542a81a16db7eef53c5c9"),
 }.items() for h in sums}
 
 

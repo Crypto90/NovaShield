@@ -214,7 +214,8 @@ APPF="$(lim 10 sh -c 'for f in /var/www/nextcloud/data/nextcloud.log /var/www/ht
 done' </dev/null)"
 # shellcheck disable=SC2086
 [ -n "$APPF" ] && tail -n0 -q -F $APPF 2>/dev/null | appf &
-# Health metrics every 10 s:  M <epoch> <load1> <cpus> <cpu%> <mem%> <swap%>|<fs> <use%> <mount>|...
+# Health metrics every 10 s:  M <epoch> <load1> <cpus> <cpu%> <mem%> <swap%>|conntrack <connections>/<limit>|<fs> <use%> <mount>|...
+# (conntrack: only where the kernel tracks connections. It has two words, a disk three: an older NovaShield passes over it)
 metrics() {
   NP=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)
   [ "${NP:-0}" -gt 0 ] 2>/dev/null || NP=1
@@ -224,7 +225,8 @@ metrics() {
     # a network mount hangs: only the local disks for the next 5 minutes, everything else goes on
     if [ $SKIP = 0 ]; then D=$(lim 5 df -P 2>/dev/null); case $? in 124|137|143) SKIP=30 ;; esac; fi
     [ $SKIP = 0 ] || { D=$(df_local -P); SKIP=$((SKIP - 1)); }
-    R=$(printf '%s\n' "$D" | awk -v prev="$P" -v np="$NP" -v now="$(date +%s)" '
+    CT=""; { read -r a < /proc/sys/net/netfilter/nf_conntrack_count && read -r b < /proc/sys/net/netfilter/nf_conntrack_max; } 2>/dev/null && CT="|conntrack $a/$b"
+    R=$(printf '%s\n' "$D" | awk -v prev="$P" -v np="$NP" -v ct="$CT" -v now="$(date +%s)" '
       FNR == 1 { f++ }
       f == 1 && $1 == "cpu" { t = 0; for (i = 2; i <= 9 && i <= NF; i++) t += $i; idle = $5 + $6 }
       f == 2 { sub(":", "", $1); m[$1] = $2 }
@@ -236,7 +238,7 @@ metrics() {
         av = ("MemAvailable" in m) ? m["MemAvailable"] : m["MemFree"] + m["Buffers"] + m["Cached"]
         mem = m["MemTotal"] > 0 ? 100 * (1 - av / m["MemTotal"]) : -1
         sw = m["SwapTotal"] > 0 ? 100 * (1 - m["SwapFree"] / m["SwapTotal"]) : 0
-        printf "M %d %s %d %.1f %.1f %.1f%s@%d %d\n", now, load, np, cpu, mem, sw, d, t, idle
+        printf "M %d %s %d %.1f %.1f %.1f%s%s@%d %d\n", now, load, np, cpu, mem, sw, ct, d, t, idle
       }' /proc/stat /proc/meminfo /proc/loadavg -) || exit 0
     P=${R##*@}
     printf '%s\n' "${R%@*}" || exit 0

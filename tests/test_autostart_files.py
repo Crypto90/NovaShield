@@ -308,3 +308,8 @@ def test_what_novashield_starts_itself_is_no_news():
         for kind in ("md5", "sha256"):
             assert found(text, name, kind) == []
             assert found(text + "ExecStartPre=/opt/x\n", name, kind) == [f"/etc/systemd/system/{name}", name]
+    assert "echo nf_conntrack > $M" in playbooks.build_sysctl({}, {}) and "M=/etc/modules-load.d/90-novashield.conf;" in playbooks.build_sysctl({}, {})
+    for kind in ("md5", "sha1", "sha256"):
+        for text, news in (("nf_conntrack\n", []), ("nf_conntrack\nevil\n", ["/etc/modules-load.d/90-novashield.conf"])):
+            now = {"persistence": {"starts": [f"/etc/modules-load.d/90-novashield.conf|{hashlib.new(kind, text.encode()).hexdigest()}"], "enabled_units": []}}
+            assert _changes(now, before).items == news
