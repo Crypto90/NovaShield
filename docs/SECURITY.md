@@ -210,6 +210,8 @@ unless the admin opts in.
   swap, load and disk usage **every 10 seconds**; alarms are evaluated as samples arrive. Critical
   levels alarm after 2 minutes (configurable), warnings after the sustain window (default 10). The forecast
   that a disk will be full warns once; it is over when the trend has clearly turned for a whole day.
+  The connection tracking table of the kernel warns at once from 75 % on (critical: 90 %), because a wave
+  of connections fills it within minutes; a full one makes the server turn new connections away.
 * With the push agent the data originates on the device; NovaShield never polls it.
 * Kernel events (OOM kills, disk/filesystem errors, hardware errors, hung tasks, SYN floods) were
   already streamed in realtime.

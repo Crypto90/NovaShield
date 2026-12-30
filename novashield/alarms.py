@@ -14,6 +14,10 @@ short dip does not end an alarm, a short peak does not keep it. Without enough m
 an alarm stays what it is. A trend forecast warns days before a disk runs full; that is over when the disk would last twice as
 long, or grows half as fast, for a whole day: logs that are rotated at night make every trend go up and down.
 
+The connection tracking table of the firewall (CONNTRACK_WARN, CONNTRACK_CRIT) alarms at once as well: a wave of connections fills it
+within a minute or two, and once it is full the server turns new ones away. It is over when the table was emptier for ten minutes:
+waves come and go, and one message about all of them is enough.
+
 Health problems without a level (PROBLEMS: they are there or not) are told the same way: when one begins and when it is over.
 
 Each disk can have its own rule (host.options["disk_alarms"][mount]): the global thresholds, its own, or no alarm at
@@ -34,10 +38,17 @@ from .scanner.scoring import score
 
 LEVELS = {"ok": 0, "warn": 1, "crit": 2}
 SEVERITY = {"warn": "medium", "crit": "high"}
-ALL_PARTS = ("disk", "inode", "forecast", "cpu", "load", "mem", "swap")
+ALL_PARTS = ("disk", "inode", "forecast", "conntrack", "cpu", "load", "mem", "swap")
 PEAKS = 0.2  # so much of the time may be above a level that is over
-LIVE_PARTS = ("disk", "cpu", "load", "mem", "swap")  # what the 10-second stream measures
-PROBE_PARTS_WITH_STREAM = ("disk", "inode", "forecast")
+LIVE_PARTS = ("disk", "conntrack", "cpu", "load", "mem", "swap")  # what the 10-second stream measures
+PROBE_PARTS_WITH_STREAM = ("disk", "inode", "forecast", "conntrack")  # (the stream of an older gate has no conntrack)
+# Percent of the connection tracking table in use. An ordinary day fills a few percent of it, so three quarters mean that something is
+# going on while there is still room to act. From 95 % on the kernel itself starts to throw half-open and closing connections out.
+CONNTRACK_WARN, CONNTRACK_CRIT = 75.0, 90.0
+CONNTRACK_QUIET = timedelta(minutes=10)
+CONNTRACK_HELP = ("When this table is full the server turns new connections away, those of real visitors too. The playbook 'Kernel & network "
+                  "hardening (sysctl)' makes it as large as the memory allows and lets go of dead connections sooner. If it has done so "
+                  "already, there are simply too many connections: Active Shield shows where the attacks come from.")
 # the checks that look at what the parts above measure, and at the services and containers of service_alarms.py: each is told on its own
 METRICS = ("HLT-001", "HLT-002", "HLT-003", "HLT-004", "HLT-005", "HLT-006", "HLT-007", "HLT-014")
 PROBLEMS = ("HLT-010", "HLT-012")  # out of memory, read-only root: probes and scans judge them in the same way
@@ -236,6 +247,19 @@ def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str,
             if d.get("mount") and d.get("size"):
                 found[f"inode:{d['mount']}"] = (_level(float(d.get("pct") or 0), dw, dc), f"Inodes {d['mount']}", d.get("pct"), "% used")
     before: dict[str, Any] = dict(host.alarm_state or {})
+    state = dict(before)
+    health = facts.get("health") or {}
+    if "conntrack" in parts and (table := facts.get("conntrack") or health.get("conntrack")):
+        lv, told = _level(table["pct"], CONNTRACK_WARN, CONNTRACK_CRIT), state.get("conntrack") or {}
+        if told:
+            lower = LEVELS[lv] < LEVELS[told["level"]]
+            good = (told.get("good") or now.isoformat()) if lower else ""  # since when it is lower
+            state["conntrack"] = {**told, "good": good}
+            if lower and now - datetime.fromisoformat(good) < CONNTRACK_QUIET:
+                lv = told["level"]
+        found["conntrack"] = (lv, "Connection tracking table", table["pct"], "% full")
+    elif "conntrack" in parts and health and state.pop("conntrack", None):  # the kernel tracks no connections any more
+        forget(f"alarm:{host.id}:conntrack")
     for key, title, get, w, c in (
         ("cpu", "CPU", (lambda x: x.cpu_pct) if live else _cpu, float(s.get("health_cpu_warn", 90)), float(s.get("health_cpu_crit", 98))),
         ("load", "Load per core", lambda x: (x.load1 / max(1, x.cpu_count or 1)) if x.load1 is not None else None,
@@ -246,7 +270,6 @@ def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str,
         if key in parts and samples and now - samples[-1].ts <= gap and get(samples[-1]) is not None:
             lv, val = _sustained_level(samples, get, w, c, minutes, now, crit_minutes, gap, (before.get(key) or {}).get("level", "ok"))
             found[key] = (lv, title, round(val, 2) if isinstance(val, float) else val, "" if key == "load" else "%")
-    state = dict(before)
     horizon = float(s.get("health_disk_forecast_days", 7) or 0)
     if horizon > 0 and "forecast" in parts:
         told = state.get("disk_forecast")
@@ -270,6 +293,8 @@ def evaluate(db: Session, host: Host, facts: dict[str, Any], settings: dict[str,
                     f" - sustained for {held:g} min" if every <= held else " - in two measurements in a row"
                 text = (f"{title} on {host.name}: {shown}{extra}" if key != "disk_forecast" else
                         f"The fullest disk on {host.name} will be full in about {val:g} days at the current rate.")
+                if key == "conntrack":
+                    text += f" ({table['count']:,} of {table['max']:,} connections). {CONNTRACK_HELP}"
                 say("health", SEVERITY[lv], f"{'CRITICAL' if lv == 'crit' else 'Warning'}: {title} {shown} on {host.name}"
                     if key != "disk_forecast" else f"Disk on {host.name} fills up in ~{val:g} days", text, host=host.name,
                     dedup_key=f"alarm:{host.id}:{key}:{lv}", link_path=link)

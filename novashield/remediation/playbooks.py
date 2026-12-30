@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import unquote_to_bytes
 
+from ..scanner.checks import CONNTRACK_SIZES
 from ..webpatterns import SPOKEN, UPLOADS, USER_FILES, as_sent
 
 
@@ -1262,7 +1263,12 @@ SYSCTL_PROFILE = [
     "kernel.randomize_va_space 2 2", "kernel.kptr_restrict 1|2 1", "kernel.dmesg_restrict 1 1",
     "kernel.yama.ptrace_scope 1|2|3 1", "kernel.unprivileged_bpf_disabled 1|2 2", "fs.protected_hardlinks 1 1",
     "fs.protected_symlinks 1 1", "fs.suid_dumpable 0 0",
-]
+    # How long the firewall remembers a connection nobody uses (seconds). Linux keeps an open one for five days: clients that vanished fill
+    # the table. 7440 is the least RFC 5382 allows, and more than the two hours after which TCP itself asks whether the other side is
+    # still there. Closed: as long as TCP itself (60). Half-open: with tcp_synack_retries 2 the server gives up after 7.
+    "net.netfilter.nf_conntrack_tcp_timeout_established <=7440 7440", "net.netfilter.nf_conntrack_tcp_timeout_time_wait <=60 60",
+    "net.netfilter.nf_conntrack_tcp_timeout_syn_recv <=30 30",
+]  # and the size of that table, which depends on the memory: build_sysctl
 
 
 def build_sysctl(info, p) -> str:
@@ -1270,10 +1276,15 @@ def build_sysctl(info, p) -> str:
     /var/backups/novashield/sysctl-before for action=remove."""
     tools = PRELUDE + r"""
 F=/etc/sysctl.d/90-novashield.conf; BEFORE=/var/backups/novashield/sysctl-before; B=/var/backups/novashield/sysctl-$NS_TOKEN
+# The settings of the connection tracking exist only once its module is loaded. At a start that is after the files in sysctl.d were read,
+# unless it is named here.
+M=/etc/modules-load.d/90-novashield.conf; CT=net.netfilter.nf_conntrack
 val() { cat "/proc/sys/$(echo "$1" | tr . /)" 2>/dev/null | tr -s ' \t' ' '; }  # NAME - its value now
 put() { { echo "$2" > "/proc/sys/$(echo "$1" | tr . /)"; } 2>/dev/null && [ "$(val "$1")" = "$2" ]; }  # NAME VALUE - did the kernel take it?
 stored() {  # NAME FILE... - its value in these files, the last one counts
-  k=$1; shift; cat "$@" /dev/null 2>/dev/null | tr -d ' \t' | sed 's/^-//' | awk -F= -v k="$k" '{ gsub("/", ".", $1) } NF > 1 && $1 == k { v = $2 } END { print v }'
+  k=$1; shift; cat "$@" /dev/null 2>/dev/null | tr -d ' \t' | sed 's/^-//' | awk -F= -v k="$k" '
+    { gsub("/", ".", $1); if ($1 == "net.nf_conntrack_max") $1 = "net.netfilter.nf_conntrack_max" }  # (its other name)
+    NF > 1 && $1 == k { v = $2 } END { print v }'
 }
 elsewhere() {  # NAME - what the server's other files say: that is what its admin or its distribution wants
   set -- "$1"; for f in /usr/lib/sysctl.d/*.conf /etc/sysctl.d/*.conf /etc/sysctl.conf; do [ "$f" = $F ] || set -- "$@" "$f"; done; stored "$@"
@@ -1282,13 +1293,14 @@ wait_for_rollback
 """
     if str(p.get("action") or "install") == "remove":
         return tools + r"""
-[ -f $F ] || { log "NovaShield has set nothing here"; exit 0; }
+[ -f $F ] || [ -f $M ] || { log "NovaShield has set nothing here"; exit 0; }
 n=0; left=""
-for k in $(sed -n 's/^\([a-z][^ =]*\) *=.*/\1/p' $F); do
+for k in $(sed -n 's/^\([a-z][^ =]*\) *=.*/\1/p' $F 2>/dev/null); do
   v=$(elsewhere "$k"); [ -n "$v" ] || v=$(stored "$k" $BEFORE)
   if [ -n "$v" ]; then put "$k" "$v" && n=$((n+1)); else left="$left $k"; fi
 done
-mkdir -p "$B" && mv -f $F "$B/" && { [ ! -f $BEFORE ] || mv -f $BEFORE "$B/"; }
+rm -f $M
+mkdir -p "$B" && { [ ! -f $F ] || mv -f $F "$B/"; } && { [ ! -f $BEFORE ] || mv -f $BEFORE "$B/"; }
 log "removed: $n settings are back at their earlier value"
 [ -z "$left" ] || log "these are back at the system's own value after the next reboot:$left"
 """
@@ -1307,11 +1319,17 @@ for i in /proc/sys/net/ipv4/conf/*/rp_filter; do
   case $(cat "$i" 2>/dev/null) in 1) STRICT="$STRICT $n" ;; 0) OFF="$OFF $n" ;; esac
 done
 FILE="# Managed by NovaShield: network (SYN flood, spoofing, redirects) and kernel hardening - only what was weaker"
-CHANGE=""; OLD=""; LEFT=""; NL='
+CHANGE=""; OLD=""; LEFT=""; MOD=""; HAD=""; [ ! -f $M ] || HAD=1; NL='
 '
+MB=$(awk '/^MemTotal:/ {{ print int($2 / 1024 + 0.5) }}' /proc/meminfo 2>/dev/null); SIZE=0
+for s in {" ".join(f"{least}:{size}" for least, size in CONNTRACK_SIZES)}; do [ "${{MB:-0}}" -lt "${{s%:*}}" ] || SIZE=${{s#*:}}; done
 while read -r k ok v; do
   now=$(val "$k"); [ -n "$now" ] || continue
   mine=$(stored "$k" $F); other=$(elsewhere "$k"); want=""; line=""
+  case $k in
+    ${{CT}}_buckets) [ -w "/proc/sys/$(echo "$k" | tr . /)" ] || continue ;;  # fixed in old kernels: the table is only a little slower then
+    ${{CT}}_*_timeout_*) [ -z "$other" ] || ok=$other ;;  # somebody has decided how long these are remembered
+  esac
   case $k in *.rp_filter) if [ "$mine" = 1 ] && [ "$other" != 1 ]; then [ $ONE_WAY = 1 ] || ok=2; elif [ "$k" = $ALL ] && [ -n "$STRICT" ]; then v=1; fi ;; esac
   if fine "$other" "$ok"; then  # a line of NovaShield would only get in its way
     if [ -n "$mine" ] || ! fine "$now" "$ok"; then want=$other; fi
@@ -1325,15 +1343,19 @@ while read -r k ok v; do
     CHANGE="$CHANGE$k $want$NL"; OLD="$OLD$k = $now$NL"
   fi
   [ -z "$line" ] || FILE="$FILE$NL$k = $line"
-done <<'EOF'
+  case $k in ${{CT}}_*) [ -z "$line$other" ] || MOD=1 ;; esac
+done <<EOF
 {chr(10).join(SYSCTL_PROFILE)}
+${{CT}}_max >=$SIZE $SIZE
+${{CT}}_buckets >=$((SIZE / 4)) $((SIZE / 4))
 EOF
-if [ -z "$CHANGE" ] && {{ [ ! -f $F ] || [ "$(cat $F)" = "$FILE" ]; }}; then
+if [ -z "$CHANGE" ] && [ "$MOD" = "$HAD" ] && {{ [ ! -f $F ] || [ "$(cat $F)" = "$FILE" ]; }}; then
   [ -z "$LEFT" ] || {{ log "nothing that can be done here is left"; exit 10; }}
   log "nothing to do: every setting is as strict as the profile or stricter"; exit 0
 fi
 mkdir -p "$B" /etc/sysctl.d && printf '%s' "$OLD" > "$B/values" || {{ log "could not save the earlier values - nothing was changed"; exit 1; }}
 UNDO="rm -f $F"; if [ -f $F ]; then cp -a $F "$B/" || exit 1; UNDO="cp -a $B/90-novashield.conf $F"; fi
+if [ -n "$HAD" ]; then UNDO="$UNDO; echo nf_conntrack > $M"; else UNDO="$UNDO; rm -f $M"; fi
 [ -z "$CHANGE" ] || [ "${{NS_MANUAL:-0}}" = 1 ] || arm_rollback <<RB
 while read -r k x v; do echo "\$v" > "/proc/sys/\$(echo "\$k" | tr . /)"; done < $B/values
 $UNDO
@@ -1349,6 +1371,7 @@ done <<EOF
 $CHANGE
 EOF
 echo "$FILE" > $F.tmp && chmod 644 $F.tmp && mv -f $F.tmp $F
+if [ -n "$MOD" ]; then mkdir -p /etc/modules-load.d && echo nf_conntrack > $M && chmod 644 $M; else rm -f $M; fi
 log "changed $ok settings, $fail failed; stored in $F. To take it back: this playbook with action=remove"
 """
 
@@ -3350,10 +3373,11 @@ PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
              fixes=["SSH-001", "SSH-002", "SSH-003", "SSH-004", "SSH-005", "SSH-006", "SSH-007"]),
     Playbook("sysctl_hardening", "Kernel & network hardening (sysctl)",
              "SYN-flood (DDoS) protection, anti-spoofing, no ICMP redirects/source routing, ASLR, kernel pointer/dmesg "
-             "restrictions, link protections. Changes only what is weaker than the profile; stricter values, IP forwarding and other "
-             "files stay. Persisted in /etc/sysctl.d/90-novashield.conf, the earlier values are kept for action=remove.",
+             "restrictions, link protections, a connection tracking table that fits the memory (a full one turns visitors away). "
+             "Changes only what is weaker than the profile; stricter values, IP forwarding and other files stay. "
+             "Persisted in /etc/sysctl.d/90-novashield.conf, the earlier values are kept for action=remove.",
              "low", "hardening", build_sysctl, confirm_reconnect=True, auto_safe=True,
-             params=[Param("action", "Action", "choice", "install", ["install", "remove"])], fixes=["KRN-001", "KRN-002", "KRN-003"]),
+             params=[Param("action", "Action", "choice", "install", ["install", "remove"])], fixes=["KRN-001", "KRN-002", "KRN-003", "KRN-006"]),
     Playbook("auditd", "Enable audit logging", "Installs auditd with a baseline watching identity, sudo, SSH and persistence files.",
              "low", "logging", build_auditd, auto_safe=True, fixes=["LOG-002"]),
     Playbook("time_sync", "Enable time synchronization", "Enables systemd-timesyncd or chrony.",

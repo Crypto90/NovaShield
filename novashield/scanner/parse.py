@@ -273,6 +273,13 @@ def parse_os(lines: list[str]) -> dict[str, str]:
     }
 
 
+def conntrack(text: str | None) -> dict[str, int] | None:
+    """`<connections>/<limit>` of the connection tracking table. None: not measured, or without a limit (0)."""
+    count, _, most = (text or "").partition("/")
+    n, m = _int(count, None, 0, 2**32), _int(most, None, 1, 2**32)
+    return None if n is None or m is None else {"count": n, "max": m, "pct": _pct(min(1, n / m))}
+
+
 def parse_health(lines: list[str]) -> dict[str, Any]:
     d = kv(lines)
     h: dict[str, Any] = {}
@@ -302,6 +309,8 @@ def parse_health(lines: list[str]) -> dict[str, Any]:
     else:
         h["swap_total_mb"] = 0
         h["swap_pct"] = 0.0
+    if table := conntrack(d.get("conntrack")):
+        h["conntrack"] = table
     if d.get("rootfs_opts"):
         h["rootfs_ro"] = "ro" in d["rootfs_opts"].split(",")
     if "failed_units" in d:

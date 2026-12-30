@@ -401,7 +401,7 @@ function liveHealth(d) {
   if (!lv || !(lv.points || []).length) return "";
   const last = lv.points[lv.points.length - 1];
   const pts = (k) => lv.points.map((p) => [Date.parse(p.t), p[k]]);
-  return html`<div class="head"><h3>Live <span class="pill cyan small">every 10 s</span></h3><span class="small muted">CPU ${pct(last.cpu)} · memory ${pct(last.mem)} · swap ${pct(last.swap)} · load ${last.load} · fullest disk ${pct(last.disk)}</span></div>
+  return html`<div class="head"><h3>Live <span class="pill cyan small">every 10 s</span></h3><span class="small muted">CPU ${pct(last.cpu)} · memory ${pct(last.mem)} · swap ${pct(last.swap)} · load ${last.load} · fullest disk ${pct(last.disk)}${last.conntrack == null ? "" : ` · connection table ${pct(last.conntrack)}`}</span></div>
     ${lineChart([{ name: "CPU %", color: "#7c5cff", points: pts("cpu") }, { name: "Memory %", color: "#22d3ee", points: pts("mem") }, { name: "Swap %", color: "#fbbf24", points: pts("swap") }], { height: 120 })}`;
 }
 

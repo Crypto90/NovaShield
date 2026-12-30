@@ -54,13 +54,14 @@ ACCOUNT_RULES = [
 # all that sudo-rs says about a wrong password (watch.sh)
 SUDO_RS_RULE = ("sudo", re.compile(r"^pam_unix\(sudo[^)]*:auth\): authentication failure;.* ruser=(\S+)"), "medium", "Failed sudo password for {0}")
 ACCOUNT_TAG = re.compile(r"(?:^|\s)(useradd|usermod|groupadd|gpasswd|passwd|chpasswd|sudo|su)(?:\[\d+\])?$")
+CONNTRACK_FULL = "Connection tracking table full (possible DDoS)"
 KERNEL_RULES = [
     (re.compile(r"Out of memory: Killed process \d+ \(([^)]+)\)"), "health", "high", "OOM killer terminated {0}"),
     (re.compile(r"(I/O error|EXT4-fs error|XFS .*error|Buffer I/O error|blk_update_request: .*error|nvme.*(timeout|reset))", re.I), "health", "critical", "Disk / filesystem errors"),
     (re.compile(r"(Hardware Error|Machine check events logged|mce: \[Hardware Error\])", re.I), "health", "critical", "Hardware error reported by the CPU"),
     (re.compile(r"(soft lockup|blocked for more than \d+ seconds)"), "health", "high", "Kernel lockup / hung task"),
     (re.compile(r"Possible SYN flooding on port (\d+)"), "attack_detected", "high", "SYN flood against port {0} (kernel is sending SYN cookies)"),
-    (re.compile(r"nf_conntrack: table full"), "attack_detected", "high", "Connection tracking table full (possible DDoS)"),
+    (re.compile(r"nf_conntrack: table full"), "attack_detected", "high", CONNTRACK_FULL),
 ]
 DISK = re.compile(r"\b(?:[shv]d[a-z]+|xvd[a-z]+|sata\d+|nvme\d+|mmcblk\d+|md\d+|dm-\d+)")  # the disk in a kernel message, without the partition
 
@@ -569,14 +570,14 @@ class Watcher:
                 sample.disk_pct = alarms.fullest(host, alarms.all_disks(host, sample.disks))  # drives without alarm stay out of "fullest disk"
                 if alarms.awaiting_first_scan(db, host):
                     return
-                alarms.evaluate(db, host, {"disks": sample.disks}, all_settings(db), samples=list(self.metrics),
+                alarms.evaluate(db, host, {"disks": sample.disks, "conntrack": sample.conntrack}, all_settings(db), samples=list(self.metrics),
                                 parts=alarms.LIVE_PARTS)
         except Exception as exc:  # noqa: BLE001 - a bad sample must not end the stream
             log.debug("live alarms for %s: %s", self.host_id, exc)
 
     def live(self) -> dict:
         pts = [{"t": s.ts.strftime("%Y-%m-%dT%H:%M:%SZ"), "cpu": s.cpu_pct, "mem": s.mem_pct, "swap": s.swap_pct,
-                "load": s.load1, "disk": s.disk_pct} for s in list(self.metrics)]
+                "load": s.load1, "disk": s.disk_pct, "conntrack": s.conntrack and s.conntrack["pct"]} for s in list(self.metrics)]
         return {"connected": self.connected, "points": pts, "disks": self.disks, "agent": self.push,
                 "cpus": self.metrics[-1].cpu_count if self.metrics else None}
 
@@ -630,7 +631,8 @@ class Watcher:
                 if key not in said[tmpl]:
                     said[tmpl].add(key)
                     if len(said[tmpl]) <= MAX_ALERTS:
-                        notify(event, sev, f"{what} on {host_name}", body[:300], host=host_name, dedup_key=key,
+                        advice = f"{alarms.CONNTRACK_HELP}\n" if tmpl == CONNTRACK_FULL else ""
+                        notify(event, sev, f"{what} on {host_name}", advice + body[:300], host=host_name, dedup_key=key,
                                link_path=f"/#/hosts/{self.host_id}")
                 return
 
@@ -700,8 +702,8 @@ def skipped_note(host_id: int) -> str:
 
 
 def parse_metrics(line: str):
-    """`M <epoch> <load1> <cpus> <cpu%> <mem%> <swap%>|<fs> <use%> <mount>|...` -> sample (None if malformed)."""
-    from .scanner.parse import parse_df
+    """`M <epoch> <load1> <cpus> <cpu%> <mem%> <swap%>|conntrack <connections>/<limit>|<fs> <use%> <mount>|...` -> sample (None if malformed)."""
+    from .scanner.parse import conntrack, parse_df
 
     head, _, rest = line[2:].partition("|")
     parts = head.split()
@@ -710,7 +712,10 @@ def parse_metrics(line: str):
     load, cpus = number(parts[1], 0, 1e6, None), number(parts[2], 0, 65536, None)
     if load is None or cpus is None:
         return None
-    df = []
+    df, table = [], None
+    if rest.startswith("conntrack "):  # only as the first one: what follows are names of the server's mounts
+        first, _, rest = rest.partition("|")
+        table = conntrack(first[10:])
     for item in (rest.split("|", 200)[:200] if rest else []):
         bits = item.split(" ", 2)
         if len(bits) == 3:
@@ -719,7 +724,7 @@ def parse_metrics(line: str):
     cpu, mem, swap = (None if v is None else round(min(100.0, v), 1)  # below 0: not measured
                       for v in (number(x, 0, 1e6, None) for x in parts[3:]))
     return SimpleNamespace(ts=utcnow(), load1=load, cpu_count=max(1, int(cpus)), cpu_pct=cpu, mem_pct=mem,
-                           swap_pct=swap, disk_pct=max([d["pct"] for d in disks] or [0]), disks=disks)
+                           swap_pct=swap, disk_pct=max([d["pct"] for d in disks] or [0]), disks=disks, conntrack=table)
 
 
 def overlap(host_id: int) -> Overlap:

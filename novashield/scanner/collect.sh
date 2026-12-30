@@ -272,6 +272,8 @@ cpu_sample() { awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8+$9, $5+$6}' /proc/stat; }
 a=$(cpu_sample); sleep 1; b=$(cpu_sample)
 echo "cpu=$a $b"
 awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal|SwapFree):/{gsub(":","",$1); print "mem_"$1"="$2}' /proc/meminfo
+# connections the kernel remembers for the firewall, and how many it can: where the module is not loaded there is no such file
+[ -r /proc/sys/net/netfilter/nf_conntrack_max ] && echo "conntrack=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)/$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null)"
 echo "rootfs_opts=$(awk '$2=="/"{print $4}' /proc/mounts | tail -1)"
 # Kernels installed since the server started (ctime of their modules): a restart brings them into use. One that was there before was not
 # started then and will not be the next time either: another kind of kernel beside this one, or a boot loader that is set to this one.
