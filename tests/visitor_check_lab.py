@@ -47,6 +47,10 @@ def website() -> None:
                  f"SSLCertificateKeyFile /etc/ssl/private/lab.key\nCustomLog /var/log/apache2/{name}.log combined\n"
                  f"<Directory /srv/{name}>\nRequire all granted\n</Directory>\n</VirtualHost>\n")
     Path("/etc/apache2/sites-available/lab.conf").write_text(conf)
+    if sh("ss -Hltn 'sport = :443'", False).strip():  # some of GitHub's machines have a service of their own on 127.0.0.2:443
+        print("port 443 is taken on one address: Apache listens on its own ones", flush=True)
+        sh("sysctl -qw net.ipv4.ip_nonlocal_bind=1 net.ipv6.ip_nonlocal_bind=1")  # (they come later)
+        Path("/etc/apache2/ports.conf").write_text("Listen 80\n" + "".join(f"Listen {a}:443\n" for a in ("127.0.0.1", SERVER4, "198.18.83.1", f"[{SERVER6}]")))
     sh("a2ensite -q lab && systemctl restart apache2")
     sh(f"set -e; ip netns add {WORLD}; ip link add lab0 type veth peer name lab1; ip link set lab1 netns {WORLD}; ip addr add {SERVER4}/30 dev lab0; ip link set lab0 up; "
        f"ip addr add {SERVER6}/64 dev lab0 nodad; ip -n {WORLD} link set lo up; ip -n {WORLD} link set lab1 up; ip -n {WORLD} addr add 10.76.0.2/30 dev lab1; "

@@ -50,7 +50,7 @@ New vulnerabilities appear every day - found faster than ever with AI - and bots
 <td width="50%" valign="top">
 
 **🛠 Fix with one click**<br>
-23 vetted playbooks - from patching and OS release upgrades to a full ModSecurity WAF - with safety nets: you see the script first, configs are validated, and firewall/SSH changes roll back automatically if NovaShield loses access.
+24 vetted playbooks - from patching and OS release upgrades to a full ModSecurity WAF - with safety nets: you see the script first, configs are validated, and firewall/SSH changes roll back automatically if NovaShield loses access.
 
 </td>
 </tr>

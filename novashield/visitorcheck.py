@@ -203,7 +203,7 @@ has nft || pkg_install nftables >/dev/null; has nft || { log "nftables could not
 [ -x /usr/bin/python3 ] || pkg_install python3 >/dev/null
 /usr/bin/python3 -c 'import sys, ssl, asyncio, ipaddress; sys.exit(sys.version_info < (3, 8))' || { log "Python 3.8 or newer is needed at /usr/bin/python3"; exit 10; }
 has ip && has curl && has openssl || pkg_install iproute2 curl openssl >/dev/null 2>&1
-WHO=$(ss -Hltnp 'sport = :443' | grep -o '(("[^"]*"' | tr -d '("' | sort -u | tr '\n' ' ')
+WHO=$(ss -Hltnp 'sport = :443 and not src 127.0.0.0/8 and not src [::1]' | grep -o '(("[^"]*"' | tr -d '("' | sort -u | tr '\n' ' ')
 case "$WHO" in "apache2 "|"httpd "|"httpd-prefork ") ;; *) log "port 443 belongs to: ${WHO:-nobody} - the check works in front of an Apache that runs on the server itself"; exit 10 ;; esac
 if grep -RlE '^[[:space:]]*RemoteIPProxyProtocol[[:space:]]' /etc/apache2 /etc/httpd 2>/dev/null | grep -v zzz-novashield-visitors | grep -q .; then
   log "Apache already gets its visitors through a proxy (RemoteIPProxyProtocol) - the check has to run there"; exit 10; fi
