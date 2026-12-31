@@ -48,13 +48,32 @@ endtree() {  # PID - ends a process and everything it started
 }
 # One agent per server: a second copy was started twice, or is what an update without systemd left behind - its log stream would
 # deliver every line again. (Containers of this server have a process namespace of their own.)
+# Two that start together find each other, and one of them has to stay: the one that was started later. It ends the other one. If
+# that one is still there after half a minute, it was not seen by the later one (it was just beginning) and ends that one.
 NS=$(readlink /proc/self/ns/pid 2>/dev/null)
-for p in /proc/[0-9]*; do
-  [ -n "$NS" ] && [ "${p#/proc/}" != $$ ] || continue
-  c=$({ tr '\0' ' ' < "$p/cmdline"; } 2>/dev/null)  # (it may be gone by now: the shell itself would say so)
-  case "$c" in "sh $LIB/agent.sh "|*/sh" $LIB/agent.sh "|*/dash" $LIB/agent.sh "|*/bash" $LIB/agent.sh "|*/busybox" "*sh" $LIB/agent.sh ") ;; *) continue ;; esac
-  [ "$(readlink "$p/ns/pid" 2>/dev/null)" != "$NS" ] || endtree "${p#/proc/}"
-done
+others() {  # ends the agents that were started before this one, and what is left of this one's earlier self. LATER: the other ones
+  found=""; LATER=""
+  for p in /proc/[0-9]*; do
+    [ -n "$NS" ] && [ "${p#/proc/}" != $$ ] || continue
+    c=$({ tr '\0' ' ' < "$p/cmdline"; } 2>/dev/null)  # (it may be gone by now: the shell itself would say so)
+    case "$c" in "sh $LIB/agent.sh "|*/sh" $LIB/agent.sh "|*/dash" $LIB/agent.sh "|*/bash" $LIB/agent.sh "|*/busybox" "*sh" $LIB/agent.sh ") ;; *) continue ;; esac
+    [ "$(readlink "$p/ns/pid" 2>/dev/null)" != "$NS" ] || found="$found ${p#/proc/}"
+  done
+  [ -n "$found" ] || return 0
+  # an agent has parts that look like it: what counts is when the first of them was started (then the lower number)
+  for p in $(cat /proc/[0-9]*/stat 2>/dev/null | awk -v me=$$ -v found="$$$found" '
+    BEGIN { n = split(found, f, " "); for (i = 1; i <= n; i++) agent[f[i]] }
+    { pid = $1; sub(/^.*\) /, ""); if (pid in agent) { parent[pid] = $2; start[pid] = $20 } }
+    END { for (p in start) if (p != me) {
+        t = p; for (i = 0; i < 99 && t != me && (parent[t] in start); i++) t = parent[t]
+        later = start[t] - start[me]; if (!later) later = t - me
+        print (t != me && later > 0 ? "-" : "") p } }'); do
+    case $p in -*) LATER="$LATER $p" ;; *) endtree "$p" ;; esac
+  done
+}
+n=0; seen=""
+while others; [ -n "$LATER" ] && [ $n -lt 30 ]; do [ $n != 0 ] || seen="$LATER "; n=$((n + 1)); sleep 1; done
+for p in $LATER; do case "$seen" in *" $p "*) endtree "${p#-}" ;; esac; done
 rm -f "$SPOOL/lines.send"  # agents before 0.6.2 leave the last lines NovaShield has taken in it
 : >> "$SPOOL/lines.wait"  # not accepted yet: they stay when the agent is started again
 # "off" may have been noted by an agent that did not look whether the rules were gone: they are removed once more
