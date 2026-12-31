@@ -319,6 +319,31 @@ def test_nginx_is_reached_from_the_visitors_address(cert, monkeypatch):
     run(cert, talk, server="nginx")
 
 
+def test_a_web_server_that_closes_at_once_is_no_error(cert):
+    """nginx closes as soon as it has answered. The visitor's last words then end the connection, before the visitor does."""
+    async def talk(port, g, seen):
+        async def web(reader, writer):
+            await reader.read(65536)
+            writer.write(b"answer")
+            writer.close()
+        up = await asyncio.start_server(web, "127.0.0.1", 0)
+        g.conf["upstream"] = ["127.0.0.1", up.sockets[0].getsockname()[1]]
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        w.write(hello("files.example.org"))
+        got = await r.read()
+        w.write(b"last words")
+        await asyncio.sleep(0.2)
+        w.close()
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if not g.open:
+                break
+        up.close()
+        return got, dict(g.count), g.open
+    got, count, left = run(cert, talk)
+    assert (got, count, left) == (b"answer", {"passed_on": 1}, 0)
+
+
 def test_the_uptime_monitor_solves_the_task(cert, monkeypatch):
     from novashield import monitors, netutil
 

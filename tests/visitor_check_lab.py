@@ -262,7 +262,9 @@ def main() -> None:
     out = "".join(world("flood", "40000", *how) for how in (  # the last one comes from the addresses of the one before
         ("230", "other", "10.77"), ("235", "same", "10.78"), ("240", "same", "10.78")))
     print(f"   {(int(sh('systemctl show novashield-visitors -p CPUUsageNSec --value')) - cpu) / 120000 / 1e6:.2f} ms of computing time for each")
-    print("before:", was, "\nafter:", sh("sleep 10; " + counters))
+    now = sh("sleep 10; " + counters)
+    print("before:", was, "\nafter:", now)
+    ok("no errors but those of visitors who were cut off", not re.search("broken_(?!ConnectionResetError|SSL|BrokenPipe|IncompleteRead|Timeout)", now))
     ok("a flood of 40000 connections: somebody new still gets in", "newcomer in=" in out and not re.search("newcomer (?!in=)", out))
     ok("... most of them were not even encrypted", int((re.search(r"closed=(\d+)", out) or [0, 0])[1]) + out.count("ConnectionReset") > 0)
     print("   program: " + sh("systemctl show novashield-visitors -p CPUUsageNSec -p MemoryCurrent").replace("\n", " "))
