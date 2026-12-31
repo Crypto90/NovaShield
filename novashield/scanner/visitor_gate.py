@@ -779,7 +779,8 @@ def certificates(hosts, roots=("/etc/apache2", "/etc/httpd"), nginx=None):
     files, line = {}, r'^[ \t]*SSLCertificate(Key)?File[ \t]+"?([^"\s]+)'
     if nginx is not None:
         parts = re.split(r"^# configuration file (.*):$", nginx, flags=re.M)
-        files, line = dict(zip(parts[1::2], parts[2::2])), r"""^[^#\n]*?\bssl_certificate(_key)?[ \t]+["']?([^"';\s]+)"""
+        files = {path: re.sub(r"(^|\s)#.*", "", text) for path, text in zip(parts[1::2], parts[2::2])}
+        line = r"""(?:^|[\s;{}])ssl_certificate(_key)?\s+["']?([^"';\s]+)"""
         roots = ()
     for root in roots:
         for folder, _, names in os.walk(root):

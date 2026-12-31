@@ -1,7 +1,7 @@
 # NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The visitor check: tasks, cookies, what is let through, and the connections to the web server. The whole thing on a real Linux with a
-real Apache: tests/visitor_check_lab.py."""
+real Apache and a real nginx: tests/visitor_check_lab.py."""
 import asyncio
 import hashlib
 import ipaddress
@@ -142,14 +142,15 @@ def cert(tmp_path_factory):
     return {"cert": str(d / "c.pem"), "key": str(d / "k.pem")}
 
 
-def run(cert, talk):
-    """talk(port, gate, requests): the program between a client and a web server that notes (PROXY line, name, request)."""
+def run(cert, talk, **conf):
+    """talk(port, gate, requests): the program between a client and a web server that notes (PROXY line, name, request). With
+    server="nginx" the web server gets no such line; then the visitor's address is noted."""
     async def main():
         seen, ctx = [], ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(cert["cert"], cert["key"])
 
         async def web(reader, writer):
-            proxy = await reader.readline()
+            proxy = await reader.readline() if "server" not in conf else writer.get_extra_info("peername")[0].encode()
             data, name, _ = await vg.Gate.hello(reader)
             tls = vg.Tls(reader, writer, ctx, data)
             await tls.handshake()
@@ -161,7 +162,7 @@ def run(cert, talk):
             await tls.end()
             writer.close()
         up = await asyncio.start_server(web, "127.0.0.1", 0)
-        g = gate(sites={"forum.example.org": cert}, upstream=["127.0.0.1", up.sockets[0].getsockname()[1]])
+        g = gate(sites={"forum.example.org": cert}, upstream=["127.0.0.1", up.sockets[0].getsockname()[1]], **conf)
         assert g.load_certificates()
         srv = vg.listener("127.0.0.1", 0, False)
         g.listen(srv)
@@ -302,6 +303,22 @@ def test_turned_away_and_back_again(cert):
     run(cert, talk)
 
 
+def test_nginx_is_reached_from_the_visitors_address(cert, monkeypatch):
+    asked = []
+    monkeypatch.setattr(vg, "transparent", lambda s, v6: asked.append(v6))  # (needs root on Linux: tests/visitor_check_lab.py)
+
+    async def talk(port, g, seen):
+        assert (await ask(port, "files.example.org", "/big"))[2] == "web server of files.example.org"
+        assert (await ask(port, "forum.example.org", "/robots.txt"))[2] == "web server of forum.example.org"
+        assert [x[:2] for x in seen] == [(["127.0.0.1"], "files.example.org"), (["127.0.0.1"], "forum.example.org")] and asked == [False, False]
+        real, g.conf["upstream"] = g.conf["upstream"], ["127.0.0.1", 1]
+        with pytest.raises(OSError):  # the web server is down: the visitor is told at once, nothing is left behind
+            await ask(port, "files.example.org")
+        g.conf["upstream"] = real
+        assert (await ask(port, "files.example.org"))[0] == 200
+    run(cert, talk, server="nginx")
+
+
 def test_the_uptime_monitor_solves_the_task(cert, monkeypatch):
     from novashield import monitors, netutil
 
@@ -338,6 +355,48 @@ def test_certificates_from_apaches_configuration(cert, tmp_path):
     assert vg.certificates(["forum.example.org", "else.example.org"], (str(tmp_path),)) == {"forum.example.org": cert}
 
 
+def test_certificates_from_nginx(cert):
+    good = f"ssl_certificate {cert['cert']}; ssl_certificate_key '{cert['key']}';"
+    text = f"""# configuration file /etc/nginx/nginx.conf:
+http {{ ssl_certificate relative.pem; ssl_certificate_key relative.key; }}
+# configuration file /etc/nginx/sites-enabled/a:
+server {{ server_name forum.example.org;
+  # ssl_certificate {cert['key']};
+  ssl_certificate /nowhere;
+  ssl_certificate_key /nowhere;
+  ssl_certificate_key {cert['key']};
+  ssl_certificate "{cert['cert']}";
+}}
+"""
+    assert vg.certificates(["forum.example.org", "else.example.org"], nginx=text) == {"forum.example.org": cert}
+    assert vg.certificates(["forum.example.org"], nginx=f"# configuration file /x:\nserver {{ {good} }}\n") == {"forum.example.org": cert}
+    assert vg.certificates(["forum.example.org"], nginx=f"# configuration file /x:\n# {good}\n") == {} == vg.certificates(["forum.example.org"], nginx="")
+
+
+def test_nginx_gives_out_a_checked_site_only_under_its_own_name():
+    conf, snippet = visitorcheck.nginx(["forum.example.org", "a.example"])
+    rules = re.findall(r'^    "~\*(.*)" ([01]);$', conf, re.M)
+
+    def refused(https, sni, host):
+        return next((v for rx, v in rules if re.search(rx, f"{https}:{sni}:{host}", re.I)), "0") == "1"
+    assert len(rules) == 4 and "return 421;" in snippet
+    assert not refused("on", "forum.example.org", "forum.example.org") and not refused("on", "Forum.Example.org", "forum.example.org")
+    assert refused("on", "files.example.org", "forum.example.org") and refused("on", "", "forum.example.org") and refused("on", "forum.example.org", "a.example")
+    assert refused("on", "forumxexample.org", "forum.example.org")
+    assert not refused("on", "forum.example.org", "files.example.org") and not refused("", "", "forum.example.org")  # (without https: redirected)
+    assert not refused("on", "x", "my-a.example") and not refused("on", "x", "forum.example.org.evil.example")
+
+
+def test_the_playbook_knows_apache_and_nginx():
+    s, off = script(sites="a.example"), script(action="remove")
+    assert "RemoteIPProxyProtocol On" in s and "$ns_visitor_fronted" in s and "ng_remove novashield-visitors" in s and "ng_remove novashield-visitors" in off
+    assert f"WEB={vg.WEB4}" in s and f"pref {vg.ROUTES}" in off and f"table {vg.ROUTES}" in off
+    r = visitorcheck.rules([])
+    quic = [x.replace("#quic ", "") for x in r.splitlines() if "#quic" in x]
+    assert len(quic) == 2 and all(x.strip().endswith("drop") for x in quic)  # comments, until nginx speaks HTTP/3
+    assert r.index("#quic") < r.index("meta l4proto != tcp return", r.index("chain divert {\n"))
+
+
 def test_the_firewall_never_checks_the_allowlist_search_engines_and_novashield():
     s = script(sites="Forum.Example.org, https://www.example.org/x")
     assert "add element inet novashield_visitors always4 { 66.249.64.0/27, 198.51.100.250/32, 203.0.113.0/24 }" in s
@@ -355,6 +414,7 @@ def test_apache_believes_only_the_program():
               if not any(ipaddress.ip_address(ip) in n for n in nets if n.version == ipaddress.ip_address(ip).version)]
     assert inside == [] and not any(ipaddress.ip_address(visitorcheck.SOURCE) in n for n in nets if n.version == 4)
     assert r"m#^forum\.example\.org\.?(:[0-9]+)?$#" in text
+    assert "Redirect 421 /" in text and "Require not env ns_fronted" in text  # (without mod_alias: 403)
 
 
 @pytest.mark.parametrize("params,msg", [({}, "name the websites"), ({"sites": "forum"}, "host name"), ({"sites": "a.example; rm -rf /"}, "host name"),

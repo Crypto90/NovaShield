@@ -182,9 +182,10 @@ def apache(sites: list[str]) -> str:
     for s in sites:
         name = s.replace(".", r"\.")
         lines.append(f"""SetEnvIfExpr "%{{HTTPS}} == 'on' && tolower(%{{HTTP_HOST}}) =~ m#^{name}\\.?(:[0-9]+)?$# && tolower(%{{SSL:SSL_TLS_SNI}}) != '{s}'" ns_fronted""")
-    lines += ["<IfModule alias_module>", """    <If "-n reqenv('ns_fronted')">""", "        Redirect 421 /", "    </If>", "</IfModule>"]
-    return "\n".join([*lines, '<Location "/">', "    AuthMerging And", "    <RequireAll>", "        Require all granted",
-                      "        Require not env ns_fronted", "    </RequireAll>", "</Location>"]) + "\n"
+    # 421: a browser that shares an HTTP/2 connection between sites opens a new one then; 403 (without mod_alias) it would show
+    return "\n".join([*lines, "<IfModule alias_module>", """    <If "-n reqenv('ns_fronted')">""", "        Redirect 421 /", "    </If>", "</IfModule>",
+                      "<IfModule !alias_module>", '<Location "/">', "    AuthMerging And", "    <RequireAll>", "        Require all granted",
+                      "        Require not env ns_fronted", "    </RequireAll>", "</Location>", "</IfModule>"]) + "\n"
 
 
 def nginx(sites: list[str]) -> tuple[str, str]:
@@ -296,16 +297,18 @@ if [ $W = nginx ]; then
   ng_sites > $B/sites
   while IFS= read -r t; do ng_add "$t" add $SNIP; done < $B/sites
   (ng_apply) || put_back "nginx does not accept the configuration"  # (it ends the shell it runs in)
-  for h in $SITES; do
-    c=$(curl -sk --noproxy '*' -o /dev/null -m 10 -A 'NovaShield-Monitor/1.0' -w '%{http_code}' -H "Host: $h" --resolve "visitor-check.novashield.invalid:443:$WEB" https://visitor-check.novashield.invalid/ 2>/dev/null || true)
-    case "${c:-000}" in 421|000) ;; *) put_back "$h is also handed out over a connection for another site (HTTP $c): its server block is in a file NovaShield does not change (it does in sites-enabled and conf.d)" ;; esac
-  done
 else
 if [ "$L" != "$A" ]; then a2enmod -q remoteip setenvif authz_core >/dev/null 2>&1; ln -sf ../sites-available/zzz-novashield-visitors.conf $L; fi
 OUT=$($APCTL -t 2>&1) || put_back "Apache does not accept the configuration: $(echo "$OUT" | head -n 3)"
 reload_apache; sleep 2
 fi
 for h in $SITES $OTHERS; do [ "$(code "$h")" != 000 ] || put_back "$h no longer answers after the change of the web server"; done
+for h in $SITES; do  # no way in through a connection for another site
+  c=$(curl -sk --noproxy '*' -o /dev/null -m 10 -A 'NovaShield-Monitor/1.0' -w '%{http_code}' -H "Host: $h" --resolve "visitor-check.novashield.invalid:443:$WEB" https://visitor-check.novashield.invalid/ 2>/dev/null || true)
+  case "$W ${c:-000}" in *" 421"|*" 000"|"apache 403") ;;
+    "nginx "*) put_back "$h is also handed out over a connection for another site (HTTP $c): its server block is in a file NovaShield does not change (it does in sites-enabled and conf.d)" ;;
+    *) put_back "$h is also handed out over a connection for another site (HTTP $c)" ;; esac
+done
 systemctl daemon-reload; systemctl enable $S >/dev/null 2>&1
 systemctl restart $S || { journalctl -u $S -n 15 --no-pager -o cat; put_back "the program does not start"; }
 

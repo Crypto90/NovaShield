@@ -58,7 +58,7 @@ def website() -> None:
                  f"server {{\n    {listen}\n    http2 on;\n    server_name {name}.example.org;\n    root /srv/{name};\n    ssl_certificate /etc/ssl/certs/lab.pem;\n"
                  f"    ssl_certificate_key /etc/ssl/private/lab.key;\n    access_log {LOG}/{name}.log;\n}}\n")
     if NGINX:
-        if tuple(map(int, re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", sh("nginx -v"))[1:4])) < (1, 25, 1):  # http2 was a word of "listen"
+        if tuple(map(int, re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", sh("nginx -v")).groups())) < (1, 25, 1):  # http2 was a word of "listen"
             conf = conf.replace("    http2 on;\n", "").replace("443 ssl;", "443 ssl http2;")
         Path("/etc/nginx/sites-enabled/lab").write_text(conf)
         sh("nginx -t && systemctl restart nginx")
