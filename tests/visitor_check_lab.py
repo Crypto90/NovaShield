@@ -1,11 +1,13 @@
 # NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The visitor check on a real Linux with a real Apache or nginx, attacked from thousands of addresses. Not a pytest file: it changes the
-machine it runs on (packages, web server, firewall). For the CI machine: sudo python tests/visitor_check_lab.py apache|nginx"""
+machine it runs on (packages, web server, firewall). For the CI machine: sudo python tests/visitor_check_lab.py apache|nginx
+[single]   (single: the web server listens on single addresses, because something else has port 443 on one of them)"""
 import asyncio
 import collections
 import os
 import re
+import socket
 import ssl
 import subprocess
 import sys
@@ -16,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "novashield" / "scanner")]
 NGINX = "nginx" in sys.argv[1:2]
 LOG = "/var/log/nginx" if NGINX else "/var/log/apache2"
+TAKEN: list[socket.socket] = []
 WORLD, SERVER4, SERVER6 = "world", "10.76.0.1", "fd76::1"  # 10.77.0.0/16 and fd77::/16 are strangers in a network namespace
 
 
@@ -41,8 +44,11 @@ def website() -> None:
     sh("cd /etc/ssl && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout private/lab.key -out certs/lab.pem -days 30 "
        "-subj /CN=lab -addext 'subjectAltName=DNS:forum.example.org,DNS:files.example.org'")
     sh("systemctl stop " + ("apache2; rm -f /etc/nginx/sites-enabled/default" if NGINX else "nginx; a2dissite -q 000-default; a2enmod -q ssl setenvif http2"), False)
-    # some of GitHub's machines have a service of their own on 127.0.0.2:443: then the web server listens on its own addresses
-    taken, mine = bool(sh("ss -Hltn 'sport = :443'", False).strip()), ("127.0.0.1", SERVER4, "198.18.83.1", f"[{SERVER6}]")
+    # some of GitHub's machines have a service of their own on 127.0.0.2:443: then the web server listens on its own addresses, too
+    if sys.argv[2:3] == ["single"] and not sh("ss -Hltn 'sport = :443'", False).strip():
+        TAKEN.append(socket.create_server(("127.0.0.2", 443)))
+    own = re.search(r" src (\S+)", sh("ip -4 route get 1.1.1.1"))[1]
+    taken, mine = bool(sh("ss -Hltn 'sport = :443'", False).strip()), ("127.0.0.1", SERVER4, own, f"[{SERVER6}]")
     if taken:
         print("port 443 is taken on one address: the web server listens on its own ones", flush=True)
         sh("sysctl -qw net.ipv4.ip_nonlocal_bind=1 net.ipv6.ip_nonlocal_bind=1")  # (they come later)
