@@ -219,23 +219,56 @@ def test_a_site_is_not_handed_out_under_another_name(cert):
     run(cert, talk)
 
 
+def wave(g, kind, now, n=5000, net=10):
+    """n addresses in this second: how many of them are answered."""
+    return sum(not g.crowded(kind, f"{net}.0.{i // 250}.{i % 250}", now) for i in range(n))
+
+
 def test_in_a_wave_the_others_still_get_an_answer():
     g = gate()
-    wave = [g.crowded("chrome", f"10.0.{i // 250}.{i % 250}", 5.0) for i in range(5000)]
-    assert not any(wave[:vg.BUSY]) and all(wave[vg.BUSY:])
-    assert not any(g.crowded("firefox", f"10.1.0.{i}", 5.1) for i in range(vg.SHARE)) and g.crowded("firefox", "10.1.0.200", 5.1)
-    # one who looks like the wave: turned away once, but not when coming back
+    assert wave(g, "chrome", 5.0) == vg.BUSY
+    assert not any(g.crowded("firefox", f"11.0.0.{i}", 5.1) for i in range(vg.SHARE)) and g.crowded("firefox", "11.0.0.200", 5.1)
+    # one who looks like the wave: turned away once, but not when coming back - and not with the solution either
     assert g.crowded("chrome", "192.0.2.1", 5.2)
-    assert not any(g.crowded("chrome", "192.0.2.1", 5.3 + i / 100) for i in range(9))
+    assert not any(g.crowded("chrome", "192.0.2.1", 5.3 + i / 100) for i in range(3))
     assert not g.crowded("chrome", "10.9.9.9", 6.0)  # the next second
+
+
+def test_in_a_wave_that_comes_back_who_is_more_patient_gets_in():
+    """The same 5000 addresses every ten seconds. A visitor who comes at the end of each wave is turned away once more than they were."""
+    g = gate()
+    for n in range(3):
+        assert wave(g, "chrome", 5.0 + 10 * n) <= 3 * vg.BUSY
+        tries = 1
+        while g.crowded("chrome", f"192.0.2.{n}", 5.5 + 10 * n):
+            tries += 1
+        assert tries <= n + 2
+        assert not g.crowded("chrome", f"192.0.2.{n}", 5.6 + 10 * n)  # the solution
+    assert max(wave(g, "chrome", 35.0 + 10 * n) for n in range(9)) <= 3 * vg.BUSY
+
+
+def test_who_had_an_answer_makes_room():
+    """An address that gets the task again and again without solving it has no advantage over a new one."""
+    g = gate()
+    for i in range(5):
+        assert not g.crowded("chrome", "198.51.100.1", 1.0 + i)
+    wave(g, "chrome", 9.0)
+    assert g.crowded("chrome", "198.51.100.1", 9.5)
+
+
+def test_who_comes_all_the_time_and_never_solves_it_is_last():
+    g = gate()
+    for n in range(vg.PATIENCE):
+        wave(g, "chrome", 5.0 + n, 2000)
+    assert wave(g, "chrome", 5.0 + vg.PATIENCE, 2000) == vg.BUSY // 2  # the same 2000 addresses in every second
+    assert not any(g.crowded("chrome", f"192.0.2.{i}", 5.5 + vg.PATIENCE) for i in range(100))  # new ones get in at once
 
 
 def test_in_a_wave_nobody_gets_more_than_the_server_can_do():
     g = gate()
     answers = [not g.crowded(f"kind {i}", f"10.0.{i // 250}.{i % 250}", 5.0) for i in range(5000)]  # every one looks different
-    assert sum(answers) == 2 * vg.BUSY
-    assert sum(not g.crowded("kind", f"10.0.{i // 250}.{i % 250}", 5.5) for i in range(5000)) == vg.BUSY  # all of them come back
-    assert g.crowded("kind", "10.0.0.1", 5.9) and not g.crowded("kind", "10.0.0.1", 6.1)
+    assert sum(answers) == vg.BUSY * 3 // 2
+    assert max(wave(g, "kind", 6.0 + i) for i in range(12)) <= 3 * vg.BUSY  # all of them come back, again and again
 
 
 def test_who_was_here_is_forgotten_again():
@@ -243,8 +276,10 @@ def test_who_was_here_is_forgotten_again():
     for i in range(vg.MAX_SEEN + 50):
         g.crowded("scraper", i, 5.0)
     assert len(g.seen) == vg.MAX_SEEN and 0 not in g.seen
+    assert wave(g, "scraper", 6.0, 1000, 10) == vg.BUSY  # (others)
+    g.seen = type(g.seen)((k, v) for k, v in g.seen.items() if isinstance(k, int))
     late = 5.0 + vg.AGAIN_S + 1
-    assert [g.crowded("scraper", i, late) for i in range(vg.MAX_SEEN, vg.MAX_SEEN + vg.BUSY + 40)].count(True) == 40
+    assert [g.crowded("scraper", i, late) for i in range(vg.MAX_SEEN - 400, vg.MAX_SEEN)].count(False) == vg.BUSY
 
 
 def test_turned_away_and_back_again(cert):

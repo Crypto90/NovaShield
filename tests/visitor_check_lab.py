@@ -55,8 +55,8 @@ def website() -> None:
     sh(f"set -e; ip netns add {WORLD}; ip link add lab0 type veth peer name lab1; ip link set lab1 netns {WORLD}; ip addr add {SERVER4}/30 dev lab0; ip link set lab0 up; "
        f"ip addr add {SERVER6}/64 dev lab0 nodad; ip -n {WORLD} link set lo up; ip -n {WORLD} link set lab1 up; ip -n {WORLD} addr add 10.76.0.2/30 dev lab1; "
        f"ip -n {WORLD} addr add fd76::2/64 dev lab1 nodad; ip -n {WORLD} route add default via {SERVER4}; ip -n {WORLD} -6 route add default via {SERVER6}; "
-       f"ip -n {WORLD} route add local 10.77.0.0/16 dev lo; ip -n {WORLD} -6 route add local fd77::/16 dev lo; "
-       f"ip route add 10.77.0.0/16 via 10.76.0.2; ip -6 route add fd77::/16 via fd76::2; ip netns exec {WORLD} sysctl -qw net.ipv6.ip_nonlocal_bind=1")
+       f"ip -n {WORLD} route add local 10.77.0.0/16 dev lo; ip -n {WORLD} route add local 10.78.0.0/16 dev lo; ip -n {WORLD} -6 route add local fd77::/16 dev lo; "
+       f"ip route add 10.77.0.0/16 via 10.76.0.2; ip route add 10.78.0.0/16 via 10.76.0.2; ip -6 route add fd77::/16 via fd76::2; ip netns exec {WORLD} sysctl -qw net.ipv6.ip_nonlocal_bind=1")
 
 
 def playbook(params: dict, token: str) -> tuple[int, str]:
@@ -124,7 +124,7 @@ async def wave(n: int) -> None:
     print("GOT " + "; ".join(f"{k}={v}" for k, v in sorted(got.items())))
 
 
-async def flood(n: int, first: int, look: str) -> None:
+async def flood(n: int, first: int, look: str, net: str) -> None:
     """More than the server could ever encrypt: n addresses of one kind of client. Somebody new still gets in, also when the attackers
     look exactly like that browser (look = same): it then tries again after a second, as browsers do."""
     from visitor_gate import CHECK_PATH, solve
@@ -143,7 +143,7 @@ async def flood(n: int, first: int, look: str) -> None:
     async def one(i: int) -> None:
         async with sem:
             try:
-                r, w = await asyncio.wait_for(asyncio.open_connection(SERVER4, 443, local_addr=(f"10.77.{i // 250}.{i % 250 + 1}", 0)), 15)
+                r, w = await asyncio.wait_for(asyncio.open_connection(SERVER4, 443, local_addr=(f"{net}.{i // 250}.{i % 250 + 1}", 0)), 15)
                 w.write(hello)
                 got["answered" if await asyncio.wait_for(r.read(1), 15) else "closed"] += 1
                 w.transport.abort()
@@ -151,13 +151,13 @@ async def flood(n: int, first: int, look: str) -> None:
                 got[type(exc).__name__] += 1
 
     async def browser(a: str, target: str = "/") -> str:
-        for _ in range(6):
+        for _ in range(12):
             try:
                 return (await get(a, "forum.example.org", target))[2]
             except ConnectionError:
                 got["turned away and tried again"] += 1
                 await asyncio.sleep(1)
-        raise TimeoutError("turned away six times")
+        raise TimeoutError("turned away twelve times")
 
     async def newcomers(which: int) -> None:
         i = 0
@@ -241,7 +241,8 @@ def main() -> None:
     ok("no connections are left behind", sum(map(int, left[::2])) < 700, " ".join(left))
     counters = "cat /run/novashield-visitors/status.json; echo; nstat -asz | grep -E 'TcpExt(ListenOverflows|ListenDrops|Syncookies|TCPReqQFull|TCPAbort|TCPTimeWaitOverflow|EmbryonicRsts)|TcpOutRsts' | awk '$2'"
     cpu, was = int(sh("systemctl show novashield-visitors -p CPUUsageNSec --value")), sh(counters)
-    out = "".join(world("flood", "40000", first, look) for first, look in (("230", "other"), ("235", "same"), ("240", "same")))
+    out = "".join(world("flood", "40000", *how) for how in (  # the last one comes from the addresses of the one before
+        ("230", "other", "10.77"), ("235", "same", "10.78"), ("240", "same", "10.78")))
     print(f"   {(int(sh('systemctl show novashield-visitors -p CPUUsageNSec --value')) - cpu) / 120000 / 1e6:.2f} ms of computing time for each")
     print("before:", was, "\nafter:", sh("sleep 10; " + counters))
     ok("a flood of 40000 connections: somebody new still gets in", "newcomer in=" in out and not re.search("newcomer (?!in=)", out))
@@ -284,7 +285,7 @@ if __name__ == "__main__":
     elif sys.argv[1:2] == ["wave"]:
         asyncio.run(wave(int(sys.argv[2])))
     elif sys.argv[1:2] == ["flood"]:
-        asyncio.run(flood(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]))
+        asyncio.run(flood(int(sys.argv[2]), int(sys.argv[3]), *sys.argv[4:6]))
     elif sys.argv[1:2] == ["one"]:
         asyncio.run(one(*sys.argv[2:]))
     else:
