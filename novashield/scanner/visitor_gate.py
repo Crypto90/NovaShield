@@ -9,7 +9,8 @@ port 443 of addresses it does not know, before connection tracking and before th
   * A checked site: the visitor gets a small page whose script solves a task (some 65,000 hashes, a fraction of a second). The
     address is then let through to the web server itself for a day, and a cookie lets the same browser in from its next address
     without a new task. A scraper without a real browser never gets further, however many addresses it has.
-  * Any other site of the server: the connection is passed on as it is, still encrypted, with the visitor's address (PROXY protocol).
+  * Any other site of the server: the connection is passed on as it is, still encrypted, with the visitor's address
+    (Apache: PROXY protocol; nginx: the connection comes from that address, see Gate.as_visitor).
 
 Nothing of a visitor is stored but the address in the firewall's list and, for a day, which addresses used the same cookie.
 
@@ -18,7 +19,7 @@ opens the site, it does not close it.
 
   visitor-gate.py                          the service
   visitor-gate.py --test HOST ADDRESS ...  from the outside: is HOST checked, does a browser get in, are the other hosts passed on?
-  visitor-gate.py --certificates HOST ...  {host: {"cert", "key"}} from Apache's configuration, for "sites" in the settings
+  visitor-gate.py --certificates HOST ...  {host: {"cert", "key"}} from the web server's configuration, for "sites" in the settings
 """
 import asyncio
 import base64
@@ -42,6 +43,8 @@ CONF = "/etc/novashield/visitors.json"
 RULES = "/etc/novashield/visitors.nft"
 TABLE = "inet novashield_visitors"
 CHECK_PATH = "/.novashield/visitor"
+WEB4, WEB6 = "127.78.83.2", "::1"  # nginx: where a connection with the visitor's address goes to, so that the answers find back (see routes)
+ROUTES = 7883  # the number of the routing table and of the rule for that
 MARK = "X-NovaShield"  # names the answers of this program (never set by the web server)
 COOKIE = "ns_visitor"
 MAX_OPEN = 8000  # connections at the same time, and of one address (a mobile network or an office can share one)
@@ -500,9 +503,26 @@ class Gate:
             if complete:
                 return data, name, kind
 
+    async def as_visitor(self, peer):
+        """A connection from the visitor's address to the web server on this machine: it needs to know nothing about this program."""
+        v6 = ":" in peer[0]
+        s = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.setblocking(False)
+            transparent(s, v6)
+            s.bind((peer[0], 0, 0, peer[3]) if v6 else (peer[0], 0))
+            host, port = self.conf.get("upstream") or [WEB6 if v6 else WEB4, 443]
+            await asyncio.wait_for(asyncio.get_running_loop().sock_connect(s, (host, port)), 10)
+            return await asyncio.open_connection(sock=s)
+        except BaseException:
+            s.close()
+            raise
+
     async def upstream(self, writer):
         """A connection to the web server that says whose it is. An IPv4 visitor's goes to the address the visitor wanted."""
         peer, own = writer.get_extra_info("peername"), writer.get_extra_info("sockname")
+        if self.conf.get("server") == "nginx":
+            return await self.as_visitor(peer)
         host, port = self.conf.get("upstream") or ["", 443]
         if not host:
             host = own[0] if ":" not in own[0] else "127.0.0.1"
@@ -633,7 +653,29 @@ class Gate:
 
 # -------------------------------------------------------------------------------------------------------------- service
 
-def listener(address, port, transparent):
+def transparent(s, v6):
+    """The socket may use addresses that are not this machine's (IP_TRANSPARENT, IPV6_TRANSPARENT)."""
+    s.setsockopt(socket.IPPROTO_IPV6 if v6 else socket.IPPROTO_IP, 75 if v6 else 19, 1)
+
+
+async def routes():
+    """The web server's answers to a visitor's address come back to this program: what is sent from WEB4 and WEB6 stays on this machine.
+    Again and again, because systemd-networkd removes what it does not know. False: the rule is not there."""
+    there = True
+    for family, source in (("-4", WEB4), ("-6", WEB6)):
+        for args, text in ((["-force", "-batch", "-"], "route replace local default dev lo table %d\nrule add from %s iif lo lookup %d pref %d\n" %
+                            (ROUTES, source, ROUTES, ROUTES)), (["rule", "show"], "")):
+            try:
+                p = await asyncio.create_subprocess_exec("ip", family, *args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                out = (await asyncio.wait_for(p.communicate(text.encode()), 20))[0].decode()
+            except (OSError, asyncio.TimeoutError) as exc:
+                log("ip: %r" % exc)
+                out = ""
+        there = there and (family == "-6" or source in out)
+    return there
+
+
+def listener(address, port, foreign):
     v6 = ":" in address
     s = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -641,8 +683,8 @@ def listener(address, port, transparent):
         s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
     if hasattr(socket, "TCP_DEFER_ACCEPT"):  # a connection is shown when the visitor has said something: then it can be judged at once
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, HELLO_S)
-    if transparent:  # takes connections to any address (IP_TRANSPARENT, IPV6_TRANSPARENT)
-        s.setsockopt(socket.IPPROTO_IPV6 if v6 else socket.IPPROTO_IP, 75 if v6 else 19, 1)
+    if foreign:  # takes connections to any address
+        transparent(s, v6)
     s.bind((address, port))
     return s
 
@@ -675,7 +717,11 @@ async def serve(conf):
     state, run = os.environ.get("STATE_DIRECTORY", "/var/lib/novashield-visitors"), os.environ.get("RUNTIME_DIRECTORY", "")
     firewall = Firewall(int(conf.get("trust_s", 86400)))
     gate = Gate(conf, load_secret(os.path.join(state, "secret")), firewall)
+    nginx = conf.get("server") == "nginx"
     if not gate.load_certificates():
+        return 1
+    if nginx and not await routes():
+        log("the way back from the web server could not be set up (ip rule)")
         return 1
     servers = []
     for address in ("127.0.0.1", "::1"):
@@ -703,6 +749,8 @@ async def serve(conf):
         n += 1
         tell_systemd("WATCHDOG=1")
         gate.checks.tidy(int(time.time()))
+        if nginx:
+            await routes()
         if run:
             tmp = os.path.join(run, "status.new")
             with open(tmp, "w") as f:
@@ -725,9 +773,14 @@ async def serve(conf):
 
 # --------------------------------------------------------------------------------------------------------- installation
 
-def certificates(hosts, roots=("/etc/apache2", "/etc/httpd")):
-    """The certificate and key that Apache has for each host (missing: none that is valid for it). Files that name the host come first."""
-    files = {}
+def certificates(hosts, roots=("/etc/apache2", "/etc/httpd"), nginx=None):
+    """The certificate and key that the web server has for each host (missing: none that is valid for it). Files that name the host come
+    first. `nginx`: what "nginx -T" prints, then it is about nginx."""
+    files, line = {}, r'^[ \t]*SSLCertificate(Key)?File[ \t]+"?([^"\s]+)'
+    if nginx is not None:
+        parts = re.split(r"^# configuration file (.*):$", nginx, flags=re.M)
+        files, line = dict(zip(parts[1::2], parts[2::2])), r"""^[^#\n]*?\bssl_certificate(_key)?[ \t]+["']?([^"';\s]+)"""
+        roots = ()
     for root in roots:
         for folder, _, names in os.walk(root):
             if os.path.basename(folder) not in ("sites-available", "conf-available", "mods-available"):  # (what is switched on is linked)
@@ -741,12 +794,16 @@ def certificates(hosts, roots=("/etc/apache2", "/etc/httpd")):
     out = {}
     for host in hosts:
         for path in sorted(files, key=lambda x: (host not in files[x].lower(), x)):
-            cert = None
-            for kind, value in re.findall(r'^[ \t]*SSLCertificate(Key)?File[ \t]+"?([^"\s]+)', files[path], re.M | re.I):
-                if not kind:
-                    cert = value
-                if host not in out and cert and _valid(host, cert, value):  # (without a line of its own the key is in the same file)
-                    out[host] = {"cert": cert, "key": value}
+            cert = key = None
+            for is_key, value in re.findall(line, files[path], re.M | re.I):
+                if nginx is not None:
+                    value = os.path.join("/etc/nginx", value)
+                if is_key:
+                    key = value
+                else:
+                    cert, key = value, key if nginx is not None else value  # (Apache: without a line of its own the key is in the same file)
+                if host not in out and cert and key and _valid(host, cert, key):
+                    out[host] = {"cert": cert, "key": key}
     return out
 
 
@@ -812,7 +869,8 @@ def test(host, address, others, port=443):
 
 def main(argv):
     if argv[:1] == ["--certificates"]:
-        print(json.dumps(certificates(argv[1:])))
+        nginx = sys.stdin.read() if argv[1:2] == ["--nginx"] else None  # nginx -T | visitor-gate.py --certificates --nginx HOST ...
+        print(json.dumps(certificates(argv[1 if nginx is None else 2:], nginx=nginx)))
         return 0
     if argv[:1] == ["--test"]:
         try:
