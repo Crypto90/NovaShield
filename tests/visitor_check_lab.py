@@ -1,7 +1,7 @@
 # NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The visitor check on a real Linux with a real Apache, attacked from thousands of addresses. Not a pytest file: it changes the machine
-it runs on (packages, Apache's sites, firewall). For the CI machine: sudo python tests/visitor_check_lab.py"""
+"""The visitor check on a real Linux with a real Apache or nginx, attacked from thousands of addresses. Not a pytest file: it changes the
+machine it runs on (packages, web server, firewall). For the CI machine: sudo python tests/visitor_check_lab.py apache|nginx"""
 import asyncio
 import collections
 import os
@@ -14,6 +14,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "novashield" / "scanner")]
+NGINX = "nginx" in sys.argv[1:2]
+LOG = "/var/log/nginx" if NGINX else "/var/log/apache2"
 WORLD, SERVER4, SERVER6 = "world", "10.76.0.1", "fd76::1"  # 10.77.0.0/16 and fd77::/16 are strangers in a network namespace
 
 
@@ -21,37 +23,50 @@ def sh(cmd: str, check: bool = True) -> str:
     p = subprocess.run(["sh", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if check and p.returncode:
         why = "ip -6 addr; ip -6 route; ip -6 neigh; ip -n world -6 addr; ip -n world -6 route show table all; nft list table inet novashield_visitors | tail -45; " \
-              "journalctl -u novashield-visitors -n 20 --no-pager -o cat; ss -6 -Htan; cat /proc/net/netfilter/nf_log 2>/dev/null | head -3" if "netns" in cmd else "apache2ctl -t; journalctl -u apache2 -n 15 --no-pager -o cat; tail -n 5 /var/log/apache2/error.log; ss -ltnp"
-        raise SystemExit(f"FAILED ({p.returncode}): {cmd}\n{p.stdout}\n" + (sh(why, False) if "apache" in cmd or "netns" in cmd else ""))
+              "journalctl -u novashield-visitors -n 20 --no-pager -o cat; ss -6 -Htan; cat /proc/net/netfilter/nf_log 2>/dev/null | head -3" if "netns" in cmd else "apache2ctl -t; nginx -t; journalctl -u apache2 -u nginx -n 15 --no-pager -o cat; tail -n 5 " + LOG + "/error.log; ss -ltnp"
+        raise SystemExit(f"FAILED ({p.returncode}): {cmd}\n{p.stdout}\n" + (sh(why, False) if "apache" in cmd or "nginx" in cmd or "netns" in cmd else ""))
     return p.stdout
 
 
 def ok(what: str, right: object, got: object = "") -> None:
     print(("ok    " if right else "WRONG ") + what + (f": {got}" if got != "" else ""), flush=True)
     if not right:
-        print(sh("journalctl -u novashield-visitors -n 40 --no-pager; nft list table inet novashield_visitors | head -80; tail -5 /var/log/apache2/error.log", False))
+        print(sh("journalctl -u novashield-visitors -n 40 --no-pager; nft list table inet novashield_visitors | head -80; ip rule; ip route show table 7883; tail -5 " + LOG + "/error.log", False))
         raise SystemExit(1)
 
 
 def website() -> None:
-    sh("DEBIAN_FRONTEND=noninteractive apt-get install -y -q apache2 nftables curl openssl iproute2 conntrack")
+    sh("DEBIAN_FRONTEND=noninteractive apt-get install -y -q " + ("nginx" if NGINX else "apache2") + " nftables curl openssl iproute2 conntrack")
     sh("modprobe nft_tproxy || { apt-get install -y -q linux-modules-extra-$(uname -r) && modprobe nft_tproxy; }; modprobe nf_conntrack", False)
     sh("cd /etc/ssl && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout private/lab.key -out certs/lab.pem -days 30 "
        "-subj /CN=lab -addext 'subjectAltName=DNS:forum.example.org,DNS:files.example.org'")
-    sh("systemctl stop nginx; a2dissite -q 000-default; a2enmod -q ssl setenvif", False)
+    sh("systemctl stop " + ("apache2; rm -f /etc/nginx/sites-enabled/default" if NGINX else "nginx; a2dissite -q 000-default; a2enmod -q ssl setenvif http2"), False)
+    # some of GitHub's machines have a service of their own on 127.0.0.2:443: then the web server listens on its own addresses
+    taken, mine = bool(sh("ss -Hltn 'sport = :443'", False).strip()), ("127.0.0.1", SERVER4, "198.18.83.1", f"[{SERVER6}]")
+    if taken:
+        print("port 443 is taken on one address: the web server listens on its own ones", flush=True)
+        sh("sysctl -qw net.ipv4.ip_nonlocal_bind=1 net.ipv6.ip_nonlocal_bind=1")  # (they come later)
+    listen = "".join(f"listen {a}443 ssl; " for a in ([x + ":" for x in (*mine, "127.78.83.2", "[::1]")] if taken else ("", "[::]:")))
     conf = ""
     for name in ("files", "forum"):
         sh(f"mkdir -p /srv/{name}; echo {name}-content > /srv/{name}/index.html; echo '{name}-robots' > /srv/{name}/robots.txt; chmod -R a+rX /srv/{name}")
         conf += (f"<VirtualHost *:80>\nServerName {name}.example.org\nRedirect permanent / https://{name}.example.org/\n</VirtualHost>\n"
                  f"<VirtualHost *:443>\nServerName {name}.example.org\nDocumentRoot /srv/{name}\nSSLEngine on\nSSLCertificateFile /etc/ssl/certs/lab.pem\n"
-                 f"SSLCertificateKeyFile /etc/ssl/private/lab.key\nCustomLog /var/log/apache2/{name}.log combined\n"
-                 f"<Directory /srv/{name}>\nRequire all granted\n</Directory>\n</VirtualHost>\n")
-    Path("/etc/apache2/sites-available/lab.conf").write_text(conf)
-    if sh("ss -Hltn 'sport = :443'", False).strip():  # some of GitHub's machines have a service of their own on 127.0.0.2:443
-        print("port 443 is taken on one address: Apache listens on its own ones", flush=True)
-        sh("sysctl -qw net.ipv4.ip_nonlocal_bind=1 net.ipv6.ip_nonlocal_bind=1")  # (they come later)
-        Path("/etc/apache2/ports.conf").write_text("Listen 80\n" + "".join(f"Listen {a}:443\n" for a in ("127.0.0.1", SERVER4, "198.18.83.1", f"[{SERVER6}]")))
-    sh("a2ensite -q lab && systemctl restart apache2")
+                 f"SSLCertificateKeyFile /etc/ssl/private/lab.key\nCustomLog {LOG}/{name}.log combined\n"
+                 f"<Directory /srv/{name}>\nRequire all granted\n</Directory>\n</VirtualHost>\n") if not NGINX else (
+                 f"server {{\n    listen 80; listen [::]:80;\n    server_name {name}.example.org;\n    return 301 https://$host$request_uri;\n}}\n"
+                 f"server {{\n    {listen}\n    http2 on;\n    server_name {name}.example.org;\n    root /srv/{name};\n    ssl_certificate /etc/ssl/certs/lab.pem;\n"
+                 f"    ssl_certificate_key /etc/ssl/private/lab.key;\n    access_log {LOG}/{name}.log;\n}}\n")
+    if NGINX:
+        if tuple(map(int, re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", sh("nginx -v"))[1:4])) < (1, 25, 1):  # http2 was a word of "listen"
+            conf = conf.replace("    http2 on;\n", "").replace("443 ssl;", "443 ssl http2;")
+        Path("/etc/nginx/sites-enabled/lab").write_text(conf)
+        sh("nginx -t && systemctl restart nginx")
+    else:
+        Path("/etc/apache2/sites-available/lab.conf").write_text(conf)
+        if taken:
+            Path("/etc/apache2/ports.conf").write_text("Listen 80\n" + "".join(f"Listen {a}:443\n" for a in mine))
+        sh("a2ensite -q lab && systemctl restart apache2")
     sh(f"set -e; ip netns add {WORLD}; ip link add lab0 type veth peer name lab1; ip link set lab1 netns {WORLD}; ip addr add {SERVER4}/30 dev lab0; ip link set lab0 up; "
        f"ip addr add {SERVER6}/64 dev lab0 nodad; ip -n {WORLD} link set lo up; ip -n {WORLD} link set lab1 up; ip -n {WORLD} addr add 10.76.0.2/30 dev lab1; "
        f"ip -n {WORLD} addr add fd76::2/64 dev lab1 nodad; ip -n {WORLD} route add default via {SERVER4}; ip -n {WORLD} -6 route add default via {SERVER6}; "
@@ -194,7 +209,10 @@ async def strangers() -> None:
         status, headers, body = await get(source, "files.example.org")
         ok(f"{source}: the other site as always", body == "files-content\n", status)
         status, headers, body = await get(source, "forum.example.org", sni="files.example.org")
-        ok(f"{source}: no way in through the other site", status == 403 and "forum-content" not in body, status)
+        ok(f"{source}: no way in through the other site", status == 421 and "forum-content" not in body, status)
+        at = f"[{SERVER6}]" if ":" in source else SERVER4  # browsers share an HTTP/2 connection between sites, 421 makes them open a new one
+        got = sh(f"curl -sk --http2 --interface {source} -o /dev/null -w '%{{http_version}} %{{http_code}}' --resolve files.example.org:443:{at} -H 'Host: forum.example.org' https://files.example.org/")
+        ok(f"{source}: ... nor with HTTP/2", got == "2 421", got)
         ok(f"{source}: robots.txt is open", (await get(source, "forum.example.org", "/robots.txt"))[2] == "forum-robots\n")
         task = re.search(r'c="([0-9a-f.]+)"', page)[1]
         status, headers, _ = await get(source, "forum.example.org", f"{CHECK_PATH}?c={task}&n={solve(task)}")
@@ -211,14 +229,14 @@ async def strangers() -> None:
 
 
 def world(*args: str) -> str:
-    out = sh(f"ip netns exec {WORLD} {sys.executable} {__file__} {' '.join(args)}")
+    out = sh(f"ip netns exec {WORLD} {sys.executable} {__file__} {'nginx' if NGINX else 'apache'} {' '.join(args)}")
     print("   " + out.strip().replace("\n", "\n   "))
     return out
 
 
 def main() -> None:
     website()
-    before = sh("nft list ruleset")
+    before, site = sh("nft list ruleset"), Path("/etc/nginx/sites-enabled/lab").read_text() if NGINX else ""
     for source in ("10.77.199.1", "fd77:199::1"):
         ok(f"{source}: without the check the site answers", "forum-content" in world("one", source))
     code, out = playbook({"sites": "forum.example.org"}, "lab1")
@@ -226,16 +244,16 @@ def main() -> None:
     ok("a table, a program, a service", "active" == sh("systemctl is-active novashield-visitors").strip())
     ok("nothing new listens to the outside", not re.search(r"(0\.0\.0\.0|\*|\[::\]):8444", sh("ss -Hltn")))
     world("strangers")
-    log = sh("cat /var/log/apache2/forum.log /var/log/apache2/files.log")
-    ok("Apache's log has the visitors' own addresses", "10.77.200.1 " in log and "fd77:200::1 " in log and "127.78.83.1" not in log)
+    log = sh(f"cat {LOG}/forum.log {LOG}/files.log")
+    ok("the web server's log has the visitors' own addresses", "10.77.200.1 " in log and "fd77:200::1 " in log and "127.78.83." not in log and not re.search("^::1 ", log, re.M))
 
-    sh("conntrack -F 2>/dev/null; : > /var/log/apache2/forum.log")
+    sh("conntrack -F 2>/dev/null; : > " + LOG + "/forum.log")
     out = world("wave", "8000")
     entries = int(sh("conntrack -L 2>/dev/null | grep -c 'dport=443'", False) or 0)
     away = {k: int(v) for k, v in re.findall(r"(503 visitor-check|ConnectionResetError)=(\d+)", out)}  # (closed: more than one kind of client may have)
     ok("every one of the 8000 was turned away by the check", sum(away.values()) == 8000 and "WEB SERVER" not in out, away)
     ok("both visitors were served all the time", not re.search(r"example\.org (?!fine)\S+=", out) and out.count(" fine=") == 2)
-    ok("none of them reached Apache", "viewforum" not in sh("cat /var/log/apache2/forum.log"))
+    ok("none of them reached the web server", "viewforum" not in sh(f"cat {LOG}/forum.log"))
     ok("they take up no room in the connection table", entries < 1000, entries)
     left = sh("ss -Htan 'sport = :443' | awk '{ print $1 }' | sort | uniq -c").split()
     ok("no connections are left behind", sum(map(int, left[::2])) < 700, " ".join(left))
@@ -259,13 +277,18 @@ def main() -> None:
     ok("... and who passed is still known", "forum-content" in world("one", "10.77.200.1"))
     sh("nft flush ruleset; for i in $(seq 80); do nft list table inet novashield_visitors 2>/dev/null | grep -q tproxy && break; sleep 1; done")
     ok("the firewall was emptied: the rules are back", "visitor-check" in world("one", "10.77.201.3"))
+    if NGINX:  # systemd-networkd does this when it starts again
+        sh("for v in -4 -6; do ip $v rule del pref 7883; ip $v route flush table 7883; done; sleep 12")
+        ok("the way back was removed: it is there again", all("files-content" in world("one", a, "files.example.org") for a in ("10.77.201.6", "fd77:206::1")))
     code, out = playbook({"sites": "forum.example.org"}, "lab2")
     ok("again (a changed allowlist)", code == 0, code)
     code, out = playbook({"sites": "missing.example.org"}, "lab3")
     ok("a site that has no certificate: refused, the check stays as it was", code == 1 and "visitor-check" in world("one", "10.77.201.4"), code)
 
     code, out = playbook({"action": "remove"}, "lab4")
-    ok("removed", code == 0 and "novashield" not in sh("nft list ruleset") and not Path("/usr/local/lib/novashield/visitor-gate.py").exists(), code)
+    ok("removed", code == 0 and "novashield" not in sh("nft list ruleset") and not Path("/usr/local/lib/novashield/visitor-gate.py").exists() and "7883" not in sh("ip rule; ip -6 rule"), code)
+    ok("... also from the web server", "novashield" not in sh("grep -rl novashield /etc/nginx /etc/apache2/sites-enabled /etc/apache2/sites-available", False) and
+       (not NGINX or Path("/etc/nginx/sites-enabled/lab").read_text() == site), "")
     ok("everything as before", "forum-content" in world("one", "10.77.201.5") and "files-content" in world("one", "10.77.201.5", "files.example.org"))
     ok("the firewall is as it was" if "novashield" not in before else "", True)
     ok("removing it twice is no error", playbook({"action": "remove"}, "lab5")[0] == 10)
@@ -280,13 +303,13 @@ async def one(source: str, host: str = "forum.example.org") -> None:
 if __name__ == "__main__":
     if os.geteuid() or sys.platform != "linux":
         raise SystemExit("needs root on a Linux machine that may be changed")
-    if sys.argv[1:2] == ["strangers"]:
+    if sys.argv[2:3] == ["strangers"]:
         asyncio.run(strangers())
-    elif sys.argv[1:2] == ["wave"]:
-        asyncio.run(wave(int(sys.argv[2])))
-    elif sys.argv[1:2] == ["flood"]:
-        asyncio.run(flood(int(sys.argv[2]), int(sys.argv[3]), *sys.argv[4:6]))
-    elif sys.argv[1:2] == ["one"]:
-        asyncio.run(one(*sys.argv[2:]))
+    elif sys.argv[2:3] == ["wave"]:
+        asyncio.run(wave(int(sys.argv[3])))
+    elif sys.argv[2:3] == ["flood"]:
+        asyncio.run(flood(int(sys.argv[3]), int(sys.argv[4]), *sys.argv[5:7]))
+    elif sys.argv[2:3] == ["one"]:
+        asyncio.run(one(*sys.argv[3:]))
     else:
         main()

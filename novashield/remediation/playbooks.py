@@ -1670,7 +1670,7 @@ ng_begin() {  # the files a playbook writes: ng_restore puts the old ones back a
   cat > "$B/include.awk" <<'NSAWK'
 """ + NGINX_AWK.strip() + r"""
 NSAWK
-  for _x in protect scraper traps; do  # an include whose file is gone keeps nginx from loading anything
+  for _x in protect scraper traps visitors; do  # an include whose file is gone keeps nginx from loading anything
     _s=/etc/nginx/snippets/novashield-$_x.conf
     [ -e "$_s" ] || grep -qxF "$_s" "$B/new" || ng_drop novashield-$_x
   done
@@ -3492,7 +3492,7 @@ PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
              "straight to the web server. A scraper never reaches the web server and takes up no room in the connection tracking table. Search engines "
              "(Google, Bing, Apple, DuckDuckGo) and the allowlist are not checked, other websites of the server work as before. If the check "
              "ever stops, visitors go straight to the web server. Tested from the outside when it is set up, restored on error. "
-             "Visitors need JavaScript; previews of links in chat programs and unknown bots stay outside. For Apache on the server itself.",
+             "Visitors need JavaScript; previews of links in chat programs and unknown bots stay outside. For Apache or nginx on the server itself (not in a container).",
              "medium", "exposure", _build_visitor_check, notes=_notes_visitor_check,
              params=[Param("action", "Action", "choice", "install", ["install", "remove"]),
                      Param("sites", "Websites to check", "str", "", help="Host names, comma separated, for example forum.example.org. Sites that programs use "

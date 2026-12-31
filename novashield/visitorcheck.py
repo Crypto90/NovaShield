@@ -15,6 +15,10 @@ What this module writes on the server:
   /etc/novashield/visitors.json, visitors.nft    its settings and the firewall rules (a table of their own)
   novashield-visitors.service                    as a user without rights but two: the firewall and reading the certificates
   zzz-novashield-visitors.conf (Apache)          accepts the visitor's address from the program, and from nobody else
+  novashield-visitors.conf (nginx: conf.d, snippets, one include per server block)  only refuses a checked site on a connection for another
+
+nginx can be told a visitor's address only by a changed "listen" of every site. So the program connects to it from that address, and a
+routing rule keeps nginx's answers on this machine (visitor_gate.py: as_visitor, routes).
 """
 from __future__ import annotations
 
@@ -151,8 +155,11 @@ table inet novashield_visitors {{
         notrack
     }}
     # without the program nobody listens on port {port}: then the web server gets the connection
+    # (quic: only if nginx speaks HTTP/3. A browser that gets no answer takes TCP)
     chain divert {{
         iifname "lo" return
+        #quic udp dport 443 fib daddr type local ip saddr != @always4 ip saddr != @trusted4 drop
+        #quic udp dport 443 fib daddr type local ip6 saddr != @always6 ip6 saddr & ffff:ffff:ffff:ffff:: != @trusted6 drop
         meta l4proto != tcp return
         tcp dport != 443 return
         fib daddr type != local return
@@ -175,8 +182,20 @@ def apache(sites: list[str]) -> str:
     for s in sites:
         name = s.replace(".", r"\.")
         lines.append(f"""SetEnvIfExpr "%{{HTTPS}} == 'on' && tolower(%{{HTTP_HOST}}) =~ m#^{name}\\.?(:[0-9]+)?$# && tolower(%{{SSL:SSL_TLS_SNI}}) != '{s}'" ns_fronted""")
+    lines += ["<IfModule alias_module>", """    <If "-n reqenv('ns_fronted')">""", "        Redirect 421 /", "    </If>", "</IfModule>"]
     return "\n".join([*lines, '<Location "/">', "    AuthMerging And", "    <RequireAll>", "        Require all granted",
                       "        Require not env ns_fronted", "    </RequireAll>", "</Location>"]) + "\n"
+
+
+def nginx(sites: list[str]) -> tuple[str, str]:
+    """(conf.d, snippet): a checked site is not handed out over a connection that was opened for another one. 421: a browser that shares an
+    HTTP/2 connection between sites then opens a new one."""
+    lines = ["# Managed by NovaShield: visitor check. Lift it: playbook visitor_check, action=remove",
+             'map "$https:$ssl_server_name:$host" $ns_visitor_fronted {', "    default 0;"]
+    for s in sites:
+        name = s.replace(".", r"\.")
+        lines += [f'    "~*^on:{name}:{name}$" 0;', f'    "~*^on:.*:{name}$" 1;']  # the first match counts
+    return "\n".join([*lines, "}"]) + "\n", "# Managed by NovaShield: visitor check\nif ($ns_visitor_fronted) { return 421; }\n"
 
 
 FILES = r"""
@@ -186,10 +205,14 @@ APCTL=$(command -v apache2ctl || command -v apachectl || command -v httpd)
 if [ -d /etc/apache2/sites-available ]; then A=/etc/apache2/sites-available/zzz-novashield-visitors.conf; L=/etc/apache2/sites-enabled/zzz-novashield-visitors.conf
 elif [ -d /etc/apache2/vhosts.d ]; then A=/etc/apache2/vhosts.d/zzz-novashield-visitors.conf; L=$A
 else A=/etc/httpd/conf.d/zzz-novashield-visitors.conf; L=$A; fi
+B=/var/backups/novashield/visitors-$NS_TOKEN; CONF=/etc/nginx/conf.d/novashield-visitors.conf; SNIP=/etc/nginx/snippets/novashield-visitors.conf
 reload_apache() { $APCTL graceful >/dev/null 2>&1 || systemctl reload apache2 2>/dev/null || systemctl reload httpd; }
 take_out() {  # everything of the check. Apache is asked to forget it last: until then it understands both kinds of connections
   systemctl disable --now $S >/dev/null 2>&1; nft delete table inet novashield_visitors 2>/dev/null
   rm -f $U $P $J $N; systemctl daemon-reload
+  for _v in -4 -6; do while ip $_v rule del pref 7883 2>/dev/null; do :; done; ip $_v route flush table 7883 2>/dev/null; done
+  if [ -f $CONF ] && has nginx; then ng_remove novashield-visitors; fi
+  [ -f $A ] || return 0
   [ "$L" = "$A" ] || rm -f $L
   rm -f $A
   if $APCTL -t >/dev/null 2>&1; then reload_apache; else log "Apache's configuration has an error of its own - it keeps running as it is:"; $APCTL -t; fi
@@ -198,16 +221,24 @@ take_out() {  # everything of the check. Apache is asked to forget it last: unti
 
 INSTALL = r"""
 [ -d /run/systemd/system ] || { log "the visitor check needs systemd"; exit 10; }
-[ -n "$APCTL" ] || { log "Apache is not installed on this host (the check works in front of Apache)"; exit 10; }
 has nft || pkg_install nftables >/dev/null; has nft || { log "nftables could not be installed"; exit 1; }
 [ -x /usr/bin/python3 ] || pkg_install python3 >/dev/null
 /usr/bin/python3 -c 'import sys, ssl, asyncio, ipaddress; sys.exit(sys.version_info < (3, 8))' || { log "Python 3.8 or newer is needed at /usr/bin/python3"; exit 10; }
 has ip && has curl && has openssl || pkg_install iproute2 curl openssl >/dev/null 2>&1
 WHO=$(ss -Hltnp 'sport = :443 and not src 127.0.0.0/8 and not src [::1]' | grep -o '(("[^"]*"' | tr -d '("' | sort -u | tr '\n' ' ')
-case "$WHO" in "apache2 "|"httpd "|"httpd-prefork ") ;; *) log "port 443 belongs to: ${WHO:-nobody} - the check works in front of an Apache that runs on the server itself"; exit 10 ;; esac
-if grep -RlE '^[[:space:]]*RemoteIPProxyProtocol[[:space:]]' /etc/apache2 /etc/httpd 2>/dev/null | grep -v zzz-novashield-visitors | grep -q .; then
+case "$WHO" in "apache2 "|"httpd "|"httpd-prefork ") W=apache; WEB=127.0.0.1 ;; "nginx ") W=nginx; WEB=127.78.83.2 ;;
+  *) log "port 443 belongs to: ${WHO:-nobody} - the check works in front of an Apache or nginx that runs on the server itself (not in a container)"; exit 10 ;; esac
+if [ $W = nginx ]; then
+  has nginx || { log "the program nginx was not found"; exit 10; }
+  nginx -T >/dev/null 2>&1 || { log "nginx's configuration has an error of its own (nginx -t) - nothing changed"; exit 1; }
+  LISTEN=$(nginx -T 2>/dev/null | sed 's/#.*//' | tr ';{}' '\n\n\n' | grep -E '^[[:space:]]*listen[[:space:]]+([^[:space:]]*:)?443([[:space:]]|$)' || true)
+  if echo "$LISTEN" | grep -q proxy_protocol; then log "nginx already gets its visitors through a proxy (proxy_protocol) - the check has to run there"; exit 10; fi
+  ONE=$(echo "$LISTEN" | grep -vE 'listen[[:space:]]+((\*|0\.0\.0\.0|127\.[0-9.]+|\[::\]|\[::1\]):)?443([[:space:]]|$)' | head -n 1 | tr -s ' \t' ' ')
+  if [ -n "$ONE" ] && ! echo "$LISTEN" | grep -qF "$WEB:443"; then
+    log "nginx listens on single addresses ($ONE) - add 'listen $WEB:443 ssl;' to every site that has one, reload nginx and run this again"; exit 1; fi
+elif grep -RlE '^[[:space:]]*RemoteIPProxyProtocol[[:space:]]' /etc/apache2 /etc/httpd 2>/dev/null | grep -v zzz-novashield-visitors | grep -q .; then
   log "Apache already gets its visitors through a proxy (RemoteIPProxyProtocol) - the check has to run there"; exit 10; fi
-code() { curl -sk --noproxy '*' -o /dev/null -m 10 -A 'NovaShield-Monitor/1.0' -w '%{http_code}' --resolve "$1:443:127.0.0.1" "https://$1/" 2>/dev/null || true; }
+code() { curl -sk --noproxy '*' -o /dev/null -m 10 -A 'NovaShield-Monitor/1.0' -w '%{http_code}' --resolve "$1:443:$WEB" "https://$1/" 2>/dev/null || true; }
 for h in $SITES; do
   c=$(code "$h"); [ "${c:-000}" != 000 ] || { log "$h does not answer on port 443 of this server"; exit 1; }
   r=$(curl -s --noproxy '*' -o /dev/null -m 10 -w '%{http_code} %{redirect_url}' -H "Host: $h" http://127.0.0.1/ 2>/dev/null || true)
@@ -215,42 +246,66 @@ for h in $SITES; do
 done
 # other sites of this server: they have to work as before
 OTHERS=""; n=0
-for h in $($APCTL -S 2>/dev/null | grep -oE '(namevhost|alias|server) [A-Za-z0-9.-]+' | cut -d' ' -f2 | tr 'A-Z' 'a-z' | sort -u); do
+names() {
+  if [ $W = apache ]; then $APCTL -S 2>/dev/null | grep -oE '(namevhost|alias|server) [A-Za-z0-9.-]+' | cut -d' ' -f2
+  else nginx -T 2>/dev/null | sed 's/#.*//' | tr ';{}' '\n\n\n' | sed -n 's/^[[:space:]]*server_name[[:space:]]//p' | tr -s ' \t' '\n\n' | grep -E '^[A-Za-z0-9][A-Za-z0-9.-]*$'; fi
+}
+for h in $(names | tr 'A-Z' 'a-z' | sort -u); do
   case " $SITES visitor-check.novashield.invalid " in *" $h "*) continue ;; esac
   case "$h" in *.*) ;; *) continue ;; esac
   [ $n -lt 3 ] || break
   [ "$(code "$h")" != 000 ] && { OTHERS="$OTHERS $h"; n=$((n + 1)); }
 done
-B=/var/backups/novashield/visitors-$NS_TOKEN; mkdir -p $B /usr/local/lib/novashield /etc/novashield
+mkdir -p $B /usr/local/lib/novashield /etc/novashield
+[ $W = apache ] || A=$CONF
 for f in $P $J $N $U $A; do [ -f $f ] && cp -a $f "$B/$(basename $f)"; done
 [ -f $A ] && [ -f $U ] && HAD=1 || HAD=0
+[ $W = apache ] || ng_begin $CONF $SNIP
 put_back() {  # MESSAGE
   log "$1 - putting the earlier state back"
   if [ $HAD = 1 ]; then
     for f in $P $J $N $U $A; do [ -f "$B/$(basename $f)" ] && cp -a "$B/$(basename $f)" $f; done
-    systemctl daemon-reload; reload_apache; systemctl restart $S
-  else take_out; fi
+    systemctl daemon-reload
+    if [ $W = apache ]; then reload_apache; else ng_restore; nginx -t >/dev/null 2>&1 && ng_reload; fi
+    systemctl restart $S
+  else
+    [ $W = apache ] || { ng_restore; nginx -t >/dev/null 2>&1 && ng_reload; }
+    take_out
+  fi
   exit 1
 }
 """
 
 START = r"""
 chmod 755 $P; chmod 644 $U $A; chmod 600 $J $N
-/usr/bin/python3 -I $P --certificates $SITES > $B/certificates || put_back "Apache's certificates could not be read"
-/usr/bin/python3 -I - $J $B/certificates $SITES <<'NSEOF' || put_back "there is no valid certificate for every site in Apache's configuration"
+if [ $W = apache ]; then /usr/bin/python3 -I $P --certificates $SITES > $B/certificates
+else nginx -T 2>/dev/null | /usr/bin/python3 -I $P --certificates --nginx $SITES > $B/certificates; fi || put_back "the web server's certificates could not be read"
+/usr/bin/python3 -I - $J $B/certificates $W $SITES <<'NSEOF' || put_back "there is no valid certificate for every site in the web server's configuration"
 import json, sys
 conf, found = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
-missing = [h for h in sys.argv[3:] if h not in found]
+conf["server"] = sys.argv[3]
+missing = [h for h in sys.argv[4:] if h not in found]
 if missing:
     sys.exit("[novashield] no valid certificate found for " + ", ".join(missing))
 conf["sites"] = found
 json.dump(conf, open(sys.argv[1], "w"), indent=1)
 NSEOF
+if [ $W = nginx ] && ss -Hlunp 'sport = :443' | grep -q '"nginx"'; then sed -i 's/#quic //' $N; fi  # HTTP/3
 OUT=$(nft -c -f $N 2>&1) || put_back "this kernel or nftables cannot do it (TPROXY): $(echo "$OUT" | head -n 2)"
+if [ $W = nginx ]; then
+  ng_sites > $B/sites
+  while IFS= read -r t; do ng_add "$t" add $SNIP; done < $B/sites
+  (ng_apply) || put_back "nginx does not accept the configuration"  # (it ends the shell it runs in)
+  for h in $SITES; do
+    c=$(curl -sk --noproxy '*' -o /dev/null -m 10 -A 'NovaShield-Monitor/1.0' -w '%{http_code}' -H "Host: $h" --resolve "visitor-check.novashield.invalid:443:$WEB" https://visitor-check.novashield.invalid/ 2>/dev/null || true)
+    case "${c:-000}" in 421|000) ;; *) put_back "$h is also handed out over a connection for another site (HTTP $c): its server block is in a file NovaShield does not change (it does in sites-enabled and conf.d)" ;; esac
+  done
+else
 if [ "$L" != "$A" ]; then a2enmod -q remoteip setenvif authz_core >/dev/null 2>&1; ln -sf ../sites-available/zzz-novashield-visitors.conf $L; fi
 OUT=$($APCTL -t 2>&1) || put_back "Apache does not accept the configuration: $(echo "$OUT" | head -n 3)"
 reload_apache; sleep 2
-for h in $SITES $OTHERS; do [ "$(code "$h")" != 000 ] || put_back "$h no longer answers after the change of Apache"; done
+fi
+for h in $SITES $OTHERS; do [ "$(code "$h")" != 000 ] || put_back "$h no longer answers after the change of the web server"; done
 systemctl daemon-reload; systemctl enable $S >/dev/null 2>&1
 systemctl restart $S || { journalctl -u $S -n 15 --no-pager -o cat; put_back "the program does not start"; }
 
@@ -267,16 +322,16 @@ for h in $SITES; do
 done
 end_test
 log "visitor check active for: $SITES"
-log "to switch it off at once: systemctl stop $S (visitors then go straight to Apache)"
+log "to switch it off at once: systemctl stop $S (visitors then go straight to the web server)"
 """
 
 
 def build(info: dict[str, Any], p: dict[str, Any]) -> str:
-    from .remediation.playbooks import PRELUDE, _allow, _cidrs
+    from .remediation.playbooks import NGINX_LIB, PRELUDE, _allow, _cidrs
 
     if str(p.get("action") or "install") == "remove":
-        return PRELUDE + FILES + r"""
-[ -f $U ] || [ -f $A ] || { log "there is no visitor check on this host"; exit 10; }
+        return PRELUDE + NGINX_LIB + FILES + r"""
+[ -f $U ] || [ -f $A ] || [ -f $CONF ] || { log "there is no visitor check on this host"; exit 10; }
 take_out
 log "visitor check removed"
 """
@@ -288,8 +343,10 @@ log "visitor check removed"
     def write(path: str, text: str) -> str:
         return f"cat > {path} <<'NSEOF'\n{text.rstrip()}\nNSEOF\n"
 
-    return PRELUDE + f"SITES='{' '.join(sites)}'\n" + FILES + INSTALL + write("$P", program()) + "(umask 077; : > $J; : > $N)\n" + \
-        write("$J", json.dumps(conf, indent=1)) + write("$N", rules(always)) + write("$U", UNIT) + write("$A", apache(sites)) + START
+    conf_d, snippet = nginx(sites)
+    return PRELUDE + NGINX_LIB + f"SITES='{' '.join(sites)}'\n" + FILES + INSTALL + write("$P", program()) + "(umask 077; : > $J; : > $N)\n" + \
+        write("$J", json.dumps(conf, indent=1)) + write("$N", rules(always)) + write("$U", UNIT) + \
+        "if [ $W = apache ]; then\n" + write("$A", apache(sites)) + "else\n" + write("$CONF", conf_d) + write("$SNIP", snippet) + "chmod 644 $SNIP\nfi\n" + START
 
 
 def notes(info: dict[str, Any], p: dict[str, Any]) -> list[str]:
