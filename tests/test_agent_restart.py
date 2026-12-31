@@ -245,6 +245,40 @@ def test_there_is_one_agent_at_a_time(server):
     server.until(lambda: not server.processes("watch.sh") and not server.processes("agent.sh"))  # nothing stays behind
 
 
+def test_of_agents_that_start_together_one_stays(server):
+    """Each of them has found the others before the first one is ended: they must not end each other."""
+    text, found = server.lib.joinpath("agent.sh").read_text(), '  [ -n "$found" ] || return 0\n'
+    assert text.count(found) == 1
+    server.install("agent.sh", text.replace(found, found + "  sleep 0.5\n"))
+    for _ in range(3):
+        started = [server.start() for _ in range(3)]
+        server.until(lambda: sum(p.poll() is None for p in started) <= 1)
+        time.sleep(0.5)
+        assert [p.poll() is None for p in started] == [False, False, True]
+    server.until(lambda: server.requests("/hello") and len(server.processes("watch.sh")) == 1)
+    server.rounds(3)
+    assert sum(p.poll() is None for p in server.started) == 1  # of all of them
+
+
+def test_an_agent_that_was_not_seen_ends_the_later_one(server):
+    text = server.lib.joinpath("agent.sh").read_text()
+    assert text.count("[ $n -lt 30 ]") == 1
+    server.install("agent.sh", text.replace("[ $n -lt 30 ]", "[ $n -lt 3 ]"))
+    # started first, but not an agent yet when the other one looks (one that goes on as a new version is not seen for a moment, too)
+    early = subprocess.Popen(["sh", "-c", 'while [ ! -f "$0" ]; do sleep 0.1; done; exec "$@"', str(server.root / "go"), *server.argv("agent")],
+                             env=server.env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    server.started.append(early)
+    time.sleep(0.2)
+    late = server.start()
+    server.until(lambda: server.requests("/stream"))
+    assert len(server.requests("/hello")) == 1
+    (server.root / "go").touch()
+    assert late.wait(timeout=60)
+    server.until(lambda: len(server.requests("/hello")) == 2 and len(server.processes("watch.sh")) == 1)
+    server.rounds(3)
+    assert early.poll() is None
+
+
 @pytest.mark.parametrize("code", ["90", "4"])  # another key - or a curl that cannot compare keys
 def test_which_certificate_the_agent_trusts(server, code):
     pin = "sha256//" + "A" * 43 + "="
