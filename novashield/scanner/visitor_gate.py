@@ -48,7 +48,8 @@ MAX_OPEN = 8000  # connections at the same time, and of one address (a mobile ne
 MAX_OPEN_IP = 200
 HELLO_S, REQUEST_S, IDLE_S, LINGER_S = 10, 15, 3600, 5
 TASK_S = 300  # a task has to be solved within
-BUSY, SHARE = 300, 60  # more new connections to checked sites in a second: then each kind of client gets this many answers
+BUSY, SHARE = 300, 60  # answers in a second for everybody, and then for each kind of client (see Gate.crowded)
+AGAIN_S, MAX_SEEN = 120, 100000  # who comes back within this time was not turned away for good
 COOKIE_ADDRESSES = 40  # one browser comes from a few addresses a day. More: somebody shares the cookie
 MAX_HEAD = 32768
 OPEN_PATHS = ("/robots.txt", "/.well-known/")
@@ -82,8 +83,8 @@ function put(t){var i;for(i=0;i<16;i++)w[i]=0;for(i=0;i<t.length;i++)w[i>>2]|=t.
 put(c+":");var M=block([1779033703,-1150833019,1013904242,-1521486534,1359893119,-1694144372,528734635,1541459225]),n=0;
 function work(){var end=Date.now()+40,i,t;do{for(i=0;i<500;i++,n++){t=n+"\\x80";put(t);w[15]=(63+t.length)*8;
 if(block(M)[0]>>>32-bits===0){done(n);return}}}while(Date.now()<end);setTimeout(work,0)}
-function done(n){fetch("@PATH@?c="+c+"&n="+n,{credentials:"same-origin",cache:"no-store"}).then(function(r){
-if(r.status===204)location.reload();else stop()},stop)}
+function done(n,k){k=k||0;fetch("@PATH@?c="+c+"&n="+n,{credentials:"same-origin",cache:"no-store"}).then(function(r){
+if(r.status===204||tries<3)location.reload();else stop()},function(){if(k<8)setTimeout(function(){done(n,k+1)},600);else stop()})}
 setTimeout(work,0)})()</script></body></html>
 """
 
@@ -340,7 +341,8 @@ class Gate:
         self.sites = conf["sites"]  # {host: {"cert": path, "key": path}}
         self.open_paths = OPEN_PATHS + tuple(conf.get("open_paths") or ())
         self.contexts, self.stamps, self.open, self.of_ip = {}, {}, 0, collections.Counter()
-        self.count, self.second, self.kinds = collections.Counter(), 0, collections.Counter()
+        self.count, self.second, self.answers, self.kinds = collections.Counter(), 0, 0, collections.Counter()
+        self.seen, self.tasks = collections.OrderedDict(), set()  # addresses that were here lately: when; connections being answered
         self.inner = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # to the web server on this machine
         self.inner.check_hostname, self.inner.verify_mode = False, ssl.CERT_NONE
 
@@ -361,20 +363,62 @@ class Gate:
                 log("certificate of %s: %s" % (host, exc))
         return set(self.sites) == set(self.contexts)
 
-    async def connection(self, reader, writer):
-        ip = writer.get_extra_info("peername")[0]
-        if self.open >= MAX_OPEN or self.of_ip[ip] >= MAX_OPEN_IP:
-            self.count["too_many"] += 1
-            return self.drop(writer)
+    def listen(self, sock):
+        sock.listen(4096)
+        sock.setblocking(False)
+        asyncio.get_running_loop().add_reader(sock, self.accept, sock)
+
+    def accept(self, sock):
+        """New connections. Who is turned away in a wave is turned away right here, without setting the connection up first."""
+        loop = asyncio.get_running_loop()
+        for _ in range(100):  # (then those that are being answered have their turn)
+            try:
+                conn, address = sock.accept()
+            except (BlockingIOError, InterruptedError, ConnectionAbortedError):
+                return
+            except OSError as exc:  # too many open files: when some are closed again
+                log("no more connections at the moment: %s" % exc)
+                loop.remove_reader(sock)
+                loop.call_later(1, self.listen, sock)
+                return
+            if self.open >= MAX_OPEN or self.of_ip[address[0]] >= MAX_OPEN_IP:
+                self.count["too_many"] += 1
+                self.end(conn)
+                continue
+            conn.setblocking(False)
+            try:  # they have said by now what they want (see listener)
+                first = conn.recv(65536)
+                hello = client_hello(first)
+                if not first or hello[0] and self.away(hello, address[0]):
+                    self.end(conn)
+                    continue
+            except BlockingIOError:
+                first, hello = b"", (False, None, 0)
+            except (OSError, ValueError) as exc:
+                self.count["broken_" + type(exc).__name__] += 1
+                self.end(conn)
+                continue
+            task = loop.create_task(self.connection(conn, address[0], first, hello))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+
+    async def connection(self, conn, ip, first, hello):
         self.open += 1
         self.of_ip[ip] += 1
+        writer = None
         try:
-            first, name, kind = await asyncio.wait_for(self.hello(reader), HELLO_S)
-            if name in self.contexts:
-                if self.crowded(kind, int(time.monotonic())):
-                    self.count["crowded_out"] += 1
-                    return None  # (before the encryption, which is most of the work)
-                await asyncio.wait_for(self.visitor(reader, writer, first, name, ip), IDLE_S)
+            loop = asyncio.get_running_loop()
+            reader = asyncio.StreamReader()
+            protocol = asyncio.StreamReaderProtocol(reader)
+            transport, _ = await loop.connect_accepted_socket(lambda: protocol, conn)
+            writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+            if not hello[0]:
+                first, *hello = await asyncio.wait_for(self.hello(reader, first), HELLO_S)
+                hello = (True, *hello)
+                if self.away(hello, ip):
+                    return
+            if hello[1] in self.contexts:
+                await asyncio.wait_for(self.visitor(reader, writer, first, hello[1], ip), IDLE_S)
             else:
                 self.count["passed_on"] += 1
                 await self.pass_on(reader, writer, first)
@@ -385,16 +429,44 @@ class Gate:
             self.of_ip[ip] -= 1
             if not self.of_ip[ip]:
                 del self.of_ip[ip]
-            self.drop(writer)
+            if writer:
+                self.drop(writer)
+            else:
+                self.end(conn)
 
-    def crowded(self, kind, second):
-        """A wave: thousands of new connections in a second, mostly of one kind. The others still get their answer at once."""
-        if second != self.second:
-            self.second = second
+    def away(self, hello, ip):
+        """Is this connection turned away? (Before the encryption, which is most of the work.)"""
+        if hello[1] not in self.contexts or not self.crowded(hello[2], ip_key(ip), time.monotonic()):
+            return False
+        self.count["crowded_out"] += 1
+        return True
+
+    def crowded(self, kind, key, now):
+        """A wave: more new connections than can be answered. A scraper may look exactly like a browser up to here, but it uses every
+        address once, and a browser comes back: by itself, or when the page is loaded again. So of the answers in a second the first
+        BUSY are for everybody, the next ones for the kinds of clients the wave does not consist of, and the last ones only for
+        addresses that were here before."""
+        if int(now) != self.second:
+            self.second, self.answers = int(now), 0
             self.kinds.clear()
         self.kinds[kind] += 1
-        self.kinds[None] += 1
-        return self.kinds[None] > BUSY and self.kinds[kind] > SHARE
+        back = now - self.seen.pop(key, -AGAIN_S) < AGAIN_S
+        self.seen[key] = now
+        if len(self.seen) > MAX_SEEN:
+            self.seen.popitem(last=False)
+        if self.answers < BUSY or self.answers < 2 * BUSY and self.kinds[kind] <= SHARE or self.answers < 3 * BUSY and back:
+            self.answers += 1
+            return False
+        return True
+
+    @staticmethod
+    def end(conn):
+        """Like drop, for a connection that was not set up yet."""
+        try:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        except OSError:
+            pass
+        conn.close()
 
     @staticmethod
     def drop(writer):
@@ -407,8 +479,7 @@ class Gate:
         writer.transport.abort()
 
     @staticmethod
-    async def hello(reader):
-        data = b""
+    async def hello(reader, data=b""):
         while True:
             more = await reader.read(65536)
             if not more:
@@ -557,6 +628,8 @@ def listener(address, port, transparent):
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     if v6:
         s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    if hasattr(socket, "TCP_DEFER_ACCEPT"):  # a connection is shown when the visitor has said something: then it can be judged at once
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, HELLO_S)
     if transparent:  # takes connections to any address (IP_TRANSPARENT, IPV6_TRANSPARENT)
         s.setsockopt(socket.IPPROTO_IPV6 if v6 else socket.IPPROTO_IP, 75 if v6 else 19, 1)
     s.bind((address, port))
@@ -596,11 +669,13 @@ async def serve(conf):
     servers = []
     for address in ("127.0.0.1", "::1"):
         try:
-            servers.append(await asyncio.start_server(gate.connection, sock=listener(address, conf["port"], True), backlog=4096))
+            servers.append(listener(address, conf["port"], True))
         except OSError as exc:
             log("%s: %s" % (address, exc))
             if address == "127.0.0.1":
                 return 1
+    for s in servers:
+        gate.listen(s)
     if not await firewall.load():
         return 1
     worker, stop = asyncio.ensure_future(firewall.run()), asyncio.Event()
@@ -629,6 +704,7 @@ async def serve(conf):
             new, before = gate.count - before, collections.Counter(gate.count)
             log("last hour: %d page(s) of the check shown, %d visitor(s) passed, %d came back" % (new["asked"], new["passed"], new["returning"]))
     for s in servers:
+        asyncio.get_running_loop().remove_reader(s)
         s.close()
     if worker.done():
         log("stopped: %r" % worker.exception())
