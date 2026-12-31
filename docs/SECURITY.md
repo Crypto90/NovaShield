@@ -453,8 +453,11 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
 * **Visitor check** (playbook `visitor_check`, off until you run it). A table of its own (`inet novashield_visitors`) hands connections
   to port 443 of unknown addresses to a program on `127.0.0.1:8444` (TPROXY, without connection tracking). It runs as a user without
   rights but two: changing the firewall and reading the certificates of the checked sites. It answers for those sites itself and passes every
-  other connection on, still encrypted, with the visitor's address (PROXY protocol). Apache believes that address only from
-  `127.78.83.1`, which nobody outside can use. A checked site is not handed out over a connection that was opened for another name.
+  other connection on, still encrypted, with the visitor's address. Apache is told that address (PROXY protocol) and believes it only from
+  `127.78.83.1`, which nobody outside can use. nginx gets the connection from the visitor's address itself, at `127.78.83.2` or `::1`; a
+  routing rule (number 7883) keeps its answers on this machine. nginx has to listen on all addresses for that (`listen 443 ssl;`) or on
+  `127.78.83.2:443` as well. With HTTP/3, addresses that are not known yet are sent to TCP. A checked site is not handed out over a
+  connection that was opened for another name (421: a browser then opens a new one).
   The task keeps out programs without a real browser and makes the others expensive; it does not prove that somebody is a person. Stored
   are the addresses that passed (in the firewall, for a day by default) and which addresses used the same cookie (in memory, for a day;
   40 at most, so that a cookie cannot be handed around). The cookie `ns_visitor` holds a random number, its end and a signature.
