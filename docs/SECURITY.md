@@ -458,9 +458,10 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   The task keeps out programs without a real browser and makes the others expensive; it does not prove that somebody is a person. Stored
   are the addresses that passed (in the firewall, for a day by default) and which addresses used the same cookie (in memory, for a day;
   40 at most, so that a cookie cannot be handed around). The cookie `ns_visitor` holds a random number, its end and a signature.
-  In a wave of more connections than the server can answer (300 in a second), those are answered first that come back within two minutes
-  after they were turned away: browsers do, by themselves or when the page is loaded again. A scraper that hides may look exactly like a
-  browser until then, but it uses every address once. When the program stops, the web server gets every connection itself:
+  In a wave of more connections than the server can answer (300 in a second), those come first that come back after they were turned
+  away, the more often the sooner: browsers do, by themselves or when the page is loaded again. A scraper that hides may look exactly
+  like a browser until then, but it uses an address once or a few times. An address that comes all the time and never solves the task
+  comes last. When the program stops, the web server gets every connection itself:
   `systemctl stop novashield-visitors` switches the check off at once.
 * **Whose address counts.** Web protection, the scraper rule and the WAF look at the visitor's address as the web server
   knows it. Behind a reverse proxy, tunnel or CDN it has to be told (`set_real_ip_from` and `real_ip_header` in nginx,

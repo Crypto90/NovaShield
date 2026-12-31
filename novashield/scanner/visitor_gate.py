@@ -48,8 +48,9 @@ MAX_OPEN = 8000  # connections at the same time, and of one address (a mobile ne
 MAX_OPEN_IP = 200
 HELLO_S, REQUEST_S, IDLE_S, LINGER_S = 10, 15, 3600, 5
 TASK_S = 300  # a task has to be solved within
-BUSY, SHARE = 300, 60  # answers in a second for everybody, and then for each kind of client (see Gate.crowded)
-AGAIN_S, MAX_SEEN = 120, 100000  # who comes back within this time was not turned away for good
+BUSY, SHARE = 300, 60  # connections in a second that are answered in any case, and of each kind of client (see Gate.crowded)
+AGAIN_S, SOLVE_S, MAX_SEEN = 120, 5, 100000  # how long an address is remembered, and expected to bring the solution; how many are
+PATIENCE = 12  # connections of an address without a solution, then it comes last
 COOKIE_ADDRESSES = 40  # one browser comes from a few addresses a day. More: somebody shares the cookie
 MAX_HEAD = 32768
 OPEN_PATHS = ("/robots.txt", "/.well-known/")
@@ -342,7 +343,7 @@ class Gate:
         self.open_paths = OPEN_PATHS + tuple(conf.get("open_paths") or ())
         self.contexts, self.stamps, self.open, self.of_ip = {}, {}, 0, collections.Counter()
         self.count, self.second, self.answers, self.kinds = collections.Counter(), 0, 0, collections.Counter()
-        self.seen, self.tasks = collections.OrderedDict(), set()  # addresses that were here lately: when; connections being answered
+        self.seen, self.tasks = collections.OrderedDict(), set()  # addresses that were here lately (when, turned away, answered, how often); connections being answered
         self.inner = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # to the web server on this machine
         self.inner.check_hostname, self.inner.verify_mode = False, ssl.CERT_NONE
 
@@ -442,22 +443,32 @@ class Gate:
         return True
 
     def crowded(self, kind, key, now):
-        """A wave: more new connections than can be answered. A scraper may look exactly like a browser up to here, but it uses every
-        address once, and a browser comes back: by itself, or when the page is loaded again. So of the answers in a second the first
-        BUSY are for everybody, the next ones for the kinds of clients the wave does not consist of, and the last ones only for
-        addresses that were here before."""
+        """A wave: more new connections than can be answered. A scraper may look exactly like a browser up to here. But it uses an address
+        once or a few times, and a browser comes back until it gets in: by itself, or when the page is loaded again. So the first BUSY
+        connections in a second are answered in any case, and up to three times as many the more reason there is to: a kind of client
+        the wave does not consist of, an address that was turned away, one that was turned away more often than others, and above all
+        one that got the task a moment ago and now brings the solution. An address that comes all the time and never solves it is last."""
         if int(now) != self.second:
             self.second, self.answers = int(now), 0
             self.kinds.clear()
         self.kinds[kind] += 1
-        back = now - self.seen.pop(key, -AGAIN_S) < AGAIN_S
-        self.seen[key] = now
+        last, refused, answered, times = self.seen.pop(key, (now, 0, 0, 0))
+        if now - last >= AGAIN_S:
+            refused = answered = times = 0
+        reason = min(refused, 3) + 1 if refused else 1 if self.kinds[kind] <= SHARE else 0
+        if 0 < answered <= 3 and now - last < SOLVE_S:
+            reason = 4
+        if times >= PATIENCE:
+            reason = -1
+        away = self.answers >= BUSY + reason * BUSY // 2
+        if away:
+            refused += 1
+        else:
+            self.answers, refused, answered = self.answers + 1, 0, answered + 1
+        self.seen[key] = (now, refused, answered, times + 1)
         if len(self.seen) > MAX_SEEN:
             self.seen.popitem(last=False)
-        if self.answers < BUSY or self.answers < 2 * BUSY and self.kinds[kind] <= SHARE or self.answers < 3 * BUSY and back:
-            self.answers += 1
-            return False
-        return True
+        return away
 
     @staticmethod
     def end(conn):
