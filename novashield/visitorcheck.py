@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 PORT = 8444  # on 127.0.0.1 and ::1 only
-SOURCE = "127.78.83.1"  # the program's address towards Apache: nothing else uses it, and nobody outside can
+SOURCE = "127.78.0.0/16"  # the program's addresses towards Apache, one for each visitor: nothing else uses them, and nobody outside can
 PROGRAM = "/usr/local/lib/novashield/visitor-gate.py"
 UNIT_PATH = "/etc/systemd/system/novashield-visitors.service"
 MAX_SITES = 20
@@ -172,8 +172,8 @@ table inet novashield_visitors {{
 
 
 def apache(sites: list[str]) -> str:
-    """The visitor's address comes in a line before the connection (PROXY protocol) - from the program's own address alone."""
-    others = sorted(ipaddress.ip_network("0.0.0.0/0").address_exclude(ipaddress.ip_network(f"{SOURCE}/32")))
+    """The visitor's address comes in a line before the connection (PROXY protocol) - from the program's own addresses alone."""
+    others = sorted(ipaddress.ip_network("0.0.0.0/0").address_exclude(ipaddress.ip_network(SOURCE)))
     lines = ["# Managed by NovaShield: visitor check. Lift it: playbook visitor_check, action=remove",
              "RemoteIPProxyProtocolExceptions " + " ".join(map(str, others)) + " ::/1 8000::/1",
              "# only to switch it on for port 443: no visitor asks for this name", "<VirtualHost *:443>",

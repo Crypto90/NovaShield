@@ -503,6 +503,15 @@ class Gate:
             if complete:
                 return data, name, kind
 
+    def source(self, ip):
+        """The address towards Apache: every visitor has one of his own. A firewall that limits the connections of an address (connlimit)
+        would otherwise count all visitors as one."""
+        net = ipaddress.ip_network(self.conf["source"])
+        if net.num_addresses == 1:
+            return str(net[0])
+        n = int.from_bytes(hashlib.sha256(ip_key(ip).encode()).digest()[:4], "big")
+        return str(net[1 + n % (net.num_addresses - 2)])
+
     async def as_visitor(self, peer):
         """A connection from the visitor's address to the web server on this machine: it needs to know nothing about this program."""
         v6 = ":" in peer[0]
@@ -526,7 +535,7 @@ class Gate:
         host, port = self.conf.get("upstream") or ["", 443]
         if not host:
             host = own[0] if ":" not in own[0] else "127.0.0.1"
-        r, w = await asyncio.wait_for(asyncio.open_connection(host, port, local_addr=(self.conf["source"], 0)), 10)
+        r, w = await asyncio.wait_for(asyncio.open_connection(host, port, local_addr=(self.source(peer[0]), 0)), 10)
         w.write(("PROXY TCP%d %s %s %d %d\r\n" % (6 if ":" in peer[0] else 4, peer[0].partition("%")[0], own[0].partition("%")[0],
                                                  peer[1], own[1])).encode())
         return r, w

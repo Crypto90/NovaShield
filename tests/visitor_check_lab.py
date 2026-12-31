@@ -206,6 +206,19 @@ async def flood(n: int, first: int, look: str, net: str) -> None:
     print("GOT " + "; ".join(f"{k}={v}" for k, v in sorted(got.items())))
 
 
+async def crowd(n: int) -> None:
+    """n visitors of the other site at the same time, each with three connections that stay open for a while."""
+    async def one(i: int) -> str:
+        r, w = await asyncio.wait_for(asyncio.open_connection(SERVER4, 443, ssl=context(), server_hostname="files.example.org", local_addr=(f"10.77.210.{i % 250 + 1}", 0)), 15)
+        w.write(b"GET / HTTP/1.1\r\nHost: files.example.org\r\n\r\n")
+        body = await asyncio.wait_for(r.readuntil(b"files-content"), 8)
+        await asyncio.sleep(1.5)
+        w.close()
+        return "fine" if body else "empty"
+    got = collections.Counter(x if isinstance(x, str) else type(x).__name__ for x in await asyncio.gather(*(one(i) for i in range(n) for _ in range(3)), return_exceptions=True))
+    print("GOT " + "; ".join(f"{k}={v}" for k, v in sorted(got.items())))
+
+
 async def strangers() -> None:
     from visitor_gate import CHECK_PATH, solve
 
@@ -251,8 +264,20 @@ def main() -> None:
     ok("nothing new listens to the outside", not re.search(r"(0\.0\.0\.0|\*|\[::\]):8444", sh("ss -Hltn")))
     world("strangers")
     log = sh(f"cat {LOG}/forum.log {LOG}/files.log")
-    ok("the web server's log has the visitors' own addresses", "10.77.200.1 " in log and "fd77:200::1 " in log and "127.78.83." not in log and not re.search("^::1 ", log, re.M))
+    ok("the web server's log has the visitors' own addresses", "10.77.200.1 " in log and "fd77:200::1 " in log and "127.78." not in log and not re.search("^::1 ", log, re.M))
 
+    limit = "INPUT -p tcp --dport 443 -m connlimit --connlimit-above 25 --connlimit-mask 32 --connlimit-saddr -j DROP"  # as many servers have it
+    sh(f"iptables -A {limit}")
+    ok("60 visitors of the other site at once, with a limit of 25 connections per address", "GOT fine=180\n" in world("crowd", "60"))
+    if not NGINX:  # the other way round: one address for all of them, as it was at first
+        conf = Path("/etc/novashield/visitors.json")
+        text = conf.read_text()
+        conf.write_text(text.replace("127.78.0.0/16", "127.78.83.1/32"))
+        sh("systemctl restart novashield-visitors")
+        ok("... with one address for all visitors the limit cuts them off", "GOT fine=180\n" not in world("crowd", "60"))
+        conf.write_text(text)
+        sh("systemctl restart novashield-visitors")
+    sh(f"iptables -D {limit}")
     sh("conntrack -F 2>/dev/null; : > " + LOG + "/forum.log")
     out = world("wave", "8000")
     entries = int(sh("conntrack -L 2>/dev/null | grep -c 'dport=443'", False) or 0)
@@ -313,6 +338,8 @@ if __name__ == "__main__":
         raise SystemExit("needs root on a Linux machine that may be changed")
     if sys.argv[2:3] == ["strangers"]:
         asyncio.run(strangers())
+    elif sys.argv[2:3] == ["crowd"]:
+        asyncio.run(crowd(int(sys.argv[3])))
     elif sys.argv[2:3] == ["wave"]:
         asyncio.run(wave(int(sys.argv[3])))
     elif sys.argv[2:3] == ["flood"]:

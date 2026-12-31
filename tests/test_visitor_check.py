@@ -303,6 +303,16 @@ def test_turned_away_and_back_again(cert):
     run(cert, talk)
 
 
+def test_every_visitor_has_an_address_of_his_own_towards_apache():
+    """A limit of connections per address (connlimit) in the server's firewall counted all visitors of the other sites as one."""
+    g = gate(source=visitorcheck.SOURCE)
+    got = [g.source(f"198.51.{i // 250}.{i % 250}") for i in range(2000)]
+    assert len(set(got)) > 1900 and got[7] == g.source("198.51.0.7") and g.source("2001:db8:1:2::7") == g.source("2001:db8:1:2::8")
+    net = ipaddress.ip_network(visitorcheck.SOURCE)
+    assert all(ipaddress.ip_address(x) in net and not x.endswith((".0.0", ".255.255")) for x in got)
+    assert gate().source("198.51.100.1") == "127.0.0.1"
+
+
 def test_nginx_is_reached_from_the_visitors_address(cert, monkeypatch):
     asked = []
     monkeypatch.setattr(vg, "transparent", lambda s, v6: asked.append(v6))  # (needs root on Linux: tests/visitor_check_lab.py)
@@ -435,9 +445,9 @@ def test_the_firewall_never_checks_the_allowlist_search_engines_and_novashield()
 def test_apache_believes_only_the_program():
     text = visitorcheck.apache(["forum.example.org"])
     nets = [ipaddress.ip_network(n) for n in re.search(r"^RemoteIPProxyProtocolExceptions (.*)$", text, re.M)[1].split()]
-    inside = [ip for ip in ("127.0.0.1", "127.78.83.0", "127.78.83.2", "203.0.113.9", "0.0.0.0", "255.255.255.255", "::1", "2001:db8::1")
+    inside = [ip for ip in ("127.0.0.1", "127.77.255.255", "127.79.0.0", "203.0.113.9", "0.0.0.0", "255.255.255.255", "::1", "2001:db8::1")
               if not any(ipaddress.ip_address(ip) in n for n in nets if n.version == ipaddress.ip_address(ip).version)]
-    assert inside == [] and not any(ipaddress.ip_address(visitorcheck.SOURCE) in n for n in nets if n.version == 4)
+    assert inside == [] and not any(ipaddress.ip_network(visitorcheck.SOURCE).overlaps(n) for n in nets if n.version == 4)
     assert r"m#^forum\.example\.org\.?(:[0-9]+)?$#" in text
     assert "Redirect 421 /" in text and "Require not env ns_fronted" in text  # (without mod_alias: 403)
 
