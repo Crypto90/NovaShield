@@ -557,9 +557,12 @@ class Gate:
                 break
             writer.write(data)
             await writer.drain()
-        if writer.can_write_eof():
-            writer.write_eof()
-            await writer.drain()
+        try:
+            if writer.can_write_eof():
+                writer.write_eof()
+                await writer.drain()
+        except OSError:  # this side has gone already (nginx closes as soon as it has answered): there is nobody left to tell
+            pass
 
     async def visitor(self, reader, writer, first, name, ip):
         async def request():
