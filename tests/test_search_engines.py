@@ -159,3 +159,26 @@ def test_the_published_formats_are_read():
     assert crawlers.parse('{"creationTime": "2026-12-30T15:56:00.000000", "prefixes": [{"ipv6Prefix": "2001:4860:4801:10::/64"}, {"ipv4Prefix": "192.178.4.0/27"}]}') == [
         "192.178.4.0/27", "2001:4860:4801:10::/64"]
     assert crawlers.parse(answer("157.55.39.0/24", "17.241.208.160/27", "104.43.54.127/32")) == ["104.43.54.127/32", "157.55.39.0/24", "17.241.208.160/27"]
+
+
+def test_the_visitor_check_says_whether_search_engines_are_exempt():
+    """The hint in the list of playbooks is about the same lists as the script."""
+    from novashield.api.host_routes import list_playbooks
+
+    with session_scope() as db:
+        host = Host(name="hint", address="198.51.100.77")
+        db.add(host)
+        db.flush()
+        hid = host.id
+
+    def missing() -> bool:
+        with session_scope() as db:
+            pb = next(p for p in list_playbooks(hid, None, db) if p["id"] == "visitor_check")
+            return any("search engines" in n for n in pb["notes"])
+    try:
+        assert missing()
+        refresh()
+        assert not missing()
+    finally:
+        with session_scope() as db:
+            db.delete(db.get(Host, hid))

@@ -1216,16 +1216,13 @@ def _check_playbook_allowed(pb: pbs.Playbook, p: Principal) -> None:
 
 @router.get("/playbooks")
 def list_playbooks(host_id: int | None = None, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
-    info = None
-    if host_id:
-        h = db.get(Host, host_id)
-        if h:
-            info = runner.host_info(db, h)
+    h = db.get(Host, host_id) if host_id else None
+    info = runner.host_info(db, h) if h else None
     out = []
     for pb in pbs.PLAYBOOKS.values():
         if pb.id == "custom_command" and not get_settings().allow_custom_commands:
             continue
-        out.append(pb.meta(info))
+        out.append(pb.meta(runner.host_info(db, h, pb.id) if h and pb.notes else info))  # (some notes are about what only this playbook gets)
     return out
 
 

@@ -454,7 +454,8 @@ gaps between documentation and code. 0.4.0 fixes them at the root:
   to port 443 of unknown addresses to a program on `127.0.0.1:8444` (TPROXY, without connection tracking). It runs as a user without
   rights but two: changing the firewall and reading the certificates of the checked sites. It answers for those sites itself and passes every
   other connection on, still encrypted, with the visitor's address. Apache is told that address (PROXY protocol) and believes it only from
-  `127.78.83.1`, which nobody outside can use. nginx gets the connection from the visitor's address itself, at `127.78.83.2` or `::1`; a
+  `127.78.0.0/16`, which nobody outside can use; every visitor has an address of his own there, so that a limit of connections per address
+  in the server's firewall counts visitors one by one. nginx gets the connection from the visitor's address itself, at `127.78.83.2` or `::1`; a
   routing rule (number 7883) keeps its answers on this machine. nginx has to listen on all addresses for that (`listen 443 ssl;`) or on
   `127.78.83.2:443` as well. With HTTP/3, addresses that are not known yet are sent to TCP. A checked site is not handed out over a
   connection that was opened for another name (421: a browser then opens a new one).
