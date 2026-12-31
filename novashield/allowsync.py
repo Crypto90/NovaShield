@@ -18,7 +18,7 @@ from .notify import notify
 
 log = logging.getLogger("novashield.allowsync")
 
-PLAYBOOKS = ("nginx_protection", "apache_protection", "web_scraper_block", "waf_modsecurity", "fail2ban")
+PLAYBOOKS = ("nginx_protection", "apache_protection", "web_scraper_block", "waf_modsecurity", "fail2ban", "visitor_check")
 GROUP = 5  # servers at the same time, once it worked on one
 DONE = ("success", "not_applicable")
 _tasks: set[asyncio.Task] = set()

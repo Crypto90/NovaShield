@@ -2806,6 +2806,20 @@ log "scraper block active on Apache ({what}): $CONF"
         "NS_TOKEN=$NS_TOKEN sh /run/novashield-scraper-$NS_TOKEN.sh; rc=$?; rm -f /run/novashield-scraper-$NS_TOKEN.sh; exit $rc\n"
 
 
+# --------------------------------------------------------------------------- visitor check (novashield/visitorcheck.py)
+
+def _build_visitor_check(info: dict[str, Any], p: dict[str, Any]) -> str:
+    from .. import visitorcheck
+
+    return visitorcheck.build(info, p)
+
+
+def _notes_visitor_check(info: dict[str, Any], p: dict[str, Any]) -> list[str]:
+    from .. import visitorcheck
+
+    return visitorcheck.notes(info, p)
+
+
 # --------------------------------------------------------------------------- traps (novashield/traps.py)
 
 TRAP_CHECK = r"""
@@ -3472,6 +3486,21 @@ PLAYBOOKS: dict[str, Playbook] = {pb.id: pb for pb in [
                                 "Signed-in and returning visitors keep passing. Empty = do not look at cookies."),
                      Param("server", "Web server", "choice", "auto", ["auto", "nginx", "apache"])],
              timeout=300),
+    Playbook("visitor_check", "Visitor check (keeps scrapers out)",
+             "Puts a check in front of the websites you name, against scrapers that come from thousands of addresses and take a site down although "
+             "every request is refused. An unknown visitor's browser solves a small task by itself, once, in about a second; the address then goes "
+             "straight to the web server. A scraper never reaches the web server and takes up no room in the connection tracking table. Search engines "
+             "(Google, Bing, Apple, DuckDuckGo) and the allowlist are not checked, other websites of the server work as before. If the check "
+             "ever stops, visitors go straight to the web server. Tested from the outside when it is set up, restored on error. "
+             "Visitors need JavaScript; previews of links in chat programs and unknown bots stay outside. For Apache on the server itself.",
+             "medium", "exposure", _build_visitor_check, notes=_notes_visitor_check,
+             params=[Param("action", "Action", "choice", "install", ["install", "remove"]),
+                     Param("sites", "Websites to check", "str", "", help="Host names, comma separated, for example forum.example.org. Sites that programs use "
+                           "(downloads, interfaces) stay out of the list."),
+                     Param("open_paths", "Paths without the check", "str", "", help="Comma separated, for example /api/ or /feed.php. /robots.txt and "
+                           "/.well-known/ are always open."),
+                     Param("trust_hours", "Hours until an address is checked again", "int", 24, help="The browser then gets in by its cookie, without a new task.")],
+             timeout=600),
     Playbook("traps_web", "Traps on websites (fake secrets for bots)",
              "Files that bots ask every web server for (/.env, /backup.sql, /wp-config.php.bak, /.git/config, /.aws/credentials) answer with an "
              "invented one. The login in it works nowhere; a login attempt with it blocks the source and tells you where it was stolen. Also "
