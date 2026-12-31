@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime, timedelta
 from typing import Any
@@ -59,6 +60,17 @@ def status_ok(code: int, expect: str) -> bool:
     return False
 
 
+async def _pass_visitor_check(c: Any, r: Any) -> bool:
+    """NovaShield's own visitor check answered instead of the site: solve its task like a browser. True: ask the site again."""
+    from .scanner import visitor_gate
+
+    task = re.search(r'c="(\d{10}\.[0-9a-f]{16}\.(\d\d)\.[0-9a-f]{32})"', r.text) if r.headers.get(visitor_gate.MARK) == "visitor-check" else None
+    if task is None or int(task[2]) > 18:  # (somebody else's page could name a task that takes hours)
+        return False
+    n = await asyncio.to_thread(visitor_gate.solve, task[1])
+    return (await c.get(r.url.join(f"{visitor_gate.CHECK_PATH}?c={task[1]}&n={n}"))).status_code == 204
+
+
 async def check_http(target: str, timeout: float, verify: bool, expect: str, text: str) -> tuple[bool, int | None, int | None, str]:
     t0 = time.monotonic()
     try:
@@ -67,9 +79,12 @@ async def check_http(target: str, timeout: float, verify: bool, expect: str, tex
         async with Client(limit=MAX_BODY, cut=True, total=timeout + GRACE_S, timeout=timeout, verify=verify, follow_redirects=True,
                           transport=TRANSPORT, headers={"User-Agent": "NovaShield-Monitor/1.0"},
                           event_hooks={"request": [guard_request]}) as c:  # every redirect is checked too
-            async with c.stream("GET", target) as r:
-                if text or not r.headers.get("content-type", "").lower().startswith(STREAMS):
-                    await r.aread()
+            for again in (True, False):
+                async with c.stream("GET", target) as r:
+                    if text or not r.headers.get("content-type", "").lower().startswith(STREAMS):
+                        await r.aread()
+                if not (again and await _pass_visitor_check(c, r)):
+                    break
             body = r.text if text else ""
     except httpx.TimeoutException:
         return False, None, None, "timeout"

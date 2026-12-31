@@ -50,7 +50,7 @@ New vulnerabilities appear every day - found faster than ever with AI - and bots
 <td width="50%" valign="top">
 
 **🛠 Fix with one click**<br>
-22 vetted playbooks - from patching and OS release upgrades to a full ModSecurity WAF - with safety nets: you see the script first, configs are validated, and firewall/SSH changes roll back automatically if NovaShield loses access.
+23 vetted playbooks - from patching and OS release upgrades to a full ModSecurity WAF - with safety nets: you see the script first, configs are validated, and firewall/SSH changes roll back automatically if NovaShield loses access.
 
 </td>
 </tr>
@@ -347,6 +347,7 @@ NOVASHIELD_TLS=off NOVASHIELD_DATA_DIR=./data python -m novashield   # http://lo
 
 * Host-based protection cannot absorb volumetric DDoS that saturates your uplink - use your provider's or CDN's DDoS protection for that. NovaShield handles connection floods, L7 floods and abusive sources.
 * A scraper spread over hundreds of thousands of addresses cannot be blocked per address. NovaShield detects it across all requests of a server (`shield_botnet_*` settings) and blocks it at the web server by its signature, up to 10 exact User-Agents per server. NovaShield offers this only for outdated Chrome, Edge and Firefox versions; you can name other User-Agents yourself in the playbook, but it refuses a version that is current. A bot that imitates current browsers perfectly, keeps cookies and sends a Referer is indistinguishable from visitors in access logs.
+* Such a scraper can take a site down although every request is refused: each one still costs a connection, a place in the connection tracking table and a process of the web server. The playbook **Visitor check** keeps it out (Apache on the server itself): unknown addresses get a small task that a browser solves by itself in about a second, before connection tracking and before the web server see them. Search engines and the allowlist are not checked, other sites of the server work as before, and if the check stops, visitors go straight to the web server. It cannot help when an attack fills the server's whole line - only your provider or a CDN can.
 * Enforcement needs nftables on the host (standard on Debian 10+, Ubuntu 20.04+, RHEL 8+); older systems still get audits, alerts and fail2ban.
 * The ModSecurity WAF playbook supports nginx on Debian/Ubuntu and Apache on Debian/Ubuntu/RHEL; Caddy, Traefik and others are covered by log detection, network blocking and Port Guard.
 * Passkeys need NovaShield on a domain name with HTTPS (browsers refuse IP addresses).

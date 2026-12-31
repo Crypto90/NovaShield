@@ -1363,6 +1363,7 @@ OWN_STARTS = {f"{path}|{h}" for path, sums in {
     "/etc/systemd/system/novashield-shield.service": ("3b3667e3b5fc8e21a52dc8b3fc682754", "867dfd3ecab316f6c24311eb8d0af14c17bce608171b6f5b81a21c36b093b795"),
     "/etc/modules-load.d/90-novashield.conf": ("65a23fdacaecc29912d86ebbd1256077", "606849a6268225b5bf3072abcacc4a6efe88be89",
                                                "9173c5c4cc83e34687e47395a277a850fc2a484925b542a81a16db7eef53c5c9"),
+    "/etc/systemd/system/novashield-visitors.service": ("4724e45517b33ec8bd81c6adefccb096", "ebf54fa91214831e170925ba5dadde43b18b08fe1410d52136273f35f06eb233"),
 }.items() for h in sums}
 
 

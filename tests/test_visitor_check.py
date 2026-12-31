@@ -1,0 +1,298 @@
+# NovaShield - Copyright (C) 2026 GamerNova.net and Crypto90
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The visitor check: tasks, cookies, what is let through, and the connections to the web server. The whole thing on a real Linux with a
+real Apache: tests/visitor_check_lab.py."""
+import asyncio
+import hashlib
+import ipaddress
+import re
+import shutil
+import ssl
+import subprocess
+
+import pytest
+
+from novashield import visitorcheck
+from novashield.remediation import playbooks as pbs
+from novashield.scanner import checks
+from novashield.scanner import visitor_gate as vg
+
+NOW = 1_800_000_000
+INFO = {"allowlist": ["203.0.113.0/24"], "crawlers": ["66.249.64.0/27", "2001:4860:4801:10::/64"], "ns_ip": "198.51.100.250", "ns_stays": True}
+
+
+def script(**params):
+    return pbs.render(pbs.PLAYBOOKS["visitor_check"], INFO, params, "t1")
+
+
+# ---------------------------------------------------------------------------------------------------------- tasks and cookies
+
+def test_a_task_counts_once_and_only_for_a_while():
+    c = vg.Checks(b"s" * 32, bits=8)
+    task = c.task(NOW)
+    n = str(vg.solve(task))
+    assert len(task) == 63  # with the colon one SHA-256 block: the page hashes it once for all tries
+    assert not c.solved(task, str(int(n) + 1), NOW) or vg.solve(task) != int(n)
+    assert not c.solved(task, n, NOW + vg.TASK_S + 1)
+    assert not c.solved(task.replace(".08.", ".00."), "0", NOW)  # nobody makes it easier for himself
+    assert not c.solved("x", n, NOW) and not c.solved("", "", NOW) and not c.solved(task, "1e3", NOW)
+    assert c.solved(task, n, NOW + 1) and not c.solved(task, n, NOW + 2)
+    assert not vg.Checks(b"t" * 32, bits=8).solved(task, n, NOW)
+
+
+def test_a_cookie_belongs_to_one_browser_and_not_to_a_thousand_addresses():
+    c = vg.Checks(b"s" * 32)
+    cookie = c.cookie("Firefox", NOW)
+    assert c.known(cookie, "Firefox", "192.0.2.1", NOW)
+    assert not c.known(cookie, "Chrome", "192.0.2.1", NOW)
+    assert not c.known(cookie, "Firefox", "192.0.2.1", NOW + 31 * 86400)
+    assert not c.known(cookie[:-1] + ("0" if cookie[-1] != "0" else "1"), "Firefox", "192.0.2.1", NOW)
+    got = [c.known(cookie, "Firefox", f"198.51.100.{i}", NOW) for i in range(100)]
+    assert sum(got) == vg.COOKIE_ADDRESSES - 1 and c.known(cookie, "Firefox", "192.0.2.1", NOW)
+    c.tidy(NOW + 90000)
+    assert not c.seen and c.known(cookie, "Firefox", "198.51.100.99", NOW + 90000)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_the_page_finds_the_solution_that_the_program_expects():
+    task = vg.Checks(b"s" * 32, bits=12).task(NOW)
+    js = re.search(r'<script nonce="@NONCE@">(.*)</script>', vg.PAGE, re.S)[1].replace("@TASK@", task).replace("@BITS@", "12")
+    env = ('Object.defineProperty(globalThis,"navigator",{value:{language:"de"},configurable:true});globalThis.sessionStorage={getItem(){},setItem(){}};'
+           'globalThis.document={documentElement:{},getElementById(){return{}}};globalThis.location={reload(){console.log("reload")}};'
+           'globalThis.fetch=u=>{console.log(u);return Promise.resolve({status:204})};')
+    out = subprocess.run(["node", "-e", env + js], capture_output=True, text=True, timeout=60, check=True).stdout.split()
+    assert out == [f"{vg.CHECK_PATH}?c={task}&n={vg.solve(task)}", "reload"]
+    assert "@" not in re.sub(r"@(NONCE|TASK|BITS)@|@media", "", vg.PAGE)
+
+
+def test_round_constants():
+    k = vg._round_constants()
+    assert (len(k), k[0], k[63]) == (64, 0x428A2F98, 0xC67178F2)
+
+
+@pytest.mark.parametrize("ip,key", [("192.0.2.7", "192.0.2.7"), ("::ffff:192.0.2.7", "192.0.2.7"), ("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::"), ("fe80::1%eth0", "fe80::")])
+def test_what_is_let_in(ip, key):
+    assert vg.ip_key(ip) == key
+
+
+# --------------------------------------------------------------------------------------------------------- the start of a connection
+
+def hello(name="forum.example.org", ciphers=None):
+    c, out = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), ssl.MemoryBIO()
+    c.check_hostname = False
+    if ciphers:
+        c.set_ciphers(ciphers)
+    try:
+        c.wrap_bio(ssl.MemoryBIO(), out, server_hostname=name).do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    return out.read()
+
+
+def test_the_name_in_a_client_hello():
+    data = hello()
+    assert vg.client_hello(data)[:2] == (True, "forum.example.org") and vg.client_hello(hello(None))[:2] == (True, None)
+    assert all(vg.client_hello(data[:i])[0] is False for i in range(1, len(data)))  # it can come in any pieces
+    assert vg.client_hello(data)[2] == vg.client_hello(hello("other.example.org"))[2] != vg.client_hello(hello(ciphers="ECDHE-RSA-AES128-GCM-SHA256"))[2]
+    for bad in (b"GET / HTTP/1.1\r\n\r\n", b"\x16\x03\x01\x00\x05\x02\x00\x00\x01\x00", b"\x00" * 100):
+        with pytest.raises(ValueError):
+            vg.client_hello(bad)
+    for i in range(5, len(data)):  # whatever stands there: an answer or a ValueError
+        try:
+            vg.client_hello(data[:i] + bytes([data[i] ^ 0xFF]) + data[i + 1:])
+        except ValueError:
+            pass
+
+
+@pytest.mark.parametrize("path,is_open", [("/robots.txt", True), ("/.well-known/acme-challenge/x-Y_1", True), ("/api/v1", True), ("/feed.php", True),
+                                       ("/", False), ("/robots.txt/", False), ("/robots.txtx", False), ("/feed.php/x", False), ("/.well-known/../x", False),
+                                       ("/.well-known/%2e%2e/x", False), ("/api/./x", False), ("/api//x", False), ("/api/x\\y", False), ("/api", False)])
+def test_paths_without_a_check(path, is_open):
+    assert gate(open_paths=["/api/", "/feed.php"]).is_open(path) is is_open
+
+
+@pytest.mark.parametrize("head", [b"GET / HTTP/1.1\r\nHost : x", b"GET / HTTP/1.1\r\nA: b\r\n c: d", b"GET http://x/ HTTP/1.1", b"get / HTTP/1.1", b"GET /\x00 HTTP/1.1", b"GET / HTTP/2"])
+def test_requests_that_two_programs_could_read_differently_are_refused(head):
+    with pytest.raises(vg.Refused):
+        vg.parse_head(head)
+
+
+# --------------------------------------------------------------------------------------------------------------- the program
+
+class Firewall:
+    def __init__(self):
+        self.keys = []
+
+    async def trust(self, key):
+        self.keys.append(key)
+        return True
+
+
+def gate(**conf):
+    return vg.Gate({"sites": {}, "source": "127.0.0.1", **conf}, b"k" * 32, Firewall())
+
+
+@pytest.fixture(scope="module")
+def cert(tmp_path_factory):
+    if not shutil.which("openssl"):
+        pytest.skip("needs openssl")
+    d = tmp_path_factory.mktemp("cert")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", d / "k.pem", "-out", d / "c.pem", "-days", "2",
+                    "-subj", "/CN=x", "-addext", "subjectAltName=DNS:forum.example.org,DNS:files.example.org"], check=True, capture_output=True)
+    return {"cert": str(d / "c.pem"), "key": str(d / "k.pem")}
+
+
+def run(cert, talk):
+    """talk(port, gate, requests): the program between a client and a web server that notes (PROXY line, name, request)."""
+    async def main():
+        seen, ctx = [], ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert["cert"], cert["key"])
+
+        async def web(reader, writer):
+            proxy = await reader.readline()
+            data, name, _ = await vg.Gate.hello(reader)
+            tls = vg.Tls(reader, writer, ctx, data)
+            await tls.handshake()
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += await tls.read()
+            seen.append((proxy.decode().split(), name, head.decode()))
+            await tls.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nweb server of " + name.encode())
+            await tls.end()
+            writer.close()
+        up = await asyncio.start_server(web, "127.0.0.1", 0)
+        g = gate(sites={"forum.example.org": cert}, upstream=["127.0.0.1", up.sockets[0].getsockname()[1]])
+        assert g.load_certificates()
+        srv = await asyncio.start_server(g.connection, sock=vg.listener("127.0.0.1", 0, False))
+        try:
+            return await asyncio.wait_for(talk(srv.sockets[0].getsockname()[1], g, seen), 60)
+        finally:
+            srv.close()
+            up.close()
+    return asyncio.run(main())
+
+
+def ask(port, host, target="/", cookie=""):
+    return asyncio.to_thread(vg.ask, host, "127.0.0.1", port, target, cookie)
+
+
+def test_a_visitor_from_the_first_request_to_the_web_server(cert):
+    async def talk(port, g, seen):
+        status, headers, page = await ask(port, "forum.example.org", "/a?b=c")
+        assert status == 503 and headers["x-novashield"] == "visitor-check" and "no-store" in headers["cache-control"]
+        task = re.search(r'c="([0-9a-f.]+)"', page)[1]
+        n = await asyncio.to_thread(vg.solve, task)
+        assert (await ask(port, "forum.example.org", f"{vg.CHECK_PATH}?c={task}&n={n + 1}"))[0] == 403 and not g.firewall.keys
+        status, headers, _ = await ask(port, "forum.example.org", f"{vg.CHECK_PATH}?c={task}&n={n}")
+        assert status == 204 and g.firewall.keys == ["127.0.0.1"]
+        assert {"Secure", "HttpOnly", "SameSite=Lax", "Path=/"} <= {x.strip() for x in headers["set-cookie"].split(";")}
+        assert (await ask(port, "forum.example.org", f"{vg.CHECK_PATH}?c={task}&n={n}"))[0] == 403
+        status, headers, _ = await ask(port, "forum.example.org", "//evil.example/x", "a=1; " + headers["set-cookie"].split(";")[0])
+        assert status == 307 and headers["location"] == "https://forum.example.org//evil.example/x"
+        assert not seen  # the web server has heard nothing of all this
+    run(cert, talk)
+
+
+def test_other_sites_and_open_paths_reach_the_web_server_with_the_visitors_address(cert):
+    async def talk(port, g, seen):
+        assert (await ask(port, "files.example.org", "/big"))[2] == "web server of files.example.org"
+        assert (await ask(port, "forum.example.org", "/robots.txt"))[2] == "web server of forum.example.org"
+        for proxy, _, _ in seen:
+            assert proxy[:4] == ["PROXY", "TCP4", "127.0.0.1", "127.0.0.1"] and proxy[5] == str(port)
+        assert [x[1] for x in seen] == ["files.example.org", "forum.example.org"] and seen[1][2].count("Connection:") == 1
+        assert not g.firewall.keys
+    run(cert, talk)
+
+
+def test_a_site_is_not_handed_out_under_another_name(cert):
+    async def talk(port, g, seen):
+        def fronted():
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+            import socket
+            with socket.create_connection(("127.0.0.1", port), 5) as raw, ctx.wrap_socket(raw, server_hostname="forum.example.org") as s:
+                s.sendall(b"GET / HTTP/1.1\r\nHost: files.example.org\r\n\r\n")
+                return s.recv(100)
+        assert (await asyncio.to_thread(fronted)).startswith(b"HTTP/1.1 421") and not seen
+    run(cert, talk)
+
+
+def test_in_a_wave_the_others_still_get_an_answer():
+    g = gate()
+    wave = [g.crowded("scraper", 5) for _ in range(5000)]
+    assert not any(wave[:vg.BUSY]) and all(wave[vg.BUSY:])
+    assert not any(g.crowded("a browser", 5) for _ in range(vg.SHARE)) and g.crowded("a browser", 5)
+    assert not g.crowded("scraper", 6)
+
+
+def test_the_uptime_monitor_solves_the_task(cert, monkeypatch):
+    from novashield import monitors, netutil
+
+    async def nothing(_):
+        return None
+    monkeypatch.setattr(netutil, "guard_request", nothing)
+
+    async def talk(port, g, seen):
+        async def trust(key):  # what the firewall does: from now on the web server gets the connections
+            g.firewall.keys.append(key)
+            g.contexts.clear()
+            return True
+        g.firewall.trust = trust
+        return *await monitors.check_http(f"https://127.0.0.1:{port}/", 10, False, "", "web server of"), g.firewall.keys
+
+    async def named(reader, _hello=vg.Gate.hello):  # (an address as the host sends no name)
+        data, _, kind = await _hello(reader)
+        return data, "forum.example.org", kind
+    monkeypatch.setattr(vg.Gate, "hello", staticmethod(named))
+    monkeypatch.setattr(vg, "parse_head", lambda head, _p=vg.parse_head: (lambda m, t, n, x: (m, t, {**n, "host": "forum.example.org"}, x))(*_p(head)))
+    ok, _, status, why, keys = run(cert, talk)
+    assert (ok, status, why, keys) == (True, 200, "", ["127.0.0.1"])
+
+
+# ---------------------------------------------------------------------------------------------------------- what is installed
+
+def test_certificates_from_apaches_configuration(cert, tmp_path):
+    (tmp_path / "sites-available").mkdir()
+    (tmp_path / "sites-enabled").mkdir()
+    text = f"<VirtualHost *:443>\n ServerName forum.example.org\n  SSLCertificateFile {cert['cert']}\n\tSSLCertificateKeyFile \"{cert['key']}\"\n</VirtualHost>\n"
+    (tmp_path / "sites-available" / "off.conf").write_text(text)
+    assert vg.certificates(["forum.example.org"], (str(tmp_path),)) == {}
+    (tmp_path / "sites-enabled" / "on.conf").write_text("SSLCertificateFile /nowhere\n" + text)
+    assert vg.certificates(["forum.example.org", "else.example.org"], (str(tmp_path),)) == {"forum.example.org": cert}
+
+
+def test_the_firewall_never_checks_the_allowlist_search_engines_and_novashield():
+    s = script(sites="Forum.Example.org, https://www.example.org/x")
+    assert "add element inet novashield_visitors always4 { 66.249.64.0/27, 198.51.100.250/32, 203.0.113.0/24 }" in s
+    assert "add element inet novashield_visitors always6 { 2001:4860:4801:10::/64 }" in s
+    assert "SITES='forum.example.org www.example.org'" in s and s.count("NSEOF\n") % 2 == 0
+    assert "198.51.100.250" not in pbs.render(pbs.PLAYBOOKS["visitor_check"], {**INFO, "ns_stays": False}, {"sites": "a.example"}, "t1")
+    r = visitorcheck.rules([])
+    assert "add element" not in r and r.count("tproxy") == 2 and "flush set inet novashield_visitors trusted4" not in r
+
+
+def test_apache_believes_only_the_program():
+    text = visitorcheck.apache(["forum.example.org"])
+    nets = [ipaddress.ip_network(n) for n in re.search(r"^RemoteIPProxyProtocolExceptions (.*)$", text, re.M)[1].split()]
+    inside = [ip for ip in ("127.0.0.1", "127.78.83.0", "127.78.83.2", "203.0.113.9", "0.0.0.0", "255.255.255.255", "::1", "2001:db8::1")
+              if not any(ipaddress.ip_address(ip) in n for n in nets if n.version == ipaddress.ip_address(ip).version)]
+    assert inside == [] and not any(ipaddress.ip_address(visitorcheck.SOURCE) in n for n in nets if n.version == 4)
+    assert r"m#^forum\.example\.org\.?(:[0-9]+)?$#" in text
+
+
+@pytest.mark.parametrize("params,msg", [({}, "name the websites"), ({"sites": "forum"}, "host name"), ({"sites": "a.example; rm -rf /"}, "host name"),
+                                        ({"sites": "$(id).example"}, "host name"), ({"sites": "a.example", "open_paths": "/a/../b"}, "path"),
+                                        ({"sites": "a.example", "open_paths": "/a'b"}, "path"), ({"sites": " ".join(f"a{i}.example" for i in range(21))}, "at most")])
+def test_refusals(params, msg):
+    with pytest.raises(pbs.PlaybookError, match=msg):
+        script(**params)
+
+
+def test_the_scan_knows_the_service():
+    unit = visitorcheck.UNIT.encode()
+    assert {f"{visitorcheck.UNIT_PATH}|{h(unit).hexdigest()}" for h in (hashlib.md5, hashlib.sha256)} <= checks.OWN_STARTS
+    assert visitorcheck.UNIT in script(sites="a.example") and "NSEOF" not in visitorcheck.program()
+
+
+def test_notes():
+    assert visitorcheck.notes(INFO, {}) == [] and len(visitorcheck.notes({}, {})) == 2 and visitorcheck.notes({}, {"action": "remove"}) == []

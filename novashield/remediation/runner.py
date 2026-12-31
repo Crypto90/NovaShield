@@ -41,7 +41,13 @@ def host_info(db, host: Host, playbook: str = "") -> dict[str, Any]:
         from .. import sensors
 
         sensor = {"key": sensors.key(db)[1], "user": host.username or "", "from": ns["net"] if ns["stays"] else ""}
-    return {"sensor": sensor, "allowlist": list(get_setting(db, "shield_allowlist") or []),
+    search_engines = []
+    if playbook == "visitor_check":
+        from .. import crawlers
+        from ..settings_store import all_settings
+
+        search_engines = [str(n) for n, _ in crawlers.entries(db, all_settings(db))]
+    return {"sensor": sensor, "crawlers": search_engines, "allowlist": list(get_setting(db, "shield_allowlist") or []),
             "traps": traps.playbook_info(db, host, playbook) if playbook in traps.PLAYBOOKS else None, "ssh_ports": sorted(set(ports or [22])), "user": host.username, "access": engine.access_of(host), "waf_policy": get_setting(db, "waf_policy"),
             "cred_kind": host.credential.kind if host.credential else None,
             "ns_keys": {f for f, in db.query(Credential.fingerprint).filter(Credential.fingerprint.isnot(None))},  # also of a server that has another one by now
