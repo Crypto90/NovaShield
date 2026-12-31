@@ -34,6 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         server: [apache, nginx]
+        listen: [all, single]  # addresses
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -45,7 +46,7 @@ jobs:
         run: |
           pip install --require-hashes --only-binary :all: -r requirements.txt
       - name: Attack it
-        run: sudo env "PATH=$PATH" "$(command -v python)" tests/visitor_check_lab.py ${{ matrix.server }}
+        run: sudo env "PATH=$PATH" "$(command -v python)" tests/visitor_check_lab.py ${{ matrix.server }} ${{ matrix.listen }}
 
   build:  # the image has to build for both platforms - nothing is published here
     runs-on: ubuntu-latest
