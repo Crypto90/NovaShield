@@ -59,9 +59,9 @@ def test_the_page_finds_the_solution_that_the_program_expects():
     js = re.search(r'<script nonce="@NONCE@">(.*)</script>', vg.PAGE, re.S)[1].replace("@TASK@", task).replace("@BITS@", "12")
     env = ('Object.defineProperty(globalThis,"navigator",{value:{language:"de"},configurable:true});globalThis.sessionStorage={getItem(){},setItem(){}};'
            'globalThis.document={documentElement:{},getElementById(){return{}}};globalThis.location={reload(){console.log("reload")}};'
-           'globalThis.fetch=u=>{console.log(u);return Promise.resolve({status:204})};')
+           'let n=0;globalThis.fetch=u=>{console.log(u);return n++?Promise.resolve({status:204}):Promise.reject(new TypeError("reset"))};')
     out = subprocess.run(["node", "-e", env + js], capture_output=True, text=True, timeout=60, check=True).stdout.split()
-    assert out == [f"{vg.CHECK_PATH}?c={task}&n={vg.solve(task)}", "reload"]
+    assert out == [f"{vg.CHECK_PATH}?c={task}&n={vg.solve(task)}"] * 2 + ["reload"]  # (cut off once: it tries again)
     assert "@" not in re.sub(r"@(NONCE|TASK|BITS)@|@media", "", vg.PAGE)
 
 
@@ -163,10 +163,12 @@ def run(cert, talk):
         up = await asyncio.start_server(web, "127.0.0.1", 0)
         g = gate(sites={"forum.example.org": cert}, upstream=["127.0.0.1", up.sockets[0].getsockname()[1]])
         assert g.load_certificates()
-        srv = await asyncio.start_server(g.connection, sock=vg.listener("127.0.0.1", 0, False))
+        srv = vg.listener("127.0.0.1", 0, False)
+        g.listen(srv)
         try:
-            return await asyncio.wait_for(talk(srv.sockets[0].getsockname()[1], g, seen), 60)
+            return await asyncio.wait_for(talk(srv.getsockname()[1], g, seen), 60)
         finally:
+            asyncio.get_running_loop().remove_reader(srv)
             srv.close()
             up.close()
     return asyncio.run(main())
@@ -219,10 +221,50 @@ def test_a_site_is_not_handed_out_under_another_name(cert):
 
 def test_in_a_wave_the_others_still_get_an_answer():
     g = gate()
-    wave = [g.crowded("scraper", 5) for _ in range(5000)]
+    wave = [g.crowded("chrome", f"10.0.{i // 250}.{i % 250}", 5.0) for i in range(5000)]
     assert not any(wave[:vg.BUSY]) and all(wave[vg.BUSY:])
-    assert not any(g.crowded("a browser", 5) for _ in range(vg.SHARE)) and g.crowded("a browser", 5)
-    assert not g.crowded("scraper", 6)
+    assert not any(g.crowded("firefox", f"10.1.0.{i}", 5.1) for i in range(vg.SHARE)) and g.crowded("firefox", "10.1.0.200", 5.1)
+    # one who looks like the wave: turned away once, but not when coming back
+    assert g.crowded("chrome", "192.0.2.1", 5.2)
+    assert not any(g.crowded("chrome", "192.0.2.1", 5.3 + i / 100) for i in range(9))
+    assert not g.crowded("chrome", "10.9.9.9", 6.0)  # the next second
+
+
+def test_in_a_wave_nobody_gets_more_than_the_server_can_do():
+    g = gate()
+    answers = [not g.crowded(f"kind {i}", f"10.0.{i // 250}.{i % 250}", 5.0) for i in range(5000)]  # every one looks different
+    assert sum(answers) == 2 * vg.BUSY
+    assert sum(not g.crowded("kind", f"10.0.{i // 250}.{i % 250}", 5.5) for i in range(5000)) == vg.BUSY  # all of them come back
+    assert g.crowded("kind", "10.0.0.1", 5.9) and not g.crowded("kind", "10.0.0.1", 6.1)
+
+
+def test_who_was_here_is_forgotten_again():
+    g = gate()
+    for i in range(vg.MAX_SEEN + 50):
+        g.crowded("scraper", i, 5.0)
+    assert len(g.seen) == vg.MAX_SEEN and 0 not in g.seen
+    late = 5.0 + vg.AGAIN_S + 1
+    assert [g.crowded("scraper", i, late) for i in range(vg.MAX_SEEN, vg.MAX_SEEN + vg.BUSY + 40)].count(True) == 40
+
+
+def test_turned_away_and_back_again(cert):
+    """Over real connections: the first one is cut off, the next ones from the same address are answered."""
+    async def talk(port, g, seen):
+        real = g.crowded
+        g.crowded = lambda kind, key, now: real("wave", key, 1000.0)  # (all in one second, and this browser looks like the wave)
+        for i in range(vg.BUSY + 1):
+            real("wave", f"10.0.{i // 250}.{i % 250}", 1000.0)
+        with pytest.raises(OSError):
+            await ask(port, "forum.example.org")
+        assert g.count["crowded_out"] == 1 and g.open == 0
+        status, _, page = await ask(port, "forum.example.org")
+        assert status == 503
+        task = re.search(r'c="([0-9a-f.]+)"', page)[1]
+        assert (await ask(port, "forum.example.org", f"{vg.CHECK_PATH}?c={task}&n={await asyncio.to_thread(vg.solve, task)}"))[0] == 204
+        g.seen.clear()
+        assert (await ask(port, "files.example.org"))[2] == "web server of files.example.org"  # other sites are not counted
+        assert g.count["crowded_out"] == 1
+    run(cert, talk)
 
 
 def test_the_uptime_monitor_solves_the_task(cert, monkeypatch):
@@ -240,10 +282,10 @@ def test_the_uptime_monitor_solves_the_task(cert, monkeypatch):
         g.firewall.trust = trust
         return *await monitors.check_http(f"https://127.0.0.1:{port}/", 10, False, "", "web server of"), g.firewall.keys
 
-    async def named(reader, _hello=vg.Gate.hello):  # (an address as the host sends no name)
-        data, _, kind = await _hello(reader)
-        return data, "forum.example.org", kind
-    monkeypatch.setattr(vg.Gate, "hello", staticmethod(named))
+    def named(data, _hello=vg.client_hello):  # (an address as the host sends no name)
+        complete, _, kind = _hello(data)
+        return complete, "forum.example.org" if complete else None, kind
+    monkeypatch.setattr(vg, "client_hello", named)
     monkeypatch.setattr(vg, "parse_head", lambda head, _p=vg.parse_head: (lambda m, t, n, x: (m, t, {**n, "host": "forum.example.org"}, x))(*_p(head)))
     ok, _, status, why, keys = run(cert, talk)
     assert (ok, status, why, keys) == (True, 200, "", ["127.0.0.1"])

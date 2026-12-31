@@ -120,13 +120,15 @@ async def wave(n: int) -> None:
     print("GOT " + "; ".join(f"{k}={v}" for k, v in sorted(got.items())))
 
 
-async def flood(n: int, first: int) -> None:
-    """More than the server could ever encrypt: n addresses of one kind of client. Somebody new with another browser still gets in."""
+async def flood(n: int, first: int, look: str) -> None:
+    """More than the server could ever encrypt: n addresses of one kind of client. Somebody new still gets in, also when the attackers
+    look exactly like that browser (look = same): it then tries again after a second, as browsers do."""
     from visitor_gate import CHECK_PATH, solve
 
     out = ssl.MemoryBIO()
     c = context()
-    c.set_ciphers("ECDHE-ECDSA-AES128-GCM-SHA256")
+    if look != "same":
+        c.set_ciphers("ECDHE-ECDSA-AES128-GCM-SHA256")
     try:
         c.wrap_bio(ssl.MemoryBIO(), out, server_hostname="forum.example.org").do_handshake()
     except ssl.SSLWantReadError:
@@ -144,17 +146,26 @@ async def flood(n: int, first: int) -> None:
             except (OSError, asyncio.TimeoutError) as exc:
                 got[type(exc).__name__] += 1
 
+    async def browser(a: str, target: str = "/") -> str:
+        for _ in range(6):
+            try:
+                return (await get(a, "forum.example.org", target))[2]
+            except ConnectionError:
+                got["turned away and tried again"] += 1
+                await asyncio.sleep(1)
+        raise TimeoutError("turned away six times")
+
     async def newcomers(which: int) -> None:
         i = 0
         while not over:
             i, t, step = i + 1, time.monotonic(), "the page"
             try:
                 a = f"10.77.{which}.{i}"
-                task = re.search(r'c="([0-9a-f.]+)"', (await get(a, "forum.example.org"))[2])[1]
+                task = re.search(r'c="([0-9a-f.]+)"', await browser(a))[1]
                 step = "the solution"
-                await get(a, "forum.example.org", f"{CHECK_PATH}?c={task}&n={await asyncio.to_thread(solve, task)}")
+                await browser(a, f"{CHECK_PATH}?c={task}&n={await asyncio.to_thread(solve, task)}")
                 step = "the site"
-                body = (await get(a, "forum.example.org"))[2]
+                body = await browser(a)
                 took.append(time.monotonic() - t)
                 got["newcomer in" if body == "forum-content\n" else "newcomer NOT in"] += 1
             except Exception as exc:  # noqa: BLE001
@@ -226,7 +237,7 @@ def main() -> None:
     ok("no connections are left behind", sum(map(int, left[::2])) < 700, " ".join(left))
     counters = "cat /run/novashield-visitors/status.json; echo; nstat -asz | grep -E 'TcpExt(ListenOverflows|ListenDrops|Syncookies|TCPReqQFull|TCPAbort|TCPTimeWaitOverflow|EmbryonicRsts)|TcpOutRsts' | awk '$2'"
     cpu, was = int(sh("systemctl show novashield-visitors -p CPUUsageNSec --value")), sh(counters)
-    out = "".join(world("flood", "40000", first) for first in ("230", "235", "240"))
+    out = "".join(world("flood", "40000", first, look) for first, look in (("230", "other"), ("235", "same"), ("240", "same")))
     print(f"   {(int(sh('systemctl show novashield-visitors -p CPUUsageNSec --value')) - cpu) / 120000 / 1e6:.2f} ms of computing time for each")
     print("before:", was, "\nafter:", sh("sleep 10; " + counters))
     ok("a flood of 40000 connections: somebody new still gets in", "newcomer in=" in out and not re.search("newcomer (?!in=)", out))
@@ -269,7 +280,7 @@ if __name__ == "__main__":
     elif sys.argv[1:2] == ["wave"]:
         asyncio.run(wave(int(sys.argv[2])))
     elif sys.argv[1:2] == ["flood"]:
-        asyncio.run(flood(int(sys.argv[2]), int(sys.argv[3])))
+        asyncio.run(flood(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]))
     elif sys.argv[1:2] == ["one"]:
         asyncio.run(one(*sys.argv[2:]))
     else:
